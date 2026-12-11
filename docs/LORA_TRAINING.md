@@ -19,7 +19,9 @@ Colab GPU Studio 内置基于锁定版本 **`shootthesound/Fizgig`**（Apache-2.
 | 部署方式 | 推荐配置 | 说明 |
 | :--- | :--- | :--- |
 | **公网 VPS（推荐）** | `LORA_FIZGIG_PUBLIC_URL=https://fizgig.example.com` | 独立 HTTPS 域名反代至 Studio `8788` 端口，网关按 `Host` 自动识别并路由至 Fizgig 代理 |
-| **本机 / 内网直连** | `LORA_FIZGIG_LISTEN_PORT=8790`（`1024..65535`） | 在宿主机额外监听独立本地端口，免域名直接访问 `http://127.0.0.1:8790` |
+| **本机直连** | `LORA_FIZGIG_LISTEN_PORT=8790`（`1024..65535`） | 访问 `http://127.0.0.1:8790`。Docker 部署还需映射端口 |
+
+Docker 镜像会在容器内监听已启用的 Fizgig 端口。在 Compose 的 `api.ports` 列表中追加 `"127.0.0.1:8790:8790"`，即可从宿主机访问。直接在宿主机安装时默认仅监听回环地址，可用 `LORA_FIZGIG_ALLOW_LAN=1` 允许内网访问。
 
 公网 Nginx 反向代理需保留原始 `Host`、关闭缓冲以支持 SSE 日志流（`/api/log`）与大文件传输，并放宽超时：
 
@@ -198,6 +200,7 @@ AI-Studio/<owner>/
 | `LORA_FIZGIG_COMMIT` | `f5fec2bbfdb226c921944696fe3f3b6a05468a1c` | 锁定的 40 位 `shootthesound/Fizgig` 提交 SHA（`v9.9.5`） |
 | `LORA_FIZGIG_PUBLIC_URL` | 空 | 原生 Fizgig 独立 HTTPS 域名（如 `https://fizgig.example.com`） |
 | `LORA_FIZGIG_LISTEN_PORT` | `0` | 原生 Fizgig 可选独立本地监听端口（`1024..65535`，`0` 关闭） |
+| `LORA_FIZGIG_ALLOW_LAN` | 直接安装为 `0`，Docker 镜像为 `1` | 独立端口监听所有 IPv4 网卡。Docker 的宿主机访问范围由端口映射决定 |
 | `LORA_FIZGIG_IDLE_RETENTION_MINUTES` | `15` | 原生 Fizgig 无代理活跃后的默认空闲回收分钟数 |
 | `LORA_TRAIN_MAX_POST_IDLE_MINUTES` | `60` | 轻炼丹完成后最长可保留等待热切的分钟数 |
 | `LORA_TRAIN_MAX_RUNTIME_MINUTES` | `360` | 单次训练运行默认硬时限（分钟） |

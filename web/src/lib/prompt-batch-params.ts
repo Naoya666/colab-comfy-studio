@@ -16,6 +16,23 @@ export type BatchParamKey =
   | 'scheduler'
   | 'denoise';
 
+export function remainingBatchEntries(
+  requested: readonly { batch_count: number; randomize_seed: boolean }[],
+  submitted: readonly { item_index?: number }[],
+) {
+  const accepted = new Map<number, number>();
+  for (const { item_index: index } of submitted) {
+    if (index !== undefined) accepted.set(index, (accepted.get(index) ?? 0) + 1);
+  }
+  return requested.flatMap((entry, index) => {
+    const acceptedCount = accepted.get(index) ?? 0;
+    const remaining = entry.batch_count - acceptedCount;
+    return remaining > 0
+      ? [{ index, batch_count: remaining, randomize_seed: entry.randomize_seed || acceptedCount > 0 }]
+      : [];
+  });
+}
+
 export const BATCH_PARAM_KEYS: readonly BatchParamKey[] = [
   'width',
   'height',

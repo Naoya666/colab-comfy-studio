@@ -12,6 +12,7 @@ from app.config import settings
 from app.db import Store
 from app.gpu import train_worker
 from app.gpu.compute import GpuConfig, MockColabProvider, MockGPUExecutor
+from app.gpu.drive import DriveError
 from app.gpu.instances import InstanceService
 from app.gpu.model_library import ModelLibrary
 from app.gpu.repository import Repository
@@ -26,6 +27,7 @@ from app.gpu.train_repository import TrainRepository
 from app.gpu.train_service import TrainRunService
 from app.main import app
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
 
 def _make_store(tmp_path: Path) -> Store:
@@ -81,6 +83,126 @@ def _seed_owner(st: Store, owner_id: str = "u_p3") -> dict[str, str]:
             max_images=500,
         )
     return {"owner_id": owner_id, "account_id": acct["id"], "dataset_id": ds["id"]}
+
+
+@pytest.fixture
+def prepared_resume(tmp_path: Path):
+    store = _make_store(tmp_path)
+    seed = _seed_owner(store)
+    svc = TrainRunService(store, seed["owner_id"])
+    parent = svc.submit_run(
+        {"dataset_id": seed["dataset_id"], "recipe_id": "krea2-character"},
+        idempotency_key="parent",
+    )
+    svc.repo.update("jobs", parent["job_id"], {"state": "completed"}, svc.owner_id)
+    parent = svc.train_repo.update_train_run(
+        svc.owner_id,
+        parent["id"],
+        {
+            "verified_states": [{"epoch": 2, "drive_folder_id": "drive_state"}],
+            "latest_verified_state_folder_id": "drive_state",
+            "latest_verified_state_epoch": 2,
+        },
+        state="completed",
+    )
+    return svc, parent
+
+
+def test_resume_inherits_frozen_inputs_through_legacy_children(prepared_resume):
+    svc, parent = prepared_resume
+    owner = svc.owner_id
+    frozen = svc.repo.get("jobs", parent["job_id"], owner)["snapshot"]["manifest_items"]
+    item = svc.train_repo.get_item(owner, parent["dataset_id"], frozen[0]["item_id"])
+    svc.train_repo.update_item_with_version(
+        owner, parent["dataset_id"], item["id"], expected_version=item["version"],
+        caption="edited after submit", included=False,
+    )
+    first = svc.resume_run(parent["id"], {"max_train_epochs": 6}, idempotency_key="resume")
+    first_job = svc.repo.get("jobs", first["job_id"], owner)
+    assert first_job["snapshot"]["manifest_items"] == frozen
+
+    legacy_snapshot = dict(first_job["snapshot"])
+    legacy_snapshot.pop("manifest_items")
+    svc.repo.update("jobs", first["job_id"], {"state": "completed", "snapshot": legacy_snapshot}, owner)
+    svc.train_repo.update_train_run(
+        owner, first["id"], {"latest_verified_state_folder_id": "second_state", "latest_verified_state_epoch": 6},
+        state="completed",
+    )
+    second = svc.resume_run(first["id"], {"max_train_epochs": 9}, idempotency_key="resume-again")
+    assert svc.repo.get("jobs", second["job_id"], owner)["snapshot"]["manifest_items"] == frozen
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_train_enqueue_failure_rolls_back_run_and_allows_retry(prepared_resume, resume):
+    svc, parent = prepared_resume
+    owner = svc.owner_id
+
+    def submit():
+        if resume:
+            return svc.resume_run(parent["id"], {"max_train_epochs": 6}, idempotency_key="retry")
+        return svc.submit_run({"dataset_id": parent["dataset_id"]}, idempotency_key="retry")
+
+    def fail_insert(_conn, _cursor, statement, *_):
+        if statement.startswith("INSERT INTO gpu_jobs"):
+            raise RuntimeError("injected queue write failure")
+
+    event.listen(svc.store.engine, "before_cursor_execute", fail_insert)
+    try:
+        with pytest.raises(RuntimeError, match="injected queue write failure"):
+            submit()
+    finally:
+        event.remove(svc.store.engine, "before_cursor_execute", fail_insert)
+    assert [run["id"] for run in svc.train_repo.list_train_runs(owner)] == [parent["id"]]
+    assert svc.train_repo.list_pinned_state_folder_ids(owner) == set()
+
+    run = submit()
+    assert svc.repo.get("jobs", run["job_id"], owner)["train_run_id"] == run["id"]
+    assert submit()["id"] == run["id"]
+
+
+def test_cleanup_reserves_resume_state_and_keeps_failed_drive_references(prepared_resume):
+    svc, parent = prepared_resume
+    owner = svc.owner_id
+    checkpoints = [
+        svc.train_repo.create_checkpoint(
+            owner, parent["id"], {"drive_file_id": fid, "size_bytes": 1024}, state="ready"
+        )
+        for fid in ("removed", "failed")
+    ]
+
+    class Drive:
+        failed = True
+
+        def delete_file(self, fid):
+            if fid == "drive_state":
+                with pytest.raises(APIError) as exc:
+                    svc.resume_run(parent["id"], {"max_train_epochs": 6}, idempotency_key="racing-resume")
+                assert exc.value.code == "RESUME_STATE_CLEANUP_PENDING"
+            if self.failed and fid != "removed":
+                raise DriveError("HTTP 503")
+            return fid != "failed"  # Drive 404 after an earlier ambiguous deletion.
+
+    drive = Drive()
+    with pytest.raises(APIError) as exc:
+        svc.cleanup_artifacts(parent["id"], drive=drive)
+    assert exc.value.code == "TRAIN_ARTIFACT_CLEANUP_FAILED"
+    assert exc.value.detail["cleaned_checkpoint_ids"] == [checkpoints[0]["id"]]
+    assert exc.value.detail["failed_checkpoint_ids"] == [checkpoints[1]["id"]]
+    assert exc.value.detail["failed_state_folder_ids"] == ["drive_state"]
+    assert svc.train_repo.get_checkpoint(owner, checkpoints[1]["id"])["drive_file_id"] == "failed"
+    updated = svc.train_repo.get_train_run(owner, parent["id"])
+    assert updated["latest_verified_state_folder_id"] == "drive_state"
+    assert not updated.get("artifacts_cleaned")
+
+    drive.failed = False
+    cleaned = svc.cleanup_artifacts(parent["id"], drive=drive)
+    assert cleaned["cleaned_checkpoint_ids"] == [checkpoints[1]["id"]]
+    assert cleaned["cleaned_state_folder_ids"] == ["drive_state"]
+    assert cleaned["freed_bytes"] == 0
+    updated = svc.train_repo.get_train_run(owner, parent["id"])
+    assert updated["artifacts_cleaned"]
+    assert not updated["pending_state_cleanup"]
+    assert updated["latest_verified_state_folder_id"] is None
 
 
 def test_phase3_recipes_catalog_and_pinned_fizgig_cli(tmp_path: Path):

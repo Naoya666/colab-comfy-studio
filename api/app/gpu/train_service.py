@@ -11,16 +11,19 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.exc import IntegrityError
+
 from app.common import APIError
 from app.config import settings
 from app.db import Store, utc_isoformat, utcnow
 
 from . import ccu, rates
 from .compute import GpuConfig
-from .drive import DriveError, DriveStorage
+from .drive import DriveStorage
+from .google import GoogleError
 from .instances import POOL_TRAINING, InstanceService
 from .model_library import ModelLibrary
-from .repository import Repository
+from .repository import GpuInstanceRow, GpuJobRow, Repository
 from .train_fizgig_backend import FizgigBackend
 from .train_recipes import (
     bind_base_model_preset_to_library,
@@ -34,8 +37,10 @@ from .train_repository import (
     ACTIVE_FIZGIG_SESSION_STATES,
     ACTIVE_TRAIN_RUN_STATES,
     TRAINING_ARCH_MIN_VRAM_GB,
+    FizgigSessionRow,
     TrainRepository,
     TrainRunRow,
+    _serialize_row,
 )
 
 
@@ -294,26 +299,80 @@ class TrainRunService:
             "items": frozen_items,
         }
 
+    def _find_submitted_run(self, key: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session.begin() as session:
+            self.store.begin_immediate(session)
+            row = self.train_repo.train_run_by_key_in_tx(session, self.owner_id, key, lock=True)
+            if row is None:
+                return None
+            if (
+                row.state in {"queued", "stopping"}
+                and (row.data or {}).get("run_mode") == "headless"
+                and (not row.job_id or session.get(GpuJobRow, row.job_id) is None)
+            ):
+                # Earlier versions could commit a run without its job. Release the
+                # stale pin and let a replay of the same request enqueue a new run.
+                row.state = "failed"
+                row.data = {
+                    **(row.data or {}),
+                    "pinned_state_folder_id": None,
+                    "error_code": "TRAIN_JOB_MISSING",
+                    "error_message": "训练任务未成功入队",
+                }
+                row.idempotency_key = None
+                row.version += 1
+                row.updated_at = utcnow()
+                return None
+            return _serialize_row(row)
+
+    def frozen_manifest_items(self, run: dict[str, Any]) -> list[dict[str, Any]]:
+        """Load the saved input list, including for children created before snapshots were copied."""
+        source = run
+        visited = set()
+        while source and source["id"] not in visited:
+            visited.add(source["id"])
+            job = self.repo.get("jobs", source["job_id"], self.owner_id) if source.get("job_id") else None
+            items = ((job or {}).get("snapshot") or {}).get("manifest_items")
+            if isinstance(items, list) and items:
+                return items
+            parent_id = source.get("parent_run_id")
+            source = self.train_repo.get_train_run(self.owner_id, parent_id) if parent_id else None
+
+        manifest = run.get("manifest") or {}
+        if manifest.get("drive_file_id") and manifest.get("sha256") and run.get("drive_account_id"):
+            storage = DriveStorage(run, self.repo, account_id=run["drive_account_id"])
+            try:
+                raw = storage.download_file_bytes(manifest["drive_file_id"])
+                if hashlib.sha256(raw).hexdigest() == manifest["sha256"]:
+                    doc = json.loads(raw)
+                    items = doc.get("items") if isinstance(doc, dict) else None
+                    if isinstance(items, list) and items and all(isinstance(item, dict) for item in items):
+                        return items
+            except GoogleError as exc:
+                raise APIError("TRAIN_MANIFEST_UNAVAILABLE", "暂时无法读取冻结的数据集清单，请重试", 502, True) from exc
+            except ValueError:
+                raise APIError("TRAIN_MANIFEST_MISSING", "冻结的数据集清单格式无效，无法安全续训", 409) from None
+            finally:
+                storage.close()
+        raise APIError("TRAIN_MANIFEST_MISSING", "找不到可核验的冻结数据集清单，无法安全续训", 409)
+
     def submit_run(self, body: Mapping[str, Any], *, idempotency_key: str) -> dict[str, Any]:
         self._require_enabled()
         key = str(idempotency_key or "").strip()
         if not key:
             raise APIError("IDEMPOTENCY_KEY_REQUIRED", "提交炼丹任务必须提供 Idempotency-Key 请求头", 422)
 
-        for existing in self.train_repo.list_train_runs(self.owner_id, limit=50):
-            if existing.get("idempotency_key") == key:
-                return existing
+        existing = self._find_submitted_run(key)
+        if existing is not None:
+            return existing
 
         preview = self.preview_run(body)
         slot = preview["slot"]
         active_inst = slot.get("active_instance")
         reuse_instance_id: str | None = None
-        suspend_session_id: str | None = None
         if slot["occupied"]:
             if preview["can_hot_reuse"] and active_inst and bool(body.get("allow_hot_reuse", True)):
                 reuse_instance_id = active_inst["id"]
-                if preview["requires_suspend_webui"]:
-                    suspend_session_id = active_inst.get("fizgig_session_id")
             else:
                 raise APIError(
                     "TRAINING_SLOT_OCCUPIED",
@@ -348,23 +407,6 @@ class TrainRunService:
         cu_baseline = 0.0
         if reuse_instance_id:
             cu_baseline = float(ccu.instance_allocated_cu(self.repo, self.owner_id, reuse_instance_id, now=self.clock()).get("total_cu") or 0.0)
-            if suspend_session_id:
-                inst_svc = InstanceService(self.repo, config=GpuConfig.from_env(), clock=self.clock)
-                inst_svc.set_training_mode(
-                    self.owner_id,
-                    reuse_instance_id,
-                    "headless",
-                    training_active=True,
-                    job_id=job_id,
-                    train_run_id=run_id,
-                    allow_suspend_idle_webui=True,
-                )
-                self.train_repo.update_fizgig_session(
-                    self.owner_id,
-                    suspend_session_id,
-                    {"suspended_at": utc_isoformat(utcnow()), "suspended_by_run_id": run_id},
-                    state="suspended_for_headless",
-                )
 
         spec = preview["requested_spec"]
         cfg = preview["config"]
@@ -405,18 +447,6 @@ class TrainRunService:
                 "total_steps": preview["estimate"]["total_steps"],
             },
         }
-        run_row, created = self.train_repo.create_train_run(
-            self.owner_id,
-            run_data,
-            dataset_id=dataset["id"],
-            job_id=job_id,
-            idempotency_key=key,
-            state="queued",
-            run_id=run_id,
-        )
-        if not created:
-            return run_row
-
         resolved_account_id = explicit_account_id or (active_inst.get("account_id") if active_inst else None)
         job_data = {
             "state": "queued",
@@ -463,7 +493,42 @@ class TrainRunService:
             },
             "queued_at": now_epoch,
         }
-        self.repo.create("jobs", self.owner_id, job_data, record_id=job_id)
+        job_row = self.repo.row_for_create("jobs", self.owner_id, job_data, record_id=job_id)
+
+        def enqueue(session):
+            if reuse_instance_id and preview["requires_suspend_webui"]:
+                instance = session.get(GpuInstanceRow, reuse_instance_id, with_for_update=True)
+                instance_data = (instance.data or {}) if instance and instance.owner_id == self.owner_id else {}
+                sid = instance_data.get("fizgig_session_id")
+                fizgig = session.get(FizgigSessionRow, sid, with_for_update=True) if sid else None
+                if (
+                    instance_data.get("active_mode") != "native_webui"
+                    or instance_data.get("training_active")
+                    or not fizgig
+                    or fizgig.owner_id != self.owner_id
+                    or fizgig.state != "ready"
+                ):
+                    raise APIError("TRAINING_SLOT_OCCUPIED", "原生 Fizgig 已忙碌或不可用，请稍后重试", 409)
+                fizgig.data = {
+                    **(fizgig.data or {}),
+                    "suspended_at": utc_isoformat(utcnow()),
+                    "suspended_by_run_id": run_id,
+                }
+                fizgig.state = "suspended_for_headless"
+                fizgig.version += 1
+                fizgig.updated_at = utcnow()
+            session.add(job_row)
+
+        run_row, _ = self.train_repo.create_train_run(
+            self.owner_id,
+            run_data,
+            dataset_id=dataset["id"],
+            job_id=job_id,
+            idempotency_key=key,
+            state="queued",
+            run_id=run_id,
+            before_insert=enqueue,
+        )
         return run_row
 
     def list_runs(self, *, dataset_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -531,25 +596,53 @@ class TrainRunService:
         if not key:
             raise APIError("IDEMPOTENCY_KEY_REQUIRED", "续训必须提供 Idempotency-Key 请求头", 422)
 
-        for existing in self.train_repo.list_train_runs(self.owner_id, limit=50):
-            if existing.get("idempotency_key") == key:
-                return existing
+        existing = self._find_submitted_run(key)
+        if existing is not None:
+            return existing
 
         inst_svc = InstanceService(self.repo, config=GpuConfig.from_env(), clock=self.clock)
         slot = inst_svc.training_slot_status(self.owner_id)
-        active_inst = slot.get("active_instance")
         if slot["occupied"] and not slot.get("hot_reusable_for_headless"):
             raise APIError("TRAINING_SLOT_OCCUPIED", "当前已有活跃炼丹任务占用训练槽位，请先等待结束或释放", 409)
 
+        parent = self.train_repo.get_train_run(self.owner_id, parent_run_id)
+        if parent is None:
+            raise APIError("TRAIN_RUN_NOT_FOUND", "源训练任务不存在", 404)
+        # Resolve the immutable snapshot before taking the parent lock, since
+        # recovering old snapshots can require a Drive read.
+        manifest_items = []
+        if parent["state"] not in ACTIVE_TRAIN_RUN_STATES and parent.get("latest_verified_state_folder_id"):
+            manifest_items = self.frozen_manifest_items(parent)
+
+        try:
+            return self._enqueue_resume(parent_run_id, body, key=key, slot=slot, manifest_items=manifest_items)
+        except IntegrityError:
+            existing = self._find_submitted_run(key)
+            if existing is not None:
+                return existing
+            raise
+
+    def _enqueue_resume(
+        self,
+        parent_run_id: str,
+        body: Mapping[str, Any],
+        *,
+        key: str,
+        slot: dict[str, Any],
+        manifest_items: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        active_inst = slot.get("active_instance")
         child_run_id = f"trn_{uuid.uuid4().hex[:24]}"
         child_job_id = f"job_{uuid.uuid4().hex[:24]}"
         now_epoch = self.clock()
         provider_name = "colab" if GpuConfig.from_env().real_enabled else "mock"
 
-        # Atomically verify parent state & write pinned_state_folder_id inside ONE DB transaction (Spec §6.4.3)
-        with self.store.db_lock(), self.store.Session() as db_sess:
+        with self.store.db_lock(), self.store.Session.begin() as db_sess:
             self.store.begin_immediate(db_sess)
-            parent_row = db_sess.get(TrainRunRow, parent_run_id)
+            parent_row = db_sess.get(TrainRunRow, parent_run_id, with_for_update=True)
+            existing_row = self.train_repo.train_run_by_key_in_tx(db_sess, self.owner_id, key)
+            if existing_row is not None:
+                return _serialize_row(existing_row)  # type: ignore[return-value]
             if parent_row is None or parent_row.owner_id != self.owner_id:
                 raise APIError("TRAIN_RUN_NOT_FOUND", "源训练任务不存在", 404)
             if parent_row.state in ACTIVE_TRAIN_RUN_STATES:
@@ -561,6 +654,10 @@ class TrainRunService:
             state_epoch = pdata.get("latest_verified_state_epoch")
             if not state_folder_id or state_epoch is None:
                 raise APIError("RESUME_STATE_MISSING", "源任务没有已核验的代际训练状态，无法续训", 409)
+            if state_folder_id in (pdata.get("pending_state_cleanup") or []):
+                raise APIError("RESUME_STATE_CLEANUP_PENDING", "源任务的断点正在清理，请先完成清理", 409)
+            if not manifest_items:
+                raise APIError("TRAIN_MANIFEST_MISSING", "找不到可核验的冻结数据集清单，无法安全续训", 409)
 
             arch = normalize_arch(pdata.get("arch") or "anima")
             cfg = copy.deepcopy(pdata.get("config") or {})
@@ -608,11 +705,14 @@ class TrainRunService:
             cu_baseline = 0.0
             if reuse_instance_id:
                 cu_baseline = float(
-                    ccu.instance_allocated_cu(self.repo, self.owner_id, reuse_instance_id, now=now_epoch).get("total_cu") or 0.0
+                    ccu.instance_allocated_cu_in_tx(db_sess, self.owner_id, reuse_instance_id, now=now_epoch).get("total_cu") or 0.0
                 )
             child_name = str(body.get("name") or f"{pdata.get('name') or 'lora'}_resume")[:80]
             remaining_epochs = max(1, int(validated_cfg["max_train_epochs"]) - int(state_epoch))
 
+            manifest = copy.deepcopy(pdata.get("manifest") or {})
+            manifest.setdefault("referenced_item_ids", [item["item_id"] for item in manifest_items])
+            manifest.setdefault("included_count", len(manifest_items))
             child_data = {
                 "name": child_name,
                 "run_mode": "headless",
@@ -623,7 +723,7 @@ class TrainRunService:
                 "backend_commit": pdata.get("backend_commit") or self.backend.pinned_commit,
                 "trigger_word": pdata.get("trigger_word") or "",
                 "base_models": copy.deepcopy(pdata.get("base_models") or {}),
-                "manifest": copy.deepcopy(pdata.get("manifest") or {}),
+                "manifest": manifest,
                 "config": validated_cfg,
                 "runtime_params": runtime_params,
                 "account_id": explicit_account_id or ((active_inst or {}).get("account_id") if reuse_instance_id else None),
@@ -667,58 +767,59 @@ class TrainRunService:
                 updated_at=ts_now,
             )
             db_sess.add(child_row)
-            db_sess.commit()
 
-        ret_pol = validated_cfg.get("post_completion_retention") or {"mode": "save", "idle_minutes": 0}
-        rate_info = rates.resolve_rate_info_for_owner(self.store, self.owner_id, spec)
-        job_data = {
-            "state": "queued",
-            "provider": provider_name,
-            "job_kind": "lora_train",
-            "workflow_key": "tool/lora-train",
-            "workflow_version": "1",
-            "instance_pool": POOL_TRAINING,
-            "account_id": explicit_account_id,
-            "requested_account_id": explicit_account_id,
-            "account_selection_mode": "explicit" if explicit_account_id else "auto",
-            "auto_select_account": not bool(explicit_account_id),
-            "drive_account_id": child_data["drive_account_id"],
-            "requested_spec": {"key": spec},
-            "initial_requested_spec": {"key": spec},
-            "unit_rate": rate_info.get("hourly_rate"),
-            "max_runtime_minutes": validated_cfg["max_runtime_minutes"],
-            "max_cu_budget": validated_cfg.get("max_cu_budget"),
-            "train_run_id": child_run_id,
-            "lora_train": True,
-            "reused_instance_id": reuse_instance_id,
-            "execution_policy": {
+            ret_pol = validated_cfg.get("post_completion_retention") or {"mode": "save", "idle_minutes": 0}
+            rate_info = rates.resolve_rate_info_for_owner(self.store, self.owner_id, spec, session=db_sess)
+            job_data = {
+                "state": "queued",
                 "provider": provider_name,
-                "account_id": explicit_account_id or ((active_inst or {}).get("account_id") if reuse_instance_id else None),
+                "job_kind": "lora_train",
+                "workflow_key": "tool/lora-train",
+                "workflow_version": "1",
                 "instance_pool": POOL_TRAINING,
-                "lifecycle": ret_pol["mode"],
-                "retention_mode": ret_pol["mode"],
-                "retain_idle_minutes": int(ret_pol.get("idle_minutes") or 0),
+                "account_id": explicit_account_id,
+                "requested_account_id": explicit_account_id,
+                "account_selection_mode": "explicit" if explicit_account_id else "auto",
+                "auto_select_account": not bool(explicit_account_id),
+                "drive_account_id": child_data["drive_account_id"],
+                "requested_spec": {"key": spec},
+                "initial_requested_spec": {"key": spec},
+                "unit_rate": rate_info.get("hourly_rate"),
                 "max_runtime_minutes": validated_cfg["max_runtime_minutes"],
-                "arch": arch,
-                "min_vram_gb": TRAINING_ARCH_MIN_VRAM_GB.get(arch, 15),
-                "reuse_action": "reuse" if reuse_instance_id else "new",
-                "instance_id": reuse_instance_id,
-                "requested_instance_id": reuse_instance_id,
-            },
-            "snapshot": {
-                "lora_train": True,
+                "max_cu_budget": validated_cfg.get("max_cu_budget"),
                 "train_run_id": child_run_id,
-                "parent_run_id": parent_run_id,
-                "dataset_id": parent_row.dataset_id,
-                "arch": arch,
-                "run_name": child_name,
-                "resume_state_folder_id": str(state_folder_id),
-                "resume_from_epoch": int(state_epoch),
-            },
-            "queued_at": now_epoch,
-        }
-        self.repo.create("jobs", self.owner_id, job_data, record_id=child_job_id)
-        return self.train_repo.get_train_run(self.owner_id, child_run_id)  # type: ignore[return-value]
+                "lora_train": True,
+                "reused_instance_id": reuse_instance_id,
+                "execution_policy": {
+                    "provider": provider_name,
+                    "account_id": explicit_account_id or ((active_inst or {}).get("account_id") if reuse_instance_id else None),
+                    "instance_pool": POOL_TRAINING,
+                    "lifecycle": ret_pol["mode"],
+                    "retention_mode": ret_pol["mode"],
+                    "retain_idle_minutes": int(ret_pol.get("idle_minutes") or 0),
+                    "max_runtime_minutes": validated_cfg["max_runtime_minutes"],
+                    "arch": arch,
+                    "min_vram_gb": TRAINING_ARCH_MIN_VRAM_GB.get(arch, 15),
+                    "reuse_action": "reuse" if reuse_instance_id else "new",
+                    "instance_id": reuse_instance_id,
+                    "requested_instance_id": reuse_instance_id,
+                },
+                "snapshot": {
+                    "lora_train": True,
+                    "train_run_id": child_run_id,
+                    "parent_run_id": parent_run_id,
+                    "dataset_id": parent_row.dataset_id,
+                    "arch": arch,
+                    "run_name": child_name,
+                    "manifest_items": manifest_items,
+                    "resume_state_folder_id": str(state_folder_id),
+                    "resume_from_epoch": int(state_epoch),
+                },
+                "queued_at": now_epoch,
+            }
+            db_sess.add(self.repo.row_for_create("jobs", self.owner_id, job_data, record_id=child_job_id))
+            db_sess.flush()
+            return _serialize_row(child_row)  # type: ignore[return-value]
 
     def promote_checkpoint(
         self,
@@ -826,50 +927,67 @@ class TrainRunService:
             if sess and sess.get("state") in ACTIVE_FIZGIG_SESSION_STATES:
                 raise APIError("FIZGIG_SESSION_ACTIVE", "关联的原生 Fizgig 会话仍在活跃中，禁止清理产物", 409)
 
-        pinned_folders = self.train_repo.list_pinned_state_folder_ids(self.owner_id)
         run_state_folders: list[str] = []
-        for st_entry in run.get("verified_states") or []:
-            if isinstance(st_entry, Mapping) and st_entry.get("drive_folder_id"):
-                run_state_folders.append(str(st_entry["drive_folder_id"]))
-        if run.get("latest_verified_state_folder_id"):
-            fid = str(run["latest_verified_state_folder_id"])
-            if fid not in run_state_folders:
-                run_state_folders.append(fid)
-
-        if delete_state and any(fid in pinned_folders for fid in run_state_folders):
-            raise APIError(
-                "STATE_PINNED_BY_RESUME_CHILD",
-                "该任务的续训状态正被排队或运行中的子续训任务引用锁定，禁止清理",
-                409,
-            )
-
         storage = drive
         owns_storage = False
-        if storage is None and GpuConfig.from_env().real_enabled and run.get("drive_account_id"):
-            storage = DriveStorage(
-                {"id": f"cleanup-{run_id}", "owner_id": self.owner_id},
-                self.repo,
-                account_id=run.get("drive_account_id"),
-            )
-            owns_storage = True
-
         cleaned_checkpoints: list[str] = []
         cleaned_state_folders: list[str] = []
+        failed_checkpoints: list[str] = []
+        failed_state_folders: list[str] = []
         freed_bytes = 0
         now_iso = utc_isoformat(utcnow())
 
         try:
+            if storage is None:
+                if GpuConfig.from_env().real_enabled and run.get("drive_account_id"):
+                    storage = DriveStorage(run, self.repo, account_id=run["drive_account_id"])
+                    owns_storage = True
+                else:
+                    job = self.repo.get("jobs", run["job_id"], self.owner_id) if run.get("job_id") else None
+                    if (job or {}).get("provider") == "colab" or (run.get("manifest") or {}).get("drive_file_id"):
+                        raise APIError("TRAIN_DRIVE_UNAVAILABLE", "请先恢复该任务的 Drive 连接，再清理训练产物", 409)
+
+            if delete_state:
+                with self.store.db_lock(), self.store.Session.begin() as session:
+                    self.store.begin_immediate(session)
+                    row = session.get(TrainRunRow, run_id, with_for_update=True)
+                    data = dict(row.data or {})
+                    folders = [
+                        str(entry["drive_folder_id"])
+                        for entry in data.get("verified_states") or []
+                        if isinstance(entry, Mapping) and entry.get("drive_folder_id")
+                    ]
+                    if data.get("latest_verified_state_folder_id"):
+                        folders.append(str(data["latest_verified_state_folder_id"]))
+                    run_state_folders = list(dict.fromkeys(folders))
+                    if run_state_folders:
+                        pinned = self.train_repo.pinned_state_folder_ids_in_tx(session, self.owner_id)
+                        if pinned.intersection(run_state_folders):
+                            raise APIError(
+                                "STATE_PINNED_BY_RESUME_CHILD",
+                                "该任务的续训状态正被排队或运行中的子续训任务引用锁定，禁止清理",
+                                409,
+                            )
+                        # Reserve the targets before Drive I/O. Retain the reservation
+                        # across failed/ambiguous deletions until cleanup can retry.
+                        row.data = {**data, "pending_state_cleanup": run_state_folders}
+                        row.version += 1
+                        row.updated_at = utcnow()
+
             if delete_unpromoted_checkpoints:
                 for ckpt in self.train_repo.list_checkpoints(self.owner_id, run_id):
                     if ckpt.get("state") in {"promoted", "cleaned"}:
                         continue  # NEVER touch promoted checkpoints or model_library objects
                     dfid = ckpt.get("drive_file_id")
+                    removed = True
                     if dfid and storage is not None:
                         try:
-                            storage.delete_file(str(dfid))
-                        except DriveError:
-                            pass
-                    freed_bytes += int(ckpt.get("size_bytes") or 0)
+                            removed = storage.delete_file(str(dfid))
+                        except (GoogleError, APIError):
+                            failed_checkpoints.append(ckpt["id"])
+                            continue
+                    if removed:
+                        freed_bytes += int(ckpt.get("size_bytes") or 0)
                     self.train_repo.update_checkpoint(
                         self.owner_id,
                         ckpt["id"],
@@ -878,28 +996,44 @@ class TrainRunService:
                     )
                     cleaned_checkpoints.append(ckpt["id"])
 
-            if delete_state:
-                for folder_id in run_state_folders:
-                    if storage is not None:
-                        try:
-                            storage.delete_file(folder_id)
-                        except DriveError:
-                            pass
-                    cleaned_state_folders.append(folder_id)
+            for folder_id in run_state_folders:
+                if storage is not None:
+                    try:
+                        storage.delete_file(folder_id)
+                    except (GoogleError, APIError):
+                        failed_state_folders.append(folder_id)
+                        continue
+                cleaned_state_folders.append(folder_id)
 
-            patch: dict[str, Any] = {"artifacts_cleaned_at": now_iso}
-            if delete_state:
-                patch["verified_states"] = []
-                patch["latest_verified_state_epoch"] = None
-                patch["latest_verified_state_folder_id"] = None
-            if delete_unpromoted_checkpoints and delete_state:
-                patch["artifacts_cleaned"] = True
-            self.train_repo.update_train_run(self.owner_id, run_id, patch)
+            with self.store.db_lock(), self.store.Session.begin() as session:
+                self.store.begin_immediate(session)
+                row = session.get(TrainRunRow, run_id, with_for_update=True)
+                data = dict(row.data or {})
+                if cleaned_state_folders:
+                    removed_folders = set(cleaned_state_folders)
+                    data["pending_state_cleanup"] = [
+                        fid for fid in (data.get("pending_state_cleanup") or []) if fid not in removed_folders
+                    ]
+                    data["verified_states"] = [
+                        entry for entry in (data.get("verified_states") or [])
+                        if not isinstance(entry, Mapping) or entry.get("drive_folder_id") not in removed_folders
+                    ]
+                    if data.get("latest_verified_state_folder_id") in removed_folders:
+                        data["latest_verified_state_epoch"] = None
+                        data["latest_verified_state_folder_id"] = None
+                failed = failed_checkpoints or failed_state_folders
+                if cleaned_checkpoints or cleaned_state_folders or not failed:
+                    data["artifacts_cleaned_at"] = now_iso
+                if delete_unpromoted_checkpoints and delete_state and not failed:
+                    data["artifacts_cleaned"] = True
+                row.data = data
+                row.version += 1
+                row.updated_at = utcnow()
         finally:
             if owns_storage and storage is not None:
                 storage.close()
 
-        return {
+        result = {
             "run_id": run_id,
             "cleaned_checkpoint_ids": cleaned_checkpoints,
             "cleaned_state_folder_ids": cleaned_state_folders,
@@ -907,6 +1041,19 @@ class TrainRunService:
             "samples_preserved": True,
             "promoted_models_preserved": True,
         }
+        if failed_checkpoints or failed_state_folders:
+            raise APIError(
+                "TRAIN_ARTIFACT_CLEANUP_FAILED",
+                f"Drive 未确认删除 {len(failed_checkpoints)} 个检查点和 {len(failed_state_folders)} 个状态目录，请重试清理",
+                502,
+                retryable=True,
+                detail={
+                    **result,
+                    "failed_checkpoint_ids": failed_checkpoints,
+                    "failed_state_folder_ids": failed_state_folders,
+                },
+            )
+        return result
 
     def read_sample_thumb(self, run_id: str, checkpoint_id: str, prompt_idx: int) -> bytes:
         self._require_enabled()

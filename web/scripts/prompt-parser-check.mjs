@@ -11,8 +11,25 @@ import {
   buildBatchSubmissions,
   inspectNativeBatchSchema,
   mapBatchSubmissionToNativeValues,
+  remainingBatchEntries,
   resolveBatchItemParams,
 } from '../src/lib/prompt-batch-params.ts';
+
+// When a shot is partly queued, retry only the missing images and keep seed randomization.
+const batch = [
+  { batch_count: 1, randomize_seed: false },
+  { batch_count: 3, randomize_seed: false },
+  { batch_count: 2, randomize_seed: false },
+];
+const retry = remainingBatchEntries(batch, [{ item_index: 0 }, { item_index: 1 }]);
+assert.deepEqual(retry, [
+  { index: 1, batch_count: 2, randomize_seed: true },
+  { index: 2, batch_count: 2, randomize_seed: false },
+]);
+assert.deepEqual(remainingBatchEntries(retry, [{ item_index: 0 }]), [
+  { index: 0, batch_count: 1, randomize_seed: true },
+  { index: 1, batch_count: 2, randomize_seed: false },
+]);
 
 // 1. 混排分镜稿（含 ### 关键帧 / **Prompt**: / 代码块 / 参数表 / <think> / 文末说明）
 const mixedDoc = `<think>先规划四个镜头的光影节奏与景别变化</think>

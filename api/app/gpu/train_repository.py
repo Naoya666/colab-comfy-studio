@@ -2176,6 +2176,11 @@ class TrainRepository:
 
     # ── Stage 2: Training Runs, Checkpoints & Fizgig Sessions ─────────────────
 
+    @staticmethod
+    def train_run_by_key_in_tx(session, owner_id: str, key: str, *, lock: bool = False) -> TrainRunRow | None:
+        stmt = select(TrainRunRow).where(TrainRunRow.owner_id == owner_id, TrainRunRow.idempotency_key == key)
+        return session.scalar(stmt.with_for_update() if lock else stmt)
+
     def create_train_run(
         self,
         owner_id: str,
@@ -2187,6 +2192,7 @@ class TrainRepository:
         idempotency_key: str | None = None,
         state: str = "queued",
         run_id: str | None = None,
+        before_insert: Callable | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Idempotently create a train_runs record. Returns ``(record, created)``."""
         key = str(idempotency_key).strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
@@ -2212,12 +2218,7 @@ class TrainRepository:
         with self.store.db_lock(), self.store.Session() as session:
             self.store.begin_immediate(session)
             if key is not None:
-                existing = session.scalar(
-                    select(TrainRunRow).where(
-                        TrainRunRow.owner_id == owner_id,
-                        TrainRunRow.idempotency_key == key,
-                    )
-                )
+                existing = self.train_run_by_key_in_tx(session, owner_id, key)
                 if existing is not None:
                     return _serialize_row(existing), False  # type: ignore[return-value]
             row = TrainRunRow(
@@ -2235,16 +2236,13 @@ class TrainRepository:
             )
             session.add(row)
             try:
+                if before_insert is not None:
+                    before_insert(session)
                 session.commit()
             except IntegrityError:
                 session.rollback()
                 if key is not None:
-                    existing = session.scalar(
-                        select(TrainRunRow).where(
-                            TrainRunRow.owner_id == owner_id,
-                            TrainRunRow.idempotency_key == key,
-                        )
-                    )
+                    existing = self.train_run_by_key_in_tx(session, owner_id, key)
                     if existing is not None:
                         return _serialize_row(existing), False  # type: ignore[return-value]
                 raise
@@ -2597,21 +2595,24 @@ class TrainRepository:
                 if isinstance(r.data, dict) and r.data.get("drive_account_id") == drive_account_id
             )
 
-    def list_pinned_state_folder_ids(self, owner_id: str) -> set[str]:
+    @staticmethod
+    def pinned_state_folder_ids_in_tx(session, owner_id: str) -> set[str]:
         """Return Drive state folder IDs pinned by active/queued child resume train_runs."""
+        rows = session.scalars(
+            select(TrainRunRow).where(
+                TrainRunRow.owner_id == owner_id,
+                TrainRunRow.state.in_(tuple(ACTIVE_TRAIN_RUN_STATES)),
+            )
+        ).all()
+        return {
+            fid.strip()
+            for row in rows
+            if isinstance(fid := (row.data or {}).get("pinned_state_folder_id"), str) and fid.strip()
+        }
+
+    def list_pinned_state_folder_ids(self, owner_id: str) -> set[str]:
         with self.store.db_lock(), self.store.Session() as session:
-            rows = session.scalars(
-                select(TrainRunRow).where(
-                    TrainRunRow.owner_id == owner_id,
-                    TrainRunRow.state.in_(tuple(ACTIVE_TRAIN_RUN_STATES)),
-                )
-            ).all()
-            pinned: set[str] = set()
-            for r in rows:
-                fid = (r.data or {}).get("pinned_state_folder_id") if isinstance(r.data, dict) else None
-                if isinstance(fid, str) and fid.strip():
-                    pinned.add(fid.strip())
-            return pinned
+            return self.pinned_state_folder_ids_in_tx(session, owner_id)
 
     def list_referenced_dataset_item_ids(self, owner_id: str, dataset_id: str | None = None) -> set[str]:
         """Return item IDs referenced by active or resumable train_run manifests (soft-delete guard)."""

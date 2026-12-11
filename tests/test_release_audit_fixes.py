@@ -397,10 +397,11 @@ def test_restore_rolls_back_independent_targets_and_preserves_failed_moves(resto
         assert list(current.glob(".restore-stage-*")) == []
 
 
-def test_offline_verification_output_is_outside_source_manifest():
+def test_offline_verification_output_is_outside_source_manifest(monkeypatch):
     sys.path.insert(0, str(ROOT / "scripts"))
     import verify_offline
 
+    monkeypatch.delenv("STUDIO_OFFLINE_EVIDENCE_DIR", raising=False)
     default_out = verify_offline.resolve_output_dir()
     rel = default_out.resolve().relative_to(ROOT.resolve()).as_posix()
     assert rel == "artifacts/offline-evidence"

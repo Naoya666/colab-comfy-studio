@@ -65,7 +65,7 @@ export interface BatchApplySinglePayload {
 
 export interface BatchSubmitOutcome {
   submittedCount: number;
-  failedEntryIndices: number[];
+  remainingEntries: Array<{ index: number } & Pick<BatchSubmitEntryPayload, 'batch_count' | 'randomize_seed'>>;
   errorMessage?: string;
 }
 
@@ -122,6 +122,9 @@ export function PromptBatchParserModal({
   const [rawText, setRawText] = useState(initialText);
   const [orderedItems, setOrderedItems] = useState<ParsedPromptItem[]>([]);
   const [disabledIndices, setDisabledIndices] = useState<Set<number>>(() => new Set());
+  const [pendingRetries, setPendingRetries] = useState(
+    () => new Map<ParsedPromptItem, Pick<BatchSubmitEntryPayload, 'batch_count' | 'randomize_seed'>>(),
+  );
   const [activeIdx, setActiveIdx] = useState(0);
   const [edits, setEdits] = useState<Record<number, BatchItemEdit>>({});
   const [countPerItem, setCountPerItem] = useState<number | ''>(() => clampBatchCount(defaultCount, 1, 20));
@@ -146,6 +149,7 @@ export function PromptBatchParserModal({
     setRawText(nextRaw);
     setOrderedItems(parseMultiPrompts(nextRaw));
     setDisabledIndices(new Set());
+    setPendingRetries(new Map());
     setActiveIdx(0);
     setEdits({});
     setGlobalOverrides({});
@@ -261,7 +265,9 @@ export function PromptBatchParserModal({
     () => items.map((_, idx) => idx).filter((idx) => !disabledIndices.has(idx)),
     [items, disabledIndices],
   );
-  const totalSubmitCount = enabledIndices.length * safeCount;
+  const countFor = (idx: number) => pendingRetries.get(items[idx])?.batch_count ?? safeCount;
+  const countForEntries = (indices: number[]) => indices.reduce((sum, index) => sum + countFor(index), 0);
+  const totalSubmitCount = countForEntries(enabledIndices);
   const exceedsBatchLimit = enabledIndices.length > 50 || totalSubmitCount > 60;
   const unitLabel = isVideo ? '段' : '张';
 
@@ -271,6 +277,7 @@ export function PromptBatchParserModal({
     setRawText(val);
     setOrderedItems(parseMultiPrompts(val));
     setDisabledIndices(new Set());
+    setPendingRetries(new Map());
     setEdits({});
     setItemOverrides({});
     setActiveIdx(0);
@@ -454,7 +461,7 @@ export function PromptBatchParserModal({
       setSubmitError(submitBlockedReason || '当前工作流不可直接提交，请确认原生 ComfyUI 已就绪。');
       return;
     }
-    if (targetIndices.length > 50 || targetIndices.length * safeCount > 60) {
+    if (targetIndices.length > 50 || countForEntries(targetIndices) > 60) {
       setSubmitError('单次批量提交上限为 50 条分镜且总计不超过 60 张，请取消勾选部分分镜或降低每镜数量。');
       return;
     }
@@ -465,11 +472,12 @@ export function PromptBatchParserModal({
     try {
       const entries: BatchSubmitEntryPayload[] = targetIndices.map((idx) => {
         const { rawSub, mapped } = buildMappedEntryForIndex(idx);
+        const retry = pendingRetries.get(items[idx]);
         return {
           title: rawSub.title,
           values: mapped.values,
-          batch_count: rawSub.n,
-          randomize_seed: mapped.randomizeSeed,
+          batch_count: retry?.batch_count ?? rawSub.n,
+          randomize_seed: (retry?.randomize_seed ?? false) || mapped.randomizeSeed,
         };
       });
 
@@ -479,24 +487,34 @@ export function PromptBatchParserModal({
         onProgress: (text) => setProgressText(text),
       });
 
-      if (outcome.failedEntryIndices.length === 0) {
+      if (outcome.remainingEntries.length === 0) {
         onClose();
         return;
       }
 
-      // 部分成功：自动取消勾选已入队的分镜，保留失败项方便一键重试
-      const failedSourceSet = new Set(
-        outcome.failedEntryIndices.map((entryPos) => targetIndices[entryPos]).filter((v) => v !== undefined),
+      const remaining = new Map(
+        outcome.remainingEntries.map(({ index, ...entry }) => [targetIndices[index], entry]),
       );
-      setDisabledIndices(() => {
-        const next = new Set<number>();
-        items.forEach((_, idx) => {
-          if (!failedSourceSet.has(idx)) next.add(idx);
-        });
+      setPendingRetries((prev) => {
+        const next = new Map(prev);
+        for (const idx of targetIndices) {
+          const retry = remaining.get(idx);
+          if (retry) next.set(items[idx], retry);
+          else next.delete(items[idx]);
+        }
         return next;
       });
+      setDisabledIndices((prev) => {
+        const next = new Set(prev);
+        for (const idx of targetIndices) {
+          if (remaining.has(idx)) next.delete(idx);
+          else next.add(idx);
+        }
+        return next;
+      });
+      const remainingCount = outcome.remainingEntries.reduce((sum, entry) => sum + entry.batch_count, 0);
       setSubmitNotice(
-        `已成功入队 ${outcome.submittedCount} ${unitLabel}，剩余 ${failedSourceSet.size} 条未成功提交，已为你保留勾选以便重试。`,
+        `已入队 ${outcome.submittedCount} ${unitLabel}，还有 ${remaining.size} 镜共 ${remainingCount} ${unitLabel}待重试。`,
       );
       if (outcome.errorMessage) setSubmitError(outcome.errorMessage);
     } catch (cause) {
@@ -1094,7 +1112,7 @@ export function PromptBatchParserModal({
           )}
           {exceedsBatchLimit && (
             <p className="status warn" role="status" style={{ margin: 0 }}>
-              单次批量提交上限为 50 条分镜且总计不超过 60 {unitLabel}（当前 {enabledIndices.length} 镜 × {safeCount} = {totalSubmitCount} {unitLabel}）。
+              单次批量提交上限为 50 条分镜且总计不超过 60 {unitLabel}（当前 {enabledIndices.length} 镜，共 {totalSubmitCount} {unitLabel}）。
             </p>
           )}
         </div>
@@ -1136,7 +1154,7 @@ export function PromptBatchParserModal({
                   ) : (
                     <>
                       <Play size={14} aria-hidden />
-                      按序批量提交（{enabledIndices.length} 镜 × {safeCount} = {totalSubmitCount} {unitLabel}）
+                      按序批量提交（{enabledIndices.length} 镜，共 {totalSubmitCount} {unitLabel}）
                     </>
                   )}
                 </button>
@@ -1156,7 +1174,7 @@ export function PromptBatchParserModal({
                 ) : (
                   <>
                     <Play size={14} aria-hidden />
-                    应用并生成（{safeCount} {unitLabel}）
+                    应用并生成（{countFor(0)} {unitLabel}）
                   </>
                 )}
               </button>

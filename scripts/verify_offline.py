@@ -1,4 +1,4 @@
-"""Reproducible local-only verification. Owns and stops both fresh demo servers."""
+"""Reproducible local-only verification with an isolated demo server."""
 import argparse
 import json
 import os
@@ -34,9 +34,9 @@ def clean_environment(out_dir):
     return env
 
 
-def run(command,env,log):
+def run(command,env,log,*,cwd=ROOT):
     with log.open('w') as handle:
-        result=subprocess.run(command,cwd=ROOT,env=env,stdout=handle,stderr=subprocess.STDOUT)
+        result=subprocess.run(command,cwd=cwd,env=env,stdout=handle,stderr=subprocess.STDOUT)
     if result.returncode:
         print(log.read_text()[-12000:])
         raise RuntimeError(f'check failed: {command}; log={log}')
@@ -97,7 +97,8 @@ def main():
     run([sys.executable,'-m','ruff','check','api','packages/studio-client/src','tests'],env,out_dir/'ruff.log')
     run([sys.executable,'-m','pytest','-q'],env,out_dir/'pytest.log')
     run(['npm','--prefix','web','run','test:contract'],env,out_dir/'frontend-contract.log')
-    run(['node','--test',*(str(p) for p in sorted((ROOT/'web'/'tests').glob('*.test.mjs')))],env,out_dir/'frontend-unit.log')
+    web_dir=ROOT/'web'
+    run(['node','--test',*(str(p) for p in sorted((web_dir/'tests').glob('*.test.mjs')))],env,out_dir/'frontend-unit.log',cwd=web_dir)
     run(['npm','--prefix','web','run','build'],env,out_dir/'frontend-build.log')
     browser_group(False,['offline_browser_check'],env,out_dir)
     audit_files=['network-audit.json','normal-network-audit.json']

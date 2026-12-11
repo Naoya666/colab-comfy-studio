@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -67,10 +68,11 @@ with sync_playwright() as p:
             page.set_viewport_size({"width": width, "height": 844})
             tabs = ["创作", "原生 ComfyUI", "资产", "作品", "监控", "设置"]
             for name in tabs:
-                if name == "设置" and width < 1024:
+                if name == "设置":
                     page.get_by_role("button", name="打开设置", exact=True).click()
                 else:
-                    page.get_by_role("navigation").locator("button").filter(has_text=name).first.click()
+                    label = re.compile(r"^原生(?: ComfyUI)?$") if name == "原生 ComfyUI" else name
+                    page.get_by_role("navigation").get_by_role("button", name=label, exact=True).click()
                 page.evaluate("scrollTo(0,0)")
                 page.wait_for_timeout(100)
                 metrics = page.evaluate(

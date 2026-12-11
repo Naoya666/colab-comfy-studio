@@ -35,7 +35,7 @@ from .train_repository import (
     handle_training_runtime_missing_in_tx,
     sanitize_tail_log_lines,
 )
-from .train_service import train_sample_thumbs_dir
+from .train_service import TrainRunService, train_sample_thumbs_dir
 
 log = logging.getLogger(__name__)
 
@@ -454,7 +454,9 @@ class SchedulerTrainMixin:
 
                     snap = job.get("snapshot") or {}
                     manifest_items = list(snap.get("manifest_items") or [])
-                    if not manifest_items and run.get("dataset_id"):
+                    if not manifest_items and run.get("parent_run_id"):
+                        manifest_items = TrainRunService(self.store, owner_id).frozen_manifest_items(run)
+                    elif not manifest_items and run.get("dataset_id"):
                         manifest_items = [
                             it for it in train_repo.list_ready_items(owner_id, run["dataset_id"])
                             if it.get("included", True)
@@ -607,6 +609,14 @@ class SchedulerTrainMixin:
                 }
                 if token_issued_at is not None:
                     job_patch["train_drive_token_issued_at"] = token_issued_at
+                if is_native_fg and datasets_payload and datasets_payload[0]["dataset_id"] == run.get("dataset_id"):
+                    job_patch["snapshot"] = {
+                        **(job.get("snapshot") or {}),
+                        "manifest_items": [
+                            {key: value for key, value in item.items() if key != "download_url"}
+                            for item in datasets_payload[0]["items"]
+                        ],
+                    }
                 job = self._update("jobs", job["id"], job_patch, owner_id)
             except APIError as exc:
                 return self._begin_failure(job, exc.code, exc.message)

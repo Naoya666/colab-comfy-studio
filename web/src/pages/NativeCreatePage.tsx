@@ -122,7 +122,7 @@ import {
   type MossLayoutReferenceImage,
 } from '../lib/moss-layout';
 import { extractClipboardFiles, isCoveredByOtherModal } from '../lib/clipboard-paste';
-import { detectMossVariantFromMeta } from '../lib/prompt-batch-params';
+import { detectMossVariantFromMeta, remainingBatchEntries } from '../lib/prompt-batch-params';
 import { containsMixedPrompt, parseMultiPrompts } from '../lib/prompt-parser';
 import type { WorkspaceOverview, WorkspaceWorkflowItem } from '../lib/native-workspace';
 import {
@@ -1711,7 +1711,7 @@ export function NativeCreatePage({
         throw new Error('原生 ComfyUI 尚未就绪，请先前往「原生 ComfyUI」启动实例。');
       }
       if (!entries.length) {
-        return { submittedCount: 0, failedEntryIndices: [] };
+        return { submittedCount: 0, remainingEntries: [] };
       }
 
       const composedEntries = entries.map((entry) => {
@@ -1744,7 +1744,7 @@ export function NativeCreatePage({
           onProgress?.(text);
         });
         if (!ready) {
-          return { submittedCount: 0, failedEntryIndices: entries.map((_, idx) => idx) };
+          return { submittedCount: 0, remainingEntries: remainingBatchEntries(composedEntries, []) };
         }
 
         const submitMsg = `模型就绪，正在按序提交 ${composedEntries.length} 条分镜至原生 ComfyUI…`;
@@ -1792,19 +1792,14 @@ export function NativeCreatePage({
             `已按序提交 ${composedEntries.length} 条分镜（共 ${res.items.length} 张）至原生 ComfyUI`,
             'success',
           );
-          return { submittedCount: res.items.length, failedEntryIndices: [] };
+          return { submittedCount: res.items.length, remainingEntries: [] };
         }
 
-        const firstFailedIdx = failedList[0]?.item_index ?? 0;
-        const failedIndices: number[] = [];
-        for (let i = firstFailedIdx; i < composedEntries.length; i++) {
-          failedIndices.push(i);
-        }
         const errMsg = failedList.map((f) => `${f.title || `第 ${f.item_index + 1} 条`}：${f.error}`).join('；');
         onToast(`已入队 ${res.items.length} 张，部分分镜提交失败`, 'warning');
         return {
           submittedCount: res.items.length,
-          failedEntryIndices: failedIndices,
+          remainingEntries: remainingBatchEntries(composedEntries, res.items),
           errorMessage: errMsg,
         };
       } catch (cause) {

@@ -95,6 +95,7 @@ class Settings(BaseSettings):
     lora_fizgig_commit: str = "f5fec2bbfdb226c921944696fe3f3b6a05468a1c"
     lora_fizgig_public_url: str = ""
     lora_fizgig_listen_port: int = Field(default=0, ge=0, le=65535)
+    lora_fizgig_allow_lan: bool = False
     lora_fizgig_idle_retention_minutes: int = Field(default=15, ge=5, le=60)
     lora_train_max_post_idle_minutes: int = Field(default=60, ge=1, le=240)
     lora_train_max_runtime_minutes: int = Field(default=360, ge=30, le=720)

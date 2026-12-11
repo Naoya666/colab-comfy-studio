@@ -635,7 +635,8 @@ export function TrainRunsPanel({
     } catch (cause) {
       const msg = apiMessage(cause);
       setCleanupError(msg);
-      onToast?.(`清理未通过护栏：${msg}`, 'warning');
+      onToast?.(msg, 'warning');
+      void loadRunDetail(detail.id);
     } finally {
       setBusyAction('');
     }
@@ -1339,7 +1340,8 @@ export function TrainRunsPanel({
       ? ((tel.disk_total_bytes - tel.disk_free_bytes) / tel.disk_total_bytes) * 100
       : null;
     const ckptGroups = groupCheckpointsForMatrix(detail.checkpoints || []);
-    const canResume = !isActive && Boolean(detail.latest_verified_state_folder_id) && !detail.artifacts_cleaned;
+    const stateFolder = detail.latest_verified_state_folder_id;
+    const canResume = !isActive && stateFolder && !detail.artifacts_cleaned && !detail.pending_state_cleanup?.includes(stateFolder);
     const canHotSwitchFizgig = !isActive && Boolean(slot?.hot_reusable_for_fizgig);
     const samplePrompts = Array.isArray((detail.config as Record<string, unknown> | undefined)?.sample_prompts)
       ? ((detail.config as Record<string, unknown>).sample_prompts as string[])

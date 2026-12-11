@@ -204,7 +204,12 @@ class PortListenerManager:
             and settings.lora_fizgig_native_enabled
             and int(settings.lora_fizgig_listen_port or 0) > 0
         ):
-            await self.apply("fizgig", int(settings.lora_fizgig_listen_port), allow_lan=False, strict=False)
+            await self.apply(
+                "fizgig",
+                settings.lora_fizgig_listen_port,
+                allow_lan=settings.lora_fizgig_allow_lan,
+                strict=False,
+            )
 
     async def _stop_unlocked(self, kind: str) -> None:
         item = self._listeners.pop(kind, None)

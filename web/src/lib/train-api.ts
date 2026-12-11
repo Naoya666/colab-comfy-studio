@@ -1341,6 +1341,7 @@ export interface TrainRunRecord {
   latest_verified_state_epoch?: number | null;
   latest_verified_state_folder_id?: string | null;
   pinned_state_folder_id?: string | null;
+  pending_state_cleanup?: string[];
   resume_from_epoch?: number | null;
   resume_from_run_id?: string | null;
   artifacts_cleaned?: boolean;

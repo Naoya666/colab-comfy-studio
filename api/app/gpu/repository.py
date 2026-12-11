@@ -311,7 +311,8 @@ class Repository:
             result["body_hash"] = row.body_hash
         return result
 
-    def create(self, kind, owner_id, data, project_id=None, record_id=None):
+    def row_for_create(self, kind, owner_id, data, project_id=None, record_id=None):
+        """Build a row that can be added to a caller's transaction."""
         model = self._model(kind)
         payload = copy.deepcopy(dict(data))
         rid = record_id or str(uuid.uuid4())
@@ -341,10 +342,13 @@ class Repository:
                 idempotency_key=key,
                 body_hash=payload.get("body_hash") or digest(payload.get("request_body", payload)),
             )
+        return model(**kwargs)
+
+    def create(self, kind, owner_id, data, project_id=None, record_id=None):
+        row = self.row_for_create(kind, owner_id, data, project_id, record_id)
         try:
             with self.store.db_lock(), self.store.Session.begin() as session:
                 self.store.begin_immediate(session)
-                row = model(**kwargs)
                 session.add(row)
                 session.flush()
                 return self._row(row)
