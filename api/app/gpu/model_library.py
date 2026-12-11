@@ -256,6 +256,12 @@ class ModelLibrary:
         size = data.get("expected_size")
         if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size <= 0):
             raise ModelError("预期大小必须为正整数字节数")
+        reported_size = data.get("reported_size")
+        if reported_size is not None:
+            if isinstance(reported_size, bool) or not isinstance(reported_size, int) or reported_size < 0:
+                raise ModelError("报告大小必须为非负整数字节数")
+            if reported_size == 0:
+                reported_size = None
         source = data.get("source") or "https"
         if source not in {"https", "huggingface", "civitai", "drive", "upload", "legacy_cache"}:
             raise ModelError("不支持的模型来源")
@@ -267,7 +273,7 @@ class ModelLibrary:
         row = {"display_name": str(data.get("display_name") or name)[:300], "filename": name,
                "model_type": category, "relative_path": model_path, "drive_account_id": account, "architecture": str(data.get("architecture") or "unknown")[:120],
                "expected_sha256": expected.lower() if expected else None, "sha256": None,
-               "expected_size": size, "size": None, "source": source,
+               "expected_size": size, "reported_size": reported_size, "size": None, "source": source,
                "source_url": https_url(data["source_url"]) if data.get("source_url") else None,
                "original_source_url": https_url(data["original_source_url"]) if data.get("original_source_url") else None,
                "download_url": https_url(data["download_url"]) if data.get("download_url") else None,
@@ -1032,6 +1038,48 @@ class ModelTransfer:
                 model_type=self.model.get("model_type"),
             )
         return meta, (sha, md5, written)
+
+    @staticmethod
+    def _positive_int(value) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value if value > 0 else None
+
+    def _probe_remote_size(self) -> int | None:
+        """Best-effort 1-byte Range probe to discover file size before transfer routing."""
+        url = self.model.get("download_url")
+        if not isinstance(url, str) or not url:
+            return None
+        probe_fn = getattr(self.lib.http, "probe_range", None)
+        if not callable(probe_fn):
+            return None
+        try:
+            info = probe_fn(url)
+        except Exception:
+            return None
+        if not isinstance(info, dict):
+            return None
+        status_code = info.get("status_code")
+        if status_code not in {200, 206}:
+            return None
+        content_type = str(info.get("content_type") or "").split(";", 1)[0].strip().lower()
+        if content_type in {"text/html", "application/xhtml+xml"}:
+            return None
+        if status_code == 206:
+            content_range = str(info.get("content_range") or "").strip()
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+            if match:
+                total = int(match.group(3))
+                return total if total > 0 else None
+            return None
+        content_encoding = str(info.get("content_encoding") or "").strip().lower()
+        if content_encoding and content_encoding != "identity":
+            return None
+        raw_cl = str(info.get("content_length") or "").strip()
+        if raw_cl.isdigit():
+            total = int(raw_cl)
+            return total if total > 0 else None
+        return None
 
     def _use_zero_disk_stream(self) -> bool:
         ext = PurePosixPath(self.model["filename"]).suffix.lower()
@@ -2024,7 +2072,13 @@ class ModelTransfer:
                     if remote_meta is not None:
                         known_size = int(remote_meta["size"])
                 else:
-                    known_size = self.model.get("expected_size")
+                    known_size = (
+                        self._positive_int(self.model.get("expected_size"))
+                        or self._positive_int(self.model.get("size"))
+                        or self._positive_int(self.model.get("reported_size"))
+                    )
+                    if known_size is None and transfer_cfg.get("small_file_filter_enabled"):
+                        known_size = self._probe_remote_size()
             effective_mode = resolve_transfer_mode(transfer_cfg, known_size)
             self.task_update(transfer_mode=effective_mode)
             if effective_mode == "colab_cpu":

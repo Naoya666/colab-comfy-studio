@@ -116,8 +116,13 @@ class _FakeDrive:
         if method == "POST" and url.startswith(self.upload_url + "/files"):
             fid = json_body["id"]
             location = f"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=sess_{fid}"
-            self.upload_sessions[location] = {"file_id": fid, "meta": json_body}
+            self.upload_sessions[location] = {"file_id": fid, "meta": json_body, "buf": bytearray()}
             return httpx.Response(200, headers={"location": location})
+        if method == "PUT" and url in self.upload_sessions:
+            sess = self.upload_sessions[url]
+            sess["buf"].extend(content or b"")
+            entry = self.register_file(sess["file_id"], bytes(sess["buf"]), name=sess["meta"]["name"])
+            return httpx.Response(200, json=entry)
         raise AssertionError(f"Unexpected drive request: {method} {url}")
 
     def _ensure_ok(self, response, context: str):
@@ -272,6 +277,8 @@ def test_resolve_transfer_mode_small_file_filter_and_unknown_size():
     assert resolve_transfer_mode(cfg, 200 * 1024 * 1024) == "local"
     assert resolve_transfer_mode(cfg, 200 * 1024 * 1024 + 1) == "colab_cpu"
     assert resolve_transfer_mode(cfg, None) == "colab_cpu"
+    assert resolve_transfer_mode(cfg, 0) == "colab_cpu"
+    assert resolve_transfer_mode(cfg, -1) == "colab_cpu"
 
 
 def test_http_transfer_settings_crud_validation_and_account_delete_cleanup(env):
@@ -1087,3 +1094,286 @@ def test_colab_cpu_does_not_reuse_an_ineligible_account(env, strategy, settings_
     assert not provider.created
     assert repo.get("instances", instance["id"], owner)["state"] == "releasing"
     assert repo.get("leases", lease["id"], owner)["force_stop"] is True
+
+
+def test_small_file_filter_uses_civitai_reported_size_without_spinning_colab(env):
+    from app.gpu.model_sources import ModelError
+
+    _client, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    drive = _FakeDrive()
+    small_bytes = _valid_safetensors(b"C" * 64)
+    large_bytes = _valid_safetensors(b"G" * 128)
+    probe_calls: list[str] = []
+
+    def local_http_handler(request):
+        if request.headers.get("range") == "bytes=0-0":
+            probe_calls.append(str(request.url))
+        return httpx.Response(200, content=small_bytes, headers={"content-length": str(len(small_bytes))})
+
+    http = SourceHTTP({}, client=httpx.Client(transport=httpx.MockTransport(local_http_handler)), resolver=lambda _h: ["8.8.8.8"])
+    provider = _FakeProvider()
+    executor = _FakeExecutor(drive, {"https://civitai.com/api/download/models/999": large_bytes})
+
+    lib = ModelLibrary(repo, owner, drive=drive, http=http)
+    lib.save_transfer_settings({"mode": "colab_cpu", "small_file_filter_enabled": True, "small_file_threshold_mb": 1, "account_id": "acc-1"})
+
+    # Validation: 0 normalizes to None; negative/bool/string rejected.
+    m_zero = lib.add({
+        "source": "civitai",
+        "download_url": "https://civitai.com/api/download/models/100",
+        "filename": "zero.safetensors",
+        "model_type": "loras",
+        "expected_size": None,
+        "reported_size": 0,
+    })
+    assert m_zero["reported_size"] is None
+    for bad_size in (-1, True, "123"):
+        with pytest.raises(ModelError, match="报告大小"):
+            lib.add({
+                "source": "civitai",
+                "download_url": "https://civitai.com/api/download/models/101",
+                "filename": "bad.safetensors",
+                "model_type": "loras",
+                "reported_size": bad_size,
+            })
+
+    # 1) Small Civitai LoRA: expected_size=None, rounded reported_size <= 1 MB -> routes local without Colab CPU
+    #    and rounded reported_size must NOT cause strict byte-length mismatch failure.
+    m_small = lib.add({
+        "source": "civitai",
+        "display_name": "LP Flat AI Style",
+        "download_url": "https://civitai.com/api/download/models/777",
+        "filename": "LP Flat-moss-v2.safetensors",
+        "model_type": "loras",
+        "architecture": "MOSS Image",
+        "expected_size": None,
+        "reported_size": len(small_bytes) + 512,  # simulates Civitai rounded sizeKB
+    })
+    assert m_small["expected_size"] is None
+    assert m_small["reported_size"] == len(small_bytes) + 512
+
+    t_small = lib.enqueue(m_small["id"])
+    ModelTransfer(
+        lib,
+        t_small,
+        colab_provider_factory=lambda _job: provider,
+        colab_executor_factory=lambda _job: executor,
+        sleep=lambda _s: None,
+        poll_interval=0.0,
+    ).run()
+    saved_small = lib.get(m_small["id"])
+    assert saved_small["state"] == "ready"
+    assert saved_small["size"] == len(small_bytes)
+    assert repo.get("model_downloads", t_small["id"], owner)["transfer_mode"] == "local"
+    assert len(provider.created) == 0
+    assert probe_calls == []
+
+    # 2) Large Civitai model: expected_size=None, reported_size > 1 MB -> routes to Colab CPU without probing.
+    m_large = lib.add({
+        "source": "civitai",
+        "download_url": "https://civitai.com/api/download/models/999",
+        "filename": "large-lora.safetensors",
+        "model_type": "loras",
+        "expected_size": None,
+        "reported_size": 2 * 1024 * 1024,
+    })
+    t_large = lib.enqueue(m_large["id"])
+    ModelTransfer(
+        lib,
+        t_large,
+        colab_provider_factory=lambda _job: provider,
+        colab_executor_factory=lambda _job: executor,
+        sleep=lambda _s: None,
+        poll_interval=0.0,
+    ).run()
+    assert lib.get(m_large["id"])["state"] == "ready"
+    assert repo.get("model_downloads", t_large["id"], owner)["transfer_mode"] == "colab_cpu"
+    assert len(provider.created) == 1
+    assert probe_calls == []
+
+
+def test_small_file_filter_probes_remote_size_when_unknown(env):
+    _client, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    drive = _FakeDrive()
+    small_bytes = _valid_safetensors(b"P" * 48)
+    cloud_bytes = _valid_safetensors(b"Q" * 64)
+    probed_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        is_probe = request.headers.get("range") == "bytes=0-0"
+        if is_probe:
+            probed_paths.append(path)
+        if path == "/range-small.safetensors":
+            if is_probe:
+                return httpx.Response(
+                    206,
+                    content=small_bytes[:1],
+                    headers={
+                        "content-range": f"bytes 0-0/{len(small_bytes)}",
+                        "content-length": "1",
+                        "content-type": "application/octet-stream",
+                    },
+                )
+            return httpx.Response(200, content=small_bytes, headers={"content-length": str(len(small_bytes))})
+        if path == "/get200-small.safetensors":
+            return httpx.Response(
+                200,
+                content=small_bytes,
+                headers={"content-length": str(len(small_bytes)), "content-type": "application/octet-stream"},
+            )
+        if path == "/range-large.safetensors":
+            return httpx.Response(
+                206,
+                content=b"X",
+                headers={
+                    "content-range": f"bytes 0-0/{3 * 1024 * 1024}",
+                    "content-length": "1",
+                    "content-type": "application/octet-stream",
+                },
+            )
+        if path == "/html-login.safetensors":
+            return httpx.Response(
+                200,
+                content=b"<html>login</html>",
+                headers={"content-length": "18", "content-type": "text/html; charset=utf-8"},
+            )
+        if path == "/bad-206.safetensors":
+            # 206 without Content-Range must NEVER fall back to Content-Length: 1!
+            return httpx.Response(
+                206,
+                content=b"X",
+                headers={"content-length": "1", "content-type": "application/octet-stream"},
+            )
+        if path == "/probe-error.safetensors":
+            raise httpx.ConnectError("simulated network failure")
+        return httpx.Response(404)
+
+    http = SourceHTTP({}, client=httpx.Client(transport=httpx.MockTransport(handler)), resolver=lambda _h: ["8.8.8.8"])
+    provider = _FakeProvider()
+    executor = _FakeExecutor(
+        drive,
+        {
+            "https://example.com/range-large.safetensors": cloud_bytes,
+            "https://example.com/html-login.safetensors": cloud_bytes,
+            "https://example.com/bad-206.safetensors": cloud_bytes,
+            "https://example.com/probe-error.safetensors": cloud_bytes,
+            "https://example.com/filter-disabled.safetensors": cloud_bytes,
+        },
+    )
+
+    lib = ModelLibrary(repo, owner, drive=drive, http=http)
+    lib.save_transfer_settings({"mode": "colab_cpu", "small_file_filter_enabled": True, "small_file_threshold_mb": 1, "account_id": "acc-1"})
+
+    def _run_model(url: str, filename: str):
+        m = lib.add({"source": "https", "download_url": url, "filename": filename, "model_type": "loras"})
+        t = lib.enqueue(m["id"])
+        ModelTransfer(
+            lib,
+            t,
+            colab_provider_factory=lambda _job: provider,
+            colab_executor_factory=lambda _job: executor,
+            sleep=lambda _s: None,
+            poll_interval=0.0,
+        ).run()
+        return m, repo.get("model_downloads", t["id"], owner)
+
+    # 1) 206 Content-Range <= 1 MB -> local
+    m1, t1 = _run_model("https://example.com/range-small.safetensors", "range-small.safetensors")
+    assert lib.get(m1["id"])["state"] == "ready"
+    assert t1["transfer_mode"] == "local"
+    assert len(provider.created) == 0
+
+    # 2) 200 Content-Length <= 1 MB -> local
+    m2, t2 = _run_model("https://example.com/get200-small.safetensors", "get200-small.safetensors")
+    assert lib.get(m2["id"])["state"] == "ready"
+    assert t2["transfer_mode"] == "local"
+    assert len(provider.created) == 0
+
+    # 3) 206 Content-Range > 1 MB -> colab_cpu
+    m3, t3 = _run_model("https://example.com/range-large.safetensors", "range-large.safetensors")
+    assert lib.get(m3["id"])["state"] == "ready"
+    assert t3["transfer_mode"] == "colab_cpu"
+    assert len(provider.created) == 1
+
+    # 4) HTML response, malformed 206 (Content-Length: 1 without Content-Range), and probe error all fall back safely to colab_cpu
+    for path, fname in (
+        ("/html-login.safetensors", "html-login.safetensors"),
+        ("/bad-206.safetensors", "bad-206.safetensors"),
+        ("/probe-error.safetensors", "probe-error.safetensors"),
+    ):
+        m_fb, t_fb = _run_model(f"https://example.com{path}", fname)
+        assert lib.get(m_fb["id"])["state"] == "ready"
+        assert t_fb["transfer_mode"] == "colab_cpu"
+
+    assert probed_paths == [
+        "/range-small.safetensors",
+        "/get200-small.safetensors",
+        "/range-large.safetensors",
+        "/html-login.safetensors",
+        "/bad-206.safetensors",
+        "/probe-error.safetensors",
+    ]
+
+    # 5) Filter disabled -> does NOT probe at all
+    lib.save_transfer_settings({"mode": "colab_cpu", "small_file_filter_enabled": False, "small_file_threshold_mb": 1, "account_id": "acc-1"})
+    m5, t5 = _run_model("https://example.com/filter-disabled.safetensors", "filter-disabled.safetensors")
+    assert lib.get(m5["id"])["state"] == "ready"
+    assert t5["transfer_mode"] == "colab_cpu"
+    assert "/filter-disabled.safetensors" not in probed_paths
+
+
+def test_http_add_civitai_persists_reported_size(env, monkeypatch):
+    from app import model_library_routes as routes_mod
+
+    client, repo, owner = env
+    _create_account(repo, owner, "acc-1", "账号1")
+    civitai_version_payload = {
+        "id": 8888,
+        "modelId": 7777,
+        "name": "v2",
+        "baseModel": "MOSS Image",
+        "model": {"id": 7777, "name": "LP Flat AI Style", "type": "LORA"},
+        "files": [{
+            "id": 9999,
+            "name": "LP Flat-moss-v2.safetensors",
+            "sizeKB": 72704.0,
+            "downloadUrl": "https://civitai.com/api/download/models/8888",
+            "hashes": {"SHA256": "a" * 64},
+        }],
+    }
+
+    def civitai_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/model-versions/8888":
+            return httpx.Response(200, json=civitai_version_payload)
+        return httpx.Response(404)
+
+    from contextlib import nullcontext
+
+    http = SourceHTTP({}, client=httpx.Client(transport=httpx.MockTransport(civitai_handler)), resolver=lambda _h: ["8.8.8.8"])
+    monkeypatch.setattr(
+        routes_mod,
+        "library",
+        lambda st, user: nullcontext(ModelLibrary(Repository(st), user["id"], drive=_FakeDrive(), http=http)),
+    )
+
+    r = client.post(
+        "/api/gpu/model-library",
+        json={
+            "source": "civitai",
+            "source_url": "https://civitai.com/models/7777?modelVersionId=8888",
+            "source_identity": {"model_id": 7777, "version_id": 8888, "file_id": 9999},
+            "model_type": "loras",
+            "remote_only": True,
+        },
+    )
+    assert r.status_code == 201
+    created = r.json()["data"]
+    assert created["expected_size"] is None
+    assert created["reported_size"] == round(72704.0 * 1024)
+    assert resolve_transfer_mode(
+        {"mode": "colab_cpu", "small_file_filter_enabled": True, "small_file_threshold_mb": 100},
+        created["reported_size"],
+    ) == "local"

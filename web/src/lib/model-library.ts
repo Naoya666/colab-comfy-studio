@@ -11,6 +11,7 @@ export interface LibraryModel {
   state: string;
   size?: number;
   expected_size?: number | null;
+  reported_size?: number | null;
   sha256?: string;
   expected_sha256?: string;
   error?: string;
@@ -618,11 +619,13 @@ function modelPriorityRank(model: LibraryModel, activeTaskIds: Set<string>): num
   return 3;
 }
 
-export function effectiveModelSize(model: Pick<LibraryModel, 'size' | 'expected_size'>): number {
+export function effectiveModelSize(model: Pick<LibraryModel, 'size' | 'expected_size' | 'reported_size'>): number {
   const actual = model.size;
   if (typeof actual === 'number' && Number.isFinite(actual) && actual > 0) return actual;
   const expected = model.expected_size;
   if (typeof expected === 'number' && Number.isFinite(expected) && expected > 0) return expected;
+  const reported = model.reported_size;
+  if (typeof reported === 'number' && Number.isFinite(reported) && reported > 0) return reported;
   return 0;
 }
 

@@ -131,7 +131,7 @@ def resolve_transfer_mode(settings: dict | None, known_size: int | None) -> str:
         return "local"
     if cfg["small_file_filter_enabled"] and known_size is not None and not isinstance(known_size, bool):
         threshold_bytes = int(cfg["small_file_threshold_mb"]) * 1024 * 1024
-        if int(known_size) <= threshold_bytes:
+        if 0 < int(known_size) <= threshold_bytes:
             return "local"
     return "colab_cpu"
 

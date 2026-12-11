@@ -357,6 +357,9 @@ test('remote_only virtual models sort by expected_size, match duplicates, and de
   };
 
   assert.equal(effectiveModelSize(virtualBig), 12000);
+  assert.equal(effectiveModelSize({ size: undefined, expected_size: null, reported_size: 74448896 }), 74448896);
+  assert.equal(effectiveModelSize({ size: 500, expected_size: 12000, reported_size: 74448896 }), 500);
+  assert.equal(effectiveModelSize({ size: undefined, expected_size: 12000, reported_size: 74448896 }), 12000);
   const sorted = sortModels([readySmall, virtualBig], [], 'smart');
   assert.deepEqual(sorted.map((m) => m.id), ['virt-big', 'ready-small']);
 
