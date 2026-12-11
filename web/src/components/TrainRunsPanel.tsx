@@ -21,7 +21,8 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { apiMessage, type CuAccount, type NativeOutputAsset } from '../lib/gpu-api';
+import { apiMessage, type CuAccount, type GpuSpecKey, type NativeOutputAsset } from '../lib/gpu-api';
+import { libraryApi, type LibraryModel } from '../lib/model-library';
 import {
   bindTrainBaseModelPreset,
   cleanupTrainRunArtifacts,
@@ -52,13 +53,11 @@ import {
   buildTrainStageTimeline,
   checkpointOriginLabel,
   computeLossChartGeometry,
-  defaultGpuForArch,
   extractSpecAccelerator,
   formatBytesCompact,
   groupCheckpointsForMatrix,
   minVramForArch,
   resolveArchCapabilities,
-  TRAIN_GPU_SPECS,
   trainRunStateLabel,
 } from '../lib/train-studio-helpers';
 import {
@@ -75,6 +74,12 @@ import type { GpuAccount } from './AccountDirectory';
 import { AccountSelectOptions, type AccountSelectOptionItem } from './AccountSelectOptions';
 import { ConfirmDialog } from './Feedback';
 import { StageTimelineBar } from './StageTimelineBar';
+import { LightTrainBaseModelPicker } from './TrainBaseModelPicker';
+import {
+  TrainGpuSelection,
+  defaultTrainSpecForMinVram,
+  specVramGb,
+} from './TrainGpuSelection';
 import { Card, InfoTip } from './ui';
 import styles from './TrainStudio.module.css';
 
@@ -195,6 +200,8 @@ export function TrainRunsPanel({
   // Create form data
   const [datasets, setDatasets] = useState<TrainDataset[]>([]);
   const [recipesData, setRecipesData] = useState<TrainRecipesResponse | null>(null);
+  const [libraryModels, setLibraryModels] = useState<LibraryModel[]>([]);
+  const [baseModelOverrides, setBaseModelOverrides] = useState<Record<string, string>>({});
   const [recipeId, setRecipeId] = useState<string>('anima-character');
   const [datasetId, setDatasetId] = useState<string>('');
   const [runName, setRunName] = useState<string>('');
@@ -202,7 +209,11 @@ export function TrainRunsPanel({
   const [downloadPriority, setDownloadPriority] = useState<'external_first' | 'drive_first'>('external_first');
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(DEFAULT_GPU_ACCOUNT_STRATEGY);
-  const [selectedAccel, setSelectedAccel] = useState<string>('L4');
+  const [selectedSpec, setSelectedSpec] = useState<GpuSpecKey>({
+    variant: 'VARIANT_GPU',
+    accelerator: 'L4',
+    shape: 'SHAPE_STANDARD',
+  });
   const [maxTrainEpochs, setMaxTrainEpochs] = useState<number>(16);
   const [numRepeats, setNumRepeats] = useState<number>(2);
   const [batchSize, setBatchSize] = useState<number>(1);
@@ -246,7 +257,11 @@ export function TrainRunsPanel({
   const [promoteTriggers, setPromoteTriggers] = useState('');
   const [resumeModalOpen, setResumeModalOpen] = useState(false);
   const [resumeTargetEpochs, setResumeTargetEpochs] = useState<number>(24);
-  const [resumeAccel, setResumeAccel] = useState<string>('L4');
+  const [resumeSpec, setResumeSpec] = useState<GpuSpecKey>({
+    variant: 'VARIANT_GPU',
+    accelerator: 'L4',
+    shape: 'SHAPE_STANDARD',
+  });
   const [resumeAccountId, setResumeAccountId] = useState<string | null>(null);
   const [resumeAccountStrategy, setResumeAccountStrategy] = useState<AccountSelectionStrategy>(DEFAULT_GPU_ACCOUNT_STRATEGY);
   const [resumeCuBudget, setResumeCuBudget] = useState<string>('');
@@ -307,17 +322,19 @@ export function TrainRunsPanel({
     },
   );
 
-  // Load datasets & recipes when entering create mode
+  // Load datasets, recipes & model library when entering create mode
   useEffect(() => {
     if (viewMode !== 'create') return;
     let live = true;
     void Promise.all([
       listTrainDatasets().catch(() => [] as TrainDataset[]),
-      getTrainRecipes(selectedAccel).catch(() => null),
-    ]).then(([dsList, rec]) => {
+      getTrainRecipes(selectedSpec.accelerator).catch(() => null),
+      libraryApi<{ models?: LibraryModel[] }>('').catch(() => ({ models: [] })),
+    ]).then(([dsList, rec, libData]) => {
       if (!live) return;
       setDatasets(dsList);
       setRecipesData(rec);
+      setLibraryModels((libData.models || []).filter((m) => m.state === 'ready' || m.state === 'remote_only'));
       if (!datasetId && dsList.length > 0) {
         const firstReady = dsList.find((d) => d.included_count > 0) || dsList[0];
         setDatasetId(firstReady.id);
@@ -329,12 +346,16 @@ export function TrainRunsPanel({
       }
     });
     return () => { live = false; };
-  }, [viewMode, selectedAccel]);
+  }, [viewMode, selectedSpec.accelerator]);
 
   // Apply recipe defaults when switching recipe
   function applyRecipe(recipe: TrainRecipeItem) {
     if (!recipe.available) return;
+    const prevArch = selectedRecipe?.arch || 'anima';
     setRecipeId(recipe.id);
+    if (recipe.arch !== prevArch) {
+      setBaseModelOverrides({});
+    }
     const d = recipe.defaults;
     setNetworkType(d.network_type);
     setNetworkDim(d.network_dim);
@@ -359,15 +380,25 @@ export function TrainRunsPanel({
         ? String(d.moss_lownoise_schedule)
         : (recipe.arch === 'moss' ? '11:7:40:8:3' : ''),
     );
-    const nextAccel = defaultGpuForArch(recipe.arch, selectedAccel);
-    if (nextAccel !== selectedAccel) {
-      setSelectedAccel(nextAccel);
-      onToast?.(`${recipe.name} 最低需要 ${minVramForArch(recipe.arch)} GiB 显存，已自动切换至 ${nextAccel}`, 'info');
+    const reqMinVram = minVramForArch(recipe.arch);
+    if (specVramGb(selectedSpec) < reqMinVram) {
+      const upgraded = defaultTrainSpecForMinVram(reqMinVram, selectedSpec);
+      setSelectedSpec(upgraded);
+      onToast?.(`${recipe.name} 最低需要 ${reqMinVram} GiB 显存，已自动切换至 ${upgraded.accelerator}`, 'info');
     }
     const ds = datasets.find((item) => item.id === datasetId);
     if (ds && (!runName || /_(?:anima|krea2|moss)$/.test(runName))) {
       setRunName(`${ds.name}_${recipe.arch}`.slice(0, 60));
     }
+  }
+
+  function handleBaseModelOverrideChange(role: string, modelId: string | null) {
+    setBaseModelOverrides((prev) => {
+      const next = { ...prev };
+      if (modelId) next[role] = modelId;
+      else delete next[role];
+      return next;
+    });
   }
 
   const selectedRecipe = useMemo(
@@ -376,14 +407,10 @@ export function TrainRunsPanel({
   );
   const selectedArch = selectedRecipe?.arch || 'anima';
   const archCaps = useMemo(
-    () => resolveArchCapabilities(recipesData, selectedArch, selectedAccel) as TrainArchCapabilities | null,
-    [recipesData, selectedArch, selectedAccel],
+    () => resolveArchCapabilities(recipesData, selectedArch, selectedSpec.accelerator) as TrainArchCapabilities | null,
+    [recipesData, selectedArch, selectedSpec.accelerator],
   );
   const minVramNeeded = archCaps?.min_vram_gb ?? minVramForArch(selectedArch);
-  const selectedSpecObj = useMemo(
-    () => (TRAIN_GPU_SPECS.find((g) => g.accelerator === selectedAccel) || TRAIN_GPU_SPECS[1]).spec,
-    [selectedAccel],
-  );
 
   const accountItems = useMemo<AccountSelectOptionItem[]>(() => (
     accounts
@@ -407,6 +434,10 @@ export function TrainRunsPanel({
   const buildRunPayload = useCallback(() => {
     const parsedBudget = Number(maxCuBudget);
     const parsedBlockSwap = blockSwap === 'auto' ? 'auto' : Math.max(0, Math.floor(Number(blockSwap) || 0));
+    const cleanOverrides: Record<string, string> = {};
+    for (const [role, mid] of Object.entries(baseModelOverrides)) {
+      if (mid) cleanOverrides[role] = mid;
+    }
     return {
       dataset_id: datasetId,
       recipe_id: recipeId,
@@ -414,8 +445,9 @@ export function TrainRunsPanel({
       name: runName.trim() || undefined,
       trigger_word: triggerWord.trim(),
       download_priority: downloadPriority,
+      base_model_overrides: Object.keys(cleanOverrides).length ? cleanOverrides : undefined,
       account_id: selectedAccountId || undefined,
-      requested_spec: selectedSpecObj,
+      requested_spec: selectedSpec,
       network_type: networkType,
       network_dim: networkDim,
       network_alpha: networkAlpha,
@@ -447,7 +479,7 @@ export function TrainRunsPanel({
     };
   }, [
     datasetId, recipeId, selectedArch, runName, triggerWord, downloadPriority,
-    selectedAccountId, selectedSpecObj, networkType, networkDim, networkAlpha,
+    baseModelOverrides, selectedAccountId, selectedSpec, networkType, networkDim, networkAlpha,
     learningRate, optimizer, lrScheduler, maxTrainEpochs, numRepeats, batchSize,
     saveEveryN, sampleEveryN, parsedPrompts, sampleSeed, resolution, precisionMode,
     enableDop, blockSwap, saveState, keepTokens, useSpeedLoraPreview, mossLownoiseSchedule,
@@ -552,8 +584,12 @@ export function TrainRunsPanel({
     const savedEp = detail.latest_verified_state_epoch ?? 0;
     const prevMax = Number((detail.config as Record<string, unknown> | undefined)?.max_train_epochs || 16);
     setResumeTargetEpochs(Math.max(savedEp + 4, prevMax));
-    const prevAccel = extractSpecAccelerator(detail.actual_spec || detail.requested_spec);
-    setResumeAccel(defaultGpuForArch(detail.arch, prevAccel));
+    setResumeSpec(
+      defaultTrainSpecForMinVram(
+        minVramForArch(detail.arch),
+        (detail.actual_spec || detail.requested_spec) as Record<string, unknown> | null | undefined,
+      ),
+    );
     setResumeAccountId(detail.account_id || null);
     setResumeAccountStrategy(DEFAULT_GPU_ACCOUNT_STRATEGY);
     setResumeCuBudget('');
@@ -566,12 +602,11 @@ export function TrainRunsPanel({
     if (!detail || busyAction) return;
     setBusyAction('resume');
     try {
-      const specObj = (TRAIN_GPU_SPECS.find((g) => g.accelerator === resumeAccel) || TRAIN_GPU_SPECS[1]).spec;
       const parsedBudget = Number(resumeCuBudget);
       const child = await resumeTrainRun(detail.id, {
         account_id: resumeAccountId || undefined,
         max_train_epochs: resumeTargetEpochs,
-        requested_spec: specObj,
+        requested_spec: resumeSpec as unknown as Record<string, unknown>,
         max_cu_budget: Number.isFinite(parsedBudget) && parsedBudget > 0 ? parsedBudget : undefined,
         post_completion_retention: {
           mode: resumeRetMode,
@@ -597,7 +632,7 @@ export function TrainRunsPanel({
     setBindingPresetMode(mode);
     try {
       const res = await bindTrainBaseModelPreset(selectedArch, { mode, include_optional: false });
-      const refreshed = await getTrainRecipes(selectedAccel).catch(() => null);
+      const refreshed = await getTrainRecipes(selectedSpec.accelerator).catch(() => null);
       if (refreshed) setRecipesData(refreshed);
       if (mode === 'remote_only') {
         onToast?.(`已将 ${selectedArch.toUpperCase()} 底模预设（${res.bound_count} 个组件）以仅外链方式登记到模型库（0 Drive 配额）`, 'success');
@@ -802,54 +837,16 @@ export function TrainRunsPanel({
             </div>
           </div>
 
-          {/* Base Models Resolution Strip */}
-          {visibleBaseModels.length > 0 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <span className="small muted">
-                  当前架构（{selectedArch.toUpperCase()}）训练底模预设 · 预计本地 SSD 约{' '}
-                  <strong>
-                    {visibleBaseModels.reduce((acc, [, c]) => acc + Number(c.approx_gb || 0), 0).toFixed(1)} GB
-                  </strong>
-                </span>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    className="button ghost small"
-                    disabled={Boolean(bindingPresetMode)}
-                    onClick={() => void handleBindPresetModels('remote_only')}
-                  >
-                    {bindingPresetMode === 'remote_only' ? '绑定中…' : '一键绑定外链到模型库'}
-                  </button>
-                  <button
-                    type="button"
-                    className="button ghost small"
-                    disabled={Boolean(bindingPresetMode)}
-                    onClick={() => void handleBindPresetModels('import_drive')}
-                  >
-                    {bindingPresetMode === 'import_drive' ? '入队中…' : '可选缓存至 Drive'}
-                  </button>
-                </div>
-              </div>
-              <div className={styles.baseModelGrid}>
-                {visibleBaseModels.map(([role, comp]) => {
-                  const inDrive = Boolean(comp.in_drive || comp.drive_ready || comp.resolved_source === 'drive_library');
-                  return (
-                    <div key={role} className={styles.baseModelCell}>
-                      <div className={styles.baseModelHead}>
-                        <strong>{comp.label || comp.filename}</strong>
-                        <span className="pill">
-                          {comp.optional ? '预览加速 · ' : ''}
-                          {inDrive ? 'Drive 就绪' : '外链直拉'}
-                        </span>
-                      </div>
-                      <span className="muted small">{comp.filename}{comp.approx_gb ? ` · ~${comp.approx_gb} GB` : ''}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          {/* Base Models Resolution & Per-Slot Override Strip */}
+          <LightTrainBaseModelPicker
+            arch={selectedArch}
+            components={visibleBaseModels}
+            libraryModels={libraryModels}
+            overrides={baseModelOverrides}
+            onOverrideChange={handleBaseModelOverrideChange}
+            bindingMode={bindingPresetMode}
+            onBindPreset={(mode) => void handleBindPresetModels(mode)}
+          />
 
           <div className={styles.formGrid2}>
             <div className={styles.fieldGroup}>
@@ -991,23 +988,15 @@ export function TrainRunsPanel({
                 />
               </select>
             </div>
-            <div className={styles.fieldGroup}>
-              <label htmlFor="train-gpu">GPU 规格（开机无卡仅向上升配，拿卡后自动重算精度）</label>
-              <select
-                id="train-gpu"
-                value={selectedAccel}
-                onChange={(e) => setSelectedAccel(e.target.value)}
-              >
-                {TRAIN_GPU_SPECS.map((g) => (
-                  <option key={g.accelerator} value={g.accelerator} disabled={g.vramGb < minVramNeeded}>
-                    {g.label}{g.vramGb < minVramNeeded ? `（低于 ${minVramNeeded} GB 门槛）` : ''}
-                  </option>
-                ))}
-              </select>
-              {caps?.effective_auto_precision_note && (
-                <span className="muted small">{caps.effective_auto_precision_note}</span>
-              )}
-            </div>
+            <TrainGpuSelection
+              id="train-gpu"
+              accountId={selectedAccountId}
+              value={selectedSpec}
+              onChange={setSelectedSpec}
+              minVramGb={minVramNeeded}
+              label="GPU 规格（开机无卡仅向上升配，拿卡后自动重算精度）"
+              helperText={caps?.effective_auto_precision_note}
+            />
           </div>
 
           <div className={styles.formGrid3}>
@@ -1736,19 +1725,15 @@ export function TrainRunsPanel({
                     onChange={(e) => setResumeTargetEpochs(Number(e.target.value) || (detail.latest_verified_state_epoch ?? 0) + 4)}
                   />
                 </div>
-                <div className={styles.fieldGroup}>
-                  <label htmlFor="resume-gpu">GPU 规格（≥ {minVramForArch(detail.arch)} GB）</label>
-                  <select id="resume-gpu" value={resumeAccel} onChange={(e) => setResumeAccel(e.target.value)}>
-                    {TRAIN_GPU_SPECS.map((g) => {
-                      const tooSmall = g.vramGb < minVramForArch(detail.arch);
-                      return (
-                        <option key={g.accelerator} value={g.accelerator} disabled={tooSmall}>
-                          {g.label}{tooSmall ? `（低于 ${minVramForArch(detail.arch)} GB 门槛）` : ''}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
+                <TrainGpuSelection
+                  id="resume-gpu"
+                  accountId={resumeAccountId}
+                  value={resumeSpec}
+                  onChange={setResumeSpec}
+                  minVramGb={minVramForArch(detail.arch)}
+                  label={`GPU 规格（≥ ${minVramForArch(detail.arch)} GB）`}
+                  compact
+                />
               </div>
               <div className={styles.formGrid2}>
                 <div className={styles.fieldGroup}>

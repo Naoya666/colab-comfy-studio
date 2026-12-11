@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { LoginScreen } from './components/LoginScreen';
 import { GpuStatusPopover } from './components/GpuStatusPopover';
 import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
@@ -898,7 +898,12 @@ export default function App() {
         </div>
       </header>
 
-      <nav className="bottomNav" aria-label="工作区导航">
+      <nav
+        className="bottomNav"
+        aria-label="工作区导航"
+        data-tab-count={visibleTabs.length}
+        style={{ '--nav-cols': visibleTabs.length } as CSSProperties}
+      >
         {visibleTabs.map((item) => {
           const Icon = tabIcons[item];
           return (
@@ -1075,6 +1080,8 @@ export default function App() {
               onRunIdChange={setTrainRunId}
               accounts={accounts}
               balances={usage?.accounts}
+              adminRole={adminRole}
+              onOpenSettings={() => { setSettingsSection('accounts'); navigate('设置'); }}
               externalRepairLora={pendingRepairLora}
               onConsumeExternalRepairLora={() => setPendingRepairLora(null)}
               onOpenGallery={() => navigate('作品')}

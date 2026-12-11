@@ -199,15 +199,19 @@ class PortListenerManager:
         n_pol = native_api.policy(store, owner)
         if n_pol.get("listen_port"):
             await self.apply("native", n_pol["listen_port"], allow_lan=bool(n_pol.get("allow_lan")), strict=False)
+        from .gpu import fizgig_config
+
+        fg_cfg = fizgig_config.resolve(store, owner, use_cache=False)
         if (
             settings.lora_training_enabled
             and settings.lora_fizgig_native_enabled
-            and int(settings.lora_fizgig_listen_port or 0) > 0
+            and fg_cfg.listen_port
+            and int(fg_cfg.listen_port) > 0
         ):
             await self.apply(
                 "fizgig",
-                settings.lora_fizgig_listen_port,
-                allow_lan=settings.lora_fizgig_allow_lan,
+                int(fg_cfg.listen_port),
+                allow_lan=bool(fg_cfg.allow_lan),
                 strict=False,
             )
 

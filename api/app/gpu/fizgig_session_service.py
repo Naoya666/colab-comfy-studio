@@ -22,7 +22,12 @@ from .model_library import ModelLibrary
 from .native_connection import SSH
 from .repository import Repository
 from .train_fizgig_backend import FIZGIG_WEB_PORT, FizgigBackend
-from .train_recipes import normalize_arch, resolve_base_models_for_owner
+from .train_recipes import (
+    detect_base_model_warnings,
+    normalize_arch,
+    resolve_base_models_for_owner,
+    resolve_custom_models_for_owner,
+)
 from .train_repository import (
     ACTIVE_FIZGIG_SESSION_STATES,
     GPU_VRAM_GB,
@@ -96,7 +101,7 @@ class FizgigSessionService:
         return out
 
     def _resolve_requested_spec(self, raw_spec: Mapping[str, Any] | str | None, arch_list: list[str]) -> dict[str, Any]:
-        min_vram = max(TRAINING_ARCH_MIN_VRAM_GB.get(normalize_arch(a), 15) for a in arch_list)
+        min_vram = max((TRAINING_ARCH_MIN_VRAM_GB.get(normalize_arch(a), 15) for a in arch_list), default=15)
         if raw_spec is None:
             default_accel = "L4" if min_vram >= 24 else "L4"
             raw_spec = {"variant": "VARIANT_GPU", "accelerator": default_accel, "shape": "SHAPE_STANDARD"}
@@ -115,8 +120,14 @@ class FizgigSessionService:
 
     def preview(self, body: Mapping[str, Any]) -> dict[str, Any]:
         self._require_enabled()
-        raw_arches = body.get("arch_list") or ["anima"]
-        arch_list = [normalize_arch(a) for a in raw_arches if isinstance(a, str) and a.strip()] or ["anima"]
+        if "arch_list" in body and body.get("arch_list") is not None:
+            raw_arches = body.get("arch_list") or []
+            arch_list = [normalize_arch(a) for a in raw_arches if isinstance(a, str) and a.strip()]
+        else:
+            arch_list = ["anima"]
+        download_priority = str(body.get("download_priority") or "external_first").strip().lower()
+        if download_priority not in {"external_first", "drive_first"}:
+            download_priority = "external_first"
         spec = self._resolve_requested_spec(body.get("requested_spec") or body.get("compute_spec"), arch_list)
 
         dataset_ids = [str(d).strip() for d in (body.get("mounted_dataset_ids") or []) if str(d).strip()]
@@ -133,14 +144,25 @@ class FizgigSessionService:
             })
 
         base_models_by_arch: dict[str, Any] = {}
+        base_model_warnings: list[str] = []
         overrides = body.get("base_model_overrides") if isinstance(body.get("base_model_overrides"), Mapping) else {}
         for arch in arch_list:
-            base_models_by_arch[arch] = resolve_base_models_for_owner(
+            resolved_arch = resolve_base_models_for_owner(
                 self.repo,
                 self.owner_id,
                 arch,
                 overrides=overrides.get(arch) if isinstance(overrides.get(arch), Mapping) else None,
+                download_priority=download_priority,
             )
+            base_models_by_arch[arch] = resolved_arch
+            base_model_warnings.extend(detect_base_model_warnings(arch, resolved_arch))
+
+        extra_models = resolve_custom_models_for_owner(
+            self.repo,
+            self.owner_id,
+            list(body.get("extra_model_ids") or []),
+            download_priority=download_priority,
+        )
 
         mounted_loras = self._resolve_mounted_loras(list(body.get("mounted_loras") or []))
         inst_svc = InstanceService(self.repo, config=GpuConfig.from_env(), clock=self.clock)
@@ -161,7 +183,7 @@ class FizgigSessionService:
                 hot_reuse_reason = "当前已有不同规格或账号的炼丹实例占用槽位，请先释放后再新建"
 
         rate_info = rates.resolve_rate_info_for_owner(self.store, self.owner_id, spec)
-        pub_url = fizgig_public_url()
+        pub_url = fizgig_public_url(self.store, self.owner_id)
         idle_minutes = int(body.get("retain_idle_minutes") or settings.lora_fizgig_idle_retention_minutes)
         idle_minutes = max(5, min(60, idle_minutes))
 
@@ -174,11 +196,14 @@ class FizgigSessionService:
             "public_url": pub_url,
             "public_url_configured": bool(pub_url),
             "arch_list": arch_list,
+            "download_priority": download_priority,
             "requested_spec": spec,
             "hourly_cu_rate": rate_info.get("hourly_rate"),
             "rate_source": rate_info.get("rate_source"),
             "mounted_datasets": datasets,
             "mounted_base_models": base_models_by_arch,
+            "extra_models": extra_models,
+            "base_model_warnings": base_model_warnings,
             "include_optional_roles": include_optional_roles,
             "mounted_loras": mounted_loras,
             "sync_state_enabled": bool(body.get("sync_state_enabled", False)),
@@ -242,7 +267,8 @@ class FizgigSessionService:
         raw_budget = body.get("max_cu_budget")
         max_cu_budget = float(raw_budget) if isinstance(raw_budget, (int, float)) and not isinstance(raw_budget, bool) and raw_budget > 0 else None
         sync_state_enabled = bool(body.get("sync_state_enabled", False))
-        session_name = str(body.get("name") or f"fizgig-{preview['arch_list'][0]}-{int(self.clock())}")[:80]
+        primary_arch = preview["arch_list"][0] if preview["arch_list"] else "custom"
+        session_name = str(body.get("name") or f"fizgig-{primary_arch}-{int(self.clock())}")[:80]
 
         # Generate per-session credentials (PoC-4) — stored encrypted only
         fizgig_password = secrets.token_urlsafe(18)
@@ -262,7 +288,7 @@ class FizgigSessionService:
         job_id = f"job_{uuid.uuid4().hex[:24]}"
 
         mounted_base_models = preview["mounted_base_models"]
-        primary_arch = preview["arch_list"][0]
+        extra_models = preview.get("extra_models") or []
         mounted_dataset_ids = [d["id"] for d in preview["mounted_datasets"]]
 
         run_data = {
@@ -277,11 +303,13 @@ class FizgigSessionService:
             "trigger_word": "",
             "base_models": mounted_base_models.get(primary_arch) or {},
             "mounted_base_models": mounted_base_models,
+            "extra_models": extra_models,
             "config": {
                 "sync_state_enabled": sync_state_enabled,
                 "max_runtime_minutes": max_runtime_minutes,
                 "max_cu_budget": max_cu_budget,
                 "retain_idle_minutes": idle_minutes,
+                "download_priority": preview.get("download_priority") or "external_first",
             },
             "account_id": explicit_account_id or (active_inst.get("account_id") if active_inst else None),
             "drive_account_id": drive_account_id,
@@ -333,7 +361,7 @@ class FizgigSessionService:
                 "max_runtime_minutes": max_runtime_minutes,
                 "native_connection_mode": SSH,
                 "arch_list": preview["arch_list"],
-                "min_vram_gb": max(TRAINING_ARCH_MIN_VRAM_GB.get(a, 15) for a in preview["arch_list"]),
+                "min_vram_gb": max((TRAINING_ARCH_MIN_VRAM_GB.get(a, 15) for a in preview["arch_list"]), default=15),
                 "reuse_action": "reuse" if reuse_instance_id else "new",
                 "instance_id": reuse_instance_id,
                 "requested_instance_id": reuse_instance_id,
@@ -345,6 +373,7 @@ class FizgigSessionService:
                 "arch_list": preview["arch_list"],
                 "mounted_dataset_ids": mounted_dataset_ids,
                 "mounted_base_models": mounted_base_models,
+                "extra_models": extra_models,
                 "mounted_loras": preview["mounted_loras"],
                 "sync_state_enabled": sync_state_enabled,
                 "remote_port": FIZGIG_WEB_PORT,
@@ -362,8 +391,10 @@ class FizgigSessionService:
             "cu_baseline_at_start": round(cu_baseline, 6),
             "reused_from_instance_id": reuse_instance_id,
             "arch_list": preview["arch_list"],
+            "download_priority": preview.get("download_priority") or "external_first",
             "mounted_dataset_ids": mounted_dataset_ids,
             "mounted_base_models": mounted_base_models,
+            "extra_models": extra_models,
             "include_optional_roles": preview.get("include_optional_roles") or [],
             "mounted_loras": preview["mounted_loras"],
             "requested_spec": {"key": spec},
@@ -401,7 +432,7 @@ class FizgigSessionService:
         out = copy.deepcopy(row)
         out.pop("encrypted_fizgig_password", None)
         out.pop("encrypted_web_session_key", None)
-        out["public_url"] = fizgig_public_url()
+        out["public_url"] = fizgig_public_url(self.store, self.owner_id)
         if out.get("instance_id"):
             inst = self.repo.get("instances", out["instance_id"], self.owner_id)
             if isinstance(inst, dict):
@@ -442,7 +473,7 @@ class FizgigSessionService:
             raise APIError("FIZGIG_SUSPENDED", "当前实例正在执行轻炼丹，原生 Fizgig 暂已挂起", 409)
         if row.get("state") not in {"ready", "training"}:
             raise APIError("FIZGIG_NOT_READY", "原生 Fizgig 工作台尚未就绪", 409)
-        pub_url = fizgig_public_url()
+        pub_url = fizgig_public_url(self.store, self.owner_id)
         if not pub_url:
             raise APIError("FIZGIG_NOT_CONFIGURED", "未配置原生 Fizgig 反代地址", 503)
 

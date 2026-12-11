@@ -496,13 +496,17 @@ _STEP_SECONDS_TABLE: dict[tuple[str, str, int], float] = {
     ("anima", "L4", 1024): 2.05,
     ("anima", "A100", 768): 0.75,
     ("anima", "A100", 1024): 1.15,
+    ("anima", "G4", 768): 0.65,
+    ("anima", "G4", 1024): 0.95,
     ("anima", "H100", 768): 0.45,
     ("anima", "H100", 1024): 0.68,
     ("krea2", "L4", 1024): 8.0,
     ("krea2", "A100", 1024): 2.8,
+    ("krea2", "G4", 1024): 2.2,
     ("krea2", "H100", 1024): 1.5,
     ("moss", "L4", 1024): 4.5,
     ("moss", "A100", 1024): 2.0,
+    ("moss", "G4", 1024): 1.6,
     ("moss", "H100", 1024): 1.1,
 }
 
@@ -513,17 +517,21 @@ _RECOMMENDED_MAX_STEPS_PER_EPOCH: dict[tuple[str, str, int], int] = {
     ("anima", "L4", 768): 140,
     ("anima", "L4", 1024): 100,
     ("anima", "A100", 1024): 180,
+    ("anima", "G4", 1024): 200,
     ("anima", "H100", 1024): 240,
     ("krea2", "L4", 1024): 28,
     ("krea2", "A100", 1024): 80,
+    ("krea2", "G4", 1024): 96,
     ("moss", "L4", 1024): 48,
     ("moss", "A100", 1024): 100,
+    ("moss", "G4", 1024): 120,
 }
 
 _COLD_OVERHEAD_MINUTES: dict[str, float] = {
     "T4": 4.5,
     "L4": 2.8,
     "A100": 2.5,
+    "G4": 2.5,
     "H100": 2.5,
 }
 
@@ -706,17 +714,23 @@ def resolve_base_models_for_owner(
         matched_row: dict[str, Any] | None = None
         custom_url: str | None = None
         custom_source_mode: str | None = None
+        is_override = False
         if isinstance(override, str) and override.strip():
             matched_row = by_id.get(override.strip()) or by_filename.get(override.strip().lower())
+            if matched_row is not None:
+                is_override = True
         elif isinstance(override, Mapping):
             oid = str(override.get("model_id") or "").strip()
             ofname = str(override.get("filename") or "").strip().lower()
             if oid and oid in by_id:
                 matched_row = by_id[oid]
+                is_override = True
             elif ofname and ofname in by_filename:
                 matched_row = by_filename[ofname]
+                is_override = True
             if isinstance(override.get("download_url"), str) and override["download_url"].strip():
                 custom_url = override["download_url"].strip()
+                is_override = True
             if isinstance(override.get("source_mode"), str) and override["source_mode"].strip() in {
                 "external_first",
                 "drive_first",
@@ -736,7 +750,7 @@ def resolve_base_models_for_owner(
         ext_url = (
             custom_url
             or (matched_row.get("download_url") if matched_row else None)
-            or default_entry.get("download_url")
+            or (None if is_override and matched_row is not None else default_entry.get("download_url"))
         )
         fname = (matched_row.get("filename") if matched_row else None) or default_entry["filename"]
         sha = (
@@ -749,6 +763,11 @@ def resolve_base_models_for_owner(
             if matched_row
             else default_entry.get("size")
         )
+        computed_approx_gb = default_entry.get("approx_gb", 0.0)
+        if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0:
+            computed_approx_gb = round(float(size) / (1024 ** 3), 2)
+        elif is_override:
+            computed_approx_gb = 0.0
         source_mode = custom_source_mode or priority
         resolved_source = "drive_library" if (in_drive and (source_mode == "drive_first" or not ext_url)) else "external_url"
         resolved[role] = {
@@ -758,12 +777,15 @@ def resolve_base_models_for_owner(
             "model_library_id": matched_row.get("id") if matched_row else None,
             "filename": fname,
             "label": (matched_row.get("display_name") if matched_row else None) or default_entry["label"],
-            "repo_id": default_entry.get("repo_id"),
-            "repo_path": default_entry.get("repo_path"),
-            "revision": default_entry.get("revision"),
+            "default_filename": default_entry["filename"],
+            "default_label": default_entry["label"],
+            "is_override": bool(is_override),
+            "repo_id": None if is_override else default_entry.get("repo_id"),
+            "repo_path": None if is_override else default_entry.get("repo_path"),
+            "revision": None if is_override else default_entry.get("revision"),
             "sha256": str(sha).lower() if sha else None,
             "size": int(size) if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 else None,
-            "approx_gb": default_entry.get("approx_gb", 0.0),
+            "approx_gb": computed_approx_gb,
             "optional": bool(default_entry.get("optional", False)),
             "default_enabled_headless": bool(default_entry.get("default_enabled_headless", not default_entry.get("optional", False))),
             "default_enabled_native": bool(default_entry.get("default_enabled_native", not default_entry.get("optional", False))),
@@ -779,6 +801,107 @@ def resolve_base_models_for_owner(
             "ready": bool(in_drive or ext_url),
         }
     return resolved
+
+
+_ROLE_EXPECTED_CATEGORIES: dict[str, set[str]] = {
+    "dit": {"diffusion_models", "checkpoints", "unet"},
+    "preview_dit": {"diffusion_models", "checkpoints", "unet"},
+    "text_encoder": {"text_encoders", "clip"},
+    "vae": {"vae"},
+    "speed_lora": {"loras"},
+}
+
+
+def detect_base_model_warnings(arch: str, components: Mapping[str, Any] | None) -> list[str]:
+    """Return non-fatal compatibility warnings for selected base models (used in Native Fizgig preview)."""
+    if not isinstance(components, Mapping):
+        return []
+    norm_arch = normalize_arch(arch)
+    warnings: list[str] = []
+    dit_entry = components.get("dit")
+    dit_fname = str((dit_entry or {}).get("filename") or "").strip().lower() if isinstance(dit_entry, Mapping) else ""
+    if dit_fname in FORBIDDEN_DISTILLED_BASE_MODELS:
+        warnings.append(f"[{norm_arch.upper()}] {FORBIDDEN_DISTILLED_BASE_MODELS[dit_fname]}（原生工作台允许挂载用于预览/实验）")
+    te_entry = components.get("text_encoder")
+    te_fname = str((te_entry or {}).get("filename") or "").strip().lower() if isinstance(te_entry, Mapping) else ""
+    if (norm_arch, te_fname) in INCOMPATIBLE_TEXT_ENCODERS:
+        warnings.append(f"[{norm_arch.upper()}] {INCOMPATIBLE_TEXT_ENCODERS[(norm_arch, te_fname)]}")
+    for role, comp in components.items():
+        if not isinstance(comp, Mapping) or not comp.get("is_override"):
+            continue
+        expected = _ROLE_EXPECTED_CATEGORIES.get(role)
+        actual_cat = str(comp.get("category") or "").strip().lower()
+        if expected and actual_cat and actual_cat not in expected:
+            warnings.append(
+                f"[{norm_arch.upper()}] 槽位 {role} 当前自定义模型类型为 {actual_cat}（建议 {', '.join(sorted(expected))}），请确认是否匹配"
+            )
+    return warnings
+
+
+def resolve_custom_models_for_owner(
+    repo,
+    owner_id: str,
+    model_ids: list[str] | tuple[str, ...] | None,
+    *,
+    download_priority: str | None = None,
+    max_items: int = 12,
+) -> list[dict[str, Any]]:
+    """Resolve user-picked extra ModelLibrary entries for free-form Native Fizgig mounting."""
+    from app.common import APIError
+
+    if not model_ids:
+        return []
+    priority = (download_priority or "external_first").strip().lower()
+    if priority not in {"external_first", "drive_first"}:
+        priority = "external_first"
+
+    cleaned_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw in model_ids:
+        ident = str(raw or "").strip()
+        if not ident or ident in seen_ids:
+            continue
+        seen_ids.add(ident)
+        cleaned_ids.append(ident)
+    if len(cleaned_ids) > max_items:
+        raise APIError("VALIDATION_ERROR", f"单次最多自由挂载 {max_items} 个额外模型库文件", 422)
+
+    out: list[dict[str, Any]] = []
+    for ident in cleaned_ids:
+        row = repo.get("model_library", ident, owner_id) if repo is not None else None
+        if not row or row.get("state") not in {"ready", "remote_only"}:
+            raise APIError("MODEL_NOT_FOUND", f"模型库模型 {ident} 不存在或尚未就绪", 404)
+        in_drive = bool(row.get("state") == "ready" and row.get("drive_file_id"))
+        ext_url = str(row.get("download_url") or "").strip() or None
+        if not in_drive and not ext_url:
+            raise APIError("MODEL_UNAVAILABLE", f"模型「{row.get('display_name') or row.get('filename') or ident}」既无 Drive 缓存也无可用外链", 422)
+        size = row.get("size") or row.get("expected_size")
+        size_int = int(size) if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 else None
+        approx_gb = round(float(size_int) / (1024 ** 3), 2) if size_int else 0.0
+        sha = row.get("sha256") or row.get("expected_sha256")
+        resolved_source = "drive_library" if (in_drive and (priority == "drive_first" or not ext_url)) else "external_url"
+        out.append({
+            "role": f"custom:{row['id']}",
+            "category": str(row.get("model_type") or "diffusion_models"),
+            "model_id": row["id"],
+            "model_library_id": row["id"],
+            "filename": str(row.get("filename") or f"{row['id']}.safetensors"),
+            "label": str(row.get("display_name") or row.get("filename") or row["id"]),
+            "architecture": row.get("architecture"),
+            "sha256": str(sha).lower() if sha else None,
+            "size": size_int,
+            "approx_gb": approx_gb,
+            "optional": False,
+            "drive_file_id": row.get("drive_file_id") if in_drive else None,
+            "drive_account_id": row.get("drive_account_id") if in_drive else None,
+            "download_url": ext_url,
+            "in_drive": in_drive,
+            "drive_ready": in_drive,
+            "source_mode": priority,
+            "resolved_source": resolved_source,
+            "ready": True,
+        })
+    return out
 
 
 def bind_base_model_preset_to_library(
@@ -900,7 +1023,7 @@ def list_recipes_payload(
     catalog_out: dict[str, Any] = {}
     capabilities_matrix: dict[str, dict[str, Any]] = {}
     selected_capabilities: dict[str, Any] = {}
-    gpu_list = ["T4", "L4", "A100", "H100"]
+    gpu_list = ["T4", "L4", "A100", "G4", "H100"]
     for arch, entry in TRAIN_BASE_MODEL_CATALOG.items():
         resolved_components = resolve_base_models_for_owner(repo, owner_id, arch)
         catalog_out[arch] = {

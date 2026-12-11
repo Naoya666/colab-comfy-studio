@@ -89,9 +89,13 @@ export function extractHostFromUrl(rawUrl: string, fallback = 'comfy.example.com
   }
 }
 
-export function buildNginxProxyConfig(nativeComfyUrl: string, bindPort = 8788): string {
-  const host = extractHostFromUrl(nativeComfyUrl, 'comfy.example.com');
-  const bareHost = host.split(':')[0] || 'comfy.example.com';
+export function buildNginxProxyConfig(
+  nativeComfyUrl: string,
+  bindPort = 8788,
+  defaultHost = 'comfy.example.com',
+): string {
+  const host = extractHostFromUrl(nativeComfyUrl, defaultHost);
+  const bareHost = host.split(':')[0] || defaultHost;
   return `# 放到 http {} 上下文中（若已有同名 map 可复用）
 map $http_upgrade $native_connection_upgrade {
     default upgrade;
@@ -119,8 +123,12 @@ server {
 }`;
 }
 
-export function buildCaddyProxyConfig(nativeComfyUrl: string, bindPort = 8788): string {
-  const host = extractHostFromUrl(nativeComfyUrl, 'comfy.example.com');
+export function buildCaddyProxyConfig(
+  nativeComfyUrl: string,
+  bindPort = 8788,
+  defaultHost = 'comfy.example.com',
+): string {
+  const host = extractHostFromUrl(nativeComfyUrl, defaultHost);
   return `${host} {
     reverse_proxy 127.0.0.1:${bindPort} {
         header_up Host {http.request.host}

@@ -204,7 +204,7 @@ svg { flex: none; }
 .bottomNav {
   position: fixed; z-index: 30; left: 50%; bottom: 0; transform: translateX(-50%);
   width: 100%; max-width: var(--col);
-  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px;
+  display: grid; grid-template-columns: repeat(var(--nav-cols, 5), minmax(0, 1fr)); gap: 4px;
   padding: 6px 10px calc(6px + var(--safe-b));
   background: var(--bg); border-top: 1px solid var(--line);
 }
@@ -345,6 +345,21 @@ details.foldable[open] > summary::after { transform: rotate(-135deg) translateY(
     font-size: 16px;
   }
   .desktopOnly { display: none !important; }
+  .bottomNav[data-tab-count="6"] {
+    gap: 2px;
+    padding-inline: 6px;
+  }
+  .bottomNav[data-tab-count="6"] button {
+    font-size: 0.68rem;
+    padding: 6px 0;
+  }
+  .bottomNav[data-tab-count="6"] button > span:not(.tabBadge) {
+    white-space: nowrap;
+    line-height: 1.2;
+  }
+  .bottomNav[data-tab-count="6"] .tabBadge {
+    right: calc(50% - 19px);
+  }
 }
 
 @media (min-width: 700px) {

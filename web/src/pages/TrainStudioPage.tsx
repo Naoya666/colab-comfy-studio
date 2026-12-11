@@ -25,6 +25,8 @@ export function TrainStudioPage({
   onRunIdChange,
   accounts = [],
   balances,
+  adminRole = false,
+  onOpenSettings,
   externalRepairLora = null,
   onConsumeExternalRepairLora,
   onOpenGallery,
@@ -41,6 +43,8 @@ export function TrainStudioPage({
   onRunIdChange?: (id: string) => void;
   accounts?: GpuAccount[];
   balances?: CuAccount[];
+  adminRole?: boolean;
+  onOpenSettings?: () => void;
   externalRepairLora?: FizgigMountedLoraRef | null;
   onConsumeExternalRepairLora?: () => void;
   onOpenGallery?: () => void;
@@ -150,6 +154,8 @@ export function TrainStudioPage({
         <FizgigWorkbench
           accounts={accounts}
           balances={balances}
+          adminRole={adminRole}
+          onOpenSettings={onOpenSettings}
           slot={slot}
           pendingRepairLora={effectiveRepairLora}
           onConsumePendingRepairLora={consumeRepairLora}

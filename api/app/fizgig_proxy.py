@@ -51,17 +51,10 @@ def compute_fizgig_session_cookie(web_session_key: str, fizgig_password: str) ->
     ).hexdigest()
 
 
-def fizgig_public_url() -> str:
-    raw = (settings.lora_fizgig_public_url or "").strip().rstrip("/")
-    if raw:
-        return raw
-    port = int(settings.lora_fizgig_listen_port or 0)
-    if port > 0:
-        parsed_site = urlsplit(settings.site_url or "http://127.0.0.1:8788")
-        host = parsed_site.hostname or "127.0.0.1"
-        scheme = parsed_site.scheme if parsed_site.scheme in {"http", "https"} else "http"
-        return f"{scheme}://{host}:{port}"
-    return ""
+def fizgig_public_url(store=None, owner: str = "owner") -> str:
+    from .gpu import fizgig_config
+
+    return fizgig_config.public_url(store, owner)
 
 
 def _parse_bearer(auth_header: str) -> tuple[bool, str]:
@@ -204,7 +197,7 @@ class FizgigGateway:
                 raise APIError("FIZGIG_NATIVE_DISABLED", "服务端已关闭原生 Fizgig 交互工作台", 403)
 
             repo = self.studio_app.state.repo
-            pub_url = fizgig_public_url()
+            pub_url = fizgig_public_url(repo.store)
             if not pub_url:
                 raise APIError("FIZGIG_NOT_CONFIGURED", "未配置原生 Fizgig 访问地址（LORA_FIZGIG_PUBLIC_URL / LORA_FIZGIG_LISTEN_PORT）", 503)
 
@@ -430,7 +423,11 @@ def get_fizgig_gateway(studio_app) -> FizgigGateway:
 
 
 async def dispatch_fizgig_scope(studio_app, scope, receive, send, *, dedicated_port: bool = False) -> bool:
-    pub_url = (settings.lora_fizgig_public_url or "").strip().rstrip("/")
+    from .gpu import fizgig_config
+
+    repo = getattr(studio_app.state, "repo", None)
+    store = getattr(repo, "store", None) if repo is not None else None
+    pub_url = fizgig_config.dedicated_host_url(store)
     matched = match_gateway_route(
         scope,
         kind="fizgig",

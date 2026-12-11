@@ -1045,9 +1045,13 @@ export interface TrainBaseModelComponent {
   source_mode?: string;
   resolved_source?: 'external_url' | 'drive_library' | string;
   drive_file_id?: string | null;
+  model_id?: string | null;
   model_library_id?: string | null;
   in_drive?: boolean;
   drive_ready?: boolean;
+  is_override?: boolean;
+  default_filename?: string;
+  default_label?: string;
   prefs_key?: string;
   note?: string;
 }
@@ -1376,6 +1380,9 @@ export interface FizgigSessionPreviewResponse {
   rate_source?: string | null;
   mounted_datasets: Array<{ id: string; name: string; target_arch: string; included_count: number }>;
   mounted_base_models: Record<string, Record<string, TrainBaseModelComponent>>;
+  extra_models?: TrainBaseModelComponent[];
+  base_model_warnings?: string[];
+  download_priority?: 'external_first' | 'drive_first';
   mounted_loras: FizgigMountedLoraRef[];
   sync_state_enabled: boolean;
   retain_idle_minutes: number;
@@ -1634,6 +1641,103 @@ export async function closeFizgigSession(sessionId: string, force = false): Prom
   return apiFetch<FizgigSessionRecord>(
     `/api/gpu/train/fizgig/sessions/${encodeURIComponent(sessionId)}/close`,
     { method: 'POST', body: JSON.stringify({ force }) },
+    30000,
+  );
+}
+
+// ── Native Fizgig Setup Wizard ───────────────────────────────────────────────
+
+export type FizgigEntryMode = 'domain' | 'port' | 'unconfigured';
+
+export interface FizgigSetupPayload {
+  enabled: boolean;
+  entry_mode: FizgigEntryMode;
+  configured: boolean;
+  effective_public_url: string;
+  has_db_override: boolean;
+  updated_at: string | null;
+  site_url: string;
+  native_comfy_url: string;
+  bind_port: number;
+  suggested_port: number;
+  pinned_commit: string;
+  active_session_locked: boolean;
+  listener: {
+    active: boolean;
+    host: string | null;
+    port: number | null;
+    error: string | null;
+  };
+  values: {
+    public_url: string;
+    listen_port: number | null;
+    allow_lan: boolean;
+  };
+  sources: {
+    public_url: string;
+    listen_port: string;
+  };
+  prerequisites: {
+    real_gpu_enabled: boolean;
+    oauth_configured: boolean;
+    total_accounts: number;
+    eligible_accounts: number;
+    colab_connected_accounts: number;
+    ready_accounts: number;
+    native_ssh_supported: boolean;
+    cli_tunnel_ready_accounts: number;
+    native_ssh_eligible_accounts: number;
+    native_ssh_account_eligibility: Record<string, { eligible: boolean; reason_code: string | null }>;
+    lora_training_enabled: boolean;
+    fizgig_native_enabled: boolean;
+    drive_storage_configured: boolean;
+  };
+}
+
+export interface FizgigSetupDiagnoseCheck {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail' | 'skip';
+  detail: string;
+  hint?: string;
+}
+
+export interface FizgigSetupDiagnoseResult {
+  ok: boolean;
+  has_warnings: boolean;
+  checks: FizgigSetupDiagnoseCheck[];
+  checked_at: string;
+}
+
+export async function getFizgigSetup(): Promise<FizgigSetupPayload> {
+  return apiFetch<FizgigSetupPayload>('/api/gpu/train/fizgig/setup');
+}
+
+export async function saveFizgigSetup(body: {
+  entry_mode: 'domain' | 'port';
+  public_url?: string;
+  listen_port?: number | null;
+  allow_lan?: boolean;
+}): Promise<FizgigSetupPayload> {
+  return apiFetch<FizgigSetupPayload>(
+    '/api/gpu/train/fizgig/setup',
+    { method: 'PUT', body: JSON.stringify(body) },
+    30000,
+  );
+}
+
+export async function clearFizgigSetup(): Promise<FizgigSetupPayload> {
+  return apiFetch<FizgigSetupPayload>(
+    '/api/gpu/train/fizgig/setup',
+    { method: 'DELETE' },
+    30000,
+  );
+}
+
+export async function diagnoseFizgigSetup(): Promise<FizgigSetupDiagnoseResult> {
+  return apiFetch<FizgigSetupDiagnoseResult>(
+    '/api/gpu/train/fizgig/setup/diagnose',
+    { method: 'POST', body: JSON.stringify({}) },
     30000,
   );
 }

@@ -4,17 +4,18 @@ import {
   CheckCircle2,
   ExternalLink,
   FolderKanban,
-  HardDrive,
   Loader2,
   Power,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
   UploadCloud,
   Zap,
 } from 'lucide-react';
-import { apiMessage, type CuAccount } from '../lib/gpu-api';
+import { apiMessage, type CuAccount, type GpuSpecKey } from '../lib/gpu-api';
+import { normalizeGpuSpecKey } from '../lib/gpu-spec-order';
 import { libraryApi, type LibraryModel } from '../lib/model-library';
 import {
   bindTrainBaseModelPreset,
@@ -46,7 +47,6 @@ import {
   formatCountdownShort,
   inferTrainArchFromModel,
   normalizeTrainArch,
-  TRAIN_GPU_SPECS,
 } from '../lib/train-studio-helpers';
 import {
   DEFAULT_GPU_ACCOUNT_STRATEGY,
@@ -59,6 +59,13 @@ import { useSmartPoll } from '../lib/smart-poll';
 import type { GpuAccount } from './AccountDirectory';
 import { AccountSelectOptions, type AccountSelectOptionItem } from './AccountSelectOptions';
 import { ConfirmDialog } from './Feedback';
+import { FizgigSetupWizard } from './FizgigSetupWizard';
+import { FizgigBaseModelPicker } from './TrainBaseModelPicker';
+import {
+  TrainGpuSelection,
+  defaultTrainSpecForMinVram,
+  specVramGb,
+} from './TrainGpuSelection';
 import { Card } from './ui';
 import styles from './TrainStudio.module.css';
 
@@ -67,6 +74,8 @@ const IDLE_PRESETS = [5, 15, 30, 60] as const;
 export interface FizgigWorkbenchProps {
   accounts: GpuAccount[];
   balances?: CuAccount[];
+  adminRole?: boolean;
+  onOpenSettings?: () => void;
   slot: TrainingSlotStatus | null;
   pendingRepairLora?: FizgigMountedLoraRef | null;
   onConsumePendingRepairLora?: () => void;
@@ -79,6 +88,8 @@ export interface FizgigWorkbenchProps {
 export function FizgigWorkbench({
   accounts,
   balances,
+  adminRole = false,
+  onOpenSettings,
   slot,
   pendingRepairLora,
   onConsumePendingRepairLora,
@@ -91,14 +102,21 @@ export function FizgigWorkbench({
   const [sessionRunDetail, setSessionRunDetail] = useState<TrainRunDetail | null>(null);
   const [datasets, setDatasets] = useState<TrainDataset[]>([]);
   const [recipesData, setRecipesData] = useState<TrainRecipesResponse | null>(null);
-  const [libraryLoras, setLibraryLoras] = useState<LibraryModel[]>([]);
+  const [libraryModels, setLibraryModels] = useState<LibraryModel[]>([]);
   const [recentCheckpoints, setRecentCheckpoints] = useState<Array<TrainCheckpointRecord & { run_name?: string; run_arch?: string }>>([]);
 
   // Launch form state
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(DEFAULT_GPU_ACCOUNT_STRATEGY);
-  const [selectedAccel, setSelectedAccel] = useState<string>('L4');
+  const [selectedSpec, setSelectedSpec] = useState<GpuSpecKey>({
+    variant: 'VARIANT_GPU',
+    accelerator: 'L4',
+    shape: 'SHAPE_STANDARD',
+  });
   const [archList, setArchList] = useState<string[]>(['anima']);
+  const [baseModelOverrides, setBaseModelOverrides] = useState<Record<string, Record<string, string>>>({});
+  const [extraModelIds, setExtraModelIds] = useState<string[]>([]);
+  const [downloadPriority, setDownloadPriority] = useState<'external_first' | 'drive_first'>('external_first');
   const [includeOptionalRoles, setIncludeOptionalRoles] = useState<string[]>([]);
   const [bindingArchKey, setBindingArchKey] = useState<string>('');
   const [selectedDatasetIds, setSelectedDatasetIds] = useState<string[]>([]);
@@ -108,6 +126,7 @@ export function FizgigWorkbench({
   const [maxCuBudget, setMaxCuBudget] = useState<string>('');
   const [syncStateEnabled, setSyncStateEnabled] = useState<boolean>(false);
 
+  const [setupOpenRequest, setSetupOpenRequest] = useState<{ seq: number; step?: 1 | 2 } | null>(null);
   const [preview, setPreview] = useState<FizgigSessionPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
@@ -115,6 +134,11 @@ export function FizgigWorkbench({
   const [confirmForceClose, setConfirmForceClose] = useState(false);
   const [promotingId, setPromotingId] = useState('');
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+
+  const libraryLoras = useMemo(
+    () => libraryModels.filter((m) => m.model_type === 'loras' && (m.state === 'ready' || m.state === 'remote_only')),
+    [libraryModels],
+  );
 
   // Accept incoming "送入 Repair Studio" LoRA mount request & align architecture preset
   useEffect(() => {
@@ -150,10 +174,10 @@ export function FizgigWorkbench({
       if (!live) return;
       setDatasets(dsList);
       setRecipesData(recData);
-      const loras = (libData.models || []).filter(
-        (m) => m.model_type === 'loras' && (m.state === 'ready' || m.state === 'remote_only'),
+      const readyModels = (libData.models || []).filter(
+        (m) => m.state === 'ready' || m.state === 'remote_only',
       );
-      setLibraryLoras(loras);
+      setLibraryModels(readyModels);
 
       // Load checkpoints from up to 4 most recent completed/stopped runs for Repair Studio picker
       const ckptRows: Array<TrainCheckpointRecord & { run_name?: string; run_arch?: string }> = [];
@@ -208,12 +232,14 @@ export function FizgigWorkbench({
     return () => window.clearInterval(timer);
   }, [hasActiveSession]);
 
-  // If hot-reusable instance exists, pre-align GPU spec and account
+  // If hot-reusable instance exists, pre-align GPU spec (preserving shape) and account
   useEffect(() => {
     if (slot?.hot_reusable_for_fizgig && slot.active_instance) {
-      const acc = extractSpecAccelerator(slot.active_instance.actual_spec || slot.active_instance.spec);
-      if (TRAIN_GPU_SPECS.some((g) => g.accelerator === acc)) {
-        setSelectedAccel(acc);
+      const instSpec = normalizeGpuSpecKey(
+        (slot.active_instance.actual_spec || slot.active_instance.spec) as Record<string, unknown> | null | undefined,
+      );
+      if (instSpec) {
+        setSelectedSpec(instSpec);
       }
       if (slot.active_instance.account_id) {
         setSelectedAccountId(slot.active_instance.account_id);
@@ -249,17 +275,24 @@ export function FizgigWorkbench({
 
   // Ensure selected GPU satisfies min VRAM
   useEffect(() => {
-    const cur = TRAIN_GPU_SPECS.find((g) => g.accelerator === selectedAccel);
-    if (!cur || cur.vramGb < minVramNeeded) {
-      const next = TRAIN_GPU_SPECS.find((g) => g.vramGb >= minVramNeeded);
-      if (next) setSelectedAccel(next.accelerator);
+    if (specVramGb(selectedSpec) < minVramNeeded) {
+      setSelectedSpec((prev) => defaultTrainSpecForMinVram(minVramNeeded, prev));
     }
-  }, [minVramNeeded, selectedAccel]);
+  }, [minVramNeeded, selectedSpec]);
 
-  const selectedSpecObj = useMemo(
-    () => (TRAIN_GPU_SPECS.find((g) => g.accelerator === selectedAccel) || TRAIN_GPU_SPECS[1]).spec,
-    [selectedAccel],
-  );
+  const cleanedBaseModelOverrides = useMemo(() => {
+    const out: Record<string, Record<string, string>> = {};
+    for (const arch of archList) {
+      const archMap = baseModelOverrides[arch];
+      if (!archMap) continue;
+      const cleanRoles: Record<string, string> = {};
+      for (const [role, mid] of Object.entries(archMap)) {
+        if (mid) cleanRoles[role] = mid;
+      }
+      if (Object.keys(cleanRoles).length > 0) out[arch] = cleanRoles;
+    }
+    return out;
+  }, [archList, baseModelOverrides]);
 
   const runPreview = useCallback(async () => {
     if (hasActiveSession) return;
@@ -270,9 +303,12 @@ export function FizgigWorkbench({
       const res = await previewFizgigSession({
         arch_list: archList,
         account_id: selectedAccountId || undefined,
-        requested_spec: selectedSpecObj,
+        requested_spec: selectedSpec,
         mounted_dataset_ids: selectedDatasetIds,
         include_optional_roles: includeOptionalRoles,
+        base_model_overrides: Object.keys(cleanedBaseModelOverrides).length ? cleanedBaseModelOverrides : undefined,
+        extra_model_ids: extraModelIds,
+        download_priority: downloadPriority,
         mounted_loras: mountedLoras.map((l) => ({ source_kind: l.source_kind, id: l.id, arch: l.arch })),
         sync_state_enabled: syncStateEnabled,
         retain_idle_minutes: idleMinutes,
@@ -290,9 +326,12 @@ export function FizgigWorkbench({
     hasActiveSession,
     archList,
     selectedAccountId,
-    selectedSpecObj,
+    selectedSpec,
     selectedDatasetIds,
     includeOptionalRoles,
+    cleanedBaseModelOverrides,
+    extraModelIds,
+    downloadPriority,
     mountedLoras,
     syncStateEnabled,
     idleMinutes,
@@ -307,11 +346,26 @@ export function FizgigWorkbench({
   }, [runPreview, hasActiveSession]);
 
   function toggleArch(arch: string) {
-    setArchList((prev) => {
-      if (prev.includes(arch)) {
-        return prev.length > 1 ? prev.filter((a) => a !== arch) : prev;
+    setArchList((prev) => (prev.includes(arch) ? prev.filter((a) => a !== arch) : [...prev, arch]));
+  }
+
+  function handleOverrideChange(arch: string, role: string, modelId: string | null) {
+    setBaseModelOverrides((prev) => {
+      const nextArch = { ...(prev[arch] || {}) };
+      if (modelId) nextArch[role] = modelId;
+      else delete nextArch[role];
+      return { ...prev, [arch]: nextArch };
+    });
+  }
+
+  function toggleExtraModel(modelId: string) {
+    setExtraModelIds((prev) => {
+      if (prev.includes(modelId)) return prev.filter((id) => id !== modelId);
+      if (prev.length >= 12) {
+        onToast?.('单次最多自由挂载 12 个模型库模型', 'warning');
+        return prev;
       }
-      return [...prev, arch];
+      return [...prev, modelId];
     });
   }
 
@@ -341,7 +395,7 @@ export function FizgigWorkbench({
     setBindingArchKey(busyKey);
     try {
       const res = await bindTrainBaseModelPreset(arch, { mode, include_optional: false });
-      const refreshed = await getTrainRecipes(selectedAccel).catch(() => null);
+      const refreshed = await getTrainRecipes(selectedSpec.accelerator).catch(() => null);
       if (refreshed) setRecipesData(refreshed);
       if (mode === 'remote_only') {
         onToast?.(`已将 ${arch.toUpperCase()} 一键底模预设（${res.bound_count} 个组件）以仅外链方式登记到模型库（不占 Drive）`, 'success');
@@ -369,9 +423,12 @@ export function FizgigWorkbench({
       const started = await startFizgigSession({
         arch_list: archList,
         account_id: selectedAccountId || undefined,
-        requested_spec: selectedSpecObj,
+        requested_spec: selectedSpec,
         mounted_dataset_ids: selectedDatasetIds,
         include_optional_roles: includeOptionalRoles,
+        base_model_overrides: Object.keys(cleanedBaseModelOverrides).length ? cleanedBaseModelOverrides : undefined,
+        extra_model_ids: extraModelIds,
+        download_priority: downloadPriority,
         mounted_loras: mountedLoras.map((l) => ({ source_kind: l.source_kind, id: l.id, arch: l.arch })),
         sync_state_enabled: syncStateEnabled,
         retain_idle_minutes: idleMinutes,
@@ -455,6 +512,14 @@ export function FizgigWorkbench({
           </p>
         </div>
         <div className={styles.headerActions}>
+          {adminRole && (
+            <FizgigSetupWizard
+              configured={preview?.public_url_configured}
+              openRequest={setupOpenRequest}
+              onSaved={() => { void runPreview(); }}
+              onOpenSettings={onOpenSettings}
+            />
+          )}
           <button
             type="button"
             className="button ghost small"
@@ -575,9 +640,25 @@ export function FizgigWorkbench({
           )}
 
           {preview && !preview.public_url_configured && (
-            <div className={styles.warnBanner} role="alert">
-              <AlertTriangle size={16} aria-hidden />
-              <span>服务端尚未配置 <code>LORA_FIZGIG_PUBLIC_URL</code> 或 <code>LORA_FIZGIG_LISTEN_PORT</code>，请联系运维配置后再启动。</span>
+            <div className={styles.warnBanner} role="alert" style={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0, flex: '1 1 220px' }}>
+                <AlertTriangle size={16} aria-hidden style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>
+                  {adminRole
+                    ? '尚未配置原生 Fizgig 访问入口（独立 HTTPS 域名或独立本地端口），配置保存后立即生效，无需重启服务。'
+                    : '服务端尚未配置原生 Fizgig 访问入口，请联系管理员打开配置向导完成设置后再启动。'}
+                </span>
+              </div>
+              {adminRole && (
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => setSetupOpenRequest((prev) => ({ seq: (prev?.seq || 0) + 1, step: 2 }))}
+                >
+                  <SlidersHorizontal size={14} aria-hidden />
+                  立即配置入口
+                </button>
+              )}
             </div>
           )}
 
@@ -611,20 +692,14 @@ export function FizgigWorkbench({
               </select>
             </div>
 
-            <div className={styles.fieldGroup}>
-              <label htmlFor="fizgig-gpu">GPU 实例规格（仅向上升配抢卡）</label>
-              <select
-                id="fizgig-gpu"
-                value={selectedAccel}
-                onChange={(e) => setSelectedAccel(e.target.value)}
-              >
-                {TRAIN_GPU_SPECS.map((g) => (
-                  <option key={g.accelerator} value={g.accelerator} disabled={g.vramGb < minVramNeeded}>
-                    {g.label}{g.vramGb < minVramNeeded ? `（低于所选架构 ${minVramNeeded} GB 门槛）` : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <TrainGpuSelection
+              id="fizgig-gpu"
+              accountId={selectedAccountId}
+              value={selectedSpec}
+              onChange={setSelectedSpec}
+              minVramGb={minVramNeeded}
+              label="GPU 实例规格（仅向上升配抢卡）"
+            />
           </div>
 
           <div className={styles.formGrid3}>
@@ -673,103 +748,24 @@ export function FizgigWorkbench({
 
           {/* Pre-mount checklist: Base models + Datasets + Repair Studio LoRAs */}
           <div className={styles.mountSection}>
-            <div className={styles.mountBlock}>
-              <div className={styles.mountBlockTitle}>
-                <HardDrive size={14} aria-hidden />
-                <strong>1. 开机预置架构底模（一键底模预设 · 自动写入 prefs.json，默认外链直拉）</strong>
-              </div>
-              <div className={styles.chipRow}>
-                {(['anima', 'krea2', 'moss'] as const).map((arch) => {
-                  const active = archList.includes(arch);
-                  const entry = catalogMap[arch];
-                  return (
-                    <button
-                      key={arch}
-                      type="button"
-                      className={styles.toggleChip}
-                      data-active={active ? 'true' : undefined}
-                      onClick={() => toggleArch(arch)}
-                    >
-                      {entry?.label || arch.toUpperCase()}
-                      <span className="muted small"> · ≥{entry?.min_vram_gb ?? (arch === 'anima' ? 15 : 24)}G</span>
-                    </button>
-                  );
-                })}
-              </div>
-              {archList.map((arch) => {
-                const entry = catalogMap[arch];
-                const comps = preview?.mounted_base_models?.[arch] || entry?.components || {};
-                const compEntries = Object.entries(comps);
-                if (compEntries.length === 0) return null;
-                return (
-                  <div
-                    key={arch}
-                    style={{
-                      marginTop: 8,
-                      padding: '8px 10px',
-                      borderRadius: 10,
-                      border: '1px solid var(--border-subtle, rgba(128,128,128,0.22))',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-                      <strong className="small">{entry?.label || arch.toUpperCase()} 预设组件</strong>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="button ghost small"
-                          disabled={Boolean(bindingArchKey)}
-                          onClick={() => void handleBindArchPreset(arch, 'remote_only')}
-                        >
-                          {bindingArchKey === `${arch}:remote_only` ? '绑定中…' : '一键绑定外链（不占 Drive）'}
-                        </button>
-                        <button
-                          type="button"
-                          className="button ghost small"
-                          disabled={Boolean(bindingArchKey)}
-                          onClick={() => void handleBindArchPreset(arch, 'import_drive')}
-                        >
-                          {bindingArchKey === `${arch}:import_drive` ? '入队中…' : '可选缓存至 Drive'}
-                        </button>
-                      </div>
-                    </div>
-                    <div className={styles.baseModelGrid}>
-                      {compEntries.map(([role, comp]) => {
-                        const optKey = `${arch}:${role}`;
-                        const isOptionalOffByDefault = Boolean(comp.optional && !comp.default_enabled_native);
-                        const enabled = !isOptionalOffByDefault || includeOptionalRoles.includes(optKey);
-                        const inDrive = Boolean(comp.in_drive || comp.drive_ready || comp.resolved_source === 'drive_library');
-                        return (
-                          <div key={role} className={styles.baseModelCell} style={!enabled ? { opacity: 0.65 } : undefined}>
-                            <div className={styles.baseModelHead}>
-                              <strong>{comp.label || comp.filename}</strong>
-                              <span className="pill">
-                                {isOptionalOffByDefault ? (enabled ? '已选附加 · ' : '可选未挂 · ') : (comp.optional ? '预览加速 · ' : '')}
-                                {inDrive ? 'Drive 就绪' : '外链直拉'}
-                              </span>
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                              <span className="muted small">{comp.filename}{comp.approx_gb ? ` · ~${comp.approx_gb} GB` : ''}</span>
-                              {isOptionalOffByDefault && (
-                                <button
-                                  type="button"
-                                  className="button ghost small"
-                                  onClick={() => toggleOptionalRole(optKey)}
-                                >
-                                  {enabled ? '取消挂载' : '挂载预览'}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+            <FizgigBaseModelPicker
+              archList={archList}
+              onToggleArch={toggleArch}
+              catalogMap={catalogMap}
+              mountedBaseModels={preview?.mounted_base_models}
+              baseModelWarnings={preview?.base_model_warnings}
+              libraryModels={libraryModels}
+              overridesByArch={baseModelOverrides}
+              onOverrideChange={handleOverrideChange}
+              includeOptionalRoles={includeOptionalRoles}
+              onToggleOptionalRole={toggleOptionalRole}
+              bindingArchKey={bindingArchKey}
+              onBindArchPreset={(arch, mode) => void handleBindArchPreset(arch, mode)}
+              extraModelIds={extraModelIds}
+              onToggleExtraModel={toggleExtraModel}
+              downloadPriority={downloadPriority}
+              onDownloadPriorityChange={setDownloadPriority}
+            />
 
             <div className={styles.mountBlock}>
               <div className={styles.mountBlockTitle}>

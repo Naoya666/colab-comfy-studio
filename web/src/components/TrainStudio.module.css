@@ -973,6 +973,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .fieldGroup label {
@@ -1037,34 +1038,273 @@
   margin-top: 2px;
 }
 
+.baseModelSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.presetArchCard {
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.presetHeaderBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.presetHeaderActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .baseModelGrid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
+  min-width: 0;
 }
 
 @media (max-width: 780px) {
   .baseModelGrid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 .baseModelCell {
-  padding: 8px 10px;
+  padding: 9px 10px;
   border-radius: var(--r-sm);
   border: 1px solid var(--line);
   background: var(--card-2);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .baseModelHead {
   display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.baseModelLabel {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.baseModelBadges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.baseModelMetaRow {
+  display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+}
+
+.baseModelFilename {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.baseModelOverrideRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.baseModelOverrideRow select {
+  flex: 1 1 0;
+  min-width: 0;
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 28px 5px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background-color: var(--bg);
+  color: var(--text);
   font-size: 12px;
+  text-overflow: ellipsis;
+}
+
+.gpuSelectMeta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mountBlockHeaderRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.compactInlineSelect {
+  width: auto !important;
+  min-height: 32px !important;
+  padding: 4px 28px 4px 8px !important;
+  font-size: 12px !important;
+  border-radius: var(--r-sm) !important;
+}
+
+.freeMountDetails {
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--card);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.freeMountSummary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 9px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.freeMountBody {
+  padding: 0 10px 10px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.freeMountToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.freeMountSearch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 180px;
+  max-width: 280px;
+  min-width: 0;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.freeMountSearch input {
+  border: 0 !important;
+  background: transparent !important;
+  min-height: 32px !important;
+  padding: 4px 0 !important;
+  font-size: 12px !important;
+}
+
+.freeMountList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.freeMountItem {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card-2);
+  cursor: pointer;
+  min-width: 0;
+}
+
+.freeMountItem[data-selected='true'] {
+  border-color: var(--primary);
+  background: var(--card-3);
+}
+
+.freeMountItem input {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.freeMountItemInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.freeMountItemTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.freeMountItemTitle strong {
+  overflow-wrap: anywhere;
+}
+
+.chipTextClamp {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .estimateStrip {
@@ -1436,12 +1676,15 @@
   border-radius: var(--r-sm);
   border: 1px solid var(--line);
   background: var(--card-2);
+  min-width: 0;
+  overflow: hidden;
 }
 
 .mountBlock {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .mountBlockTitle {
@@ -1449,15 +1692,21 @@
   align-items: center;
   gap: 6px;
   font-size: 12px;
+  min-width: 0;
 }
 
 .chipRow {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 
 .toggleChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
   padding: 5px 10px;
   border-radius: var(--r-full);
   border: 1px solid var(--line);

@@ -279,7 +279,11 @@ class SchedulerTrainMixin:
         # Recompute adaptive runtime params using actual allocated GPU spec (handles T4 -> L4/A100 upgrade!)
         arch = str(run.get("arch") or "anima")
         cfg = dict(run.get("config") or {})
-        runtime_params = backend.resolve_runtime_params(arch, cfg, actual_spec)
+        runtime_params = (
+            backend.resolve_runtime_params(arch, cfg, actual_spec)
+            if (not is_native_fg or arch in {"anima", "krea2", "moss", "moss_image"})
+            else {"arch": arch, "accelerator": str((actual_spec or {}).get("accelerator") or "L4")}
+        )
 
         # Record CU baseline at start if not yet recorded (or if fresh instance)
         cu_baseline = float(run.get("cu_baseline_at_start") or 0.0)
@@ -321,6 +325,8 @@ class SchedulerTrainMixin:
                         lease_patch.update(ssh_host_pubkeys=None, fizgig_ready=False, native_ready=False)
                     lease = self._update("leases", lease["id"], lease_patch, owner_id)
 
+                    from pathlib import Path
+
                     mounted_bm = fg_session.get("mounted_base_models") or {}
                     include_opt_roles = set(fg_session.get("include_optional_roles") or [])
                     seen_bm_filenames: set[str] = set()
@@ -344,11 +350,27 @@ class SchedulerTrainMixin:
                                 bm_spec["signed_drive_url"] = sign_caption_download_url(
                                     job["id"], str(bm_spec["drive_file_id"]), ttl_seconds=ttl, now_epoch=self.clock()
                                 )
-                            fname_key = str(bm_spec["filename"]).strip().lower()
+                            base_name = Path(str(bm_spec["filename"])).name
+                            fname_key = base_name.strip().lower()
                             if fname_key not in seen_bm_filenames:
                                 seen_bm_filenames.add(fname_key)
                                 base_models_list.append(bm_spec)
-                            model_paths_by_arch[a_name][role] = f"{FIZGIG_REMOTE_ROOT}/models/{bm_spec['filename']}"
+                            model_paths_by_arch[a_name][role] = f"{FIZGIG_REMOTE_ROOT}/models/{base_name}"
+
+                    for extra in fg_session.get("extra_models") or []:
+                        if not isinstance(extra, dict) or not extra.get("filename"):
+                            continue
+                        extra_spec = dict(extra)
+                        extra_spec.setdefault("role", f"custom:{extra_spec.get('model_id') or extra_spec['filename']}")
+                        if use_signed_url and extra_spec.get("drive_file_id"):
+                            extra_spec["signed_drive_url"] = sign_caption_download_url(
+                                job["id"], str(extra_spec["drive_file_id"]), ttl_seconds=ttl, now_epoch=self.clock()
+                            )
+                        base_name = Path(str(extra_spec["filename"])).name
+                        fname_key = base_name.strip().lower()
+                        if fname_key not in seen_bm_filenames:
+                            seen_bm_filenames.add(fname_key)
+                            base_models_list.append(extra_spec)
 
                     # Datasets for native Fizgig
                     datasets_payload = []

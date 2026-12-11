@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from typing import Annotated
@@ -10,8 +11,9 @@ from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .common import APIError, current_user, get_store, ok
+from .common import APIError, admin, current_user, get_store, ok
 from .config import settings
+from .gpu import fizgig_config
 from .gpu.caption_service import (
     CaptionService,
     open_drive_readonly_stream,
@@ -22,6 +24,7 @@ from .gpu.fizgig_session_service import FizgigSessionService
 from .gpu.instances import InstanceService
 from .gpu.repository import Repository
 from .gpu.train_service import TrainRunService
+from .port_listeners import probe_port_available
 from .studio_sessions import read_studio_session
 
 router = APIRouter(prefix="/api/gpu/train", tags=["lora-training"])
@@ -723,11 +726,13 @@ class CleanupArtifactsBody(BaseModel):
 
 class FizgigSessionPreviewBody(BaseModel):
     arch_list: list[str] = Field(default_factory=lambda: ["anima"])
+    download_priority: str | None = Field(default="external_first", max_length=32)
     account_id: str | None = Field(default=None, max_length=128)
     requested_spec: dict | None = None
     compute_spec: dict | None = None
     mounted_dataset_ids: list[str] = Field(default_factory=list)
     base_model_overrides: dict | None = None
+    extra_model_ids: list[str] = Field(default_factory=list)
     include_optional_roles: list[str] = Field(default_factory=list)
     mounted_loras: list[dict] = Field(default_factory=list)
     sync_state_enabled: bool = False
@@ -933,6 +938,109 @@ def cleanup_train_run_artifacts(
         svc.cleanup_artifacts(run_id, delete_unpromoted_checkpoints=del_ckpts, delete_state=del_state),
         request,
     )
+
+
+def _fizgig_listener_status(app) -> dict:
+    mgr = getattr(app.state, "port_listeners", None)
+    return mgr.status("fizgig") if mgr else {"active": False, "host": None, "port": None, "error": None}
+
+
+@router.get("/fizgig/setup")
+def get_fizgig_setup(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    _require_lora_training_enabled()
+    admin(user)
+    repo = Repository(st)
+    response = ok(
+        fizgig_config.public_setup(repo, user["id"], listener_status=_fizgig_listener_status(request.app)),
+        request,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.put("/fizgig/setup")
+async def save_fizgig_setup(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    _require_lora_training_enabled()
+    admin(user)
+    owner = user["id"]
+    repo = Repository(st)
+    await asyncio.to_thread(fizgig_config.ensure_no_active_session, repo, owner)
+    prev_cfg = await asyncio.to_thread(fizgig_config.resolve, repo, owner, use_cache=False)
+    validated = await asyncio.to_thread(fizgig_config.validate_setup_input, repo, owner, body)
+    mgr = getattr(request.app.state, "port_listeners", None)
+    if mgr is not None:
+        await mgr.apply(
+            "fizgig",
+            validated["listen_port"],
+            allow_lan=bool(validated["allow_lan"]),
+            strict=True,
+        )
+    elif validated["listen_port"] is not None:
+        probe_port_available(validated["listen_port"], allow_lan=bool(validated["allow_lan"]))
+    try:
+        await asyncio.to_thread(fizgig_config.persist_setup, repo, owner, validated)
+    except Exception:
+        if mgr is not None:
+            await mgr.apply(
+                "fizgig",
+                prev_cfg.listen_port if prev_cfg.entry_mode == "port" else None,
+                allow_lan=bool(prev_cfg.allow_lan),
+                strict=False,
+            )
+        raise
+    payload = await asyncio.to_thread(
+        fizgig_config.public_setup,
+        repo,
+        owner,
+        listener_status=_fizgig_listener_status(request.app),
+    )
+    response = ok(payload, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.delete("/fizgig/setup")
+async def clear_fizgig_setup(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    _require_lora_training_enabled()
+    admin(user)
+    owner = user["id"]
+    repo = Repository(st)
+    await asyncio.to_thread(fizgig_config.ensure_no_active_session, repo, owner)
+    fallback_cfg = await asyncio.to_thread(fizgig_config.clear_setup, repo, owner)
+    mgr = getattr(request.app.state, "port_listeners", None)
+    if mgr is not None:
+        target_port = (
+            int(fallback_cfg.listen_port)
+            if fallback_cfg.listen_port and int(fallback_cfg.listen_port) > 0
+            else None
+        )
+        await mgr.apply("fizgig", target_port, allow_lan=bool(fallback_cfg.allow_lan), strict=False)
+    payload = await asyncio.to_thread(
+        fizgig_config.public_setup,
+        repo,
+        owner,
+        listener_status=_fizgig_listener_status(request.app),
+    )
+    response = ok(payload, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.post("/fizgig/setup/diagnose")
+async def diagnose_fizgig_setup(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    _require_lora_training_enabled()
+    admin(user)
+    repo = Repository(st)
+    result = await asyncio.to_thread(
+        fizgig_config.diagnose_setup,
+        repo,
+        user["id"],
+        relay_listening=getattr(request.app.state, "native_ssh_relay_listening", None),
+        listener_status=_fizgig_listener_status(request.app),
+    )
+    response = ok(result, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @router.post("/fizgig/sessions/preview")
