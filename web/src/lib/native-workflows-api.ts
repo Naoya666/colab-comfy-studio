@@ -144,8 +144,14 @@ export type NativeWorkflowPrefsPatchRequest = {
 
 export type NativeWorkflowWorkspaceActionRequest = {
   action: 'archive' | 'restore' | 'trash';
-  workflows: Array<{ source: string; path: string }>;
-  linked_plugins?: string[];
+  items: Array<{ source: string; path: string }>;
+  overwrite?: boolean;
+  also_plugins?: {
+    action: 'disable' | 'remove';
+    paths: string[];
+    force_in_use?: boolean;
+  };
+  account_id?: string;
 };
 
 export type PendingNativeWorkflowImport = {

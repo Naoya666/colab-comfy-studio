@@ -496,3 +496,73 @@ def test_fetch_url_endpoint_png_extraction_and_allow_preview(tmp_path: Path, mon
     )
     assert strict_resp.status_code == 422
     assert seen_allow_params == [True, True, False]
+
+
+def test_workspace_workflows_action_route_payload_contract(tmp_path: Path, monkeypatch):
+    _repo, headers = _setup_app(tmp_path, monkeypatch)
+    recorded: list[dict[str, Any]] = []
+
+    def fake_apply_workflow_action(
+        repo,
+        owner_id: str,
+        *,
+        action: str,
+        items: list[dict[str, Any]],
+        overwrite: bool = False,
+        also_plugins: dict[str, Any] | None = None,
+        account_id: str | None = None,
+    ):
+        recorded.append(
+            {
+                "owner_id": owner_id,
+                "action": action,
+                "items": items,
+                "overwrite": overwrite,
+                "also_plugins": also_plugins,
+                "account_id": account_id,
+            }
+        )
+        return {"action": action, "processed": items}
+
+    monkeypatch.setattr(native_workspace, "apply_workflow_action", fake_apply_workflow_action)
+    client = TestClient(studio_app)
+
+    # Valid `items` payload succeeds for trash / archive / restore.
+    resp = client.post(
+        "/api/gpu/native/workspace/workflows/action",
+        headers=headers,
+        json={
+            "action": "trash",
+            "items": [{"source": "comfy", "path": "demo/portrait.json"}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"] == {
+        "action": "trash",
+        "processed": [{"source": "comfy", "path": "demo/portrait.json"}],
+    }
+    assert recorded == [
+        {
+            "owner_id": "owner",
+            "action": "trash",
+            "items": [{"source": "comfy", "path": "demo/portrait.json"}],
+            "overwrite": False,
+            "also_plugins": None,
+            "account_id": None,
+        }
+    ]
+
+    # Legacy/unsupported `workflows` field is explicitly rejected with 422.
+    bad_resp = client.post(
+        "/api/gpu/native/workspace/workflows/action",
+        headers=headers,
+        json={
+            "action": "trash",
+            "workflows": [{"source": "comfy", "path": "demo/portrait.json"}],
+        },
+    )
+    assert bad_resp.status_code == 422
+    err = bad_resp.json()["error"]
+    assert err["code"] == "WORKSPACE_INVALID_INPUT"
+    assert "包含不支持的参数字段" in err["message"]
+

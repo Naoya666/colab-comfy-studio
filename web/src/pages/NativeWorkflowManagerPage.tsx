@@ -517,7 +517,7 @@ export function NativeWorkflowManagerPage({
     try {
       await runNativeWorkspaceWorkflowAction({
         action,
-        workflows: [{ source: wf.source, path: wf.path }],
+        items: [{ source: wf.source, path: wf.path }],
       });
       await loadOverview(true);
       const verb = action === 'archive' ? '已归档' : action === 'restore' ? '已恢复至活跃画布' : '已移至 Drive 回收站';
