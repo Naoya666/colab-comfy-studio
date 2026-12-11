@@ -95,3 +95,12 @@ test('Phase 3 frontend wiring: Krea-2/MOSS controls, 1-click presets, and ModelL
   assert.match(appSrc, /externalRepairLora=\{pendingRepairLora\}/);
   assert.match(appSrc, /onSendLoraToRepairStudio/);
 });
+
+test('TrainRunsPanel and FizgigWorkbench use listReadyLibraryModels instead of libData.models', () => {
+  const trainRunsSrc = readFileSync(path.join(WEB_ROOT, 'src/components/TrainRunsPanel.tsx'), 'utf8');
+  const fizgigSrc = readFileSync(path.join(WEB_ROOT, 'src/components/FizgigWorkbench.tsx'), 'utf8');
+  assert.match(trainRunsSrc, /listReadyLibraryModels/);
+  assert.match(fizgigSrc, /listReadyLibraryModels/);
+  assert.doesNotMatch(trainRunsSrc, /libData\.models/);
+  assert.doesNotMatch(fizgigSrc, /libData\.models/);
+});

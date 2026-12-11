@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { apiMessage, type CuAccount, type GpuSpecKey } from '../lib/gpu-api';
 import { normalizeGpuSpecKey } from '../lib/gpu-spec-order';
-import { libraryApi, type LibraryModel } from '../lib/model-library';
+import { listReadyLibraryModels, type LibraryModel } from '../lib/model-library';
 import {
   bindTrainBaseModelPreset,
   closeFizgigSession,
@@ -168,15 +168,12 @@ export function FizgigWorkbench({
     void Promise.all([
       listTrainDatasets().catch(() => [] as TrainDataset[]),
       getTrainRecipes().catch(() => null),
-      libraryApi<{ models?: LibraryModel[] }>('').catch(() => ({ models: [] })),
+      listReadyLibraryModels().catch(() => [] as LibraryModel[]),
       listTrainRuns(undefined, 15).catch(() => []),
-    ]).then(async ([dsList, recData, libData, runs]) => {
+    ]).then(async ([dsList, recData, readyModels, runs]) => {
       if (!live) return;
       setDatasets(dsList);
       setRecipesData(recData);
-      const readyModels = (libData.models || []).filter(
-        (m) => m.state === 'ready' || m.state === 'remote_only',
-      );
       setLibraryModels(readyModels);
 
       // Load checkpoints from up to 4 most recent completed/stopped runs for Repair Studio picker

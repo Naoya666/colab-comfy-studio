@@ -10,6 +10,7 @@ const bundled = await build({
         computeCategorySlots,
         displayModelTitles,
         effectiveModelSize,
+        filterReadyCatalogModels,
         findCatalogDuplicates,
         formatModelCreatedFull,
         formatModelCreatedShort,
@@ -39,6 +40,7 @@ const {
   computeCategorySlots,
   displayModelTitles,
   effectiveModelSize,
+  filterReadyCatalogModels,
   findCatalogDuplicates,
   formatModelCreatedFull,
   formatModelCreatedShort,
@@ -369,4 +371,16 @@ test('remote_only virtual models sort by expected_size, match duplicates, and de
   assert.equal(delPlan.activeBlocked.length, 0);
   assert.equal(delPlan.deletable.length, 1);
   assert.equal(delPlan.deletable[0].deletePhysical, false);
+});
+
+test('filterReadyCatalogModels reads Catalog.items and filters ready/remote_only models', () => {
+  const ready = filterReadyCatalogModels({
+    items: [
+      { id: 'm1', filename: 'a.safetensors', model_type: 'diffusion_models', state: 'ready' },
+      { id: 'm2', filename: 'b.safetensors', model_type: 'loras', state: 'remote_only' },
+      { id: 'm3', filename: 'c.safetensors', model_type: 'vae', state: 'downloading' },
+      { id: 'm4', filename: 'd.safetensors', model_type: 'diffusion_models', state: 'failed' },
+    ],
+  });
+  assert.deepEqual(ready.map((m) => m.id), ['m1', 'm2']);
 });

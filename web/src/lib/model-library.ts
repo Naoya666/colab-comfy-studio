@@ -377,6 +377,22 @@ export const libraryApi = <T,>(
     timeoutMs,
   );
 
+/** Extract ready or remote_only models from a model-library catalog response (`items`). */
+export function filterReadyCatalogModels(
+  catalog: (Partial<Catalog> & { models?: LibraryModel[] }) | null | undefined,
+): LibraryModel[] {
+  const rows = Array.isArray(catalog?.items)
+    ? catalog.items
+    : (Array.isArray(catalog?.models) ? catalog.models : []);
+  return rows.filter((m) => m.state === 'ready' || m.state === 'remote_only');
+}
+
+/** Fetch all ready or remote_only models from the unified model library. */
+export async function listReadyLibraryModels(): Promise<LibraryModel[]> {
+  const catalog = await libraryApi<Partial<Catalog>>('');
+  return filterReadyCatalogModels(catalog);
+}
+
 export const getDriveUsage = (refresh = false, signal?: AbortSignal) =>
   apiFetch<DriveUsageReport>(`/api/gpu/model-library/drive-usage${refresh ? '?refresh=true' : ''}`, { cache: 'no-store', signal }, 45000);
 

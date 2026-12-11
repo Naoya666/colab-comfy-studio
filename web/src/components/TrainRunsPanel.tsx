@@ -22,7 +22,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiMessage, type CuAccount, type GpuSpecKey, type NativeOutputAsset } from '../lib/gpu-api';
-import { libraryApi, type LibraryModel } from '../lib/model-library';
+import { listReadyLibraryModels, type LibraryModel } from '../lib/model-library';
 import {
   bindTrainBaseModelPreset,
   cleanupTrainRunArtifacts,
@@ -329,12 +329,12 @@ export function TrainRunsPanel({
     void Promise.all([
       listTrainDatasets().catch(() => [] as TrainDataset[]),
       getTrainRecipes(selectedSpec.accelerator).catch(() => null),
-      libraryApi<{ models?: LibraryModel[] }>('').catch(() => ({ models: [] })),
-    ]).then(([dsList, rec, libData]) => {
+      listReadyLibraryModels().catch(() => [] as LibraryModel[]),
+    ]).then(([dsList, rec, readyModels]) => {
       if (!live) return;
       setDatasets(dsList);
       setRecipesData(rec);
-      setLibraryModels((libData.models || []).filter((m) => m.state === 'ready' || m.state === 'remote_only'));
+      setLibraryModels(readyModels);
       if (!datasetId && dsList.length > 0) {
         const firstReady = dsList.find((d) => d.included_count > 0) || dsList[0];
         setDatasetId(firstReady.id);
