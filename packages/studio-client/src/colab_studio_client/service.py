@@ -12,6 +12,8 @@ import json
 import math
 import os
 import re
+from collections.abc import Iterable
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +30,28 @@ ACTIVE_JOB_STATES = frozenset({"queued", "validating", "waiting_for_capacity", "
 ACTIVE_MODEL_STATES = frozenset({"pending", "resolving", "downloading", "verifying", "uploading"})
 
 _STEM_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+_CIVITAI_SHORTCODE_RE = re.compile(r"\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{4}$")
+_UTF8_CJK_HEX_RE = re.compile(r"(?:E[3-9A-D][89AB][0-9A-F][89AB][0-9A-F])+")
+_CAMEL_LOWER_UPPER_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_ASCII_OR_CJK_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+")
+_HEX_UPPER_CHARS = frozenset("0123456789ABCDEF")
+_STEM_STOPWORDS = frozenset({"fp8", "fp16", "bf16", "safetensors", "ckpt", "pt", "gguf", "comfy", "v1", "v2"})
 _NATIVE_STATUS_BULKY_KEYS = frozenset(
     {"events", "timeouts", "model_storage_defaults", "native_ssh_account_eligibility", "timing_details"}
+)
+_ALLOC_RETRY_SUCCEEDED_KEEP_KEYS = (
+    "enabled",
+    "active",
+    "phase",
+    "attempt",
+    "retries_used",
+    "max_retries",
+    "max_allocation_attempts",
+    "current_spec",
+    "current_account_id",
+    "current_account_alias",
+    "updated_at",
 )
 _JOB_DETAIL_BULKY_KEYS = frozenset({"events", "logs", "timing_details", "attempts", "prompt_composition"})
 _LOCAL_MODEL_RULES: dict[str, dict[str, str]] = {
@@ -82,18 +104,30 @@ _LOCAL_SAMPLER_CLASSES = frozenset(
 _PURE_INT_RE = re.compile(r"^[+-]?\d+$")
 
 
-def coerce_int_seed(value: int | str | None, *, field_name: str = "seed") -> int | None:
-    """Losslessly parse an int or decimal-string seed (prevents JS/JSON float rounding on 53-bit seeds)."""
+def coerce_int_seed(value: int | float | str | None, *, field_name: str = "seed") -> int | None:
+    """Losslessly parse an int, exact integral float, or numeric string seed (handles 53-bit+ and sci-notation)."""
     if value is None:
         return None
     if isinstance(value, bool):
         raise StudioClientError(f"{field_name} 必须为整数或纯数字字符串", code="CLI_INPUT")
     if isinstance(value, int):
         return value
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return int(value)
+        raise StudioClientError(f"{field_name} 必须为整数（收到非整数浮点 {value!r}）", code="CLI_INPUT")
     if isinstance(value, str):
         cleaned = value.strip()
+        if not cleaned:
+            return None
         if _PURE_INT_RE.fullmatch(cleaned):
             return int(cleaned)
+        try:
+            dec = Decimal(cleaned)
+        except InvalidOperation:
+            dec = None
+        if dec is not None and dec.is_finite() and dec == dec.to_integral_value():
+            return int(dec)
     raise StudioClientError(f"{field_name} 必须为整数或纯数字字符串（收到 {value!r}）", code="CLI_INPUT")
 
 
@@ -196,9 +230,18 @@ def _compact_spec_label(raw: Any) -> str | None:
 
 
 def summarize_allocation_retry(raw: Any, *, full: bool = False) -> Any:
-    """Compact allocation_retry for default job status/list views (full history kept in full=True)."""
+    """Compact allocation_retry for default status/list views (full history kept in full=True)."""
     if full or not isinstance(raw, dict):
         return raw
+    if raw.get("phase") == "succeeded":
+        compact = {k: raw[k] for k in _ALLOC_RETRY_SUCCEEDED_KEEP_KEYS if k in raw and raw[k] is not None}
+        spec_lbl = _compact_spec_label(raw.get("current_spec"))
+        if spec_lbl:
+            compact["current_spec"] = spec_lbl
+        history = raw.get("history")
+        if isinstance(history, list):
+            compact["history_count"] = len(history)
+        return compact
     out: dict[str, Any] = {}
     for k in (
         "enabled",
@@ -1363,6 +1406,9 @@ def summarize_native_status(raw: Any, *, include_events: bool = False, full: boo
     for k, v in raw.items():
         if k in _NATIVE_STATUS_BULKY_KEYS:
             continue
+        if k == "allocation_retry":
+            out[k] = summarize_allocation_retry(v, full=False)
+            continue
         out[k] = v
     if include_events:
         out["events"] = events
@@ -1373,8 +1419,185 @@ def summarize_native_status(raw: Any, *, include_events: bool = False, full: boo
     return out
 
 
-def summarize_model_library_item(row: dict[str, Any]) -> dict[str, Any]:
+def compact_workflow_prefs_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Strip default empty/false/null keys from a single native workflow preference record."""
+    return {k: v for k, v in item.items() if v is not None and v is not False and v != [] and v != {}}
+
+
+def extract_prefs_patch_keys(patch_payload: dict[str, Any]) -> list[str]:
+    """Extract canonical 'source:path' workflow keys touched by a workflow-prefs patch payload."""
+    raw_items = patch_payload.get("items")
+    keys: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw_items, dict):
+        for k in raw_items:
+            if isinstance(k, str) and k.strip() and k not in seen:
+                seen.add(k)
+                keys.append(k)
+    elif isinstance(raw_items, list):
+        for row in raw_items:
+            if not isinstance(row, dict):
+                continue
+            src = str(row.get("source") or "comfy").strip() or "comfy"
+            pth = str(row.get("path") or "").strip().lstrip("/")
+            if not pth:
+                continue
+            key = f"{src}:{pth}"
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+    return keys
+
+
+def summarize_workflow_prefs(
+    raw: Any,
+    *,
+    full: bool = False,
+    query: str | None = None,
+    path: str | None = None,
+    updated_keys: Iterable[str] | None = None,
+) -> Any:
+    """Compact native workflow prefs payload by stripping default empty fields or scoping to updated keys."""
+    if not isinstance(raw, dict):
+        return raw
+    all_items = raw.get("items")
+    if not isinstance(all_items, dict):
+        return raw
+    if full and updated_keys is None and not query and not path:
+        return raw
+
+    base: dict[str, Any] = {}
+    for k in ("drive_account_id", "categories", "schema_version", "updated_at"):
+        if k in raw and raw[k] is not None:
+            base[k] = raw[k]
+
+    if updated_keys is not None:
+        if full:
+            return raw
+        wanted = list(dict.fromkeys(str(k) for k in updated_keys if isinstance(k, str) and k.strip()))
+        updated_map: dict[str, Any] = {}
+        for k in wanted:
+            entry = all_items.get(k)
+            if isinstance(entry, dict):
+                updated_map[k] = compact_workflow_prefs_item(entry)
+            else:
+                updated_map[k] = {}
+        out: dict[str, Any] = {
+            **base,
+            "updated_items": updated_map,
+            "total_items": len(all_items),
+        }
+        return out
+
+    clean_path = path.strip() if isinstance(path, str) and path.strip() else None
+    clean_query = query.strip().lower() if isinstance(query, str) and query.strip() else None
+    compact_items: dict[str, Any] = {}
+    for k, v in all_items.items():
+        if not isinstance(v, dict):
+            continue
+        if clean_path:
+            k_suffix = k.split(":", 1)[1] if ":" in k else k
+            if k != clean_path and k_suffix != clean_path:
+                continue
+        if clean_query:
+            hay = " ".join(
+                str(x or "")
+                for x in (k, v.get("display_name"), v.get("category"), v.get("description"), v.get("bound_api_path"))
+            ).lower()
+            if clean_query not in hay:
+                continue
+        compacted = v if full else compact_workflow_prefs_item(v)
+        if compacted or clean_path:
+            compact_items[k] = compacted
+
     return {
+        **base,
+        "total_items": len(all_items),
+        "returned_items": len(compact_items),
+        "items": compact_items,
+    }
+
+
+def summarize_hf_files_result(raw: Any, *, full: bool = False) -> Any:
+    """Compact search_hf_files output by hoisting shared repo/revision and deduplicating identical URLs."""
+    if full or not isinstance(raw, dict):
+        return raw
+    matches = raw.get("matches")
+    if not isinstance(matches, list):
+        return raw
+    repos = raw.get("repos") if isinstance(raw.get("repos"), list) else []
+    single_repo_id: str | None = None
+    single_revision: str | None = None
+    if len(repos) == 1 and isinstance(repos[0], dict) and repos[0].get("repo_id"):
+        single_repo_id = str(repos[0]["repo_id"])
+        rev_val = repos[0].get("revision")
+        single_revision = str(rev_val) if isinstance(rev_val, str) and rev_val else None
+
+    compact_matches: list[dict[str, Any]] = []
+    for row in matches:
+        if not isinstance(row, dict):
+            compact_matches.append(row)
+            continue
+        item: dict[str, Any] = {}
+        if not single_repo_id and row.get("repo_id"):
+            item["repo_id"] = row["repo_id"]
+        path_val = row.get("path")
+        filename_val = row.get("filename")
+        if path_val:
+            item["path"] = path_val
+        if filename_val and filename_val != path_val:
+            item["filename"] = filename_val
+        mtype = row.get("model_type")
+        if mtype and mtype != "unknown":
+            item["model_type"] = mtype
+        if row.get("expected_size") is not None:
+            item["expected_size"] = row["expected_size"]
+        if row.get("expected_sha256"):
+            item["expected_sha256"] = row["expected_sha256"]
+        dl_url = row.get("download_url")
+        src_url = row.get("source_url")
+        if dl_url:
+            item["download_url"] = dl_url
+        if src_url and src_url != dl_url:
+            item["source_url"] = src_url
+        if row.get("exact_match") is True:
+            item["exact_match"] = True
+        compact_matches.append(item)
+
+    out: dict[str, Any] = {}
+    if single_repo_id:
+        out["repo_id"] = single_repo_id
+        if single_revision:
+            out["revision"] = single_revision
+    out["repos"] = repos
+    for k in ("total_matched", "returned", "truncated", "missing_filenames"):
+        if k in raw and raw[k] is not None:
+            out[k] = raw[k]
+    if raw.get("warnings"):
+        out["warnings"] = raw["warnings"]
+    out["matches"] = compact_matches
+    return out
+
+
+def summarize_model_library_item(
+    row: dict[str, Any],
+    *,
+    fields: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    if fields is not None:
+        wanted = [str(f).strip() for f in fields if isinstance(f, str) and str(f).strip()]
+        if wanted:
+            projected: dict[str, Any] = {}
+            for key in wanted:
+                if key == "source_url":
+                    val = row.get("original_source_url") or row.get("source_url") or row.get("download_url")
+                else:
+                    val = row.get(key)
+                if val is not None and val != [] and val != {}:
+                    projected[key] = val
+            return projected
+
+    out: dict[str, Any] = {
         "id": row.get("id"),
         "filename": row.get("filename"),
         "model_type": row.get("model_type"),
@@ -1383,6 +1606,17 @@ def summarize_model_library_item(row: dict[str, Any]) -> dict[str, Any]:
         "architecture": row.get("architecture"),
         "source": row.get("source"),
     }
+    raw_triggers = row.get("trigger_words")
+    if isinstance(raw_triggers, list):
+        clean_triggers = [str(t).strip() for t in raw_triggers if isinstance(t, str) and t.strip()]
+        if clean_triggers:
+            out["trigger_words"] = clean_triggers[:12]
+            if len(clean_triggers) > 12:
+                out["trigger_words_total"] = len(clean_triggers)
+    src_url = row.get("original_source_url") or row.get("source_url") or row.get("download_url")
+    if isinstance(src_url, str) and src_url.strip():
+        out["source_url"] = src_url.strip()
+    return out
 
 
 def summarize_model_wait_item(row: Any) -> Any:
@@ -1487,7 +1721,12 @@ def summarize_model_ingest_item(item: Any, *, full: bool = False) -> Any:
     return out
 
 
-def summarize_inspect_dep(dep: dict[str, Any]) -> dict[str, Any]:
+def summarize_inspect_dep(
+    dep: dict[str, Any],
+    *,
+    omit_near_duplicates: bool = False,
+    max_near_duplicates: int | None = None,
+) -> dict[str, Any]:
     keep = (
         "node_id",
         "node_type",
@@ -1511,17 +1750,72 @@ def summarize_inspect_dep(dep: dict[str, Any]) -> dict[str, Any]:
     # Avoid confusing `status: "needs_confirmation"` on already-ready filename matches in compact view.
     if out.get("effective_status") in {"ready", "ready_by_filename"} and out.get("status") == "needs_confirmation":
         out.pop("status", None)
+    if omit_near_duplicates:
+        near = out.pop("near_duplicates", None)
+        matched = out.pop("matched_library_models", None)
+        if near or matched:
+            out["in_suspected_duplicates"] = True
+            top_list = matched if isinstance(matched, list) and matched else near
+            if isinstance(top_list, list) and top_list and isinstance(top_list[0], dict):
+                top_fn = top_list[0].get("filename")
+                if top_fn:
+                    out["top_near_duplicate"] = top_fn
+    elif max_near_duplicates is not None and isinstance(out.get("near_duplicates"), list):
+        out["near_duplicates"] = out["near_duplicates"][: max(1, int(max_near_duplicates))]
     return out
+
+
+def _is_cjk_like_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x3040 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+    )
+
+
+def _decode_civitai_utf8_hex(text: str) -> str:
+    """Decode Civitai-style uppercase UTF-8 hex runs (e.g. E585B6E4B889 -> '其三') safely."""
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_hex = match.group(0)
+        # Avoid slicing an isolated 6-hex chunk out of the middle of an uppercase hash.
+        if len(raw_hex) == 6:
+            start, end = match.span()
+            left_hex = start > 0 and text[start - 1] in _HEX_UPPER_CHARS
+            right_hex = end < len(text) and text[end] in _HEX_UPPER_CHARS
+            if left_hex and right_hex:
+                return raw_hex
+        try:
+            decoded = bytes.fromhex(raw_hex).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return raw_hex
+        if decoded and all(_is_cjk_like_char(ch) for ch in decoded):
+            return f" {decoded} "
+        return raw_hex
+
+    return _UTF8_CJK_HEX_RE.sub(_replace, text)
 
 
 def _fuzzy_stem(name: str) -> list[str]:
     clean_name = Path(str(name).replace("\\", "/")).name
-    stem = Path(clean_name).stem.lower()
-    return [
-        t
-        for t in _STEM_CLEAN_RE.split(stem)
-        if len(t) >= 2 and t not in {"fp8", "fp16", "bf16", "safetensors", "ckpt", "pt", "gguf", "comfy", "v1", "v2"}
-    ]
+    stem = Path(clean_name).stem
+    # Strip trailing Civitai/mirror 4-char random shortcode suffix (e.g. `.Ng66`).
+    stem = _CIVITAI_SHORTCODE_RE.sub("", stem)
+    # Restore Civitai-encoded uppercase UTF-8 hex CJK runs before lowercasing/splitting.
+    stem = _decode_civitai_utf8_hex(stem)
+    # Split camelCase & acronym boundaries before lowercasing.
+    stem = _CAMEL_ACRONYM_RE.sub(r"\1 \2", stem)
+    stem = _CAMEL_LOWER_UPPER_RE.sub(r"\1 \2", stem)
+    lowered = stem.lower()
+    tokens: list[str] = []
+    for tok in _ASCII_OR_CJK_TOKEN_RE.findall(lowered):
+        if _is_cjk_like_char(tok[0]):
+            tokens.append(tok)
+        elif len(tok) >= 2 and tok not in _STEM_STOPWORDS:
+            tokens.append(tok)
+    return tokens
 
 
 def _ready_basename_matches(dep: dict[str, Any], library_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1843,6 +2137,7 @@ def list_models_data(
     limit: int | None = None,
     offset: int = 0,
     summary: bool = False,
+    fields: list[str] | None = None,
 ) -> Any:
     data = client.list_model_library(
         model_type=model_type,
@@ -1911,7 +2206,7 @@ def list_models_data(
         if missing_filenames is not None:
             out_names["missing_filenames"] = missing_filenames
         return out_names
-    if summary:
+    if summary or fields:
         out: dict[str, Any] = {}
         if isinstance(data.get("statistics"), dict):
             stats = dict(data["statistics"])
@@ -1925,7 +2220,7 @@ def list_models_data(
         out.update(page_meta)
         if missing_filenames is not None:
             out["missing_filenames"] = missing_filenames
-        out["items"] = [summarize_model_library_item(m) for m in sliced]
+        out["items"] = [summarize_model_library_item(m, fields=fields) for m in sliced]
         for extra_k, extra_v in data.items():
             if extra_k not in {"statistics", "items", "types"}:
                 out[extra_k] = extra_v
@@ -2099,10 +2394,20 @@ def inspect_models_with_dedupe(
             [summarize_inspect_dep(d) for d in ready_needs_path_rewrite] if summary else ready_needs_path_rewrite
         ),
         "suspected_duplicates": (
-            [summarize_inspect_dep(d) for d in suspected_duplicates] if summary else suspected_duplicates
+            [summarize_inspect_dep(d, max_near_duplicates=3) for d in suspected_duplicates]
+            if summary
+            else suspected_duplicates
         ),
-        "missing_with_hint": [summarize_inspect_dep(d) for d in missing_with_hint] if summary else missing_with_hint,
-        "missing_no_source": [summarize_inspect_dep(d) for d in missing_no_source] if summary else missing_no_source,
+        "missing_with_hint": (
+            [summarize_inspect_dep(d, omit_near_duplicates=True) for d in missing_with_hint]
+            if summary
+            else missing_with_hint
+        ),
+        "missing_no_source": (
+            [summarize_inspect_dep(d, omit_near_duplicates=True) for d in missing_no_source]
+            if summary
+            else missing_no_source
+        ),
     }
     if optional_collapsed:
         dedupe_report["optional_collapsed_count"] = optional_collapsed

@@ -31,6 +31,8 @@ from .service import (
     add_single_model_item,
     api_graph_to_canvas,
     build_native_prep_payload,
+    coerce_int_seed,
+    extract_prefs_patch_keys,
     get_studio_status,
     gpu_spec,
     inspect_models_with_dedupe,
@@ -45,6 +47,7 @@ from .service import (
     submit_image_reverse_job,
     summarize_create_schema,
     summarize_gallery_page,
+    summarize_hf_files_result,
     summarize_job_detail,
     summarize_job_row,
     summarize_model_ingest_item,
@@ -56,6 +59,7 @@ from .service import (
     summarize_native_presets,
     summarize_native_queue,
     summarize_native_status,
+    summarize_workflow_prefs,
     summarize_workspace_overview,
     write_config,
 )
@@ -462,6 +466,7 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
             limit=getattr(args, "limit", None),
             offset=int(getattr(args, "offset", 0) or 0),
             summary=not args.full,
+            fields=getattr(args, "fields", None),
         )
     if sub == "dedupe":
         return client.deduplicate_model_library(dry_run=not bool(getattr(args, "apply", False)))
@@ -496,14 +501,17 @@ def _cmd_models(client: StudioClient, args: argparse.Namespace) -> Any:
             max_files_per_url=args.max_files_per_url,
         )
     if sub == "search-hf-files":
-        return client.search_hf_files(
-            repo_ids=args.repos,
-            query=args.query or "",
-            filenames=args.filenames,
-            model_type=args.model_type,
-            revision=args.revision,
-            repo_type=args.repo_type,
-            limit=args.limit,
+        return summarize_hf_files_result(
+            client.search_hf_files(
+                repo_ids=args.repos,
+                query=args.query or "",
+                filenames=args.filenames,
+                model_type=args.model_type,
+                revision=args.revision,
+                repo_type=args.repo_type,
+                limit=args.limit,
+            ),
+            full=bool(getattr(args, "full", False)),
         )
     if sub == "tasks":
         return {"tasks": client.list_model_tasks()}
@@ -714,6 +722,25 @@ def _build_native_prep_payload(workflow_path: str | None, ref: str | None) -> di
 def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
     sub = args.native_cmd
     if sub == "status":
+        if getattr(args, "wait", False):
+            try:
+                raw_st = client.wait_native_ready(
+                    timeout=getattr(args, "timeout", 600.0),
+                    on_progress=_make_native_start_logger(),
+                    return_if_idle=True,
+                )
+            except StudioClientError as exc:
+                if exc.code == "WAIT_TIMEOUT":
+                    return _timeout_result(
+                        exc,
+                        resume_command="ccs native status --wait",
+                        extra={"status": _summarize_native_status(exc.detail, include_events=args.events, full=args.full)},
+                    )
+                raise
+            st = _summarize_native_status(raw_st, include_events=args.events, full=args.full)
+            if isinstance(st, dict) and not st.get("ready"):
+                st = {**st, "waited": False, "note": "当前没有进行中的原生启动任务，可执行 ccs native start 启动。"}
+            return st
         return _summarize_native_status(
             client.native_status(),
             include_events=args.events,
@@ -844,7 +871,14 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 raise StudioClientError(f"本地工作流文件不存在：{src_path}", code="FILE_NOT_FOUND")
             target_name = args.name or src_path.name
             api_wf_obj = load_json_file(args.api_file) if getattr(args, "api_file", None) else None
-            return client.native_workflows_push(
+            meta: dict[str, Any] = {}
+            if getattr(args, "category", None):
+                meta["category"] = args.category
+            if getattr(args, "cover_asset_id", None):
+                meta["cover_asset_id"] = args.cover_asset_id
+            if getattr(args, "display_name", None):
+                meta["display_name"] = args.display_name
+            res = client.native_workflows_push(
                 target_name,
                 src_path.read_bytes(),
                 overwrite=args.overwrite,
@@ -853,10 +887,17 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
                 sync_local=src_path if args.sync_local else None,
                 target=getattr(args, "target", "comfy"),
                 convert_api_to_canvas=bool(getattr(args, "convert_canvas", False)),
-                bind_api=True if getattr(args, "bind_api", False) else None,
+                bind_api=True if (getattr(args, "bind_api", False) or api_wf_obj is not None) else None,
                 api_workflow=api_wf_obj,
+                metadata=meta or None,
                 account_id=getattr(args, "account_id", None),
             )
+            if isinstance(res, dict) and isinstance(res.get("workflow"), dict) and isinstance(res["workflow"].get("prefs"), dict):
+                wf_meta = dict(res["workflow"])
+                wf_key = f"{res.get('source') or getattr(args, 'target', 'comfy')}:{res.get('path') or target_name}"
+                wf_meta["prefs"] = summarize_workflow_prefs(wf_meta["prefs"], updated_keys=[wf_key])
+                res = {**res, "workflow": wf_meta}
+            return res
         if wf_sub == "fetch-url":
             res = client.native_workflow_fetch_url(args.url)
             if args.out and isinstance(res, dict) and isinstance(res.get("workflow"), dict):
@@ -941,14 +982,44 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
             return res
         if wf_sub == "prefs":
             if args.prefs_cmd == "get":
-                return client.native_workflow_prefs_get(account_id=args.account_id)
-            raw_patch = _load_json_arg(args.json)
-            if not isinstance(raw_patch, dict):
-                raise StudioClientError("--json 必须为 JSON 对象", code="CLI_INPUT")
-            patch_payload = dict(raw_patch)
+                return summarize_workflow_prefs(
+                    client.native_workflow_prefs_get(account_id=args.account_id),
+                    full=bool(getattr(args, "full", False)),
+                    path=getattr(args, "path", None),
+                    query=getattr(args, "query", None),
+                )
+            patch_payload: dict[str, Any] = {}
+            if getattr(args, "json", None):
+                raw_patch = _load_json_arg(args.json)
+                if not isinstance(raw_patch, dict):
+                    raise StudioClientError("--json 必须为 JSON 对象", code="CLI_INPUT")
+                patch_payload = dict(raw_patch)
+            elif getattr(args, "path", None):
+                sc_item: dict[str, Any] = {
+                    "source": getattr(args, "source", "comfy") or "comfy",
+                    "path": args.path,
+                }
+                if getattr(args, "category", None) is not None:
+                    sc_item["category"] = args.category
+                if getattr(args, "cover_asset_id", None) is not None:
+                    sc_item["cover_asset_id"] = args.cover_asset_id
+                if getattr(args, "display_name", None) is not None:
+                    sc_item["display_name"] = args.display_name
+                if getattr(args, "favorite", None) is not None:
+                    sc_item["favorite"] = bool(args.favorite)
+                if len(sc_item) <= 2:
+                    raise StudioClientError("快捷 prefs patch 需要至少提供一个更新字段（--category / --cover-asset-id / --display-name / --favorite）", code="CLI_INPUT")
+                patch_payload = {"items": [sc_item]}
+            else:
+                raise StudioClientError("prefs patch 需要提供 --json 或 --path + 更新字段", code="CLI_INPUT")
             if args.account_id and not patch_payload.get("account_id"):
                 patch_payload["account_id"] = args.account_id
-            return client.native_workflow_prefs_patch(patch_payload)
+            updated = client.native_workflow_prefs_patch(patch_payload)
+            return summarize_workflow_prefs(
+                updated,
+                full=bool(getattr(args, "full", False)),
+                updated_keys=extract_prefs_patch_keys(patch_payload),
+            )
         if wf_sub == "delete":
             return client.native_workflow_delete(args.path, source=args.source)
         if wf_sub == "action":
@@ -1230,12 +1301,13 @@ def _cmd_native_api(client: StudioClient, args: argparse.Namespace) -> Any:
         raw = load_json_file(args.workflow)
         graph = raw["prompt"] if isinstance(raw, dict) and isinstance(raw.get("prompt"), dict) else raw
         try:
+            resolved_seed = coerce_int_seed(args.seed, field_name="seed")
             test_res = client.native_api_test(
                 graph,
                 prompt=args.prompt,
                 negative=args.negative,
                 nl=args.nl,
-                seed=args.seed,
+                seed=resolved_seed if resolved_seed is not None else 42,
                 width=args.width,
                 height=args.height,
                 out_dir=args.out,
@@ -1676,6 +1748,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ml.add_argument("--architecture", help="Filter by model architecture")
     p_ml.add_argument("--filename", dest="filenames", action="append", help="Exact/basename filename filter (repeatable)")
     p_ml.add_argument("--filenames-only", action="store_true", help="Return only matching filenames list")
+    p_ml.add_argument("--field", dest="fields", action="append", help="Return only specified model fields (repeatable, e.g. --field filename --field trigger_words --field source_url)")
     p_ml.add_argument("--limit", type=int, default=None, help="Page size limit")
     p_ml.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
     p_ml.add_argument("--summary", action="store_true", help="Compact summary mode (default; kept for compatibility)")
@@ -1728,6 +1801,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mhf.add_argument("--revision", default="main")
     p_mhf.add_argument("--repo-type", choices=["models", "datasets"], default="models")
     p_mhf.add_argument("--limit", type=int, default=50)
+    p_mhf.add_argument("--full", action="store_true", help="Return raw uncompacted match records including duplicated repo_id/revision/source_url")
     p_ma = m_sub.add_parser("add", help="Register, enqueue (/prepare), and optionally wait for one or more models in Model Library")
     p_ma.add_argument("--url", dest="urls", action="append", help="Model URL (repeatable for batch ingestion)")
     p_ma.add_argument("--type", dest="model_type", help="Model type (required for --url; optional default for --from-json)")
@@ -1770,9 +1844,11 @@ def build_parser() -> argparse.ArgumentParser:
     # native
     p_n = sub.add_parser("native", help="Native ComfyUI lifecycle, model prep, and direct execution")
     n_sub = p_n.add_subparsers(dest="native_cmd", required=True)
-    p_nst = n_sub.add_parser("status", help="Get native ComfyUI session status (compact by default; pass --events or --full)")
+    p_nst = n_sub.add_parser("status", help="Get native ComfyUI session status (compact by default; pass --wait, --events, or --full)")
     p_nst.add_argument("--events", action="store_true", help="Include full recent lifecycle events list")
-    p_nst.add_argument("--full", action="store_true", help="Return full raw status payload including events and static option tables")
+    p_nst.add_argument("--full", action="store_true", help="Return full raw status payload including events and full allocation_retry history")
+    p_nst.add_argument("--wait", "--wait-until-ready", dest="wait", action="store_true", help="Block until an in-progress Native ComfyUI startup becomes ready (returns immediately if idle)")
+    p_nst.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
     p_nt = n_sub.add_parser("telemetry", help="Get native ComfyUI VRAM/RAM/queue telemetry")
     p_nt.add_argument("--refresh", action="store_true")
     p_ns = n_sub.add_parser("start", help="Start native ComfyUI session")
@@ -1828,8 +1904,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwpush.add_argument("--sync-local", action="store_true", help="Write canonicalized readback bytes back to local file when json_equal")
     p_nwpush.add_argument("--target", choices=["comfy", "warmup"], default="comfy")
     p_nwpush.add_argument("--convert-canvas", action="store_true", help="Convert API graph to canvas via /workflows/import")
-    p_nwpush.add_argument("--bind-api", action="store_true", help="Also bind companion API graph")
+    p_nwpush.add_argument("--bind-api", action="store_true", help="Also bind companion API graph (auto-enabled when --api-file is provided)")
     p_nwpush.add_argument("--api-file", help="Optional companion API JSON file to bind")
+    p_nwpush.add_argument("--category", help="Optional workflow architecture category to set in the same call")
+    p_nwpush.add_argument("--cover-asset-id", help="Optional workflow cover asset ID (e.g. native:<file_id>) to set in the same call")
+    p_nwpush.add_argument("--display-name", help="Optional display name to set in the same call")
     p_nwpush.add_argument("--account-id")
     p_nwfurl = nw_sub.add_parser("fetch-url", help="Fetch and parse a ComfyUI workflow JSON or PNG from an HTTPS URL")
     p_nwfurl.add_argument("url")
@@ -1870,10 +1949,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_nwtav.add_argument("-o", "--out", help="Write exported template JSON to local file")
     p_nwpref = nw_sub.add_parser("prefs", help="Get or patch Native workflow preferences (display_name, category, favorite, cover, etc.)")
     nwpref_sub = p_nwpref.add_subparsers(dest="prefs_cmd", required=True)
-    p_nwpref_g = nwpref_sub.add_parser("get", help="Get workflow preferences")
+    p_nwpref_g = nwpref_sub.add_parser("get", help="Get workflow preferences (compact by default; pass --full for raw items)")
+    p_nwpref_g.add_argument("--path", help="Filter by workflow path (e.g. demo.json or comfy:demo.json)")
+    p_nwpref_g.add_argument("--q", dest="query", help="Filter by substring across path/display_name/category")
+    p_nwpref_g.add_argument("--full", action="store_true", help="Return full raw workflow prefs including empty default fields")
     p_nwpref_g.add_argument("--account-id")
-    p_nwpref_p = nwpref_sub.add_parser("patch", help="Patch workflow preferences with a JSON object or file")
-    p_nwpref_p.add_argument("--json", required=True, help="JSON string or local JSON file path")
+    p_nwpref_p = nwpref_sub.add_parser("patch", help="Patch workflow preferences with --json or single-item shortcut flags")
+    p_nwpref_p.add_argument("--json", help="JSON string or local JSON file path")
+    p_nwpref_p.add_argument("--path", help="Shortcut: workflow relative path (e.g. demo.json)")
+    p_nwpref_p.add_argument("--source", choices=["comfy", "warmup"], default="comfy", help="Shortcut workflow source (default: comfy)")
+    p_nwpref_p.add_argument("--category", help="Shortcut: set category")
+    p_nwpref_p.add_argument("--cover-asset-id", help="Shortcut: set cover_asset_id (e.g. native:<file_id>)")
+    p_nwpref_p.add_argument("--display-name", help="Shortcut: set display_name")
+    p_nwpref_p.add_argument("--favorite", action="store_true", default=None, help="Shortcut: mark workflow favorite")
+    p_nwpref_p.add_argument("--full", action="store_true", help="Return full raw workflow prefs instead of updated_items only")
     p_nwpref_p.add_argument("--account-id")
     p_nwdel = nw_sub.add_parser("delete", help="Delete an online warmup API workflow")
     p_nwdel.add_argument("path")
@@ -2010,7 +2099,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_natest.add_argument("--prompt", default="a quiet studio test scene")
     p_natest.add_argument("--negative", default="")
     p_natest.add_argument("--nl", default=None, help="Optional replacement for %%nl%% placeholder (default: newline '\\n'; pass text for dual-prompt workflows)")
-    p_natest.add_argument("--seed", type=int, default=42)
+    p_natest.add_argument("--seed", default="42", help="Integer or numeric string seed (supports lossless 53-bit+ seeds)")
     p_natest.add_argument("--width", type=int, default=1024)
     p_natest.add_argument("--height", type=int, default=1024)
     p_natest.add_argument("--out")

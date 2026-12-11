@@ -74,7 +74,7 @@ After the user confirms which items to ingest/remap:
 
 ## M3 · Native ComfyUI Run, Canvas Delivery & Native Relay SillyTavern API
 
-1. Check if Native ComfyUI is already ready (`uv run ccs native status`; compact by default, pass `--events` or `--full` for history). If not, confirm GPU spec with the user and start it:
+1. Check if Native ComfyUI is already ready (`uv run ccs native status`; compact by default, pass `--events` or `--full` for history). If a startup is already running, wait for it instead of calling `native start` again (`uv run ccs native status --wait`). Otherwise confirm GPU spec with the user and start it:
    ```bash
    uv run ccs native start --gpu L4 --storage local --wait
    ```
@@ -106,11 +106,10 @@ After the user confirms which items to ingest/remap:
      ```bash
      uv run ccs native api-to-canvas <workflow-api.json> --from-native --title "<title>" -o ./tmp-onboarding/<name>-canvas.json
      ```
-   - To deliver or update a ComfyUI sidebar canvas workflow on Drive (works both online & offline) and bind its executable API workflow so Quick-Create works out of the box:
+   - To deliver or update a ComfyUI sidebar canvas workflow on Drive (works both online & offline) and bind its executable API workflow, category, and cover in a single step so Quick-Create works out of the box:
      ```bash
      uv run ccs native workflows list --refresh
-     uv run ccs native workflows push <canvas.json> --name <name>.json --overwrite [--sync-local]
-     uv run ccs native workflows bind-api <name>.json --api-file <workflow-api.json>
+     uv run ccs native workflows push <canvas.json> --name <name>.json --api-file <workflow-api.json> --category "<category>" [--cover-asset-id native:<file_id>] --overwrite --sync-local
      # Or one-step import + auto canvas conversion + API binding (works offline too):
      uv run ccs native workflows import <workflow-api.json> --name <name>.json --bind-api --overwrite
      # Or bind from a historical Drive PNG output:

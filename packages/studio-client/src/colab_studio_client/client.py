@@ -720,7 +720,18 @@ class StudioClient:
         timeout: float = 600.0,
         poll_interval: float = 3.0,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
+        return_if_idle: bool = False,
     ) -> dict[str, Any]:
+        active_states = {
+            "queued",
+            "validating",
+            "waiting_for_capacity",
+            "allocating",
+            "starting",
+            "running",
+            "restarting",
+            "pending",
+        }
         deadline = time.monotonic() + timeout
         while True:
             status = self.native_status()
@@ -736,6 +747,11 @@ class StudioClient:
                     code=status.get("error_code") or job.get("error_code") or "NATIVE_START_FAILED",
                     detail=status,
                 )
+            if return_if_idle:
+                restart = status.get("restart") if isinstance(status.get("restart"), dict) else {}
+                restart_state = restart.get("state")
+                if state not in active_states and restart_state not in active_states:
+                    return status
             if time.monotonic() >= deadline:
                 raise StudioClientError("等待原生 ComfyUI 就绪超时", code="WAIT_TIMEOUT", detail=status, retryable=True)
             time.sleep(poll_interval)
@@ -1677,6 +1693,7 @@ class StudioClient:
         convert_api_to_canvas: bool = False,
         bind_api: bool | None = None,
         api_workflow: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
         account_id: str | None = None,
     ) -> dict[str, Any]:
         rel = normalize_native_workflow_path(name, ensure_json_ext=True)
@@ -1697,6 +1714,7 @@ class StudioClient:
                 convert_api_to_canvas
                 or bind_api is not None
                 or api_workflow is not None
+                or metadata is not None
                 or account_id is not None
                 or target != "comfy"
             )
@@ -1710,6 +1728,7 @@ class StudioClient:
                         overwrite=overwrite,
                         target=target,
                         account_id=account_id,
+                        metadata=metadata,
                         convert_api_to_canvas=convert_api_to_canvas,
                     )
                     used_via = f"import:{res.get('mode', 'auto')}" if isinstance(res, dict) else "import"
@@ -1741,6 +1760,7 @@ class StudioClient:
                         overwrite=overwrite,
                         target=target,
                         account_id=account_id,
+                        metadata=metadata,
                         convert_api_to_canvas=convert_api_to_canvas,
                     )
                     used_via = f"import:{res.get('mode', 'offline')}" if isinstance(res, dict) else "import"

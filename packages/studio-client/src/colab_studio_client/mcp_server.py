@@ -45,6 +45,7 @@ from .service import (
     api_graph_to_canvas,
     build_native_prep_payload,
     coerce_int_seed,
+    extract_prefs_patch_keys,
     get_studio_status,
     gpu_spec,
     inspect_models_with_dedupe,
@@ -59,6 +60,7 @@ from .service import (
     submit_image_reverse_job,
     summarize_create_schema,
     summarize_gallery_page,
+    summarize_hf_files_result,
     summarize_job_detail,
     summarize_job_row,
     summarize_model_ingest_item,
@@ -70,6 +72,7 @@ from .service import (
     summarize_native_presets,
     summarize_native_queue,
     summarize_native_status,
+    summarize_workflow_prefs,
     summarize_workspace_overview,
 )
 
@@ -959,8 +962,9 @@ def create_mcp_server(
         @mcp.tool(
             name="native_status",
             description=(
-                "Get Native ComfyUI session status (compact by default), optionally including VRAM/RAM telemetry "
-                "or full lifecycle events."
+                "Get Native ComfyUI session status (compact by default; collapses succeeded allocation_retry history), "
+                "optionally including VRAM/RAM telemetry, full lifecycle events, or blocking with wait_until_ready=True "
+                "when a startup/restart is already in progress (returns immediately if idle; never allocates a new GPU)."
             ),
             annotations=_RO_LOCAL,
         )
@@ -968,11 +972,52 @@ def create_mcp_server(
             include_telemetry: bool = False,
             refresh_telemetry: bool = False,
             include_events: bool = False,
+            wait_until_ready: bool = False,
+            wait_seconds: float | None = None,
             full: bool = False,
+            ctx: Context | None = None,
         ) -> CallToolResult:
             try:
+                timeout = _wait_budget(wait_seconds, long_running=True) if wait_until_ready else 0.0
+                on_progress = _make_progress_callback(ctx, "native-wait-ready") if wait_until_ready else None
+
                 def _work(c: StudioClient) -> dict[str, Any]:
-                    st = summarize_native_status(c.native_status(), include_events=include_events, full=full)
+                    if wait_until_ready:
+                        try:
+                            raw_st = c.wait_native_ready(
+                                timeout=timeout,
+                                on_progress=on_progress,
+                                return_if_idle=True,
+                            )
+                        except StudioClientError as exc:
+                            if exc.code == "WAIT_TIMEOUT":
+                                detail = exc.detail if isinstance(exc.detail, dict) else {}
+                                compact_detail = summarize_native_status(
+                                    detail, include_events=include_events, full=full
+                                )
+                                return {
+                                    "timed_out": True,
+                                    "still_running": True,
+                                    "effective_wait_seconds": timeout,
+                                    "ready": False,
+                                    "state": detail.get("state"),
+                                    "stage": detail.get("stage"),
+                                    "resume_hint": (
+                                        "Native ComfyUI is still booting; call native_status(wait_until_ready=True) "
+                                        "to keep waiting instead of calling native_start again."
+                                    ),
+                                    "status": compact_detail,
+                                }
+                            raise
+                        st = summarize_native_status(raw_st, include_events=include_events, full=full)
+                        if isinstance(st, dict) and not st.get("ready"):
+                            st = {
+                                **st,
+                                "waited": False,
+                                "note": "No active Native ComfyUI startup in progress; call native_start to launch a session.",
+                            }
+                    else:
+                        st = summarize_native_status(c.native_status(), include_events=include_events, full=full)
                     if include_telemetry:
                         return {"status": st, "telemetry": c.native_telemetry(refresh=refresh_telemetry)}
                     return st if isinstance(st, dict) else {"status": st}
@@ -1221,7 +1266,10 @@ def create_mcp_server(
                                 "timed_out": True,
                                 "still_running": True,
                                 "effective_wait_seconds": timeout,
-                                "resume_hint": "Native ComfyUI is still booting; poll with native_status() instead of calling native_start again.",
+                                "resume_hint": (
+                                    "Native ComfyUI is still booting; call native_status(wait_until_ready=True) "
+                                    "to keep waiting instead of calling native_start again."
+                                ),
                                 "started": started,
                                 "status": summarize_native_status(exc.detail),
                             }
@@ -1756,7 +1804,9 @@ def create_mcp_server(
             name="native_workflow_push",
             description=(
                 "Push a workflow JSON (local file_path or inline workflow dict) to Native ComfyUI / Google Drive "
-                "(works both online and offline via /workflows/import fallback) and verify SHA-256 / JSON readback parity."
+                "(works both online and offline via /workflows/import fallback), verify SHA-256 / JSON readback parity, "
+                "and optionally bind a companion API graph (api_file_path / api_workflow) and set category / cover_asset_id / "
+                "display_name / metadata in the same call."
             ),
             annotations=_MUTATE_SAFE,
         )
@@ -1771,7 +1821,12 @@ def create_mcp_server(
             target: Literal["comfy", "warmup"] = "comfy",
             convert_api_to_canvas: bool = False,
             bind_api: bool | None = None,
+            api_file_path: str | None = None,
             api_workflow: dict[str, Any] | None = None,
+            category: str | None = None,
+            cover_asset_id: str | None = None,
+            display_name: str | None = None,
+            metadata: dict[str, Any] | None = None,
             account_id: str | None = None,
         ) -> CallToolResult:
             try:
@@ -1792,7 +1847,20 @@ def create_mcp_server(
                         target_name = name
                     else:
                         raise StudioClientError("请提供 file_path 或 workflow", code="CLI_INPUT")
-                    return c.native_workflows_push(
+
+                    resolved_api = api_workflow
+                    if resolved_api is None and api_file_path:
+                        resolved_api = load_json_file(api_file_path)
+                    resolved_bind_api = True if (bind_api is None and resolved_api is not None) else bind_api
+                    merged_meta = dict(metadata or {})
+                    if category is not None and "category" not in merged_meta:
+                        merged_meta["category"] = category
+                    if cover_asset_id is not None and "cover_asset_id" not in merged_meta:
+                        merged_meta["cover_asset_id"] = cover_asset_id
+                    if display_name is not None and "display_name" not in merged_meta:
+                        merged_meta["display_name"] = display_name
+
+                    res = c.native_workflows_push(
                         target_name,
                         raw_bytes,
                         overwrite=overwrite,
@@ -1801,10 +1869,17 @@ def create_mcp_server(
                         sync_local=sync_path,
                         target=target,
                         convert_api_to_canvas=convert_api_to_canvas,
-                        bind_api=bind_api,
-                        api_workflow=api_workflow,
+                        bind_api=resolved_bind_api,
+                        api_workflow=resolved_api,
+                        metadata=merged_meta or None,
                         account_id=account_id,
                     )
+                    if isinstance(res, dict) and isinstance(res.get("workflow"), dict) and isinstance(res["workflow"].get("prefs"), dict):
+                        wf_meta = dict(res["workflow"])
+                        wf_key = f"{res.get('source') or target}:{res.get('path') or target_name}"
+                        wf_meta["prefs"] = summarize_workflow_prefs(wf_meta["prefs"], updated_keys=[wf_key])
+                        res = {**res, "workflow": wf_meta}
+                    return res
 
                 return _reply(await _run(_work), tool_name="native_workflow_push")
             except Exception as exc:
@@ -1814,12 +1889,12 @@ def create_mcp_server(
             name="native_workflow_manage",
             description=(
                 "Manage Native ComfyUI Drive workflows (works online & offline): "
-                "action='import' (import local JSON, inline workflow, or HTTPS url with optional auto canvas conversion & API binding), "
+                "action='import' (import local JSON, inline workflow, or HTTPS url with optional auto canvas conversion, API binding & metadata), "
                 "'import_preset' (one-click import one of the 15 built-in zero-plugin presets by preset_id), "
                 "'bind_api' (bind API graph from file/inline/warmup_path/use_captured/source_asset_id PNG), "
-                "'unbind_api' (unbind API graph), 'prefs_get' / 'prefs_patch' "
-                "(prefs_patch accepts items=[{'source':'comfy','path':'...','display_name':...,'category':...,'favorite':...}] "
-                "or dict items={'comfy:<path>': {...}} plus add_category/rename_category/delete_category/reorder_categories), "
+                "'unbind_api' (unbind API graph), 'prefs_get' (compact by default; supports path/query filter or full=True), "
+                "'prefs_patch' (accepts prefs_patch={...}, top-level items=[{'source':'comfy','path':'...','category':...,'cover_asset_id':...}], "
+                "or single-item shortcut path + category/cover_asset_id/metadata; returns only updated_items by default, pass full=True for full prefs), "
                 "'delete_warmup' (delete online warmup API workflow), or 'archive' / 'restore' / 'trash' (workspace workflow actions)."
             ),
             annotations=_MUTATE_CLOUD_DESTRUCTIVE,
@@ -1859,6 +1934,8 @@ def create_mcp_server(
             metadata: dict[str, Any] | None = None,
             prefs_patch: dict[str, Any] | None = None,
             items: list[dict[str, Any]] | None = None,
+            query: str | None = None,
+            full: bool = False,
             account_id: str | None = None,
         ) -> CallToolResult:
             try:
@@ -1903,17 +1980,23 @@ def create_mcp_server(
                         meta = dict(metadata or {})
                         if category and "category" not in meta:
                             meta["category"] = category
-                        return c.native_workflow_import(
+                        if cover_asset_id and "cover_asset_id" not in meta:
+                            meta["cover_asset_id"] = cover_asset_id
+                        res = c.native_workflow_import(
                             target_path,
                             resolved_wf,
                             api_workflow=resolved_api,
-                            bind_api=bind_api,
+                            bind_api=True if (bind_api is None and resolved_api is not None) else bind_api,
                             overwrite=overwrite,
                             target=resolved_target,
                             account_id=account_id,
                             metadata=meta or None,
                             convert_api_to_canvas=convert_api_to_canvas,
                         )
+                        if not full and isinstance(res, dict) and isinstance(res.get("prefs"), dict):
+                            wf_key = f"{res.get('source') or resolved_target}:{res.get('path') or target_path}"
+                            res = {**res, "prefs": summarize_workflow_prefs(res["prefs"], updated_keys=[wf_key])}
+                        return res
                     if action == "bind_api":
                         if not path:
                             raise StudioClientError("bind_api 操作需要提供 path（画布工作流路径）", code="CLI_INPUT")
@@ -1940,14 +2023,63 @@ def create_mcp_server(
                             account_id=account_id,
                         )
                     if action == "prefs_get":
-                        return c.native_workflow_prefs_get(account_id=account_id)
+                        return summarize_workflow_prefs(
+                            c.native_workflow_prefs_get(account_id=account_id),
+                            full=full,
+                            path=path,
+                            query=query,
+                        )
                     if action == "prefs_patch":
-                        if not isinstance(prefs_patch, dict):
-                            raise StudioClientError("prefs_patch 操作需要提供 prefs_patch 对象", code="CLI_INPUT")
-                        patch_payload = dict(prefs_patch)
+                        default_src = target if target in {"comfy", "warmup"} else "comfy"
+                        patch_payload: dict[str, Any] = {}
+                        if isinstance(prefs_patch, dict):
+                            patch_payload = dict(prefs_patch)
+                        if items:
+                            norm_items: list[dict[str, Any]] = []
+                            for row in items:
+                                if not isinstance(row, dict):
+                                    raise StudioClientError("items 中的每一项必须为对象", code="CLI_INPUT")
+                                norm_row = dict(row)
+                                if not norm_row.get("source"):
+                                    norm_row["source"] = default_src
+                                norm_items.append(norm_row)
+                            if "items" not in patch_payload:
+                                patch_payload["items"] = norm_items
+                        elif not patch_payload and path:
+                            shortcut_item: dict[str, Any] = {"source": default_src, "path": path}
+                            if isinstance(metadata, dict):
+                                for mk in (
+                                    "category",
+                                    "hidden",
+                                    "favorite",
+                                    "display_name",
+                                    "description",
+                                    "cover_asset_id",
+                                    "llm_prompt_notes",
+                                    "preset_id",
+                                    "form_fields",
+                                ):
+                                    if mk in metadata:
+                                        shortcut_item[mk] = metadata[mk]
+                            if category is not None:
+                                shortcut_item["category"] = category
+                            if cover_asset_id is not None:
+                                shortcut_item["cover_asset_id"] = cover_asset_id
+                            if len(shortcut_item) > 2:
+                                patch_payload["items"] = [shortcut_item]
+                        if not patch_payload:
+                            raise StudioClientError(
+                                "prefs_patch 操作需要提供 prefs_patch 对象、顶层 items 数组，或 path + category/cover_asset_id/metadata",
+                                code="CLI_INPUT",
+                            )
                         if account_id and not patch_payload.get("account_id"):
                             patch_payload["account_id"] = account_id
-                        return c.native_workflow_prefs_patch(patch_payload)
+                        updated = c.native_workflow_prefs_patch(patch_payload)
+                        return summarize_workflow_prefs(
+                            updated,
+                            full=full,
+                            updated_keys=extract_prefs_patch_keys(patch_payload),
+                        )
                     if action == "delete_warmup":
                         if not path:
                             raise StudioClientError("delete_warmup 操作需要提供 path", code="CLI_INPUT")
@@ -2134,9 +2266,10 @@ def create_mcp_server(
         @mcp.tool(
             name="models_list",
             description=(
-                "List models in Studio Model Library (compact paginated summary by default; supports batch exact/basename "
-                "lookup via filenames=[...], lightweight filenames_only=True, and limit/offset pagination), optionally including "
-                "active transfer tasks (include_tasks=True) or Google Drive storage usage (include_drive_usage=True)."
+                "List models in Studio Model Library (compact paginated summary by default including non-empty "
+                "trigger_words and source_url; supports batch exact/basename lookup via filenames=[...], "
+                "lightweight filenames_only=True, selective columns via fields=[...], and limit/offset pagination), "
+                "optionally including active transfer tasks (include_tasks=True) or Google Drive storage usage (include_drive_usage=True)."
             ),
             annotations=_RO_LOCAL,
         )
@@ -2147,6 +2280,7 @@ def create_mcp_server(
             architecture: str | None = None,
             filenames: list[str] | None = None,
             filenames_only: bool = False,
+            fields: list[str] | None = None,
             limit: int = 30,
             offset: int = 0,
             summary: bool = True,
@@ -2173,6 +2307,7 @@ def create_mcp_server(
                         limit=eff_limit,
                         offset=safe_offset,
                         summary=summary,
+                        fields=fields,
                     )
                     out = data if isinstance(data, dict) else {"items": data}
                     if include_tasks:
@@ -2252,6 +2387,7 @@ def create_mcp_server(
             source: Literal["all", "civitai", "civitai_red", "huggingface"] | None = None,
             limit: int = 20,
             max_files_per_url: int | None = None,
+            full: bool = False,
         ) -> CallToolResult:
             try:
                 def _work(c: StudioClient) -> dict[str, Any]:
@@ -2280,15 +2416,18 @@ def create_mcp_server(
                     if action == "search_hf_files":
                         if not (repo_id and repo_id.strip()) and not repo_ids:
                             raise StudioClientError("search_hf_files 操作需要提供 repo_id 或 repo_ids", code="CLI_INPUT")
-                        return c.search_hf_files(
-                            repo_id=repo_id,
-                            repo_ids=repo_ids,
-                            query=query or "",
-                            filenames=filenames,
-                            model_type=model_type,
-                            revision=revision,
-                            repo_type=repo_type,
-                            limit=limit,
+                        return summarize_hf_files_result(
+                            c.search_hf_files(
+                                repo_id=repo_id,
+                                repo_ids=repo_ids,
+                                query=query or "",
+                                filenames=filenames,
+                                model_type=model_type,
+                                revision=revision,
+                                repo_type=repo_type,
+                                limit=limit,
+                            ),
+                            full=full,
                         )
                     if not url:
                         raise StudioClientError("resolve 操作需要提供 url", code="CLI_INPUT")
@@ -2567,7 +2706,8 @@ def create_mcp_server(
             name="relay_api_manage",
             description=(
                 "M3 SillyTavern Native Relay API operations: "
-                "'native_template' (generate ST native template), 'native_test' (E2E run on /comfy/native), "
+                "'native_template' (generate ST native template), 'native_test' (E2E run on /comfy/native; "
+                "pass seed or lossless seed_str for 53-bit+ seeds in float64 JSON hosts), "
                 "'key_create' (create API key with name, mode='approved'|'trusted', auto_start, optional workflow), "
                 "'key_update' (toggle auto_start on key_id), and 'key_revoke' (revoke key_id)."
             ),
@@ -2593,6 +2733,7 @@ def create_mcp_server(
             negative: str = "",
             nl: str | None = None,
             seed: int | None = None,
+            seed_str: str | None = None,
             width: int | None = None,
             height: int | None = None,
             out_path: str | None = None,
@@ -2604,7 +2745,11 @@ def create_mcp_server(
         ) -> CallToolResult:
             try:
                 timeout = _wait_budget(wait_seconds)
-                resolved_seed = coerce_int_seed(seed, field_name="seed")
+                parsed_seed_int = coerce_int_seed(seed, field_name="seed")
+                parsed_seed_str = coerce_int_seed(seed_str, field_name="seed_str")
+                if parsed_seed_int is not None and parsed_seed_str is not None and parsed_seed_int != parsed_seed_str:
+                    raise StudioClientError("同时提供 seed 与 seed_str 时两者数值必须一致", code="CLI_INPUT")
+                resolved_seed = parsed_seed_str if parsed_seed_str is not None else parsed_seed_int
 
                 def _work(c: StudioClient) -> tuple[dict[str, Any], list[tuple[bytes, str]]]:
                     if action == "key_create":
@@ -2859,10 +3004,10 @@ def create_mcp_server(
     def prompt_onboard_m3(workflow_path: str, gpu: str = "L4") -> str:
         return (
             f"Run Milestone M3 (Native ComfyUI baseline + canvas delivery & API binding + Native Relay SillyTavern API) for `{workflow_path}`.\n\n"
-            f"1. Call `studio_status` and `native_status`. If not ready, confirm GPU spec (`{gpu}`) and CU budget with user, then call `native_start(gpu={gpu!r}, storage='local', wait=True)`.\n"
+            f"1. Call `studio_status` and `native_status`. If a startup is already running, wait with `native_status(wait_until_ready=True)`; otherwise confirm GPU spec (`{gpu}`) and CU budget with user before calling `native_start(gpu={gpu!r}, storage='local', wait=True)`.\n"
             "2. Call `native_run(workflow_path=..., prep=True, return_image='thumbnail')` with a fixed seed. If `timed_out=True`, resume with `native_wait(prompt_id=...)`.\n"
             "3. Visually inspect the returned baseline image for black frames, NaN artifacts, or broken wiring. Use `native_diagnose` (`logs`/`plugins`/`queue`/`object_info`/`storage`) on failure.\n"
-            "4. Deliver the workflow into Drive (`native_workflow_manage(action='import', ...)` or `native_workflow_push` + `native_workflow_manage(action='bind_api', ...)`) so Quick-Create works out of the box.\n"
+            "4. Deliver the workflow into Drive in one step via `native_workflow_push(file_path=..., api_file_path=..., category=..., cover_asset_id=..., overwrite=True, sync_local=True)` (or `native_workflow_manage(action='import', ...)`) so Quick-Create works out of the box.\n"
             "5. Export/verify the Native Relay SillyTavern template via `native_workflows_read(action='export_tavern', ...)` or `relay_api_manage(action='native_template', ...)` + `relay_api_check(kind='native', action='check', ...)`, then run E2E `relay_api_manage(action='native_test', ...)` and inspect the image.\n"
         )
 

@@ -1928,6 +1928,10 @@ def apply_form_values(
                 try:
                     if isinstance(raw, bool):
                         parsed_seed = -1
+                    elif isinstance(raw, int):
+                        parsed_seed = raw
+                    elif isinstance(raw, str) and re.fullmatch(r"[+-]?\d+", raw.strip()):
+                        parsed_seed = int(raw.strip())
                     else:
                         f_seed = float(raw)
                         parsed_seed = int(f_seed) if math.isfinite(f_seed) else -1

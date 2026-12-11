@@ -76,6 +76,7 @@ _PRIMARY_PAGINATED_LIST_KEYS: tuple[str, ...] = (
     "instances",
     "candidates",
     "results",
+    "matches",
     "files",
     "accounts",
 )
@@ -84,6 +85,10 @@ _PRIMARY_PAGINATED_LIST_KEYS: tuple[str, ...] = (
 _TRIMMABLE_LIST_KEYS: tuple[str, ...] = (
     *_PRIMARY_PAGINATED_LIST_KEYS,
     "dependencies",
+    "missing_no_source",
+    "suspected_duplicates",
+    "missing_with_hint",
+    "ready_exact",
     "events",
     "logs",
     "nodes",
