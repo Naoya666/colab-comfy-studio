@@ -2132,45 +2132,56 @@ def test_native_env_cache_v2_namespace_overlay_pycache_filter_and_v1_prune(monke
     (site_norec / "mystery-1.0.dist-info" / "METADATA").write_text("Name: mystery\nVersion: 1.0\n")
     assert np.prepare_env_cache_plan(root, site_norec, before_norec, key_info) is None
 
-    # prune_env_cache deletes all native-env-v1-*/v2-*/v3-* files and keeps latest keep v4 entries
-    deleted = []
-    remote_real = np.Remote(tmp_path / "rclone_root")
-    (tmp_path / "rclone_root").mkdir()
-    (tmp_path / "rclone_root" / "rclone").write_text("#!/bin/sh\n")
-    (tmp_path / "rclone_root" / "rclone.conf").write_text("[studio]\n")
+    # prune_env_cache soft-trashes all native-env-v1-*/v2-*/v3-* files and keeps latest keep complete v4 pairs
+    from app.gpu.native_drive_client import write_drive_auth_file
 
-    def fake_rclone(*args, timeout=600):
-        if args[0] == "lsf":
-            return SimpleNamespace(
-                stdout=(
-                    "2026-11-22 09:00:00\tnative-env-v1-old1.meta.json\n"
-                    "2026-11-22 09:00:00\tnative-env-v1-old1.tar.gz\n"
-                    "2026-11-22 10:00:00\tnative-env-v2-old2.meta.json\n"
-                    "2026-11-22 10:00:00\tnative-env-v2-old2.tar.gz\n"
-                    "2026-11-22 10:30:00\tnative-env-v3-old3.meta.json\n"
-                    "2026-11-22 10:30:00\tnative-env-v3-old3.tar.gz\n"
-                    "2026-11-22 11:00:00\tnative-env-v4-a.meta.json\n"
-                    "2026-11-22 12:00:00\tnative-env-v4-b.meta.json\n"
-                    "2026-11-22 13:00:00\tnative-env-v4-c.meta.json\n"
-                    "2026-11-22 14:00:00\tnative-env-v4-d.meta.json\n"
-                )
-            )
-        if args[0] == "deletefile":
-            deleted.append(args[1].split("/")[-1])
-            return SimpleNamespace(stdout="")
-        raise AssertionError(args)
+    from tests.gpu.mock_drive_v3 import MockDriveV3
 
-    monkeypatch.setattr(remote_real, "command", fake_rclone)
+    mock_drive = MockDriveV3(enforce_auth=True)
+    mock_drive.install_urllib(monkeypatch)
+    ids = mock_drive.seed_native_layout("owner-prune")
+    env_dir = ids["env_cache"]
+
+    f_v1_m = mock_drive.put_file("native-env-v1-old1.meta.json", env_dir, b"{}", modified="2026-11-22T09:00:00Z")
+    f_v1_t = mock_drive.put_file("native-env-v1-old1.tar.gz", env_dir, b"tar1", modified="2026-11-22T09:00:00Z")
+    f_v2_m = mock_drive.put_file("native-env-v2-old2.meta.json", env_dir, b"{}", modified="2026-11-22T10:00:00Z")
+    f_v2_t = mock_drive.put_file("native-env-v2-old2.tar.gz", env_dir, b"tar2", modified="2026-11-22T10:00:00Z")
+    f_v3_m = mock_drive.put_file("native-env-v3-old3.meta.json", env_dir, b"{}", modified="2026-11-22T10:30:00Z")
+    f_v3_t = mock_drive.put_file("native-env-v3-old3.tar.gz", env_dir, b"tar3", modified="2026-11-22T10:30:00Z")
+
+    f_v4_a_m = mock_drive.put_file("native-env-v4-a.meta.json", env_dir, b"{}", modified="2026-11-22T11:00:00Z")
+    f_v4_a_t = mock_drive.put_file("native-env-v4-a.tar.gz", env_dir, b"tar-a", modified="2026-11-22T11:00:00Z")
+    f_v4_b_m = mock_drive.put_file("native-env-v4-b.meta.json", env_dir, b"{}", modified="2026-11-22T12:00:00Z")
+    f_v4_b_t = mock_drive.put_file("native-env-v4-b.tar.gz", env_dir, b"tar-b", modified="2026-11-22T12:00:00Z")
+    f_v4_c_m = mock_drive.put_file("native-env-v4-c.meta.json", env_dir, b"{}", modified="2026-11-22T13:00:00Z")
+    f_v4_c_t = mock_drive.put_file("native-env-v4-c.tar.gz", env_dir, b"tar-c", modified="2026-11-22T13:00:00Z")
+    f_v4_d_m = mock_drive.put_file("native-env-v4-d.meta.json", env_dir, b"{}", modified="2026-11-22T14:00:00Z")
+    f_v4_d_t = mock_drive.put_file("native-env-v4-d.tar.gz", env_dir, b"tar-d", modified="2026-11-22T14:00:00Z")
+
+    drive_root = tmp_path / "drive_api_root"
+    drive_root.mkdir()
+    write_drive_auth_file(
+        drive_root / "drive-auth.json",
+        {
+            "client_id": mock_drive.client_id,
+            "client_secret": mock_drive.client_secret,
+            "refresh_token": mock_drive.refresh_token,
+            "access_token": "mock-access-token-1",
+            "expires_at": 9_999_999_999.0,
+            "owner_folder_id": ids["owner"],
+            "native_drive_subdir": "native-comfy",
+            "lease_id": "lease-prune",
+        },
+    )
+
+    remote_real = np.Remote(drive_root)
+    assert remote_real.available() is True
     remote_real.prune_env_cache(keep=3)
-    assert "native-env-v1-old1.meta.json" in deleted
-    assert "native-env-v1-old1.tar.gz" in deleted
-    assert "native-env-v2-old2.meta.json" in deleted
-    assert "native-env-v2-old2.tar.gz" in deleted
-    assert "native-env-v3-old3.meta.json" in deleted
-    assert "native-env-v3-old3.tar.gz" in deleted
-    assert "native-env-v4-a.meta.json" in deleted
-    assert "native-env-v4-a.tar.gz" in deleted
-    assert "native-env-v4-b.meta.json" not in deleted
+
+    trashed_set = set(mock_drive.trashed_calls)
+    assert {f_v1_m, f_v1_t, f_v2_m, f_v2_t, f_v3_m, f_v3_t, f_v4_a_m, f_v4_a_t}.issubset(trashed_set)
+    assert {f_v4_b_m, f_v4_b_t, f_v4_c_m, f_v4_c_t, f_v4_d_m, f_v4_d_t}.isdisjoint(trashed_set)
+    assert mock_drive.deleted_calls == []
 
 
 def test_scheduler_native_wait_event_emitted_even_when_stage_already_native_tunnel(monkeypatch, tmp_path):

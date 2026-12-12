@@ -572,111 +572,154 @@ def mark_prestartup_verified(root: Path, nodes: Path, dep_key: str, *, ttl: floa
     })
 
 
+def _load_drive_client_module():
+    try:
+        from . import native_drive_client as mod
+        return mod
+    except ImportError:
+        try:
+            import native_drive_client as mod
+            return mod
+        except ImportError:
+            sibling = Path(__file__).with_name('native_drive_client.py')
+            spec = importlib.util.spec_from_file_location('native_drive_client', sibling)
+            if spec is None or spec.loader is None:
+                raise ImportError(f'Unable to load native_drive_client from {sibling}') from None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules['native_drive_client'] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+
 class Remote:
-    """Direct rclone transfers, bypassing asynchronous FUSE writeback for commits."""
-    def __init__(self, root):
+    """Direct Google Drive API v3 transfers for plugin objects, manifests, and env-cache."""
+
+    def __init__(self, root, *, client=None):
         self.root = Path(root)
+        self._client = client
+        self._client_lock = threading.Lock()
+
+    def _auth_path(self) -> Path:
+        return self.root / 'drive-auth.json'
+
+    def _get_client(self):
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is None:
+                mod = _load_drive_client_module()
+                self._client = mod.NativeDriveClient.from_auth_file(self._auth_path())
+            return self._client
 
     def available(self) -> bool:
-        return (self.root / 'rclone').is_file() and (self.root / 'rclone.conf').is_file()
-
-    def command(self, *args, timeout=600):
-        return subprocess.run([str(self.root / 'rclone'), '--config', str(self.root / 'rclone.conf'), *args],
-                              check=True, capture_output=True, text=True, timeout=timeout)
+        if self._client is not None:
+            return True
+        try:
+            mod = _load_drive_client_module()
+            return bool(mod.NativeDriveClient.is_auth_file_valid(self._auth_path()))
+        except Exception:
+            return False
 
     def get(self, key, target):
+        mod = _load_drive_client_module()
+        relpath = 'plugins/' + str(key).lstrip('/')
         try:
-            self.command('copyto', '--ignore-times', 'studio:native-comfy/plugins/' + key, str(target))
-            return True
-        except subprocess.CalledProcessError as exc:
-            if exc.returncode in {3, 4}:  # rclone directory/file not found, not network failure
-                return False
-            raise RuntimeError('Drive download failed; inspect rclone connectivity (credentials omitted)') from None
+            client = self._get_client()
+            res = client.download_relpath(relpath, Path(target), verify_md5=True)
+            return res is not None
+        except mod.DriveNotFoundError:
+            return False
+        except mod.DriveClientError as exc:
+            raise RuntimeError(f'Drive download failed ({key}): {exc}') from None
 
     def get_objects(self, names: list[str], target_dir: Path) -> None:
         if not names:
             return
+        mod = _load_drive_client_module()
+        target_dir = Path(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile('w', dir=target_dir, prefix='.rclone-files-', delete=False) as handle:
-            list_path = Path(handle.name)
-            handle.write('\n'.join(sorted(set(names))) + '\n')
+        wanted = sorted(set(names))
         try:
-            self.command(
-                'copy',
-                '--files-from-raw', str(list_path),
-                '--ignore-times',
-                '--transfers', '8',
-                '--checkers', '8',
-                '--multi-thread-streams', '4',
-                '--multi-thread-cutoff', '16M',
-                '--buffer-size', '32M',
-                '--retries', '3',
-                '--low-level-retries', '10',
-                'studio:native-comfy/plugins/objects',
-                str(target_dir),
+            client = self._get_client()
+            listed = client.list_folder('plugins/objects', recursive=False)
+        except mod.DriveClientError as exc:
+            raise RuntimeError(f'Drive download failed (plugins/objects): {exc}') from None
+
+        by_name: dict[str, dict] = {}
+        wanted_set = set(wanted)
+        for item in listed:
+            name = str(item.get('name') or '')
+            if name not in wanted_set or not item.get('id'):
+                continue
+            prev = by_name.get(name)
+            if prev is None or (str(item.get('modifiedTime') or ''), str(item.get('id') or '')) > (
+                str(prev.get('modifiedTime') or ''),
+                str(prev.get('id') or ''),
+            ):
+                by_name[name] = item
+
+        to_download = [name for name in wanted if name in by_name]
+        if not to_download:
+            return
+
+        def _fetch(name: str) -> None:
+            meta = by_name[name]
+            expected_md5 = str(meta.get('md5Checksum') or '').lower() or None
+            expected_size = int(meta['size']) if meta.get('size') is not None else None
+            client.download_file(
+                str(meta['id']),
+                target_dir / name,
+                expected_md5=expected_md5,
+                expected_size=expected_size,
             )
-        except subprocess.CalledProcessError as exc:
-            if exc.returncode not in {3, 4}:
-                raise RuntimeError('Drive download failed; inspect rclone connectivity (credentials omitted)') from None
-        finally:
-            list_path.unlink(missing_ok=True)
+
+        try:
+            with ThreadPoolExecutor(max_workers=min(8, max(1, len(to_download)))) as pool:
+                futures = [pool.submit(_fetch, name) for name in to_download]
+                for fut in futures:
+                    fut.result()
+        except mod.DriveClientError as exc:
+            raise RuntimeError(f'Drive download failed (plugins/objects): {exc}') from None
 
     def put(self, source, key):
+        mod = _load_drive_client_module()
         source = Path(source)
-        remote_target = 'studio:native-comfy/plugins/' + key
+        relpath = 'plugins/' + str(key).lstrip('/')
         try:
-            extra = ('--drive-chunk-size', '64M') if key.endswith('.tar.gz') else ()
-            self.command('copyto', '--ignore-times', *extra, str(source), remote_target)
-            # For large plugin archives, verify via server-side MD5 hash instead of re-downloading
-            # up to hundreds of MBs; fall back to read-after-write if MD5 is unavailable.
-            if key.endswith('.tar.gz') and source.stat().st_size >= 1024**2:
-                try:
-                    with source.open('rb') as handle:
-                        local_md5 = hashlib.file_digest(handle, 'md5').hexdigest().lower()
-                    res = self.command('md5sum', remote_target, timeout=120)
-                    remote_line = (res.stdout or '').strip().splitlines()
-                    if remote_line:
-                        remote_md5 = remote_line[0].split(None, 1)[0].strip().lower()
-                        if len(remote_md5) == 32 and remote_md5 == local_md5:
-                            return
-                        if len(remote_md5) == 32:
-                            raise RuntimeError('Drive remote MD5 checksum mismatch: ' + key)
-                except subprocess.CalledProcessError:
-                    pass
-            # Read after write ensures the object is in Drive, not merely queued locally.
-            with tempfile.TemporaryDirectory() as temp:
-                check = Path(temp) / 'verify'
-                if not self.get(key, check) or file_hash(check) != file_hash(source):
-                    raise RuntimeError('Drive read-after-write checksum mismatch: ' + key)
-        except subprocess.CalledProcessError:
-            raise RuntimeError('Drive upload failed (credentials omitted)') from None
+            client = self._get_client()
+            if relpath.endswith('.tar.gz'):
+                client.upload_archive(relpath, source, chunk_mb=64)
+            else:
+                client.upsert_by_file_id(relpath, source)
+        except mod.DriveClientError as exc:
+            raise RuntimeError(f'Drive upload failed ({key}): {exc}') from None
 
     def get_env_cache(self, name: str, target: Path) -> bool:
         if not self.available():
             return False
+        mod = _load_drive_client_module()
+        target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True)
+        relpath = 'env-cache/' + str(name).lstrip('/')
         try:
-            extra = (
-                ('--multi-thread-streams', '8', '--multi-thread-cutoff', '32M', '--buffer-size', '64M')
-                if name.endswith('.tar.gz')
-                else ()
-            )
-            self.command(
-                'copyto', '--ignore-times', *extra, '--retries', '3', '--low-level-retries', '10',
-                'studio:native-comfy/env-cache/' + name, str(target),
-            )
-            return target.is_file()
-        except subprocess.CalledProcessError as exc:
-            if exc.returncode in {3, 4}:
-                return False
+            client = self._get_client()
+            res = client.download_relpath(relpath, target, verify_md5=True)
+            return bool(res is not None and target.is_file())
+        except (mod.DriveClientError, OSError):
             return False
 
     def put_env_cache(self, source: Path, name: str, *, verify: bool = False) -> None:
-        extra = ('--drive-chunk-size', '128M') if name.endswith('.tar.gz') else ()
-        self.command(
-            'copyto', '--ignore-times', *extra, '--retries', '3', '--low-level-retries', '10',
-            str(source), 'studio:native-comfy/env-cache/' + name, timeout=900,
-        )
+        mod = _load_drive_client_module()
+        source = Path(source)
+        relpath = 'env-cache/' + str(name).lstrip('/')
+        try:
+            client = self._get_client()
+            if name.endswith('.tar.gz'):
+                client.upload_archive(relpath, source, chunk_mb=64)
+            else:
+                client.upsert_by_file_id(relpath, source)
+        except mod.DriveClientError as exc:
+            raise RuntimeError(f'Drive env-cache upload failed ({name}): {exc}') from None
         if verify:
             with tempfile.TemporaryDirectory() as temp:
                 check = Path(temp) / 'verify'
@@ -686,33 +729,85 @@ class Remote:
     def prune_env_cache(self, keep: int = 3) -> None:
         if not self.available() or keep < 1:
             return
+        mod = _load_drive_client_module()
         try:
-            res = self.command('lsf', '--format', 'tp', '--separator', '\t', 'studio:native-comfy/env-cache')
-        except subprocess.CalledProcessError:
+            client = self._get_client()
+            items = client.list_folder('env-cache', recursive=False)
+        except mod.DriveClientError:
             return
-        metas = []
-        legacy_files: list[str] = []
-        for line in res.stdout.splitlines():
-            parts = line.strip().split('\t', 1)
-            if len(parts) != 2:
-                continue
-            ts, fname = parts[0], parts[1].strip()
-            if fname.startswith(('native-env-v1-', 'native-env-v2-', 'native-env-v3-')) and fname.endswith(('.meta.json', '.tar.gz')):
-                legacy_files.append(fname)
-            elif fname.startswith('native-env-v4-') and fname.endswith('.meta.json'):
-                metas.append((ts, fname[:-len('.meta.json')]))
-        for fname in sorted(set(legacy_files)):
+
+        def _trash_quietly(file_id: str) -> None:
             try:
-                self.command('deletefile', f'studio:native-comfy/env-cache/{fname}', timeout=120)
-            except subprocess.CalledProcessError:
+                client.trash_by_file_id(file_id)
+            except mod.DriveClientError:
                 pass
-        metas.sort(key=lambda item: item[0], reverse=True)
-        for _, stale_key in metas[keep:]:
-            for suffix in ('.meta.json', '.tar.gz'):
-                try:
-                    self.command('deletefile', f'studio:native-comfy/env-cache/{stale_key}{suffix}', timeout=120)
-                except subprocess.CalledProcessError:
-                    pass
+
+        legacy_ids: list[str] = []
+        v4_groups: dict[str, dict[str, list[dict]]] = {}
+        for item in items:
+            fid = str(item.get('id') or '')
+            fname = str(item.get('name') or '').strip()
+            if not fid or not fname:
+                continue
+            if fname.startswith(('native-env-v1-', 'native-env-v2-', 'native-env-v3-')) and fname.endswith(
+                ('.meta.json', '.tar.gz')
+            ):
+                legacy_ids.append(fid)
+            elif fname.startswith('native-env-v4-') and fname.endswith('.meta.json'):
+                key = fname[: -len('.meta.json')]
+                v4_groups.setdefault(key, {'meta': [], 'tar': []})['meta'].append(item)
+            elif fname.startswith('native-env-v4-') and fname.endswith('.tar.gz'):
+                key = fname[: -len('.tar.gz')]
+                v4_groups.setdefault(key, {'meta': [], 'tar': []})['tar'].append(item)
+
+        for fid in legacy_ids:
+            _trash_quietly(fid)
+
+        def _sort_newest(entries: list[dict]) -> list[dict]:
+            return sorted(
+                entries,
+                key=lambda e: (str(e.get('modifiedTime') or ''), str(e.get('id') or '')),
+                reverse=True,
+            )
+
+        complete_groups: list[tuple[str, str, dict[str, list[dict]]]] = []
+        incomplete_meta_only: list[dict[str, list[dict]]] = []
+
+        for key, group in v4_groups.items():
+            metas = _sort_newest(group['meta'])
+            tars = _sort_newest([t for t in group['tar'] if int(t.get('size') or 0) > 0])
+            zero_tars = [t for t in group['tar'] if int(t.get('size') or 0) <= 0]
+            group['meta'] = metas
+            group['tar'] = tars
+            if metas and tars:
+                newest_ts = max(
+                    str(metas[0].get('modifiedTime') or ''),
+                    str(tars[0].get('modifiedTime') or ''),
+                )
+                complete_groups.append((newest_ts, key, group))
+                for z in zero_tars:
+                    _trash_quietly(str(z['id']))
+            elif metas and not tars:
+                # Broken restore point (meta without valid tar archive): never counts toward keep.
+                incomplete_meta_only.append({'meta': metas, 'tar': zero_tars})
+            # Note: tar-only groups are left untouched in case another process is mid-upload before writing .meta.json.
+
+        complete_groups.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+        # Preserve at least `keep` complete valid pairs; clean up duplicate files within kept pairs.
+        for _, _, group in complete_groups[:keep]:
+            for dup in group['meta'][1:] + group['tar'][1:]:
+                _trash_quietly(str(dup['id']))
+
+        # Trash stale complete version groups in (.meta.json + .tar.gz) pairs.
+        for _, _, group in complete_groups[keep:]:
+            for entry in group['meta'] + group['tar']:
+                _trash_quietly(str(entry['id']))
+
+        # Trash broken meta-only orphans.
+        for orphan in incomplete_meta_only:
+            for entry in orphan['meta'] + orphan['tar']:
+                _trash_quietly(str(entry['id']))
 
 
 def _venv_site_candidates(venv_dir: Path | None) -> list[Path]:

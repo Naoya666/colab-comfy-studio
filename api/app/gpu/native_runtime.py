@@ -846,6 +846,25 @@ def _mount_error(log, secret):
     return text.strip()[-1200:] or "rclone 未提供错误详情"
 
 
+def _write_drive_auth(root, secret) -> Path | None:
+    required = ("refresh_token", "client_id", "client_secret", "owner_folder_id")
+    if not all(secret.get(k) for k in required):
+        return None
+    auth_path = root / "drive-auth.json"
+    payload = {
+        "client_id": secret["client_id"],
+        "client_secret": secret["client_secret"],
+        "refresh_token": secret["refresh_token"],
+        "access_token": secret.get("access_token") or "",
+        "expires_at": secret.get("expires_at") or secret.get("access_token_expires_at") or 0,
+        "owner_folder_id": secret["owner_folder_id"],
+        "native_drive_subdir": secret.get("native_drive_subdir") or "native-comfy",
+        "lease_id": secret.get("lease_id") or "",
+    }
+    _write_secret(auth_path, json.dumps(payload, ensure_ascii=False, indent=2))
+    return auth_path
+
+
 def _write_rclone_config(root, secret) -> Path | None:
     required = ("access_token", "refresh_token", "client_id", "client_secret", "owner_folder_id")
     if not all(secret.get(k) for k in required):
@@ -1254,6 +1273,7 @@ def run(root, payload, stages):
                     if index_future is not None:
                         index_future.result()
                     stages.start("native_drive")
+                    _write_drive_auth(ROOT, secret)
                     _write_rclone_config(ROOT, secret)
 
                     def _finish_apt_and_mount():
@@ -1268,6 +1288,7 @@ def run(root, payload, stages):
                     if use_cloudflare:
                         install_cloudflared(ROOT, worker)
                     stages.start("native_drive")
+                    _write_drive_auth(ROOT, secret)
                     if not local:
                         _index_models(secret, worker)
                     mount = mount_drive(ROOT, secret)
@@ -1312,6 +1333,12 @@ def run(root, payload, stages):
                         extra.write_text(json.dumps(model_paths(mount)))
 
                 shutil.copyfile(Path(__file__).with_name("node_persistence.py"), ROOT / "node_persistence.py")
+                drive_client_src = Path(__file__).with_name("native_drive_client.py")
+                if drive_client_src.is_file():
+                    shutil.copyfile(drive_client_src, ROOT / "native_drive_client.py")
+                drive_sync_src = Path(__file__).with_name("native_drive_sync.py")
+                if drive_sync_src.is_file():
+                    shutil.copyfile(drive_sync_src, ROOT / "native_drive_sync.py")
                 venv_dir = ROOT / "venv"
                 venv_python = worker.ensure_domain_venv(venv_dir)
                 venv_env = worker.domain_python_env(venv_dir)

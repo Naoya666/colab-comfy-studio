@@ -163,6 +163,14 @@ def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | 
         extra_modules["node_persistence.py"] = base64.b64encode(
             Path(__file__).with_name("node_persistence.py").read_bytes()
         ).decode("ascii")
+        extra_modules["native_drive_client.py"] = base64.b64encode(
+            Path(__file__).with_name("native_drive_client.py").read_bytes()
+        ).decode("ascii")
+        sync_module = Path(__file__).with_name("native_drive_sync.py")
+        if sync_module.is_file():
+            extra_modules["native_drive_sync.py"] = base64.b64encode(
+                sync_module.read_bytes()
+            ).decode("ascii")
         extra_modules["native_runtime.py"] = base64.b64encode(
             Path(__file__).with_name("native_runtime.py").read_bytes()
         ).decode("ascii")

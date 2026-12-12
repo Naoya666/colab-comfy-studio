@@ -839,7 +839,11 @@ def test_restore_dependencies_prestartup_deduplicates_scans_and_rechecks_on_rebo
     assert len(scan_calls) == 2
 
 
-def test_parallel_restore_uses_rclone_files_from_and_verifies_sha256(setup, tmp_path, monkeypatch):
+def test_parallel_restore_uses_drive_api_batch_listing_and_verifies_sha256(setup, tmp_path, monkeypatch):
+    from app.gpu.native_drive_client import write_drive_auth_file
+
+    from tests.gpu.mock_drive_v3 import MockDriveV3
+
     new, drive = setup
     first = new('first')
     add(first, 'alpha', version=1)
@@ -847,47 +851,71 @@ def test_parallel_restore_uses_rclone_files_from_and_verifies_sha256(setup, tmp_
     manifest = sync(first)['manifest']
     assert len(manifest['plugins']) == 2
 
-    target_vm = tmp_path / 'vm-rclone'
+    mock_drive = MockDriveV3(enforce_auth=True)
+    mock_drive.install_urllib(monkeypatch)
+    ids = mock_drive.seed_native_layout('owner-1')
+
+    # Mirror published plugin manifests and archives into MockDriveV3
+    for rel in ('head.json', 'pending.json'):
+        src = drive.path / rel
+        if src.is_file():
+            mock_drive.put_file(rel, ids['plugins'], src.read_bytes(), mime='application/json')
+    for obj in (drive.path / 'objects').glob('*.tar.gz'):
+        mock_drive.put_file(obj.name, ids['objects'], obj.read_bytes(), mime='application/gzip')
+
+    def _seed_auth(vm_root: Path) -> None:
+        write_drive_auth_file(
+            vm_root / 'drive-auth.json',
+            {
+                'client_id': mock_drive.client_id,
+                'client_secret': mock_drive.client_secret,
+                'refresh_token': mock_drive.refresh_token,
+                'access_token': 'mock-access-token-1',
+                'expires_at': 9_999_999_999.0,
+                'owner_folder_id': ids['owner'],
+                'native_drive_subdir': 'native-comfy',
+                'lease_id': 'lease-restore-1',
+            },
+        )
+
+    target_vm = tmp_path / 'vm-drive-api'
     comfy = target_vm / 'ComfyUI'
     (comfy / 'custom_nodes').mkdir(parents=True)
-    (target_vm / 'rclone').write_text('#!/bin/sh\n')
-    (target_vm / 'rclone.conf').write_text('[studio]\n')
+    _seed_auth(target_vm)
 
-    rclone_calls = []
+    # Ensure zero rclone subprocess invocations during restore
+    real_subproc_run = p.subprocess.run
 
-    class BatchRemote(p.Remote):
-        def get(self, key, target):
-            return drive.get(key, target)
+    def _forbid_rclone(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and any('rclone' in str(part) for part in cmd):
+            raise AssertionError(f'rclone must not be invoked: {cmd}')
+        return real_subproc_run(cmd, *args, **kwargs)
 
-        def command(self, *args, timeout=600):
-            rclone_calls.append(args)
-            assert args[0] == 'copy' and '--files-from-raw' in args
-            list_file = Path(args[args.index('--files-from-raw') + 1])
-            dest_dir = Path(args[-1])
-            for name in list_file.read_text().splitlines():
-                if name.strip():
-                    shutil.copyfile(drive.path / 'objects' / name.strip(), dest_dir / name.strip())
-            return SimpleNamespace(returncode=0, stdout='', stderr='')
+    monkeypatch.setattr(p.subprocess, 'run', _forbid_rclone)
 
-    pers = p.Persistence(target_vm, comfy, target_vm / 'user', BatchRemote(target_vm))
+    pers = p.Persistence(target_vm, comfy, target_vm / 'user', p.Remote(target_vm))
+    mock_drive.request_log.clear()
     restored = pers.restore()
-    assert len(rclone_calls) == 1  # Single batch rclone copy for both plugins!
     assert [x['path'] for x in restored] == ['alpha', 'beta']
 
-    # Corrupt remote archive still rejected even when returned by batch rclone copy
+    # Single metadata listing of plugins/objects for both archives!
+    objects_list_calls = [
+        r for r in mock_drive.request_log
+        if r['method'] == 'GET' and r['path'] == '/drive/v3/files' and ids['objects'] in r['url']
+    ]
+    assert len(objects_list_calls) == 1
+
+    # Corrupt remote archive still rejected even when downloaded via Drive API batch get_objects
     bad_vm = tmp_path / 'vm-corrupt'
     (bad_vm / 'ComfyUI' / 'custom_nodes').mkdir(parents=True)
-    (bad_vm / 'rclone').write_text('#!/bin/sh\n')
-    (bad_vm / 'rclone.conf').write_text('[studio]\n')
+    _seed_auth(bad_vm)
+    first_obj = mock_drive.children(ids['objects'])[0]
+    corrupt_bytes = b'corrupted-bytes'
+    mock_drive.content[first_obj['id']] = corrupt_bytes
+    mock_drive.files[first_obj['id']]['md5Checksum'] = hashlib.md5(corrupt_bytes).hexdigest()
+    mock_drive.files[first_obj['id']]['size'] = str(len(corrupt_bytes))
 
-    class CorruptBatchRemote(BatchRemote):
-        def command(self, *args, timeout=600):
-            res = super().command(*args, timeout=timeout)
-            dest_dir = Path(args[-1])
-            next(dest_dir.glob('*.tar.gz')).write_bytes(b'corrupted-bytes')
-            return res
-
-    bad_pers = p.Persistence(bad_vm, bad_vm / 'ComfyUI', bad_vm / 'user', CorruptBatchRemote(bad_vm))
+    bad_pers = p.Persistence(bad_vm, bad_vm / 'ComfyUI', bad_vm / 'user', p.Remote(bad_vm))
     with pytest.raises(RuntimeError, match='Corrupt plugin cache'):
         bad_pers.restore()
 

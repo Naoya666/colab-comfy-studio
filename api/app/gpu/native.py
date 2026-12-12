@@ -1079,11 +1079,15 @@ def runtime_secrets(repo, job):
                      "download_min_parallel_mb": int(settings.native_comfy_download_min_parallel_mb),
                      "directories": model_dependencies.directories(),
                      "rules": model_dependencies.rules()}
+        from .native_drive_scope import native_drive_subdir
+
         return {"owner_folder_id": drive._owner_folder_id, "models_folder_id": cache["folder_id"],
+                "native_drive_subdir": native_drive_subdir(),
                 "lease_id": job.get("lease_id"),
                 "client_id": client_id, "client_secret": client_secret,
                 "refresh_token": refresh_token,
                 "access_token": cache["access_token"],
+                "access_token_expires_at": cred.get("expires_at") or 0,
                 "connection_mode": mode, **cf_secrets, **storage, **extra, "max_upload_mb": settings.native_comfy_max_upload_mb,
                 "models": [] if local else ready_models(repo, job["owner_id"], drive.account_id)}
     finally:
