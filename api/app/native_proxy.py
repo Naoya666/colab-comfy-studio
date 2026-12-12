@@ -949,6 +949,7 @@ class NativeGateway:
                                     workflow_title=prompt_attribution.get("workflow_title"),
                                     origin=str(prompt_attribution.get("origin") or "external"),
                                     api_key_name=prompt_attribution.get("api_key_name"),
+                                    lease_id=lease.get("id"),
                                 )
                             except Exception:
                                 pass
@@ -967,7 +968,9 @@ class NativeGateway:
                                     lease["owner_id"],
                                     prompt_id,
                                     pairs,
+                                    lease_id=lease.get("id"),
                                 )
+                                await asyncio.to_thread(native.sync_output_completions, repo, lease)
                         except Exception:
                             pass
                         data = {prompt_id: item} if item is not None else {}
@@ -1017,6 +1020,7 @@ class NativeGateway:
                                                 workflow_title=prompt_attribution.get("workflow_title"),
                                                 origin=str(prompt_attribution.get("origin") or "canvas"),
                                                 api_key_name=prompt_attribution.get("api_key_name"),
+                                                lease_id=lease.get("id"),
                                             )
                                     else:
                                         pid = normalized_internal.rsplit("/", 1)[1]
@@ -1028,7 +1032,9 @@ class NativeGateway:
                                                 lease["owner_id"],
                                                 pid,
                                                 pairs,
+                                                lease_id=lease.get("id"),
                                             )
+                                            await asyncio.to_thread(native.sync_output_completions, repo, lease)
                             except Exception:
                                 pass
                             cleaned = [

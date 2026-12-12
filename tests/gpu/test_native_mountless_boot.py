@@ -18,20 +18,15 @@ def test_disable_rclone_mount_flag_default_and_override(monkeypatch):
     assert native.native_optimization_flags()["NATIVE_DISABLE_RCLONE_MOUNT"] == "1"
 
 
-def test_install_system_apt_excludes_fuse3_when_mountless():
+def test_install_system_apt_never_installs_fuse3():
     cmds: list[list[str]] = []
     worker = SimpleNamespace(_run=lambda cmd, **kw: cmds.append(list(cmd)))
 
-    native_runtime._install_system_apt(worker, include_fuse=False)
+    native_runtime._install_system_apt(worker)
     assert len(cmds) == 2
     assert cmds[0][:2] == ["apt-get", "update"]
     assert "mesa-vulkan-drivers" in cmds[1]
     assert "fuse3" not in cmds[1]
-
-    cmds.clear()
-    native_runtime._install_system_apt(worker)
-    assert "fuse3" in cmds[1]
-    assert "mesa-vulkan-drivers" in cmds[1]
 
 
 @pytest.mark.parametrize("parallel_flag", ["1", "0"])
@@ -51,12 +46,28 @@ def test_mountless_run_skips_fuse_and_rclone_and_uses_canary_workspace(tmp_path,
     monkeypatch.setattr(native_runtime, "verify_manager", lambda *a, **kw: None)
     monkeypatch.setattr(native_runtime, "wait_for_tunnel", lambda *a, **kw: None)
 
-    def _forbidden(*_a, **_kw):
-        raise AssertionError("rclone / mount_drive must never be invoked in mountless mode")
+    assert not hasattr(native_runtime, "install_rclone")
+    assert not hasattr(native_runtime, "mount_drive")
 
-    monkeypatch.setattr(native_runtime, "install_rclone", _forbidden)
-    monkeypatch.setattr(native_runtime, "_write_rclone_config", _forbidden)
-    monkeypatch.setattr(native_runtime, "mount_drive", _forbidden)
+    hydrate_calls: list[dict] = []
+    monkeypatch.setattr(
+        native_runtime,
+        "hydrate_workspace",
+        lambda r, w, *, local_min_free_gb=20: hydrate_calls.append({"root": r, "min_free_gb": local_min_free_gb}),
+    )
+    sync_start_calls: list[dict] = []
+
+    def _fake_start_sync(r, w, s, *, local_min_free_gb=20, startup_timeout=30.0):
+        sync_start_calls.append({"root": r, "min_free_gb": local_min_free_gb})
+        proc = SimpleNamespace(pid=5573, poll=lambda: None, terminate=lambda: None, wait=lambda **k: 0)
+        return proc, {
+            "sync_pid": 5573,
+            "sync_start_id": "sid-5573",
+            "sync_args": ["python3", str(r / "native_drive_sync.py"), "serve"],
+            "sync_addr": "127.0.0.1:5573",
+        }
+
+    monkeypatch.setattr(native_runtime, "start_drive_sync", _fake_start_sync)
 
     apt_calls: list[list[str]] = []
     popen_calls: list[list[str]] = []
@@ -103,7 +114,6 @@ def test_mountless_run_skips_fuse_and_rclone_and_uses_canary_workspace(tmp_path,
     job_root.mkdir()
     payload = {
         "native_flags": {
-            "NATIVE_DISABLE_RCLONE_MOUNT": "1",
             "NATIVE_PARALLEL_BOOTSTRAP": parallel_flag,
         },
         "snapshot": {"manifest": {"comfy_commit": "deadbeef"}},
@@ -128,7 +138,6 @@ def test_mountless_run_skips_fuse_and_rclone_and_uses_canary_workspace(tmp_path,
         },
     }
 
-    monkeypatch.setenv("NATIVE_DISABLE_RCLONE_MOUNT", "0")
     monkeypatch.setenv("NATIVE_PARALLEL_BOOTSTRAP", "1")
     artifacts = native_runtime.run(job_root, payload, stages)
 
@@ -138,6 +147,10 @@ def test_mountless_run_skips_fuse_and_rclone_and_uses_canary_workspace(tmp_path,
     assert not (root / "rclone").exists()
     assert not (root / "rclone.conf").exists()
     assert not (root / "drive").exists()
+    assert len(hydrate_calls) == 1
+    assert len(sync_start_calls) == 1
+    assert (root / "sync-token").is_file()
+    assert (root / "sync-token").stat().st_mode & 0o777 == 0o600
 
     ws = root / "workspace" / "native-comfy-canary"
     for sub in ("user", "input", "output", "warmup"):
@@ -161,14 +174,16 @@ def test_mountless_run_skips_fuse_and_rclone_and_uses_canary_workspace(tmp_path,
     assert comfy_cmd[comfy_cmd.index("--output-directory") + 1] == str(ws / "output")
 
     state_doc = json.loads((root / "state.json").read_text(encoding="utf-8"))
-    assert state_doc["mountless_mode"] is True
+    assert state_doc["drive_sync_mode"] == "drive_api_v3"
     assert state_doc["native_drive_subdir"] == "native-comfy-canary"
     assert state_doc["workspace_dir"] == str(ws)
+    assert state_doc["sync_pid"] == 5573
+    assert state_doc["sync_addr"] == "127.0.0.1:5573"
     assert "rclone_pid" not in state_doc
     assert "rclone_args" not in state_doc
 
     evidence = json.loads((job_root / "outputs" / "native-ready.json").read_text(encoding="utf-8"))
-    assert evidence["mountless_mode"] is True
+    assert evidence["drive_sync_mode"] == "drive_api_v3"
     assert evidence["native_drive_subdir"] == "native-comfy-canary"
 
 
@@ -180,7 +195,6 @@ def test_mountless_rejects_drive_mount_storage_mode(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "runtime_worker", worker)
     stages = SimpleNamespace(start=lambda *a: None, end=lambda: None, timings={})
     payload = {
-        "native_flags": {"NATIVE_DISABLE_RCLONE_MOUNT": "1"},
         "snapshot": {"manifest": {"comfy_commit": "deadbeef"}},
         "native_secrets": {
             "connection_mode": "native_ssh",
@@ -188,23 +202,38 @@ def test_mountless_rejects_drive_mount_storage_mode(tmp_path, monkeypatch):
             "native_drive_subdir": "native-comfy-canary",
         },
     }
-    monkeypatch.setenv("NATIVE_DISABLE_RCLONE_MOUNT", "0")
     with pytest.raises(RuntimeError, match="local model storage mode"):
         native_runtime.run(tmp_path, payload, stages)
 
 
-def test_probe_in_mountless_mode_skips_rclone_rc(tmp_path, monkeypatch):
+def test_probe_queries_5573_with_bearer_and_skips_rclone_rc(tmp_path, monkeypatch):
+    from urllib.request import Request
+
     probe_src = native_runtime.EXTENSION[
         native_runtime.EXTENSION.index("def open_writes():") : native_runtime.EXTENSION.index("def index_status(")
     ]
     patched_src = probe_src.replace('Path("/content/ai-studio/native")', f"Path({str(tmp_path)!r})")
-    (tmp_path / "mountless-mode.json").write_text(json.dumps({"enabled": True}), encoding="utf-8")
+    (tmp_path / "sync-token").write_text("secret-sync-token-xyz\n", encoding="utf-8")
 
     def _fake_urlopen(req, timeout=5):
         url = req.full_url if hasattr(req, "full_url") else str(req)
         if "5572" in url:
-            raise AssertionError("probe() must not query rclone RC port 5572 in mountless mode")
-        assert "/manager/queue/status" in url
+            raise AssertionError("probe() must never query rclone RC port 5572")
+        if "5573/status" in url:
+            assert req.get_header("Authorization") == "Bearer secret-sync-token-xyz"
+            body = json.dumps({
+                "ok": True,
+                "uploads_queued": 0,
+                "uploads_in_progress": 0,
+                "errored_files": 0,
+                "open_writes": 0,
+                "completed_count": 3,
+                "last_sync_at": 1700000000.0,
+                "secret_should_be_stripped": "nope",
+            }).encode()
+        else:
+            assert "/manager/queue/status" in url
+            body = b'{"is_processing": false, "in_progress_count": 0, "pending_count": 0, "total_count": 0, "done_count": 0}'
 
         class _Resp:
             def __enter__(self):
@@ -214,7 +243,7 @@ def test_probe_in_mountless_mode_skips_rclone_rc(tmp_path, monkeypatch):
                 return False
 
             def read(self):
-                return b'{"is_processing": false, "in_progress_count": 0, "pending_count": 0, "total_count": 0, "done_count": 0}'
+                return body
 
         return _Resp()
 
@@ -222,11 +251,13 @@ def test_probe_in_mountless_mode_skips_rclone_rc(tmp_path, monkeypatch):
         "os": __import__("os"),
         "json": json,
         "Path": Path,
-        "Request": native_runtime.urlopen,
+        "Request": Request,
         "urlopen": _fake_urlopen,
     }
     exec(compile(patched_src, "probe_test", "exec"), ns)
     result = ns["probe"](check_plugins=False)
-    assert result["mountless_mode"] is True
     assert result["busy"] is False
     assert result["busy_reason"] is None
+    assert result["drive_sync"]["ok"] is True
+    assert result["drive_sync"]["completed_count"] == 3
+    assert "secret_should_be_stripped" not in result["drive_sync"]

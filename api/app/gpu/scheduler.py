@@ -2696,10 +2696,15 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
         next_epoch = float(lease.get("cleanup_next_epoch") or 0)
         if self.clock() < next_epoch or (observation == "unknown" and not lease.get("force_stop")):
             return job
-        if lease.get("native_ready") and not lease.get("force_stop"):
+        if (
+            lease.get("native_comfy")
+            and (lease.get("native_ready") or lease.get("native_draining"))
+            and not lease.get("force_stop")
+        ):
             from .native import protect_lease
             if protect_lease(self.store, lease, self.clock, check_remote=observation is None):
                 return job
+            lease = self._get("leases", lease["id"], job["owner_id"]) or lease
         from .credential_lifecycle import confirmed_unallocated_lease
 
         explicit_no_remote = confirmed_unallocated_lease(lease)
@@ -2748,6 +2753,27 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                     if not confirmed and observation == "present":
                         lease = self._record_confirmed_runtime_before_delete(job, lease, handle, status)
                 if not confirmed and (observation != "unknown" or lease.get("force_stop")):
+                    if lease.get("native_comfy"):
+                        from .native import close_ssh_session, ensure_native_drained
+
+                        drain_status = ensure_native_drained(
+                            self.store,
+                            lease,
+                            clock=self.clock,
+                            check_remote=False,
+                            remote_deleted=False,
+                            provider_factory=self._provider,
+                        )
+                        if drain_status == "wait":
+                            return job
+                        if drain_status == "quarantined":
+                            return self._set_state(
+                                job,
+                                "failed",
+                                "Native Drive sync drain failed; instance quarantined",
+                                error_code="native_drain_quarantined",
+                            )
+                        close_ssh_session(lease)
                     response = provider.delete(handle)
                     # A truthy response is not enough: providers may return an
                     # accepted/pending response before the remote runtime is gone.

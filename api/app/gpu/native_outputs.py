@@ -73,7 +73,7 @@ SNAPSHOT_SCHEMA = 1
 SNAPSHOT_KIND = "native_outputs_index"
 
 _OUTPUT_ITEM_FIELDS = (
-    "id,name,mimeType,size,parents,md5Checksum,createdTime,modifiedTime,thumbnailLink,"
+    "id,name,mimeType,size,parents,md5Checksum,createdTime,modifiedTime,thumbnailLink,appProperties,"
     "imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis)"
 )
 
@@ -695,7 +695,14 @@ def _build_output_item(
         parents = entry.get("parents")
         if isinstance(parents, list):
             resolved_parent = next((p for p in parents if isinstance(p, str) and p), None)
-    return {
+    raw_app_props = entry.get("appProperties")
+    app_properties: dict[str, str] = {}
+    if isinstance(raw_app_props, dict):
+        for k in ("st_l", "st_rh", "st_p", "st_u"):
+            v = raw_app_props.get(k)
+            if isinstance(v, str) and v.strip():
+                app_properties[k] = v.strip()
+    item_doc = {
         "id": fid,
         "filename": name,
         "subfolder": subfolder,
@@ -716,6 +723,9 @@ def _build_output_item(
         "account_id": account_id,
         "account_alias": account_alias,
     }
+    if app_properties:
+        item_doc["app_properties"] = app_properties
+    return item_doc
 
 
 def _bulk_scan_output_tree(

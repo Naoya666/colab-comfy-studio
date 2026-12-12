@@ -229,7 +229,18 @@ class CuGuardService:
                     is_training = data.get("instance_pool") == "training"
                     lease_data = self.repo._row(lease) if lease and lease.owner_id == owner and lease.state != "deleted" else None
                     ssh_drain = resolve_lease_connection_mode(lease_data) == SSH
-                    if forced and lease_data and NativeSshSessionRef.from_lease(lease_data) and not lease_data.get("force_stop"):
+                    if (
+                        forced
+                        and lease_data
+                        and NativeSshSessionRef.from_lease(lease_data)
+                        and not lease_data.get("force_stop")
+                        and not (
+                            native
+                            and (lease_data.get("native_ready") or lease_data.get("native_draining"))
+                            and not lease_data.get("native_sync_drained_at")
+                            and not lease_data.get("native_hard_fuse_drain_done")
+                        )
+                    ):
                         disconnected.append(lease_data)
                     now_ts = float(self.clock())
                     grace_deadline: float | None = None

@@ -1,7 +1,8 @@
 """Colab native service bootstrap. Shipped beside the existing trusted worker.
 
-Uses native ComfyUI directories and rclone's bounded on-demand VFS cache; it
-never copies the whole Drive or preloads VRAM.
+Uses local SSD ComfyUI directories with the pure-Python Google Drive API v3
+incremental sync daemon (`native_drive_sync.py`); never installs FUSE/rclone,
+never copies the whole Drive, and never preloads VRAM.
 """
 from __future__ import annotations
 
@@ -10,20 +11,19 @@ import importlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import time
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path("/content/ai-studio/native")
-RCLONE_VERSION = "v1.70.3"
-RCLONE_SHA256 = "7d69057e69385f6514a9684c7eaa424d972096b130284bb34dd967c4ed4f9dad"
+SYNC_DEFAULT_ADDR = "127.0.0.1:5573"
 TUNNEL_METRICS_ADDR = "127.0.0.1:20241"
 CATEGORIES = ("checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "vae", "loras", "controlnet",
               "embeddings", "upscale_models", "clip_vision", "style_models", "vae_approx", "diffusers",
@@ -81,8 +81,7 @@ else:
 
 def open_writes():
     root = Path("/content/ai-studio/native")
-    mountless = (root / "mountless-mode.json").is_file()
-    prefix = str(root / "workspace") + "/" if mountless else "/content/ai-studio/native/drive/"
+    prefix = str(root / "workspace") + "/"
     for process in Path("/proc").glob("[0-9]*"):
         try:
             for fd in (process / "fd").iterdir():
@@ -94,7 +93,8 @@ def open_writes():
                     # session. This is not an outstanding user-data write.
                     if target.endswith(("/user/comfyui.log", "/user/comfyui_8188.log")):
                         continue
-                    if mountless and target.endswith(("-wal", "-shm", "-journal")):
+                    # SQLite WAL/SHM/journal sidecars are snapshotted safely by native_drive_sync.
+                    if target.endswith(("-wal", "-shm", "-journal")):
                         continue
                     info = (process / "fdinfo" / fd.name).read_text()
                     flags = next(line.split()[1] for line in info.splitlines() if line.startswith("flags:"))
@@ -105,6 +105,44 @@ def open_writes():
         except OSError:
             continue
     return False
+
+def _sync_control(method, path, payload=None, *, timeout=5.0, root=None):
+    base = Path("/content/ai-studio/native") if root is None else Path(root)
+    addr = "127.0.0.1:5573"
+    state_file = base / "sync-state.json"
+    if state_file.is_file():
+        try:
+            doc = json.loads(state_file.read_text())
+            if isinstance(doc, dict) and isinstance(doc.get("sync_addr"), str) and doc["sync_addr"].strip():
+                addr = doc["sync_addr"].strip()
+        except Exception:
+            pass
+    token_file = base / "sync-token"
+    token = token_file.read_text().strip() if token_file.is_file() else ""
+    if not token and (base / "drive-auth.json").is_file():
+        raise RuntimeError("missing_sync_token")
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = Request(f"http://{addr}{path}", data=data, headers=headers, method=method)
+    with urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+_SYNC_STATUS_SAFE_KEYS = (
+    "ok", "draining", "drained", "open_writes", "uploads_queued",
+    "uploads_in_progress", "errored_files", "completed_count",
+    "conflict_copies", "last_sync_at", "last_scan_at", "last_error",
+    "input_hydrate", "recent_uploads",
+)
+
+def _sanitize_drive_sync(raw):
+    if not isinstance(raw, dict):
+        return {"ok": False, "last_error": "invalid_sync_status"}
+    return {k: raw[k] for k in _SYNC_STATUS_SAFE_KEYS if k in raw}
 
 def manager_busy():
     from urllib.error import HTTPError
@@ -155,20 +193,26 @@ def probe(check_plugins=True):
             nodes = Path(read(config)["comfy"]) / "custom_nodes"
             if status.get("durable") is False or status.get("backup_failed") or pending.get("source") != digest(inventory(nodes)):
                 return {**metrics, "busy": True, "busy_reason": "plugins"}
-        if (root / "mountless-mode.json").is_file():
-            busy = bool(open_writes())
-            return {**metrics, "mountless_mode": True, "busy": busy, "busy_reason": "drive" if busy else None}
-        def rpc(path):
-            with urlopen(Request("http://127.0.0.1:5572/" + path, data=b"{}", headers={"Content-Type":"application/json"}), timeout=5) as r:
-                return json.load(r)
-        v = rpc("vfs/stats")
-        d = v.get("diskCache", {})
-        io = rpc("core/stats")
-        # core/stats.errors is cumulative, including recovered reads and renamed
-        # temporary files. Current VFS errors and pending writes still fence shutdown.
-        busy = bool(open_writes() or d.get("uploadsQueued", 0) or d.get("uploadsInProgress", 0)
-                    or d.get("erroredFiles", 0) or d.get("outOfSpace", False) or io.get("transferring"))
-        return {**metrics, "vfs_cache_bytes": d.get("bytesUsed"), "busy": busy, "busy_reason": "drive" if busy else None}
+        try:
+            sync_raw = _sync_control("GET", "/status", timeout=5.0, root=root)
+        except Exception:
+            return {
+                **metrics,
+                "drive_sync": {"ok": False, "last_error": "sync_daemon_unreachable"},
+                "busy": True,
+                "busy_reason": "drive",
+            }
+        ds = _sanitize_drive_sync(sync_raw)
+        has_open_writes = bool(open_writes())
+        busy = bool(
+            has_open_writes
+            or ds.get("ok") is False
+            or int(ds.get("open_writes") or 0) > 0
+            or int(ds.get("uploads_queued") or 0) > 0
+            or int(ds.get("uploads_in_progress") or 0) > 0
+            or int(ds.get("errored_files") or 0) > 0
+        )
+        return {**metrics, "drive_sync": ds, "busy": busy, "busy_reason": "drive" if busy else None}
     except Exception:
         return {"busy": True, "busy_reason": "unknown"}
 
@@ -176,22 +220,11 @@ def probe(check_plugins=True):
 def index_status(models, refresh):
     from folder_paths import get_filename_list
 
-    if refresh:
-        for path, recursive in (("models", "false"), ("models/native-index", "true")):
-            with urlopen(Request("http://127.0.0.1:5572/vfs/refresh",
-                                 data=json.dumps({"dir": path, "recursive": recursive}).encode(),
-                                 headers={"Content-Type": "application/json"}), timeout=20) as response:
-                if json.load(response).get("result", {}).get(path) != "OK":
-                    raise RuntimeError("无法刷新 Drive 挂载的模型目录")
     available = {}
     missing = []
     for model in models:
         category, alias = model["category"], model["alias"]
         rel_dir = CATEGORY_DIRECTORIES.get(category, category)
-        if refresh:
-            if not (ROOT / "drive" / "models" / "native-index" / rel_dir / alias).is_file():
-                missing.append(alias)
-            continue
         loader = {"unet": "diffusion_models", "clip": "text_encoders"}.get(category, category)
         if loader not in available:
             names = set()
@@ -201,9 +234,9 @@ def index_status(models, refresh):
                 except KeyError:
                     pass
             if not names and (loader == "SEEDVR2" or category in CATEGORY_DIRECTORIES):
-                idx_dir = ROOT / "drive" / "models" / "native-index" / rel_dir
-                if idx_dir.is_dir():
-                    names.update(p.name for p in idx_dir.iterdir() if p.is_file())
+                local_dir = ROOT / "ComfyUI" / "models" / rel_dir
+                if local_dir.is_dir():
+                    names.update(p.name for p in local_dir.iterdir() if p.is_file())
             available[loader] = names
         if alias not in available[loader]:
             missing.append(alias)
@@ -241,7 +274,7 @@ async def state(request):
             if isinstance(heal_data, dict):
                 result["self_heal"] = {
                     "comfy_restarts": int(heal_data.get("comfy_restarts") or 0),
-                    "rclone_restarts": int(heal_data.get("rclone_restarts") or 0),
+                    "sync_restarts": int(heal_data.get("sync_restarts") or 0),
                     "tunnel_restarts": int(heal_data.get("tunnel_restarts") or 0),
                     "last_event_at": heal_data.get("last_event_at"),
                     "last_component": heal_data.get("last_component"),
@@ -268,6 +301,153 @@ async def plugin_telemetry(request):
         return web.json_response(json.loads(path.read_text()))
     except Exception:
         return web.json_response({"available": False}, status=500)
+
+
+@PromptServer.instance.routes.post("/studio_native/sync/drain")
+async def sync_drain(request):
+    from urllib.error import HTTPError
+
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
+        return web.json_response({"drained": False, "reason": "invalid_json"}, status=400)
+
+    req_lease = body.get("lease_id")
+    req_boot = body.get("boot_id")
+    if not LEASE_ID or req_lease != LEASE_ID:
+        return web.json_response({"drained": False, "reason": "lease_mismatch"}, status=409)
+    if req_boot and req_boot != BOOT_ID:
+        return web.json_response({"drained": False, "reason": "boot_mismatch"}, status=409)
+
+    fast_mode = bool(body.get("fast_mode"))
+    try:
+        timeout = max(1.0, min(float(body.get("timeout", 30.0)), 180.0))
+        wait_open_writes_sec = max(0.0, min(float(body.get("wait_open_writes_sec", 10.0)), 60.0))
+        since_seq = max(0, int(body.get("since_seq") or 0))
+    except (TypeError, ValueError):
+        return web.json_response({"drained": False, "reason": "invalid_parameters"}, status=400)
+
+    if not fast_mode:
+        # 1. Verify ComfyUI queue is idle before draining Drive sync.
+        def _check_queue():
+            with urlopen("http://127.0.0.1:8188/queue", timeout=5) as resp:
+                return json.load(resp)
+
+        try:
+            qdata = await asyncio.to_thread(_check_queue)
+        except Exception:
+            return web.json_response({"drained": False, "reason": "queue_probe_failed"}, status=503)
+        running = qdata.get("queue_running") if isinstance(qdata, dict) else None
+        pending = qdata.get("queue_pending") if isinstance(qdata, dict) else None
+        if not isinstance(running, list) or not isinstance(pending, list):
+            return web.json_response({"drained": False, "reason": "queue_malformed"}, status=503)
+        if running or pending:
+            return web.json_response(
+                {
+                    "drained": False,
+                    "reason": "queue_busy",
+                    "queue_running": len(running),
+                    "queue_pending": len(pending),
+                },
+                status=409,
+            )
+        if LOCAL_MODELS and LOCAL_MODELS.handoffs:
+            return web.json_response({"drained": False, "reason": "model_preparation"}, status=409)
+        if await asyncio.to_thread(manager_busy):
+            return web.json_response({"drained": False, "reason": "manager_busy"}, status=409)
+        if PERSISTENCE is not None:
+            def _fresh_plugin_status():
+                try:
+                    return PERSISTENCE.status(use_cache=False)
+                except TypeError:
+                    return PERSISTENCE.status()
+
+            plugins = await asyncio.to_thread(_fresh_plugin_status)
+            if isinstance(plugins, dict) and (plugins.get("durable") is False or plugins.get("backup_failed")):
+                return web.json_response(
+                    {"drained": False, "reason": "plugins_unsynced", "plugins": plugins},
+                    status=409,
+                )
+
+    def _call_daemon_drain():
+        return _sync_control(
+            "POST",
+            "/drain",
+            {"timeout": timeout, "wait_open_writes_sec": wait_open_writes_sec},
+            timeout=timeout + 10.0,
+            root=ROOT,
+        )
+
+    try:
+        drain_res = await asyncio.to_thread(_call_daemon_drain)
+    except HTTPError as exc:
+        err_payload = {"drained": False, "reason": f"sync_http_{exc.code}"}
+        try:
+            parsed = json.loads(exc.read().decode("utf-8"))
+            if isinstance(parsed, dict):
+                err_payload = {
+                    "drained": bool(parsed.get("drained")),
+                    "reason": parsed.get("reason") or err_payload["reason"],
+                    "status": _sanitize_drive_sync(parsed.get("status")) if isinstance(parsed.get("status"), dict) else None,
+                }
+        except Exception:
+            pass
+        return web.json_response(err_payload, status=503)
+    except Exception:
+        return web.json_response({"drained": False, "reason": "sync_daemon_unreachable"}, status=503)
+
+    if not isinstance(drain_res, dict) or not drain_res.get("drained"):
+        return web.json_response(
+            {
+                "drained": False,
+                "reason": (drain_res.get("reason") if isinstance(drain_res, dict) else None) or "drain_incomplete",
+                "status": _sanitize_drive_sync(drain_res.get("status")) if isinstance(drain_res, dict) and isinstance(drain_res.get("status"), dict) else None,
+            },
+            status=503,
+        )
+
+    completions = []
+    try:
+        comp_res = await asyncio.to_thread(
+            _sync_control, "GET", f"/completions?since_seq={since_seq}&limit=500", None, timeout=5.0, root=ROOT
+        )
+        if isinstance(comp_res, dict) and isinstance(comp_res.get("completions"), list):
+            completions = comp_res["completions"]
+    except Exception:
+        completions = []
+
+    return web.json_response(
+        {
+            "drained": True,
+            "lease_id": LEASE_ID,
+            "boot_id": BOOT_ID,
+            "status": _sanitize_drive_sync(drain_res.get("status")),
+            "completions": completions,
+        }
+    )
+
+
+@PromptServer.instance.routes.get("/studio_native/sync/completions")
+async def sync_completions(request):
+    query = getattr(request, "query", None) or {}
+    req_lease = query.get("lease_id")
+    if req_lease and (not LEASE_ID or req_lease != LEASE_ID):
+        return web.json_response({"error": "lease_mismatch"}, status=409)
+    try:
+        since_seq = max(0, int(query.get("since_seq") or 0))
+        limit = max(1, min(int(query.get("limit") or 200), 1000))
+    except (TypeError, ValueError):
+        return web.json_response({"error": "invalid_query_parameters"}, status=400)
+    try:
+        res = await asyncio.to_thread(
+            _sync_control, "GET", f"/completions?since_seq={since_seq}&limit={limit}", None, timeout=5.0, root=ROOT
+        )
+    except Exception:
+        return web.json_response({"error": "sync_daemon_unreachable"}, status=503)
+    items = res.get("completions") if isinstance(res, dict) and isinstance(res.get("completions"), list) else []
+    return web.json_response({"completions": items, "lease_id": LEASE_ID})
 
 
 @PromptServer.instance.routes.post("/studio_native/index")
@@ -362,7 +542,7 @@ ROOT = Path("/content/ai-studio/native")
 REBOOT_GRACE_SECONDS = 2100.0
 WINDOW_SECONDS = 600.0
 TUNNEL_MAX_RESTARTS = 5
-RCLONE_MAX_RESTARTS = 3
+SYNC_MAX_RESTARTS = 3
 COMFY_MAX_RESTARTS = 3
 BACKOFF_STEPS = (5.0, 15.0, 30.0)
 
@@ -428,26 +608,45 @@ def is_reboot_active(root: Path, now: float) -> bool:
     return False
 
 
-def _http_ok(url: str, *, data: bytes | None = None, timeout: float = 3.0) -> bool:
+def _http_ok(url: str, *, data: bytes | None = None, headers: dict | None = None, timeout: float = 3.0) -> bool:
     try:
-        req = Request(url, data=data, headers={"Content-Type": "application/json"}) if data is not None else url
+        req_headers = dict(headers or {})
+        if data is not None and "Content-Type" not in req_headers:
+            req_headers["Content-Type"] = "application/json"
+        req = Request(url, data=data, headers=req_headers) if (data is not None or req_headers) else url
         with urlopen(req, timeout=timeout) as resp:
             return 200 <= getattr(resp, "status", 200) < 300
     except Exception:
         return False
 
 
+def _sync_status_ok(root: Path, sync_addr: str, http_ok_fn, *, timeout: float = 3.0) -> bool:
+    url = f"http://{sync_addr}/status"
+    token_file = root / "sync-token"
+    token = ""
+    try:
+        if token_file.is_file():
+            token = token_file.read_text().strip()
+    except OSError:
+        token = ""
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    try:
+        return bool(http_ok_fn(url, headers=headers, timeout=timeout))
+    except TypeError:
+        return bool(http_ok_fn(url, timeout=timeout))
+
+
 def _load_status(root: Path) -> dict:
     base = {
         "comfy_restarts": 0,
-        "rclone_restarts": 0,
+        "sync_restarts": 0,
         "tunnel_restarts": 0,
         "last_event_at": None,
         "last_component": None,
         "in_progress": False,
         "unrecoverable": False,
         "slow_warnings": {},
-        "history": {"comfy": [], "rclone": [], "tunnel": []},
+        "history": {"comfy": [], "sync": [], "tunnel": []},
     }
     saved = _read_json(root / "self-heal-status.json")
     base.update(saved)
@@ -456,7 +655,7 @@ def _load_status(root: Path) -> dict:
         history = {}
     base["history"] = {
         "comfy": list(history.get("comfy") or []),
-        "rclone": list(history.get("rclone") or []),
+        "sync": list(history.get("sync") or []),
         "tunnel": list(history.get("tunnel") or []),
     }
     if not isinstance(base.get("slow_warnings"), dict):
@@ -483,7 +682,6 @@ def heal_cycle(
     proc_root: Path = Path("/proc"),
     popen_fn=subprocess.Popen,
     run_fn=subprocess.run,
-    ismount_fn=os.path.ismount,
     http_ok_fn=_http_ok,
 ) -> dict:
     now = float(clock())
@@ -522,28 +720,29 @@ def heal_cycle(
             state_dirty = True
             status_dirty = True
 
-    # 2. rclone mount supervision (L1, anti-false-kill: only when PID dead or Z)
-    rclone_pid = state.get("rclone_pid")
-    rclone_start_id = state.get("rclone_start_id")
-    rclone_args = state.get("rclone_args")
-    mount_path = state.get("mount_path") or str(root / "drive")
-    if self_heal_enabled and rclone_pid and rclone_start_id and isinstance(rclone_args, list) and rclone_args:
-        if proc_alive(rclone_pid, rclone_start_id, proc_root=proc_root):
-            # Process is alive: NEVER kill or unmount; only record slow RC warning.
-            if not http_ok_fn("http://127.0.0.1:5572/vfs/stats", data=b"{}", timeout=3.0):
-                status["slow_warnings"]["rclone"] = {"at": now, "reason": "rc_timeout"}
+    # 2. Drive API sync daemon supervision (L1, anti-false-kill: only when PID dead or Z)
+    sync_doc = _read_json(root / "sync-state.json")
+    sync_pid = sync_doc.get("sync_pid") or state.get("sync_pid")
+    sync_start_id = sync_doc.get("sync_start_id") or state.get("sync_start_id")
+    sync_args = state.get("sync_args") or sync_doc.get("sync_args")
+    sync_addr = str(sync_doc.get("sync_addr") or state.get("sync_addr") or "127.0.0.1:5573")
+    if self_heal_enabled and sync_pid and sync_start_id and isinstance(sync_args, list) and sync_args:
+        if proc_alive(sync_pid, sync_start_id, proc_root=proc_root):
+            # Process is alive: NEVER kill; only record slow /status warning.
+            if not _sync_status_ok(root, sync_addr, http_ok_fn, timeout=3.0):
+                status["slow_warnings"]["sync"] = {"at": now, "reason": "status_timeout"}
                 status_dirty = True
-            elif "rclone" in status["slow_warnings"]:
-                status["slow_warnings"].pop("rclone", None)
+            elif "sync" in status["slow_warnings"]:
+                status["slow_warnings"].pop("sync", None)
                 status_dirty = True
         else:
-            recent = _prune(status["history"]["rclone"], now)
-            status["history"]["rclone"] = recent
-            if len(recent) >= RCLONE_MAX_RESTARTS:
+            recent = _prune(status["history"]["sync"], now)
+            status["history"]["sync"] = recent
+            if len(recent) >= SYNC_MAX_RESTARTS:
                 if not status.get("unrecoverable"):
                     status["unrecoverable"] = True
                     status["last_event_at"] = now
-                    status["last_component"] = "rclone"
+                    status["last_component"] = "drive_sync"
                     status_dirty = True
             else:
                 delay = BACKOFF_STEPS[min(len(recent), len(BACKOFF_STEPS) - 1)]
@@ -551,35 +750,30 @@ def heal_cycle(
                 _save_status(root, status)
                 try:
                     sleep_fn(delay)
-                    unmounter = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
-                    try:
-                        run_fn([unmounter, "-uz", mount_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-                    except Exception:
-                        pass
-                    with (root / "rclone.log").open("ab") as output:
+                    with (root / "sync.log").open("ab") as output:
                         proc = popen_fn(
-                            rclone_args, stdin=subprocess.DEVNULL, stdout=output,
+                            sync_args, stdin=subprocess.DEVNULL, stdout=output,
                             stderr=subprocess.STDOUT, start_new_session=True,
                         )
-                    deadline = time.monotonic() + 60.0
-                    mounted = False
+                    deadline = time.monotonic() + 30.0
+                    ready = False
                     while time.monotonic() < deadline:
                         if callable(getattr(proc, "poll", None)) and proc.poll() is not None:
                             break
-                        if ismount_fn(mount_path):
-                            mounted = True
+                        if _sync_status_ok(root, sync_addr, http_ok_fn, timeout=2.0):
+                            ready = True
                             break
                         sleep_fn(0.2)
                     recent.append(float(clock()))
                     status["last_event_at"] = float(clock())
-                    status["last_component"] = "rclone"
-                    if mounted:
-                        state["rclone_pid"] = proc.pid
+                    status["last_component"] = "drive_sync"
+                    if ready:
+                        state["sync_pid"] = proc.pid
                         new_sid = proc_start_id(proc.pid, proc_root=proc_root)
                         if new_sid is not None:
-                            state["rclone_start_id"] = new_sid
-                        status["rclone_restarts"] = int(status.get("rclone_restarts") or 0) + 1
-                        status["slow_warnings"].pop("rclone", None)
+                            state["sync_start_id"] = new_sid
+                        status["sync_restarts"] = int(status.get("sync_restarts") or 0) + 1
+                        status["slow_warnings"].pop("sync", None)
                         state_dirty = True
                     elif callable(getattr(proc, "poll", None)) and proc.poll() is None:
                         try:
@@ -782,33 +976,6 @@ def _write_secret(path, content):
     path.chmod(0o600)
 
 
-def install_rclone(root, worker):
-    # Ubuntu's apt package can predate --vfs-cache-min-free-space. Pin a release
-    # with that feature, verified against the upstream release SHA256SUMS.
-    binary = root / "rclone"
-    if binary.is_file():
-        return binary
-    archive = root / "rclone.zip"
-    release = f"rclone-{RCLONE_VERSION}-linux-amd64"
-    url = f"https://github.com/rclone/rclone/releases/download/{RCLONE_VERSION}/{release}.zip"
-    try:
-        with urlopen(url, timeout=60) as response:
-            worker._stream_output(response, archive, 128 * 1024**2)
-        with archive.open("rb") as source:
-            actual = hashlib.file_digest(source, "sha256").hexdigest()
-        if actual != RCLONE_SHA256:
-            raise RuntimeError("rclone release checksum mismatch")
-        with zipfile.ZipFile(archive) as source, (root / "rclone.partial").open("wb") as output:
-            with source.open(release + "/rclone") as executable:
-                shutil.copyfileobj(executable, output)
-        (root / "rclone.partial").chmod(0o700)
-        (root / "rclone.partial").replace(binary)
-        return binary
-    finally:
-        archive.unlink(missing_ok=True)
-        (root / "rclone.partial").unlink(missing_ok=True)
-
-
 def install_cloudflared(root, worker):
     existing = shutil.which("cloudflared")
     if existing:
@@ -842,13 +1009,19 @@ def install_cloudflared(root, worker):
         partial.unlink(missing_ok=True)
 
 
-def _mount_error(log, secret):
+def _sync_log_error(log: Path, secret: dict) -> str:
+    if not log.is_file():
+        return "Drive 同步守护未提供错误详情"
     text = log.read_text(errors="replace")[-8000:]
     for value in secret.values():
         if isinstance(value, str) and value:
             text = text.replace(value, "[redacted]")
-    text = re.sub(r'(?i)(authorization|(?:access|refresh)[_-]?token|client[_-]?secret|password|api[_-]?key)["\s]*[:=]["\s]*[^\s,}"]+', r'\1=[redacted]', text)
-    return text.strip()[-1200:] or "rclone 未提供错误详情"
+    text = re.sub(
+        r'(?i)(authorization|(?:access|refresh)[_-]?token|client[_-]?secret|password|api[_-]?key)["\s]*[:=]["\s]*[^\s,}"]+',
+        r"\1=[redacted]",
+        text,
+    )
+    return text.strip()[-1200:] or "Drive 同步守护未提供错误详情"
 
 
 def _write_drive_auth(root, secret) -> Path | None:
@@ -870,82 +1043,129 @@ def _write_drive_auth(root, secret) -> Path | None:
     return auth_path
 
 
-def _write_rclone_config(root, secret) -> Path | None:
-    required = ("access_token", "refresh_token", "client_id", "client_secret", "owner_folder_id")
-    if not all(secret.get(k) for k in required):
-        return None
-    config = root / "rclone.conf"
-    token = json.dumps({"access_token": secret["access_token"], "refresh_token": secret["refresh_token"],
-                        "token_type": "Bearer", "expiry": "2000-01-01T00:00:00Z"})
-    # The root is the existing AI-Studio/<owner> folder, including models and its existing cache layout.
-    _write_secret(config, "[studio]\ntype = drive\nscope = drive.file\n" +
-                  f"client_id = {secret['client_id']}\nclient_secret = {secret['client_secret']}\n" +
-                  f"root_folder_id = {secret['owner_folder_id']}\ntoken = {token}\n")
-    return config
+def ensure_sync_token(root: Path) -> str:
+    """Create or reuse the 256-bit Bearer token (0600) for 127.0.0.1:5573."""
+    token_path = root / "sync-token"
+    if token_path.is_file():
+        existing = token_path.read_text(encoding="utf-8").strip()
+        if len(existing) >= 32:
+            token_path.chmod(0o600)
+            return existing
+    token = secrets.token_hex(32)
+    _write_secret(token_path, token + "\n")
+    return token
 
 
-def mount_drive(root, secret):
-    mount = root / "drive"
-    mount.mkdir(exist_ok=True)
-    cache = [int(secret.get("cache_gb", 20)), int(secret.get("cache_max_age_minutes", 60))]
-    applied = root / "mount-cache.json"
-    if os.path.ismount(mount):
-        if applied.is_file() and json.loads(applied.read_text()) != cache:
-            raise RuntimeError("已挂载的 Drive 使用其他 VFS 配置，请停止并重新分配实例")
-        return mount
-    config = _write_rclone_config(root, secret) or (root / "rclone.conf")
-    args = [str(root / "rclone"), "mount", "studio:", str(mount), "--config", str(config),
-         "--vfs-cache-mode", "full", "--vfs-write-back", "5s",
-         "--vfs-cache-max-size", f"{cache[0]}G", "--vfs-cache-min-free-space", "5G",
-         "--vfs-cache-max-age", f"{cache[1]}m",
-         "--cache-dir", str(root / "vfs-cache"), "--dir-cache-time", "30s", "--poll-interval", "15s",
-         "--rc", "--rc-addr", "127.0.0.1:5572", "--rc-no-auth", "--log-level", "ERROR"]
-    # rclone 1.70.3 starts RC in both the --daemon parent and child. The parent
-    # holds 5572 while waiting, so the child cannot bind and the mount fails.
-    # Launch one foreground rclone in its own session and supervise readiness.
-    log = root / "rclone.log"
-    _write_secret(log, "")
-    with log.open("ab") as output:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
+def hydrate_workspace(root: Path, worker, *, local_min_free_gb: int = 20) -> None:
+    """Run boot-time hydration (user/, warmup/, bounded input/) via native_drive_sync.py."""
+    auth_path = root / "drive-auth.json"
+    sync_script = root / "native_drive_sync.py"
+    if not auth_path.is_file() or not sync_script.is_file():
+        return
+    worker._run(
+        [
+            sys.executable,
+            str(sync_script),
+            "hydrate",
+            "--root",
+            str(root),
+            "--local-min-free-gb",
+            str(int(local_min_free_gb)),
+        ],
+        timeout=180,
+    )
+
+
+def start_drive_sync(
+    root: Path,
+    worker,
+    secret: dict,
+    *,
+    local_min_free_gb: int = 20,
+    startup_timeout: float = 30.0,
+) -> tuple[subprocess.Popen | None, dict]:
+    """Start the local 127.0.0.1:5573 Google Drive API v3 incremental sync daemon."""
+    auth_path = root / "drive-auth.json"
+    sync_script = root / "native_drive_sync.py"
+    if not auth_path.is_file() or not sync_script.is_file():
+        return None, {}
+    token = ensure_sync_token(root)
+    log_path = root / "sync.log"
+    if not log_path.exists():
+        _write_secret(log_path, "")
+    else:
+        log_path.chmod(0o600)
+    sync_args = [
+        sys.executable,
+        str(sync_script),
+        "serve",
+        "--root",
+        str(root),
+        "--local-min-free-gb",
+        str(int(local_min_free_gb)),
+    ]
+    with log_path.open("ab") as output:
+        proc = subprocess.Popen(
+            sync_args,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
     try:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + max(1.0, float(startup_timeout))
+        sync_addr = SYNC_DEFAULT_ADDR
+        ready = False
         while True:
-            if process.poll() is not None:
-                raise RuntimeError("Google Drive 挂载进程退出：" + _mount_error(log, secret))
-            if os.path.ismount(mount):
-                applied.write_text(json.dumps(cache))
-                rclone_pid = getattr(process, "pid", None)
-                rclone_start_id = None
-                if isinstance(rclone_pid, int):
-                    try:
-                        stat_raw = (Path("/proc") / str(rclone_pid) / "stat").read_text()
-                        rclone_start_id = stat_raw.rsplit(")", 1)[1].split()[19]
-                    except (OSError, IndexError, ValueError):
-                        rclone_start_id = None
+            if callable(getattr(proc, "poll", None)) and proc.poll() is not None:
+                raise RuntimeError("Drive 增量同步守护启动失败：" + _sync_log_error(log_path, secret))
+            state_file = root / "sync-state.json"
+            if state_file.is_file():
                 try:
-                    tmp = root / "rclone-state.json.tmp"
-                    tmp.write_text(json.dumps({
-                        "rclone_pid": rclone_pid,
-                        "rclone_start_id": rclone_start_id,
-                        "rclone_args": args,
-                        "mount_path": str(mount),
-                    }))
-                    tmp.replace(root / "rclone-state.json")
-                except OSError:
+                    parsed = json.loads(state_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict) and isinstance(parsed.get("sync_addr"), str) and parsed["sync_addr"].strip():
+                        sync_addr = parsed["sync_addr"].strip()
+                except (OSError, ValueError):
                     pass
-                return mount
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Google Drive 挂载就绪超时：" + _mount_error(log, secret))
-            time.sleep(0.2)
-    except BaseException:
-        if process.poll() is None:
-            process.terminate()
             try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+                req = Request(
+                    f"http://{sync_addr}/status",
+                    headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                )
+                with urlopen(req, timeout=2.0) as resp:
+                    if 200 <= getattr(resp, "status", 200) < 300:
+                        ready = True
+                        break
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Drive 增量同步守护就绪超时：" + _sync_log_error(log_path, secret))
+            time.sleep(0.15)
+        if not ready:
+            raise RuntimeError("Drive 增量同步守护未就绪")
+        try:
+            sync_start_id = worker._process_metadata(proc.pid)["start_id"]
+        except Exception:
+            sync_start_id = None
+        sync_meta = {
+            "sync_pid": proc.pid,
+            "sync_start_id": sync_start_id,
+            "sync_args": sync_args,
+            "sync_addr": sync_addr,
+        }
+        state_file = root / "sync-state.json"
+        if state_file.is_file():
+            try:
+                parsed = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    for key in ("sync_pid", "sync_start_id", "sync_args", "sync_addr"):
+                        if parsed.get(key) is not None:
+                            sync_meta[key] = parsed[key]
+            except (OSError, ValueError):
+                pass
+        return proc, sync_meta
+    except BaseException:
+        _stop_startup_process(proc)
         raise
 
 
@@ -1202,10 +1422,9 @@ def _install_base_python(worker, root: Path, comfy: Path, manager: Path, *, loca
     )
 
 
-def _install_system_apt(worker, *, include_fuse: bool = True) -> None:
+def _install_system_apt(worker) -> None:
     worker._run(["apt-get", "update", "-qq"], timeout=180)
-    packages = ["fuse3", "mesa-vulkan-drivers"] if include_fuse else ["mesa-vulkan-drivers"]
-    worker._run(["apt-get", "install", "-y", "-qq", "--no-install-recommends", *packages], timeout=300)
+    worker._run(["apt-get", "install", "-y", "-qq", "--no-install-recommends", "mesa-vulkan-drivers"], timeout=300)
 
 
 def _ensure_comfy_checkout(comfy: Path, commit: str, worker) -> None:
@@ -1285,20 +1504,18 @@ def run(root, payload, stages):
     use_cloudflare = connection_mode == "cloudflare_tunnel"
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with worker._file_lock(ROOT / ".bootstrap.lock"):
-        mode = secret.get("model_storage_mode", "drive_mount")
+        mode = secret.get("model_storage_mode", "local")
         local = mode == "local"
-        mountless = _flag("NATIVE_DISABLE_RCLONE_MOUNT", False)
         subdir = _validate_subdir(secret.get("native_drive_subdir") or "native-comfy")
+        local_min_free_gb = int(secret.get("local_min_free_gb", 20))
         commit = payload["snapshot"]["manifest"]["comfy_commit"]
         marker = ROOT / "state.json"
         if marker.exists():
             state = json.loads(marker.read_text())
             if state.get("connection_mode", "cloudflare_tunnel") != connection_mode:
                 raise RuntimeError("Native ComfyUI connection mode differs; stop the old service first")
-            if state.get("model_storage_mode", "drive_mount") != mode:
+            if state.get("model_storage_mode", "local") != mode:
                 raise RuntimeError("Native model storage differs; stop the old instance first")
-            if bool(state.get("mountless_mode", False)) != mountless:
-                raise RuntimeError("Native Drive mount mode differs; stop the old instance first")
             if state.get("commit") != commit:
                 raise RuntimeError("Native ComfyUI version differs; stop the old session first")
             worker._http_json("http://127.0.0.1:8188/system_stats", timeout=5)
@@ -1306,68 +1523,37 @@ def run(root, payload, stages):
                 raise RuntimeError("Native Manager verification metadata missing; stop the old session first")
             verify_manager(worker, Path(state["comfy_log"]), state.get("comfy_log_offset", 0))
         else:
-            if mountless and not local:
-                raise RuntimeError("NATIVE_DISABLE_RCLONE_MOUNT requires local model storage mode")
+            if not local:
+                raise RuntimeError("Native Drive API sync requires local model storage mode")
             comfy = ROOT / "ComfyUI"
             parallel_boot = _flag("NATIVE_PARALLEL_BOOTSTRAP", True)
             boot_pool = ThreadPoolExecutor(max_workers=6) if parallel_boot else None
             cloudflared_future = None
             comfy_future = None
-            mount_future = None
             apt_future = None
-            mount = None
+            hydrate_future = None
             try:
                 stages.start("native_system")
-                if mountless:
-                    worker._atomic_json(ROOT / "mountless-mode.json", {
-                        "enabled": True,
-                        "native_drive_subdir": subdir,
-                    })
-                    if boot_pool is not None:
-                        apt_future = boot_pool.submit(_install_system_apt, worker, include_fuse=False)
-                        if use_cloudflare:
-                            cloudflared_future = boot_pool.submit(install_cloudflared, ROOT, worker)
-                        comfy_future = boot_pool.submit(_ensure_comfy_checkout, comfy, commit, worker)
-                    else:
-                        _install_system_apt(worker, include_fuse=False)
-                        if use_cloudflare:
-                            install_cloudflared(ROOT, worker)
-                    stages.start("native_drive")
-                    _write_drive_auth(ROOT, secret)
+                if boot_pool is not None:
+                    apt_future = boot_pool.submit(_install_system_apt, worker)
+                    if use_cloudflare:
+                        cloudflared_future = boot_pool.submit(install_cloudflared, ROOT, worker)
+                    comfy_future = boot_pool.submit(_ensure_comfy_checkout, comfy, commit, worker)
                 else:
-                    (ROOT / "mountless-mode.json").unlink(missing_ok=True)
-                    if boot_pool is not None:
-                        apt_future = boot_pool.submit(_install_system_apt, worker)
-                        rclone_future = boot_pool.submit(install_rclone, ROOT, worker)
-                        if use_cloudflare:
-                            cloudflared_future = boot_pool.submit(install_cloudflared, ROOT, worker)
-                        comfy_future = boot_pool.submit(_ensure_comfy_checkout, comfy, commit, worker)
-                        index_future = boot_pool.submit(_index_models, secret, worker) if not local else None
-                        # rclone + rclone.conf are enough for plugins_restore and env-cache; hide apt-get + FUSE mount
-                        # behind plugins_restore, base Python install, and env-cache restore.
-                        rclone_future.result()
-                        if index_future is not None:
-                            index_future.result()
-                        stages.start("native_drive")
-                        _write_drive_auth(ROOT, secret)
-                        _write_rclone_config(ROOT, secret)
+                    _install_system_apt(worker)
+                    if use_cloudflare:
+                        install_cloudflared(ROOT, worker)
 
-                        def _finish_apt_and_mount():
-                            apt_future.result()
-                            return mount_drive(ROOT, secret)
-
-                        mount_future = boot_pool.submit(_finish_apt_and_mount)
-                        mount = None
-                    else:
-                        _install_system_apt(worker)
-                        install_rclone(ROOT, worker)
-                        if use_cloudflare:
-                            install_cloudflared(ROOT, worker)
-                        stages.start("native_drive")
-                        _write_drive_auth(ROOT, secret)
-                        if not local:
-                            _index_models(secret, worker)
-                        mount = mount_drive(ROOT, secret)
+                stages.start("native_drive")
+                shutil.copyfile(Path(__file__).with_name("node_persistence.py"), ROOT / "node_persistence.py")
+                drive_client_src = Path(__file__).with_name("native_drive_client.py")
+                if drive_client_src.is_file():
+                    shutil.copyfile(drive_client_src, ROOT / "native_drive_client.py")
+                drive_sync_src = Path(__file__).with_name("native_drive_sync.py")
+                if drive_sync_src.is_file():
+                    shutil.copyfile(drive_sync_src, ROOT / "native_drive_sync.py")
+                auth_path = _write_drive_auth(ROOT, secret)
+                ensure_sync_token(ROOT)
 
                 stages.start("native_models")
                 if comfy_future is not None:
@@ -1378,46 +1564,37 @@ def run(root, payload, stages):
                 if not manager.is_file():
                     raise RuntimeError("Pinned ComfyUI must support the official Manager (--enable-manager)")
                 (comfy / "custom_nodes").mkdir(exist_ok=True)
-                data = None
-                if mountless:
-                    data = prepare_local_workspace(comfy, ROOT, subdir)
-                elif mount is not None:
-                    data = prepare_paths(comfy, mount, local=True) if local else prepare_paths(comfy, mount)
+                data = prepare_local_workspace(comfy, ROOT, subdir)
+                if auth_path is not None:
+                    if boot_pool is not None:
+                        hydrate_future = boot_pool.submit(
+                            hydrate_workspace, ROOT, worker, local_min_free_gb=local_min_free_gb
+                        )
+                    else:
+                        hydrate_workspace(ROOT, worker, local_min_free_gb=local_min_free_gb)
                 extra = ROOT / "extra_model_paths.yaml"
                 local_config = ROOT / "local-model-config.json"
-                if local:
-                    extra.unlink(missing_ok=True)
-                    # Comfy auto-loads the checkout-local file independently of CLI flags.
-                    if (comfy / "extra_model_paths.yaml").exists() or (comfy / "extra_model_paths.yaml").is_symlink():
-                        raise RuntimeError("Remove the ComfyUI checkout extra_model_paths.yaml before starting local mode")
-                    for module in ("native_models.py", "model_dependencies.py", "model_sources.py"):
-                        shutil.copyfile(Path(__file__).with_name(module), ROOT / module)
-                    shutil.copyfile(Path(__file__).with_name("runtime_worker.py"), ROOT / "runtime_worker.py")
-                    _write_secret(local_config, json.dumps({"catalog": secret["catalog"], "channel": secret["model_channel"],
-                                                            "drive_auth": secret["drive_auth"], "tokens": secret.get("source_tokens", {}),
-                                                            "drive_account": secret["drive_account"],
-                                                            "models_folder": secret["models_folder_id"],
-                                                            "native_drive_subdir": subdir,
-                                                            "download_priority": secret.get("download_priority", "drive_first"),
-                                                            "local_auto_cleanup": bool(secret.get("local_auto_cleanup", True)),
-                                                            "local_min_free_gb": int(secret.get("local_min_free_gb", 20)),
-                                                            "download_mode": str(secret.get("download_mode", "range6")),
-                                                            "download_concurrency": int(secret.get("download_concurrency", 6)),
-                                                            "download_segment_mb": int(secret.get("download_segment_mb", 32)),
-                                                            "download_min_parallel_mb": int(secret.get("download_min_parallel_mb", 32)),
-                                                            "directories": secret["directories"], "rules": secret["rules"]}))
-                else:
-                    local_config.unlink(missing_ok=True)
-                    if mount is not None:
-                        extra.write_text(json.dumps(model_paths(mount)))
+                extra.unlink(missing_ok=True)
+                # Comfy auto-loads the checkout-local file independently of CLI flags.
+                if (comfy / "extra_model_paths.yaml").exists() or (comfy / "extra_model_paths.yaml").is_symlink():
+                    raise RuntimeError("Remove the ComfyUI checkout extra_model_paths.yaml before starting local mode")
+                for module in ("native_models.py", "model_dependencies.py", "model_sources.py"):
+                    shutil.copyfile(Path(__file__).with_name(module), ROOT / module)
+                shutil.copyfile(Path(__file__).with_name("runtime_worker.py"), ROOT / "runtime_worker.py")
+                _write_secret(local_config, json.dumps({"catalog": secret["catalog"], "channel": secret["model_channel"],
+                                                        "drive_auth": secret["drive_auth"], "tokens": secret.get("source_tokens", {}),
+                                                        "drive_account": secret["drive_account"],
+                                                        "models_folder": secret["models_folder_id"],
+                                                        "native_drive_subdir": subdir,
+                                                        "download_priority": secret.get("download_priority", "drive_first"),
+                                                        "local_auto_cleanup": bool(secret.get("local_auto_cleanup", True)),
+                                                        "local_min_free_gb": local_min_free_gb,
+                                                        "download_mode": str(secret.get("download_mode", "range6")),
+                                                        "download_concurrency": int(secret.get("download_concurrency", 6)),
+                                                        "download_segment_mb": int(secret.get("download_segment_mb", 32)),
+                                                        "download_min_parallel_mb": int(secret.get("download_min_parallel_mb", 32)),
+                                                        "directories": secret["directories"], "rules": secret["rules"]}))
 
-                shutil.copyfile(Path(__file__).with_name("node_persistence.py"), ROOT / "node_persistence.py")
-                drive_client_src = Path(__file__).with_name("native_drive_client.py")
-                if drive_client_src.is_file():
-                    shutil.copyfile(drive_client_src, ROOT / "native_drive_client.py")
-                drive_sync_src = Path(__file__).with_name("native_drive_sync.py")
-                if drive_sync_src.is_file():
-                    shutil.copyfile(drive_sync_src, ROOT / "native_drive_sync.py")
                 venv_dir = ROOT / "venv"
                 venv_python = worker.ensure_domain_venv(venv_dir)
                 venv_env = worker.domain_python_env(venv_dir)
@@ -1425,7 +1602,7 @@ def run(root, payload, stages):
                 persistence = Persistence(
                     ROOT,
                     comfy,
-                    (data / "user") if data is not None else (ROOT / "drive" / "native-comfy" / "user"),
+                    data / "user",
                     venv_dir=venv_dir,
                 )
                 baseline_protected = protect_environment(ROOT)
@@ -1437,7 +1614,7 @@ def run(root, payload, stages):
                 if boot_pool is not None:
                     def _run_base_python() -> float:
                         t_py = time.monotonic()
-                        _install_base_python(worker, ROOT, comfy, manager, local=local, venv_dir=venv_dir)
+                        _install_base_python(worker, ROOT, comfy, manager, local=True, venv_dir=venv_dir)
                         return time.monotonic() - t_py
                     base_python_future = boot_pool.submit(_run_base_python)
                 restored_plugins = persistence.restore(payload.get("native_plugin_generation"))
@@ -1451,7 +1628,7 @@ def run(root, payload, stages):
                     )
                 else:
                     stages.start("native_python")
-                    _install_base_python(worker, ROOT, comfy, manager, local=local, venv_dir=venv_dir)
+                    _install_base_python(worker, ROOT, comfy, manager, local=True, venv_dir=venv_dir)
                 importlib.invalidate_caches()
                 after_base = protect_environment(ROOT)
                 if after_base != baseline_protected:
@@ -1466,7 +1643,7 @@ def run(root, payload, stages):
                 if use_env_cache and current_plugins:
                     key_info = compute_env_cache_key(
                         comfy, commit, worker._gpu_cache_tag(), comfy / "custom_nodes", current_plugins,
-                        base_packages=_base_python_packages(local=local),
+                        base_packages=_base_python_packages(local=True),
                         base_pkg_sha=vm_baseline.get("digest"),
                     )
                     stages.start("native_env_cache")
@@ -1478,15 +1655,11 @@ def run(root, payload, stages):
                         if dep_key:
                             mark_prestartup_verified(ROOT, comfy / "custom_nodes", dep_key)
 
-                # Ensure apt-get (+ FUSE Drive mount when enabled) completed before Manager/dependencies or ComfyUI startup.
-                if mount_future is not None:
-                    mount = mount_future.result()
-                    data = prepare_paths(comfy, mount, local=True) if local else prepare_paths(comfy, mount)
-                    persistence.user = data / "user"
-                    if not local:
-                        extra.write_text(json.dumps(model_paths(mount)))
-                elif mountless and apt_future is not None:
+                # Ensure apt-get and boot hydration completed before dependencies or ComfyUI startup.
+                if apt_future is not None:
                     apt_future.result()
+                if hydrate_future is not None:
+                    hydrate_future.result()
 
                 if not env_cache_hit:
                     if use_env_cache and key_info is not None:
@@ -1515,12 +1688,16 @@ def run(root, payload, stages):
                         "--user-directory", str(data / "user"), "--input-directory", str(data / "input"),
                         "--output-directory", str(data / "output"), "--temp-directory", str(ROOT / "temp"),
                         "--max-upload-size", str(secret["max_upload_mb"]),
-                        "--extra-model-paths-config", str(extra), "--preview-method", "auto", "--disable-auto-launch"]
-                if local:
-                    del args[args.index("--extra-model-paths-config"):args.index("--extra-model-paths-config") + 2]
+                        "--preview-method", "auto", "--disable-auto-launch"]
                 comfy_log = root / "comfy.log"
                 uploader_pid = None
+                sync_meta: dict = {}
                 with ExitStack() as startup:
+                    sync_proc, sync_meta = start_drive_sync(
+                        ROOT, worker, secret, local_min_free_gb=local_min_free_gb
+                    )
+                    if sync_proc is not None:
+                        startup.callback(_stop_startup_process, sync_proc)
                     with comfy_log.open("ab") as log:
                         log_offset = log.tell()
                         worker._atomic_json(ROOT / "plugins-config.json", {"comfy": str(comfy), "user": str(data / "user"),
@@ -1569,19 +1746,6 @@ def run(root, payload, stages):
                             )
                             uploader_pid = uploader.pid
                             startup.callback(_stop_startup_process, uploader)
-                    rclone_meta = {}
-                    rclone_state_file = ROOT / "rclone-state.json"
-                    if not mountless and rclone_state_file.is_file():
-                        try:
-                            parsed_rc = json.loads(rclone_state_file.read_text())
-                            if isinstance(parsed_rc, dict):
-                                rclone_meta = {
-                                    k: parsed_rc[k]
-                                    for k in ("rclone_pid", "rclone_start_id", "rclone_args", "mount_path")
-                                    if k in parsed_rc
-                                }
-                        except (OSError, ValueError):
-                            pass
                     tunnel_start_id = worker._process_metadata(tunnel.pid)["start_id"] if tunnel else None
                     comfy_start_id = worker._process_metadata(process.pid)["start_id"]
                     try:
@@ -1606,12 +1770,12 @@ def run(root, payload, stages):
                         "comfy": str(comfy),
                         "comfy_log": str(comfy_log),
                         "model_storage_mode": mode,
-                        "mountless_mode": mountless,
+                        "drive_sync_mode": "drive_api_v3",
                         "native_drive_subdir": subdir,
-                        **({"workspace_dir": str(data)} if mountless else {}),
+                        "workspace_dir": str(data),
                         "comfy_log_offset": log_offset,
                         "self_heal_enabled": _flag("GPU_IN_VM_SELF_HEAL", True),
-                        **rclone_meta,
+                        **sync_meta,
                         "started": time.time(),
                     })
                     startup.pop_all()
@@ -1622,7 +1786,7 @@ def run(root, payload, stages):
         report = root / "outputs" / "native-ready.json"
         report.parent.mkdir(exist_ok=True)
         evidence = {"native_comfy": True, "commit": commit, "stage_seconds": stages.timings,
-                    "connection_mode": connection_mode, "mountless_mode": mountless,
+                    "connection_mode": connection_mode, "drive_sync_mode": "drive_api_v3",
                     "native_drive_subdir": subdir}
         if not use_cloudflare:
             evidence["ssh_host_pubkeys"] = ssh_host_public_keys()

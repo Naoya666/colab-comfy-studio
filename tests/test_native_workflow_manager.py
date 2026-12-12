@@ -54,6 +54,11 @@ class FakeWorkspaceDrive:
     def find_owner_folder(self, *, create: bool = False) -> str | None:
         return self.find_child_folder("root", "owner", create=create)
 
+    def find_native_subdir_folder(self, owner_fid: str, *, create: bool = False) -> str | None:
+        from app.gpu.native_drive_scope import native_drive_subdir
+
+        return self.find_child_folder(owner_fid, native_drive_subdir(), create=create)
+
     def find_child_folder(self, parent_id: str, name: str, *, create: bool = False) -> str | None:
         key = (parent_id, name)
         if key in self.folders:

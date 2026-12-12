@@ -92,10 +92,37 @@ def session_snapshot(repo, ref):
     instance = repo.get("instances", lease["instance_id"], owner) if lease.get("instance_id") else None
     instance = instance or {}
     transfer = instance.get("transfer_state") or {}
-    if (lease.get("state") not in {"active", "idle"}
+    is_hard_fuse_draining = bool(
+        lease.get("native_comfy")
+        and (lease.get("cu_fuse") == "hard_balance_floor" or instance.get("cu_fuse") == "hard_balance_floor")
+        and not lease.get("native_hard_fuse_drain_done")
+        and not lease.get("native_sync_drained_at")
+        and not lease.get("native_remote_deleted_verified_at")
+        and (lease.get("native_ready") or lease.get("native_draining"))
+        and lease.get("state") in {"active", "idle", "releasing", "cleanup_pending", "deleting"}
+        and instance.get("state") not in {"deleting", "deleted", "quarantined", "transferring"}
+    )
+    draining_for_sync = bool(
+        lease.get("native_comfy")
+        and not lease.get("force_stop")
+        and not instance.get("force_stop")
+        and not lease.get("native_sync_drained_at")
+        and not lease.get("native_remote_deleted_verified_at")
+        and (lease.get("native_ready") or lease.get("native_draining"))
+        and lease.get("state") in {"active", "idle", "releasing", "cleanup_pending", "deleting"}
+        and instance.get("state") not in {"deleting", "deleted", "quarantined", "transferring"}
+    )
+    if (
+        (
+            lease.get("state") not in {"active", "idle"}
             or instance.get("state") in {"releasing", "deleting", "deleted", "quarantined"}
-            or lease.get("force_stop") or instance.get("force_stop")
-            or (instance.get("state") == "transferring" and transfer.get("from_pool") == "native")):
+            or lease.get("force_stop")
+            or instance.get("force_stop")
+            or (instance.get("state") == "transferring" and transfer.get("from_pool") == "native")
+        )
+        and not draining_for_sync
+        and not is_hard_fuse_draining
+    ):
         return None, None
     if is_fizgig:
         if lease.get("fizgig_ready") or lease.get("native_ready"):

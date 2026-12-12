@@ -502,16 +502,14 @@ def _load_watchdog_module(tmp_path: Path):
     return ns
 
 
-def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
+def test_l1_native_watchdog_comfy_and_drive_sync_rules(tmp_path, monkeypatch):
     wd = _load_watchdog_module(tmp_path)
     root = tmp_path / "native-root"
     root.mkdir()
-    drive = root / "drive"
-    drive.mkdir()
+    (root / "sync-token").write_text("tok-secret-123\n")
     state_file = root / "state.json"
 
     launches: list[list[str]] = []
-    unmounts: list[str] = []
 
     class FakeProc:
         def __init__(self, pid):
@@ -521,11 +519,7 @@ def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
         launches.append(list(args))
         return FakeProc(9000 + len(launches))
 
-    def fake_run(args, **kw):
-        unmounts.append(str(args))
-        return SimpleNamespace(returncode=0)
-
-    # State: ComfyUI alive, rclone alive, tunnel alive
+    # State: ComfyUI alive, Drive sync daemon alive, tunnel alive
     state = {
         "tunnel_pid": 3333,
         "tunnel_start_id": "300",
@@ -534,21 +528,28 @@ def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
         "comfy_start_id": "100",
         "comfy_args": ["python3", "main.py", "--port", "8188"],
         "comfy_cwd": str(root),
-        "rclone_pid": 2222,
-        "rclone_start_id": "200",
-        "rclone_args": ["rclone", "mount", "studio:", str(drive)],
-        "mount_path": str(drive),
+        "sync_pid": 2222,
+        "sync_start_id": "200",
+        "sync_args": ["python3", str(root / "native_drive_sync.py"), "serve", "--root", str(root)],
+        "sync_addr": "127.0.0.1:5573",
         "self_heal_enabled": True,
     }
     state_file.write_text(json.dumps(state))
 
-    # Case A: Alive but slow (HTTP 8188 timeout, RC 5572 timeout) -> MUST NOT kill/restart/unmount!
+    # Case A: Alive but slow (HTTP 8188 timeout, 5573/status timeout) -> MUST NOT kill/restart!
     alive_set = {(1111, "100"), (2222, "200"), (3333, "300")}
     wd["proc_alive"] = lambda pid, sid=None, **kw: (pid, sid) in alive_set
     wd["proc_start_id"] = lambda pid, **kw: "999"
 
     now_box = {"t": 1000.0}
     stats_ready = {"ok": False}
+    sync_ready = {"ok": False}
+
+    def fake_http_ok(url, **kw):
+        if "5573" in url:
+            assert kw.get("headers", {}).get("Authorization") == "Bearer tok-secret-123"
+            return sync_ready["ok"]
+        return stats_ready["ok"] if "8188" in url else False
 
     def run_cycle():
         return wd["heal_cycle"](
@@ -556,15 +557,12 @@ def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
             clock=lambda: now_box["t"],
             sleep_fn=lambda s: None,
             popen_fn=fake_popen,
-            run_fn=fake_run,
-            ismount_fn=lambda p: True,
-            http_ok_fn=lambda url, **kw: stats_ready["ok"] if "8188" in url else False,
+            http_ok_fn=fake_http_ok,
         )
     status = run_cycle()
     assert launches == []
-    assert unmounts == []
     assert "comfy" in status["slow_warnings"]
-    assert "rclone" in status["slow_warnings"]
+    assert "sync" in status["slow_warnings"]
 
     # Case B: reboot-active present while ComfyUI PID dies -> MUST exempt restart!
     (root / "reboot-active").write_text(json.dumps({"ts": 1000.0}))
@@ -579,8 +577,10 @@ def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
     now_box["t"] = 1030.0
     def fake_popen_ready(args, **kw):
         p = fake_popen(args, **kw)
-        if args and args[0] == "python3":
+        if args and "main.py" in args:
             stats_ready["ok"] = True
+        if args and any("native_drive_sync.py" in a for a in args):
+            sync_ready["ok"] = True
         return p
 
     status = wd["heal_cycle"](
@@ -588,9 +588,7 @@ def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
         clock=lambda: now_box["t"],
         sleep_fn=lambda s: None,
         popen_fn=fake_popen_ready,
-        run_fn=fake_run,
-        ismount_fn=lambda p: True,
-        http_ok_fn=lambda url, **kw: stats_ready["ok"] if "8188" in url else False,
+        http_ok_fn=fake_http_ok,
     )
     assert len(launches) == 1
     assert launches[0][:2] == ["python3", "main.py"]
@@ -607,7 +605,7 @@ def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
     assert len(launches) == 1  # no 4th restart
     assert status["unrecoverable"] is True
 
-    # Case E: Dead rclone -> fusermount3 -uz + remount!
+    # Case E: Dead Drive sync daemon -> relaunches native_drive_sync.py & increments sync_restarts!
     alive_set.discard((2222, "200"))
     saved_status = json.loads((root / "self-heal-status.json").read_text())
     saved_status["unrecoverable"] = False
@@ -618,18 +616,20 @@ def test_l1_native_watchdog_comfy_and_rclone_rules(tmp_path, monkeypatch):
     cur_state["comfy_start_id"] = "999"
     state_file.write_text(json.dumps(cur_state))
     alive_set.add((9001, "999"))
+    stats_ready["ok"] = True
+    sync_ready["ok"] = False
     now_box["t"] = 1080.0
-    wd["heal_cycle"](
+    status = wd["heal_cycle"](
         root,
         clock=lambda: now_box["t"],
         sleep_fn=lambda s: None,
-        popen_fn=fake_popen,
-        run_fn=fake_run,
-        ismount_fn=lambda p: True,
-        http_ok_fn=lambda url, **kw: "8188" in url,
+        popen_fn=fake_popen_ready,
+        http_ok_fn=fake_http_ok,
     )
-    assert any("fusermount3" in cmd for cmd in unmounts)
-    assert any(cmd[0] == "rclone" for cmd in launches)
+    assert any(any("native_drive_sync.py" in a for a in cmd) for cmd in launches)
+    assert status["sync_restarts"] == 1
+    assert status["last_component"] == "drive_sync"
+    assert "sync" not in status["slow_warnings"]
 
 
 # ---------------------------------------------------------------------------

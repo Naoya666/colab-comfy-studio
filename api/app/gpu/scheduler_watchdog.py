@@ -39,10 +39,15 @@ class SchedulerWatchdogMixin:
         observation = None if lease.get("force_stop") else self._inspect_runtime(lease)
         if observation in {"missing", "stale", "unknown"}:
             return observation == "missing"
-        if lease.get("native_ready") and not lease.get("force_stop"):
+        if (
+            lease.get("native_comfy")
+            and (lease.get("native_ready") or lease.get("native_draining"))
+            and not lease.get("force_stop")
+        ):
             from .native import protect_lease
             if protect_lease(self.store, lease, self.clock, check_remote=False):
                 return False
+            lease = self._get("leases", lease["id"], lease.get("owner_id")) or lease
         owner_job_id = lease.get("owner_job_id")
         owner_id = lease.get("owner_id")
         instance_id = lease.get("instance_id")
@@ -178,6 +183,33 @@ class SchedulerWatchdogMixin:
                 finish(False, "same instance acquired by another live lease")
                 return False
             if not confirmed and (observation != "unknown" or lease.get("force_stop")):
+                if lease.get("native_comfy"):
+                    from .native import close_ssh_session, ensure_native_drained
+
+                    drain_status = ensure_native_drained(
+                        self.store,
+                        lease,
+                        clock=self.clock,
+                        check_remote=False,
+                        remote_deleted=False,
+                        provider_factory=self._provider,
+                    )
+                    if drain_status == "wait":
+                        if claimed:
+                            self.store.finish_orphan_lease(
+                                owner_id,
+                                lease["id"],
+                                instance_id,
+                                token,
+                                self.clock(),
+                                confirmed=False,
+                                error={"message": "native_sync_draining", "retry_after": 5.0},
+                                attempts=int(lease.get("delete_attempts") or 0),
+                            )
+                        return False
+                    if drain_status == "quarantined":
+                        return False
+                    close_ssh_session(lease)
                 response = provider.delete(handle)
                 confirmed = response is True or (
                     isinstance(response, dict) and response.get("deleted") is True
@@ -473,7 +505,11 @@ class SchedulerWatchdogMixin:
                     keepalive_lease(self.store, lease, clock=self.clock, provider_factory=self.provider_factory)
                 continue
             native_unprotected = False
-            if lease.get("native_ready") and not lease.get("force_stop"):
+            if (
+                lease.get("native_comfy")
+                and (lease.get("native_ready") or lease.get("native_draining"))
+                and not lease.get("force_stop")
+            ):
                 from .native import protect_lease
                 if protect_lease(
                     self.store,
@@ -483,6 +519,7 @@ class SchedulerWatchdogMixin:
                     provider_factory=self.provider_factory,
                 ):
                     continue
+                lease = self._get("leases", lease["id"], lease["owner_id"]) or lease
                 native_unprotected = True
             stopping = (
                 native_unprotected

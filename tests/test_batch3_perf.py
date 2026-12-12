@@ -265,10 +265,10 @@ def test_native_runtime_hides_apt_behind_plugins_and_python(tmp_path, monkeypatc
     drive.mkdir()
 
     monkeypatch.setattr(native_runtime, "ROOT", root)
-    monkeypatch.setattr(native_runtime, "install_rclone", lambda *a: root / "rclone")
     monkeypatch.setattr(native_runtime, "install_cloudflared", lambda *a: "/usr/bin/cloudflared")
     monkeypatch.setattr(native_runtime, "_ensure_comfy_checkout", lambda *a: None)
-    monkeypatch.setattr(native_runtime, "mount_drive", lambda *a: drive)
+    monkeypatch.setattr(native_runtime, "hydrate_workspace", lambda *a, **kw: None)
+    monkeypatch.setattr(native_runtime, "start_drive_sync", lambda *a, **kw: (None, {}))
     monkeypatch.setattr(native_runtime, "wait_for_comfy", lambda *a, **kw: None)
     monkeypatch.setattr(native_runtime, "verify_manager", lambda *a, **kw: None)
     monkeypatch.setattr(native_runtime, "wait_for_tunnel", lambda *a, **kw: None)

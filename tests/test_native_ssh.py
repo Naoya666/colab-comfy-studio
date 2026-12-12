@@ -393,7 +393,7 @@ def test_native_ssh_pending_probe_preserves_outputs_until_ready(repo, monkeypatc
     assert repo.get("leases", lease["id"], "owner")["native_ready"] is True
 
 
-def test_protect_lease_releases_when_instance_already_releasing(repo, monkeypatch):
+def test_protect_lease_drains_and_fails_closed_when_instance_already_releasing(repo, monkeypatch):
     from app.gpu import native
 
     instance = repo.create("instances", "owner", {
@@ -407,7 +407,18 @@ def test_protect_lease_releases_when_instance_already_releasing(repo, monkeypatc
     })
     monkeypatch.setattr(native, "busy_state_for", lambda *_args, **_kwargs: ("unknown", "relay_503"))
     monkeypatch.setattr(native, "_default_busy", object())
-    assert native.protect_lease(repo, lease, clock=lambda: time.time(), check_remote=False) is False
+    now = [1000.0]
+    # During unreachable grace window, keep protecting (do NOT blindly destroy VM).
+    assert native.protect_lease(repo, lease, clock=lambda: now[0], check_remote=False) is True
+    assert repo.get("leases", lease["id"], "owner")["native_draining"] is True
+    # After unreachable grace window expires, Fail-Closed quarantine (still never blindly release).
+    now[0] += native.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS + 1.0
+    assert native.protect_lease(repo, repo.get("leases", lease["id"], "owner"), clock=lambda: now[0], check_remote=False) is True
+    assert repo.get("leases", lease["id"], "owner")["state"] == "quarantined"
+    assert repo.get("instances", instance["id"], "owner")["state"] == "quarantined"
+    # Force-stop explicitly bypasses drain and releases immediately.
+    repo.update("leases", lease["id"], {"force_stop": True}, "owner")
+    assert native.protect_lease(repo, repo.get("leases", lease["id"], "owner"), clock=lambda: now[0], check_remote=False) is False
 
 
 @pytest.mark.asyncio

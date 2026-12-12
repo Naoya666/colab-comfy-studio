@@ -4220,12 +4220,8 @@ def _scan_matching_pids(predicate) -> list[tuple[int, str]]:
     return matches
 
 
-def _native_open_writes(mount_dir: Path) -> bool:
-    prefix = str(mount_dir).rstrip("/") + "/"
-    ignored = {
-        prefix + "native-comfy/user/comfyui.log",
-        prefix + "native-comfy/user/comfyui_8188.log",
-    }
+def _native_open_writes(workspace_dir: Path) -> bool:
+    prefix = str(workspace_dir).rstrip("/") + "/"
     if not _PROC_ROOT.is_dir():
         return False
     for proc in _PROC_ROOT.glob("[0-9]*"):
@@ -4233,7 +4229,11 @@ def _native_open_writes(mount_dir: Path) -> bool:
             for fd in (proc / "fd").iterdir():
                 try:
                     target = os.readlink(fd)
-                    if not target.startswith(prefix) or target in ignored:
+                    if not target.startswith(prefix):
+                        continue
+                    if target.endswith(("/user/comfyui.log", "/user/comfyui_8188.log")):
+                        continue
+                    if target.endswith(("-wal", "-shm", "-journal")):
                         continue
                     info = (proc / "fdinfo" / fd.name).read_text(encoding="utf-8")
                     flags = next(line.split()[1] for line in info.splitlines() if line.startswith("flags:"))
@@ -4246,73 +4246,154 @@ def _native_open_writes(mount_dir: Path) -> bool:
     return False
 
 
-def _local_rclone_unsynced_reason() -> str | None:
-    """Return a non-empty reason if local rclone RC (127.0.0.1:5572) reports pending uploads/writes or errors."""
-    def _rpc(path: str) -> dict:
-        req = Request(
-            f"http://127.0.0.1:5572/{path}",
-            data=b"{}",
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(req, timeout=5) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+_DRIVE_SYNC_DEFAULT_ADDR = "127.0.0.1:5573"
+_DRIVE_SYNC_DEFAULT_PORT = 5573
+_DRIVE_SYNC_POST_STOP_DRAIN_TIMEOUT_SECONDS = 30.0
+_DRIVE_SYNC_DRAIN_POLL_INTERVAL_SECONDS = 0.5
 
-    v = _rpc("vfs/stats")
-    d = v.get("diskCache") if isinstance(v, dict) else None
-    d = d if isinstance(d, dict) else {}
-    io_stats = _rpc("core/stats")
-    io_stats = io_stats if isinstance(io_stats, dict) else {}
-    if d.get("uploadsQueued", 0):
-        return f"rclone_uploads_queued:{d.get('uploadsQueued')}"
-    if d.get("uploadsInProgress", 0):
-        return f"rclone_uploads_in_progress:{d.get('uploadsInProgress')}"
-    if d.get("erroredFiles", 0):
-        return f"rclone_errored_files:{d.get('erroredFiles')}"
-    if d.get("outOfSpace"):
-        return "rclone_out_of_space"
-    if io_stats.get("transferring"):
-        return "rclone_transferring"
+
+def _sync_control_addr_and_port(native_root: Path) -> tuple[str, int]:
+    addr = _DRIVE_SYNC_DEFAULT_ADDR
+    state_file = native_root / "sync-state.json"
+    if state_file.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            parsed = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("sync_addr"), str) and parsed["sync_addr"].strip():
+                addr = parsed["sync_addr"].strip()
+    port = _DRIVE_SYNC_DEFAULT_PORT
+    if ":" in addr:
+        with contextlib.suppress(ValueError):
+            port = int(addr.rsplit(":", 1)[1])
+    return addr, port
+
+
+def _sync_control_request(
+    native_root: Path,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = 10.0,
+) -> tuple[int, dict[str, Any]]:
+    addr, _ = _sync_control_addr_and_port(native_root)
+    token_file = native_root / "sync-token"
+    if not token_file.is_file():
+        raise WorkerError("missing_sync_token")
+    token = token_file.read_text(encoding="utf-8").strip()
+    if not token:
+        raise WorkerError("empty_sync_token")
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = Request(f"http://{addr}{path}", data=data, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw else {}
+            return int(getattr(resp, "status", 200)), parsed if isinstance(parsed, dict) else {}
+    except HTTPError as exc:
+        raw = ""
+        with contextlib.suppress(Exception):
+            raw = exc.read().decode("utf-8", errors="replace")
+        parsed = {}
+        with contextlib.suppress(ValueError):
+            obj = json.loads(raw) if raw else {}
+            if isinstance(obj, dict):
+                parsed = obj
+        return int(exc.code), parsed
+
+
+def _local_drive_sync_unsynced_reason(native_root: Path) -> str | None:
+    """Return a non-empty reason if local Drive sync daemon (127.0.0.1:5573) reports pending uploads or errors."""
+    code, status = _sync_control_request(native_root, "GET", "/status", timeout=5.0)
+    if code != 200:
+        return f"drive_sync_status_http_{code}"
+    if int(status.get("errored_files") or 0) > 0:
+        return f"drive_sync_errored_files:{status.get('errored_files')}"
+    if int(status.get("uploads_queued") or 0) > 0:
+        return f"drive_sync_uploads_queued:{status.get('uploads_queued')}"
+    if int(status.get("uploads_in_progress") or 0) > 0:
+        return f"drive_sync_uploads_in_progress:{status.get('uploads_in_progress')}"
+    if int(status.get("open_writes") or 0) > 0:
+        return f"drive_sync_open_writes:{status.get('open_writes')}"
+    if status.get("ok") is False:
+        return f"drive_sync_not_ok:{status.get('last_error') or 'unknown'}"
     return None
 
 
-_RCLONE_POST_STOP_DRAIN_TIMEOUT_SECONDS = 30.0
-_RCLONE_DRAIN_POLL_INTERVAL_SECONDS = 0.5
-
-
-def _wait_rclone_drained(mount_dir: Path, *, timeout: float | None = None) -> str | None:
-    """Wait up to ``timeout`` seconds for rclone --vfs-write-back (5s) flush to drain.
-
-    Stopping ComfyUI closes its open diagnostic log on the FUSE mount, which briefly queues
-    1 small write-back upload in rclone. Wait for transient uploads to drain cleanly while
-    failing closed immediately on open external writes, rclone errors, out-of-space, or timeout.
-    """
-    budget = _RCLONE_POST_STOP_DRAIN_TIMEOUT_SECONDS if timeout is None else max(0.0, float(timeout))
+def _wait_drive_sync_drained(native_root: Path, *, timeout: float | None = None) -> str | None:
+    """Trigger authenticated 127.0.0.1:5573/flush and verify /status reports zero pending uploads or errors."""
+    workspace_dir = native_root / "workspace"
+    budget = _DRIVE_SYNC_POST_STOP_DRAIN_TIMEOUT_SECONDS if timeout is None else max(0.5, float(timeout))
     deadline = time.monotonic() + budget
     last_reason: str | None = None
     while True:
-        if _native_open_writes(mount_dir):
-            return "open_writes_on_drive"
+        if _native_open_writes(workspace_dir):
+            return "open_writes_on_workspace"
+        remaining = max(0.5, deadline - time.monotonic())
         try:
-            rc_reason = _local_rclone_unsynced_reason()
+            flush_code, flush_data = _sync_control_request(
+                native_root,
+                "POST",
+                "/flush",
+                {"timeout": min(remaining, 15.0)},
+                timeout=min(remaining, 15.0) + 5.0,
+            )
         except Exception as exc:
-            return f"rclone_rc_probe_failed:{type(exc).__name__}"
-        if rc_reason is None:
-            return None
-        if rc_reason.startswith(("rclone_errored_files", "rclone_out_of_space")):
-            return rc_reason
-        last_reason = rc_reason
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return last_reason
-        time.sleep(min(_RCLONE_DRAIN_POLL_INTERVAL_SECONDS, remaining))
+            return f"drive_sync_flush_failed:{type(exc).__name__}"
+        if flush_code not in {200, 503}:
+            return f"drive_sync_flush_http_{flush_code}"
+        if flush_code == 200 and flush_data.get("flushed") is True:
+            try:
+                status_reason = _local_drive_sync_unsynced_reason(native_root)
+            except Exception as exc:
+                return f"drive_sync_status_failed:{type(exc).__name__}"
+            if status_reason is None:
+                return None
+            if status_reason.startswith(("drive_sync_errored_files", "drive_sync_not_ok")):
+                return status_reason
+            last_reason = status_reason
+        else:
+            status_obj = flush_data.get("status") if isinstance(flush_data.get("status"), dict) else {}
+            if int(status_obj.get("errored_files") or 0) > 0:
+                return f"drive_sync_errored_files:{status_obj.get('errored_files')}"
+            last_reason = "drive_sync_flush_incomplete"
+        rem_after = deadline - time.monotonic()
+        if rem_after <= 0:
+            return last_reason or "drive_sync_drain_timeout"
+        time.sleep(min(_DRIVE_SYNC_DRAIN_POLL_INTERVAL_SECONDS, rem_after))
+
+
+def _sync_queue_db_has_pending_jobs(native_root: Path) -> tuple[bool, str | None]:
+    """Fail-closed read-only inspection of sync-queue.db when 5573 is not listening."""
+    db_path = native_root / "sync-queue.db"
+    if not db_path.is_file():
+        return False, None
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM upload_jobs WHERE state IN ('pending', 'id_allocated', 'uploading', 'verifying', 'failed')"
+            ).fetchone()
+            pending = int(row[0]) if row else 0
+            if pending > 0:
+                return True, f"drive_sync_db_pending_jobs:{pending}"
+            return False, None
+        finally:
+            conn.close()
+    except Exception as exc:
+        return True, f"drive_sync_db_inspect_failed:{type(exc).__name__}"
 
 
 def _local_native_sync_check(native_root: Path) -> tuple[bool, str | None]:
-    """Local loopback verification after stopping cloudflared & watchdog, before touching ComfyUI/rclone."""
-    mount_dir = native_root / "drive"
-    if _native_open_writes(mount_dir):
-        return False, "open_writes_on_drive"
+    """Local loopback verification after stopping cloudflared & watchdog, before touching ComfyUI/sync daemon."""
+    workspace_dir = native_root / "workspace"
+    if _native_open_writes(workspace_dir):
+        return False, "open_writes_on_workspace"
     try:
         queue = _http_json("http://127.0.0.1:8188/queue", timeout=5)
         if not isinstance(queue, dict):
@@ -4334,11 +4415,11 @@ def _local_native_sync_check(native_root: Path) -> tuple[bool, str | None]:
     except Exception as exc:
         return False, f"native_state_probe_failed:{type(exc).__name__}"
     try:
-        rc_reason = _local_rclone_unsynced_reason()
-        if rc_reason:
-            return False, rc_reason
+        sync_reason = _wait_drive_sync_drained(native_root, timeout=15.0)
+        if sync_reason:
+            return False, sync_reason
     except Exception as exc:
-        return False, f"rclone_rc_probe_failed:{type(exc).__name__}"
+        return False, f"drive_sync_probe_failed:{type(exc).__name__}"
     return True, None
 
 
@@ -4438,7 +4519,7 @@ def verify_vm_purity(
             report["active_mounts"] = mounts
             report["errors"].append("mount_still_active:" + ",".join(mounts))
     if check_ports:
-        busy_ports = [p for p in (8188, 5572) if not _check_port_free(p)]
+        busy_ports = [p for p in (8188, _DRIVE_SYNC_DEFAULT_PORT) if not _check_port_free(p)]
         if busy_ports:
             report["ports_ok"] = False
             report["busy_ports"] = busy_ports
@@ -4506,35 +4587,6 @@ def verify_vm_purity(
     return report
 
 
-def _vfs_cache_has_files(native_root: Path) -> bool:
-    """Return True if rclone VFS cache contains any files (or cannot be inspected)."""
-    cache_dir = native_root / "vfs-cache"
-    if not cache_dir.is_dir():
-        return False
-    try:
-        return any(entry.is_file() for entry in cache_dir.rglob("*"))
-    except OSError:
-        return True
-
-
-def _unmount_native_drive(mount_dir: Path, *, timeout: float = 10.0, mountinfo_path: Path | None = None) -> bool:
-    if not _active_mounts_under(mount_dir, mountinfo_path=mountinfo_path):
-        return True
-    unmounter = shutil.which("fusermount3") or shutil.which("fusermount")
-    if unmounter:
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run([unmounter, "-u", str(mount_dir)], capture_output=True, text=True, timeout=10)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not _active_mounts_under(mount_dir, mountinfo_path=mountinfo_path):
-            return True
-        if unmounter:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run([unmounter, "-u", str(mount_dir)], capture_output=True, text=True, timeout=5)
-        time.sleep(0.4)
-    return not _active_mounts_under(mount_dir, mountinfo_path=mountinfo_path)
-
-
 def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mountinfo_path: Path | None = None) -> dict[str, Any]:
     """Execute controlled, fail-closed domain teardown & purity check inside the Colab VM."""
     root = Path(root).resolve()
@@ -4570,15 +4622,16 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
                     parsed = json.loads(state_file.read_text(encoding="utf-8"))
                     if isinstance(parsed, dict):
                         state_doc = parsed
-            rclone_doc: dict[str, Any] = {}
-            rclone_file = native_root / "rclone-state.json"
-            if rclone_file.is_file():
+            sync_doc: dict[str, Any] = {}
+            sync_state_file = native_root / "sync-state.json"
+            if sync_state_file.is_file():
                 with contextlib.suppress(OSError, ValueError):
-                    parsed_rc = json.loads(rclone_file.read_text(encoding="utf-8"))
-                    if isinstance(parsed_rc, dict):
-                        rclone_doc = parsed_rc
+                    parsed_sync = json.loads(sync_state_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed_sync, dict):
+                        sync_doc = parsed_sync
+            _, sync_port = _sync_control_addr_and_port(native_root)
 
-            # 1a) Stop watchdog.py FIRST so it cannot restart cloudflared/ComfyUI/rclone or unassign VM
+            # 1a) Stop watchdog.py FIRST so it cannot restart cloudflared/ComfyUI/sync daemon or unassign VM
             if state_doc.get("watchdog_pid"):
                 _stop_pid_verified(state_doc.get("watchdog_pid"), state_doc.get("watchdog_start_id"), grace_seconds=5.0)
             for pid, sid in _scan_matching_pids(
@@ -4597,45 +4650,42 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
                 _stop_pid_verified(pid, sid, grace_seconds=5.0)
             steps_log.append("stopped_cloudflared")
 
-            # 1c) Local loopback sync & queue re-check BEFORE stopping ComfyUI or rclone!
-            mount_dir = native_root / "drive"
-            rclone_expected = not clean_native_only
+            # 1c) Local loopback sync & queue re-check BEFORE stopping ComfyUI or Drive sync daemon!
+            workspace_dir = native_root / "workspace"
+            sync_expected = not clean_native_only
             if clean_native_only:
-                if _native_open_writes(mount_dir):
+                if _native_open_writes(workspace_dir):
                     return _fail(
                         "native_unsynced_data",
-                        "原生启动失败清理前检测到 Drive 仍有活跃写入，已中止清理以保护数据",
+                        "原生启动失败清理前检测到本地工作区仍有活跃写入，已中止清理以保护数据",
                         state="aborted_unsynced",
-                        report={"reason": "open_writes_on_drive"},
+                        report={"reason": "open_writes_on_workspace"},
                     )
-                rclone_artifacts_present = (
-                    rclone_file.is_file()
-                    or bool(_active_mounts_under(mount_dir, mountinfo_path=mountinfo_path))
-                    or _vfs_cache_has_files(native_root)
-                )
-                if not _check_port_free(5572):
-                    rclone_expected = True
-                    rc_reason = _wait_rclone_drained(mount_dir, timeout=15.0)
-                    if rc_reason:
+                if not _check_port_free(sync_port):
+                    sync_expected = True
+                    sync_reason = _wait_drive_sync_drained(native_root, timeout=15.0)
+                    if sync_reason:
                         return _fail(
                             "native_unsynced_data",
-                            f"原生启动失败清理前检测到 rclone 仍有未同步数据（{rc_reason}），已中止清理以保护数据",
+                            f"原生启动失败清理前检测到 Drive 同步队列仍有未同步数据（{sync_reason}），已中止清理以保护数据",
                             state="aborted_unsynced",
-                            report={"reason": rc_reason},
+                            report={"reason": sync_reason},
                         )
-                elif rclone_artifacts_present:
-                    return _fail(
-                        "native_unsynced_data",
-                        "原生启动失败清理前检测到 rclone 挂载或缓存痕迹但 RC 端口不可用，无法确认写回完成，已中止清理并保留缓存",
-                        state="aborted_unsynced",
-                        report={"reason": "rclone_rc_unavailable_with_cache"},
-                    )
+                else:
+                    has_pending_db, db_reason = _sync_queue_db_has_pending_jobs(native_root)
+                    if has_pending_db:
+                        return _fail(
+                            "native_unsynced_data",
+                            f"原生启动失败清理前检测到同步队列存在未完成上传任务但同步守护未运行（{db_reason}），已中止清理以保护数据",
+                            state="aborted_unsynced",
+                            report={"reason": db_reason},
+                        )
             else:
                 sync_ok, sync_reason = _local_native_sync_check(native_root)
                 if not sync_ok:
                     return _fail(
                         "native_unsynced_data",
-                        f"断流后本机复核发现原生 ComfyUI 或 rclone 仍有未完成任务/未上传缓存（{sync_reason}），已中止转移并保护实例数据",
+                        f"断流后本机复核发现原生 ComfyUI 或 Drive 同步队列仍有未完成任务/待上传文件（{sync_reason}），已中止转移并保护实例数据",
                         state="aborted_unsynced",
                         report={"reason": sync_reason},
                     )
@@ -4666,57 +4716,49 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
                 _stop_pid_verified(pid, sid, grace_seconds=10.0)
             steps_log.append("stopped_native_comfy")
 
-            # 1f) Wait for rclone --vfs-write-back (5s) flush of files closed when ComfyUI exits
-            # (e.g. comfyui_8188.log), failing closed if rclone exited early or any upload/error remains.
-            post_stop_rclone_present = (
-                rclone_expected
-                or rclone_file.is_file()
-                or bool(_active_mounts_under(mount_dir, mountinfo_path=mountinfo_path))
-                or _vfs_cache_has_files(native_root)
+            # 1f) Post-ComfyUI-stop flush of any files written/closed during ComfyUI exit, then gracefully stop sync daemon.
+            post_stop_sync_present = (
+                sync_expected
+                or sync_state_file.is_file()
+                or (native_root / "sync-queue.db").is_file()
             )
-            if not _check_port_free(5572):
-                rc_reason = _wait_rclone_drained(mount_dir)
-                if rc_reason:
+            if not _check_port_free(sync_port):
+                sync_reason = _wait_drive_sync_drained(native_root)
+                if sync_reason:
                     return _fail(
                         "native_unsynced_data",
-                        f"停机后复核发现 rclone 仍有待上传缓存（{rc_reason}），已中止清理以保护数据",
+                        f"停机后复核发现 Drive 同步队列仍有待上传数据（{sync_reason}），已中止清理以保护数据",
                         state="aborted_unsynced",
-                        report={"reason": rc_reason},
+                        report={"reason": sync_reason},
                     )
-            elif post_stop_rclone_present:
-                return _fail(
-                    "native_unsynced_data",
-                    "停机后检测到 rclone RC 端口已不可用，无法确认 VFS 缓存写回完成，已中止清理并保留缓存",
-                    state="aborted_unsynced",
-                    report={"reason": "rclone_exited_before_flush_check"},
-                )
-            rclone_pid = state_doc.get("rclone_pid") or rclone_doc.get("rclone_pid")
-            rclone_sid = state_doc.get("rclone_start_id") or rclone_doc.get("rclone_start_id")
-            rclone_stopped = True
-            if rclone_pid:
-                if not _stop_pid_verified(rclone_pid, rclone_sid, grace_seconds=10.0, allow_sigkill=False):
-                    rclone_stopped = False
+            elif post_stop_sync_present:
+                has_pending_db, db_reason = _sync_queue_db_has_pending_jobs(native_root)
+                if sync_expected or has_pending_db:
+                    return _fail(
+                        "native_unsynced_data",
+                        "停机后检测到 Drive 同步守护控制端口已不可用，无法确认最终刷新完成，已中止清理并保留本地工作区",
+                        state="aborted_unsynced",
+                        report={"reason": db_reason or "drive_sync_exited_before_flush_check"},
+                    )
+            sync_pid = sync_doc.get("sync_pid") or state_doc.get("sync_pid")
+            sync_sid = sync_doc.get("sync_start_id") or state_doc.get("sync_start_id")
+            sync_stopped = True
+            if sync_pid:
+                if not _stop_pid_verified(sync_pid, sync_sid, grace_seconds=10.0, allow_sigkill=False):
+                    sync_stopped = False
             for pid, sid in _scan_matching_pids(
-                lambda _p, cmd, _c: any("rclone" in arg for arg in cmd) and str(mount_dir) in cmd
+                lambda _p, cmd, _c: any("native_drive_sync.py" in arg for arg in cmd) and "serve" in cmd
             ):
                 if not _stop_pid_verified(pid, sid, grace_seconds=10.0, allow_sigkill=False):
-                    rclone_stopped = False
-            if not rclone_stopped:
+                    sync_stopped = False
+            if not sync_stopped:
                 return _fail(
                     "native_unsynced_data",
-                    "rclone 停止超时，可能仍在执行写回刷新，已中止清理并保留缓存",
+                    "Drive 同步守护停止超时，可能仍在执行上传刷新，已中止清理并保留本地工作区",
                     state="aborted_unsynced",
-                    report={"reason": "rclone_stop_timeout"},
+                    report={"reason": "drive_sync_stop_timeout"},
                 )
-            steps_log.append("stopped_rclone")
-
-            # 1g) Unmount FUSE drive and confirm unmounted
-            if not _unmount_native_drive(mount_dir, timeout=10.0, mountinfo_path=mountinfo_path):
-                return _fail(
-                    "mount_still_active",
-                    "无法安全卸载 Google Drive FUSE 挂载点，已严禁删除目录并中止转移",
-                )
-            steps_log.append("unmounted_fuse")
+            steps_log.append("stopped_drive_sync")
 
         elif from_pool == "creation":
             svc_root = studio_root / "comfy-services"

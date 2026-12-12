@@ -76,6 +76,29 @@ def normalize_output_relpath(subfolder: Any, filename: Any) -> str:
     return f"{sub}/{fname}" if sub else fname
 
 
+def normalize_short_lease_id(lease_id: Any) -> str:
+    """Match native_drive_client.build_output_app_properties `st_l` encoding."""
+    raw = str(lease_id or "").strip()
+    if not raw:
+        return ""
+    if len(raw.encode("utf-8")) > 36:
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return raw
+
+
+def output_relpath_hash(output_relpath: str) -> str:
+    """Match native_drive_client.build_output_app_properties `st_rh` encoding for `output/<rel>`."""
+    norm = str(output_relpath or "").strip().replace("\\", "/").lstrip("/")
+    if not norm:
+        return ""
+    full = norm if norm.startswith("output/") else f"output/{norm}"
+    return hashlib.sha256(full.encode("utf-8")).hexdigest()[:24]
+
+
+def _lease_relhash_key(short_lease: str, rel_hash: str) -> str:
+    return f"{short_lease}::{rel_hash}"
+
+
 def _scoped_relpath_key(relpath: str, drive_account_id: str | None) -> str:
     acc = str(drive_account_id or "").strip()
     return f"{acc}::{relpath}" if acc else relpath
@@ -115,11 +138,13 @@ def _load_attr_doc(store, owner_id: str) -> dict[str, Any]:
     row = store.get("settings", _attr_key(owner_id), owner_id) or {}
     by_file_id = row.get("by_file_id") if isinstance(row.get("by_file_id"), dict) else {}
     by_relpath = row.get("by_relpath") if isinstance(row.get("by_relpath"), dict) else {}
+    by_lease_relhash = row.get("by_lease_relhash") if isinstance(row.get("by_lease_relhash"), dict) else {}
     return {
         "schema": ATTRIBUTION_SCHEMA,
         "kind": ATTRIBUTION_KIND,
         "by_file_id": dict(by_file_id),
         "by_relpath": dict(by_relpath),
+        "by_lease_relhash": dict(by_lease_relhash),
     }
 
 
@@ -140,12 +165,21 @@ def _save_attr_doc(store, owner_id: str, doc: dict[str, Any]) -> None:
             reverse=True,
         )
         by_rel = dict(ordered_r[:MAX_RELPATH_ATTRIBUTIONS])
+    by_lrh = doc.get("by_lease_relhash") or {}
+    if len(by_lrh) > MAX_RELPATH_ATTRIBUTIONS:
+        ordered_l = sorted(
+            by_lrh.items(),
+            key=lambda kv: float((kv[1] or {}).get("recorded_at") or 0.0),
+            reverse=True,
+        )
+        by_lrh = dict(ordered_l[:MAX_RELPATH_ATTRIBUTIONS])
     payload = {
         "schema": ATTRIBUTION_SCHEMA,
         "kind": ATTRIBUTION_KIND,
         "updated_at": round(time.time(), 3),
         "by_file_id": by_fid,
         "by_relpath": by_rel,
+        "by_lease_relhash": by_lrh,
     }
     key = _attr_key(owner_id)
     existing = store.get("settings", key, owner_id)
@@ -193,18 +227,21 @@ def record_prompt_attribution(
     origin: str = "create",
     api_key_name: str | None = None,
     drive_account_id: str | None = None,
+    lease_id: str | None = None,
 ) -> None:
     """Record pending attribution for a submitted ComfyUI `prompt_id`."""
     pid = str(prompt_id or "").strip()
     if not pid:
         return
     acc = _clean_text(drive_account_id, 80)
+    short_lease = normalize_short_lease_id(lease_id) or None
     rec = {
         "workflow_key": _clean_workflow_key(workflow_key),
         "workflow_title": _clean_text(workflow_title, 120),
         "origin": _clean_origin(origin, "create"),
         "api_key_name": _clean_text(api_key_name, 80),
         "drive_account_id": acc,
+        **({"lease_id": short_lease} if short_lease else {}),
         "recorded_at": round(time.time(), 3),
     }
     try:
@@ -223,6 +260,7 @@ def record_prompt_outputs(
     outputs: list[tuple[str, str]],
     *,
     drive_account_id: str | None = None,
+    lease_id: str | None = None,
 ) -> int:
     """Bind output `(subfolder, filename)` tuples from ComfyUI `/history/{prompt_id}` to recorded prompt attribution."""
     pid = str(prompt_id or "").strip()
@@ -240,19 +278,28 @@ def record_prompt_outputs(
                 return 0
             doc = _load_attr_doc(store, owner_id)
             by_rel = doc["by_relpath"]
+            by_lrh = doc["by_lease_relhash"]
             now = round(time.time(), 3)
             acc = _clean_text(drive_account_id or pending.get("drive_account_id"), 80)
+            short_lease = normalize_short_lease_id(lease_id or pending.get("lease_id")) or None
             count = 0
             for rel in relpaths:
                 key = _scoped_relpath_key(rel, acc)
-                by_rel[key] = {
+                entry = {
                     "workflow_key": _clean_workflow_key(pending.get("workflow_key")),
                     "workflow_title": _clean_text(pending.get("workflow_title"), 120),
                     "origin": _clean_origin(pending.get("origin"), "create"),
                     "api_key_name": _clean_text(pending.get("api_key_name"), 80),
                     "drive_account_id": acc,
+                    "prompt_id": pid,
+                    **({"lease_id": short_lease} if short_lease else {}),
                     "recorded_at": now,
                 }
+                by_rel[key] = entry
+                if short_lease:
+                    rh = output_relpath_hash(rel)
+                    if rh:
+                        by_lrh[_lease_relhash_key(short_lease, rh)] = dict(entry)
                 count += 1
             _save_attr_doc(store, owner_id, doc)
             return count
@@ -477,6 +524,134 @@ def _maybe_auto_assign_cover(
     )
 
 
+def _infer_mime_from_relpath(relpath: str) -> str:
+    lower = str(relpath or "").lower()
+    if lower.endswith(".png"):
+        return "image/png"
+    if lower.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if lower.endswith(".webp"):
+        return "image/webp"
+    if lower.endswith(".gif"):
+        return "image/gif"
+    if lower.endswith(".mp4"):
+        return "video/mp4"
+    if lower.endswith(".webm"):
+        return "video/webm"
+    return ""
+
+
+def bind_sync_completions(
+    repo,
+    owner_id: str,
+    completions: list[dict[str, Any]],
+    *,
+    lease_id: str | None = None,
+    drive_account_id: str | None = None,
+) -> int:
+    """Primary attribution track: persist VM Drive sync completion records directly into `by_file_id`."""
+    if not completions or not owner_id:
+        return 0
+    promoted_for_cover: list[tuple[str, str, dict[str, Any]]] = []
+    bound_count = 0
+    default_short_lease = normalize_short_lease_id(lease_id)
+
+    with _LOCK:
+        doc = _load_attr_doc(repo.store, owner_id)
+        prompts = _load_pending_doc(repo.store, owner_id)
+        by_fid = doc["by_file_id"]
+        by_rel = doc["by_relpath"]
+        by_lrh = doc["by_lease_relhash"]
+        dirty = False
+        now = round(time.time(), 3)
+
+        for rec in completions:
+            if not isinstance(rec, dict):
+                continue
+            fid = str(rec.get("drive_file_id") or "").strip()
+            rel_full = str(rec.get("relpath") or "").strip().replace("\\", "/").lstrip("/")
+            cat = str(rec.get("category") or "").strip().lower()
+            if not fid or (cat and cat != "output") or (not cat and not rel_full.startswith("output/")):
+                continue
+            existing = by_fid.get(fid)
+            if isinstance(existing, dict) and (existing.get("workflow_key") or existing.get("origin")):
+                continue
+
+            out_rel = rel_full[len("output/") :] if rel_full.startswith("output/") else rel_full
+            rec_lease = normalize_short_lease_id(rec.get("lease_id") or default_short_lease)
+            rec_rh = str(rec.get("relpath_hash") or "").strip() or output_relpath_hash(out_rel)
+            rec_pid = str(rec.get("prompt_id") or "").strip()
+
+            matched: dict[str, Any] | None = None
+            bound_via = "sync_completion"
+
+            # 1. Exact prompt_id match
+            if rec_pid and isinstance(prompts.get(rec_pid), dict):
+                matched = prompts[rec_pid]
+                bound_via = "sync_completion_prompt"
+
+            # 2. Exact (lease_id, relpath_hash) match
+            if matched is None and rec_lease and rec_rh:
+                cand = by_lrh.get(_lease_relhash_key(rec_lease, rec_rh))
+                if isinstance(cand, dict):
+                    matched = cand
+                    bound_via = "sync_completion_lease"
+
+            # 3. Lease-safe relpath fallback (never cross-bind from a different lease!)
+            if matched is None and out_rel:
+                rel_hit = None
+                if drive_account_id:
+                    rel_hit = by_rel.get(_scoped_relpath_key(out_rel, drive_account_id))
+                if not isinstance(rel_hit, dict):
+                    bare_hit = by_rel.get(out_rel)
+                    if isinstance(bare_hit, dict):
+                        rec_acc = bare_hit.get("drive_account_id")
+                        if not rec_acc or not drive_account_id or rec_acc == drive_account_id:
+                            rel_hit = bare_hit
+                if isinstance(rel_hit, dict):
+                    hit_lease = normalize_short_lease_id(rel_hit.get("lease_id"))
+                    if not rec_lease or not hit_lease or hit_lease == rec_lease:
+                        matched = rel_hit
+                        bound_via = "sync_completion_relpath"
+
+            if not isinstance(matched, dict):
+                continue
+
+            bound_rec = {
+                "workflow_key": _clean_workflow_key(matched.get("workflow_key")),
+                "workflow_title": _clean_text(matched.get("workflow_title"), 120),
+                "origin": _clean_origin(matched.get("origin"), "canvas"),
+                "api_key_name": _clean_text(matched.get("api_key_name"), 80),
+                "drive_account_id": _clean_text(drive_account_id or matched.get("drive_account_id"), 80),
+                **({"lease_id": rec_lease} if rec_lease else {}),
+                **({"prompt_id": rec_pid or matched.get("prompt_id")} if (rec_pid or matched.get("prompt_id")) else {}),
+                "bound_via": bound_via,
+                "recorded_at": matched.get("recorded_at") or now,
+            }
+            by_fid[fid] = bound_rec
+            dirty = True
+            bound_count += 1
+            promoted_for_cover.append((fid, _infer_mime_from_relpath(out_rel), bound_rec))
+
+        if dirty:
+            try:
+                _save_attr_doc(repo.store, owner_id, doc)
+            except Exception:
+                log.debug("Failed saving sync completion attributions", exc_info=True)
+
+    auto_covered_keys: set[str] = set()
+    for fid, mime, rec in promoted_for_cover:
+        wkey = rec.get("workflow_key")
+        if not wkey or wkey in auto_covered_keys:
+            continue
+        if _maybe_auto_assign_cover(
+            repo, owner_id, file_id=fid, mime=mime, attr=rec, drive_account_id=drive_account_id
+        ):
+            auto_covered_keys.add(wkey)
+
+    return bound_count
+
+
 def bind_and_resolve_attributions(
     repo,
     owner_id: str,
@@ -484,7 +659,7 @@ def bind_and_resolve_attributions(
     *,
     drive_account_id: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Resolve output attributions for Drive items, promote matched relpaths to file_id, and auto-assign empty covers."""
+    """Resolve output attributions for Drive items via `by_file_id`, `appProperties` compensation, and relpath fallback."""
     from . import native_workflow_prefs
 
     promoted_for_cover: list[tuple[str, str, dict[str, Any]]] = []
@@ -492,9 +667,12 @@ def bind_and_resolve_attributions(
 
     with _LOCK:
         doc = _load_attr_doc(repo.store, owner_id)
+        prompts = _load_pending_doc(repo.store, owner_id)
         by_fid = doc["by_file_id"]
         by_rel = doc["by_relpath"]
+        by_lrh = doc["by_lease_relhash"]
         dirty = False
+        now = round(time.time(), 3)
         for item in items:
             fid = str(item.get("id") or "")
             if not fid:
@@ -503,19 +681,53 @@ def bind_and_resolve_attributions(
             if isinstance(existing, dict) and (existing.get("workflow_key") or existing.get("origin")):
                 resolved[fid] = dict(existing)
                 continue
-            rel = normalize_output_relpath(item.get("subfolder"), item.get("filename"))
-            rel_hit = None
-            if rel:
-                if drive_account_id:
-                    rel_hit = by_rel.get(_scoped_relpath_key(rel, drive_account_id))
-                if not isinstance(rel_hit, dict):
-                    bare_hit = by_rel.get(rel)
-                    if isinstance(bare_hit, dict):
-                        rec_acc = bare_hit.get("drive_account_id")
-                        if not rec_acc or not drive_account_id or rec_acc == drive_account_id:
-                            rel_hit = bare_hit
-            if isinstance(rel_hit, dict):
-                bound_rec = {**rel_hit, "recorded_at": rel_hit.get("recorded_at") or round(time.time(), 3)}
+
+            matched: dict[str, Any] | None = None
+            bound_via: str | None = None
+
+            # Compensating track: match Drive appProperties (`st_p`, or `st_l` + `st_rh`).
+            raw_props = item.get("app_properties") or item.get("appProperties")
+            app_props = raw_props if isinstance(raw_props, dict) else {}
+            prop_prompt = str(app_props.get("st_p") or "").strip()
+            prop_lease = normalize_short_lease_id(app_props.get("st_l"))
+            prop_rh = str(app_props.get("st_rh") or "").strip()
+
+            if prop_prompt and isinstance(prompts.get(prop_prompt), dict):
+                matched = prompts[prop_prompt]
+                bound_via = "app_properties_prompt"
+            elif prop_lease and prop_rh:
+                cand = by_lrh.get(_lease_relhash_key(prop_lease, prop_rh))
+                if isinstance(cand, dict):
+                    matched = cand
+                    bound_via = "app_properties_lease"
+
+            # Relpath fallback (strictly lease-safe when `st_l` is present on Drive item!).
+            if matched is None:
+                rel = normalize_output_relpath(item.get("subfolder"), item.get("filename"))
+                rel_hit = None
+                if rel:
+                    if drive_account_id:
+                        rel_hit = by_rel.get(_scoped_relpath_key(rel, drive_account_id))
+                    if not isinstance(rel_hit, dict):
+                        bare_hit = by_rel.get(rel)
+                        if isinstance(bare_hit, dict):
+                            rec_acc = bare_hit.get("drive_account_id")
+                            if not rec_acc or not drive_account_id or rec_acc == drive_account_id:
+                                rel_hit = bare_hit
+                if isinstance(rel_hit, dict):
+                    hit_lease = normalize_short_lease_id(rel_hit.get("lease_id"))
+                    if not prop_lease or not hit_lease or hit_lease == prop_lease:
+                        matched = rel_hit
+                        bound_via = "relpath"
+
+            if isinstance(matched, dict):
+                bound_rec = {
+                    **matched,
+                    **({"lease_id": prop_lease} if prop_lease and not matched.get("lease_id") else {}),
+                    **({"prompt_id": prop_prompt} if prop_prompt and not matched.get("prompt_id") else {}),
+                    **({"bound_via": bound_via} if bound_via else {}),
+                    "recorded_at": matched.get("recorded_at") or now,
+                }
                 by_fid[fid] = bound_rec
                 resolved[fid] = dict(bound_rec)
                 dirty = True

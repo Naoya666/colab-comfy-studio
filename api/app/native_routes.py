@@ -170,6 +170,7 @@ def _parse_telemetry(
     if disk_used is None and disk_total is not None and disk_free is not None:
         disk_used = max(0, disk_total - disk_free)
     vfs_cache = _int_or_none(state_payload.get("vfs_cache_bytes")) if isinstance(state_payload, dict) else None
+    drive_sync = state_payload.get("drive_sync") if isinstance(state_payload, dict) and isinstance(state_payload.get("drive_sync"), dict) else None
     state_busy = state_payload.get("busy") if isinstance(state_payload, dict) else None
     busy_reason = state_payload.get("busy_reason") if isinstance(state_payload, dict) else None
     if not busy_reason and ((queue_running or 0) > 0 or (queue_pending or 0) > 0):
@@ -199,6 +200,7 @@ def _parse_telemetry(
         "disk_used_bytes": disk_used,
         "disk_min_free_gb": int(settings.native_comfy_local_min_free_gb),
         "vfs_cache_bytes": vfs_cache,
+        "drive_sync": drive_sync,
         "model_storage_mode": storage_cfg.get("model_storage_mode"),
         "cache_gb": storage_cfg.get("cache_gb"),
         "comfyui_version": system.get("comfyui_version"),
@@ -921,6 +923,11 @@ async def status(request: Request, user=Depends(current_user)):
                      and instance.get("remote_delete_source") == RUNTIME_MISSING)
     ready = False
     disk = {}
+    drive_sync: dict[str, Any] | None = (
+        lease.get("native_drive_sync")
+        if isinstance(lease, dict) and isinstance(lease.get("native_drive_sync"), dict)
+        else None
+    )
     tunnel_error_code: str | None = None
     tunnel_error: str | None = None
     if probe_backend:
@@ -951,6 +958,8 @@ async def status(request: Request, user=Depends(current_user)):
                         }
                         if "disk_used_bytes" not in disk and "disk_total_bytes" in disk and "disk_free_bytes" in disk:
                             disk["disk_used_bytes"] = max(0, disk["disk_total_bytes"] - disk["disk_free_bytes"])
+                        if isinstance(state.get("drive_sync"), dict):
+                            drive_sync = state["drive_sync"]
                     if not ready and not tunnel_error:
                         for candidate in (metrics_res, stats_res):
                             err_code, err_msg = _extract_probe_error(candidate)
@@ -1031,7 +1040,7 @@ async def status(request: Request, user=Depends(current_user)):
                "url": ncfg.native_comfy_url,
                "timeouts": native.timeout_options(), "model_storage_defaults": native.model_storage_defaults(),
                "model_storage_known": not lease or bool(lease.get("native_model_storage")),
-               "model_storage": model_storage, "disk": disk,
+               "model_storage": model_storage, "disk": disk, "drive_sync": drive_sync,
                "local_storage_policy": {
                    "auto_cleanup_enabled": bool(settings.native_comfy_local_auto_cleanup),
                    "min_free_gb": int(settings.native_comfy_local_min_free_gb),
@@ -3444,6 +3453,7 @@ async def submit_native_create(body: dict, request: Request, user=Depends(curren
                     workflow_key=pref_key,
                     workflow_title=wf_title,
                     origin="create",
+                    lease_id=lease.get("id"),
                 )
                 submitted.append({
                     "prompt_id": prompt_id,
@@ -3665,6 +3675,7 @@ async def submit_native_create_batch(body: dict, request: Request, user=Depends(
                         workflow_key=pref_key,
                         workflow_title=wf_title,
                         origin="create_batch",
+                        lease_id=lease.get("id"),
                     )
                     submitted.append({
                         "prompt_id": prompt_id,
@@ -3834,7 +3845,9 @@ async def get_native_create_status(
                         user["id"],
                         pid,
                         output_pairs,
+                        lease_id=lease.get("id"),
                     )
+                    await asyncio.to_thread(native.sync_output_completions, repo, lease)
             items_out[pid] = {
                 "state": state,
                 "queue_position": None,

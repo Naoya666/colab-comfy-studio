@@ -657,11 +657,11 @@ def test_native_boot_job_retains_one_lease_and_watchdog_waits_for_video(monkeypa
     assert repo.get("leases", leases[0]["id"], "owner")["state"] == "deleted"
 
 
-@pytest.mark.parametrize("processing,uploads,errors,current_errors,expected", [
+@pytest.mark.parametrize("processing,uploads,in_progress,current_errors,expected", [
     (True, 0, 0, 0, True), (False, 1, 0, 0, True), (False, 0, 0, 0, False),
-    (False, 0, 2, 0, False), (False, 0, 2, 1, True),
+    (False, 0, 1, 0, True), (False, 0, 0, 1, True),
 ])
-def test_native_probe_includes_manager_download_queue(processing, uploads, errors, current_errors, expected):
+def test_native_probe_includes_manager_download_queue(processing, uploads, in_progress, current_errors, expected):
     import io
     import json
 
@@ -673,10 +673,14 @@ def test_native_probe_includes_manager_download_queue(processing, uploads, error
 
     def local_api(request, **kwargs):
         url = request if isinstance(request, str) else request.full_url
-        if url.endswith("/vfs/stats"):
-            data = {"inUse": 1, "diskCache": {"uploadsQueued": uploads, "erroredFiles": current_errors}}
-        elif url.endswith("/core/stats"):
-            data = {"errors": errors}
+        if url.endswith("/status") and "5573" in url:
+            data = {
+                "ok": current_errors == 0,
+                "uploads_queued": uploads,
+                "uploads_in_progress": in_progress,
+                "errored_files": current_errors,
+                "open_writes": 0,
+            }
         elif url.endswith("/manager/queue/status"):
             data = {"is_processing": processing, "total_count": 1 if processing else 0, "done_count": 0}
         else:
@@ -690,6 +694,7 @@ def test_native_probe_includes_manager_download_queue(processing, uploads, error
 @pytest.mark.parametrize('target,expected', [
     ('native-comfy/user/comfyui_8188.log', False),
     ('native-comfy/user/comfyui.log', False),
+    ('native-comfy/user/db.sqlite-wal', False),
     ('native-comfy/output/result.png', True),
     ('native-comfy/user/default/workflows/current.json', True),
 ])
@@ -701,48 +706,40 @@ def test_manager_diagnostic_log_does_not_hold_gpu_but_user_writes_do(tmp_path, t
     proc = tmp_path / 'proc'
     (proc / '123/fd').mkdir(parents=True)
     (proc / '123/fdinfo').mkdir()
-    (proc / '123/fd/4').symlink_to('/content/ai-studio/native/drive/' + target)
+    (proc / '123/fd/4').symlink_to('/content/ai-studio/native/workspace/' + target)
     (proc / '123/fdinfo/4').write_text('flags:\t0100001\n')
-    source = EXTENSION[EXTENSION.index('def open_writes():'):EXTENSION.index('def manager_busy():')]
+    source = EXTENSION[EXTENSION.index('def open_writes():'):EXTENSION.index('def _sync_control(')]
     namespace = {'os': __import__('os'), 'Path': lambda value: proc if value == '/proc' else Path(value)}
     exec(source, namespace)
     assert namespace['open_writes']() is expected
 
 
-def test_rclone_install_checks_checksum_and_publishes_atomically(monkeypatch, tmp_path):
-    import hashlib
-    import io
-    import zipfile
-
+def test_sync_token_created_with_0600_and_reused(tmp_path):
     from app.gpu import native_runtime as runtime
-    from app.gpu import runtime_worker as worker
 
-    data = io.BytesIO()
-    with zipfile.ZipFile(data, "w") as archive:
-        archive.writestr(f"rclone-{runtime.RCLONE_VERSION}-linux-amd64/rclone", b"test-rclone-executable")
-    content = data.getvalue()
-    monkeypatch.setattr(runtime, "urlopen", lambda *args, **kwargs: io.BytesIO(content))
-    with pytest.raises(RuntimeError, match="checksum"):
-        runtime.install_rclone(tmp_path, worker)
-    assert not (tmp_path / "rclone").exists()
-    assert not (tmp_path / "rclone.zip").exists()
-    monkeypatch.setattr(runtime, "RCLONE_SHA256", hashlib.sha256(content).hexdigest())
-    binary = runtime.install_rclone(tmp_path, worker)
-    assert binary.read_bytes() == b"test-rclone-executable"
-    assert binary.stat().st_mode & 0o777 == 0o700
+    tok1 = runtime.ensure_sync_token(tmp_path)
+    assert len(tok1) == 64
+    assert (tmp_path / "sync-token").stat().st_mode & 0o777 == 0o600
+    tok2 = runtime.ensure_sync_token(tmp_path)
+    assert tok2 == tok1
 
 
-def _mount_fixture(monkeypatch, tmp_path, *, exit_code=None, mounted=False, timeout=False, slow_stop=False):
+def _sync_daemon_fixture(monkeypatch, tmp_path, *, exit_code=None, ready=False, timeout=False, slow_stop=False):
+    import io
     import subprocess
+    from types import SimpleNamespace
 
     from app.gpu import native_runtime as runtime
 
     secret = {'access_token': 'fake-access', 'refresh_token': 'fake-refresh',
               'client_id': 'fake-client', 'client_secret': 'fake-secret',
-              'owner_folder_id': 'fake-folder', 'cache_gb': 20}
+              'owner_folder_id': 'fake-folder', 'native_drive_subdir': 'native-comfy'}
+    runtime._write_drive_auth(tmp_path, secret)
+    (tmp_path / 'native_drive_sync.py').write_text('# stub\n', encoding='utf-8')
     seen = []
 
     class Process:
+        pid = 5573
         stopped = False
         killed = False
 
@@ -754,7 +751,7 @@ def _mount_fixture(monkeypatch, tmp_path, *, exit_code=None, mounted=False, time
 
         def wait(self, timeout):
             if slow_stop and not self.killed:
-                raise subprocess.TimeoutExpired('fake-rclone', timeout)
+                raise subprocess.TimeoutExpired('fake-sync', timeout)
             return 0
 
         def kill(self):
@@ -764,62 +761,57 @@ def _mount_fixture(monkeypatch, tmp_path, *, exit_code=None, mounted=False, time
 
     def launch(args, **kwargs):
         seen.append(args)
-        assert '--daemon' not in args and '--daemon-wait' not in args
-        assert args[args.index('--rc-addr') + 1] == '127.0.0.1:5572'
+        assert 'serve' in args
         assert kwargs['start_new_session'] is True
-        assert (tmp_path / 'rclone.conf').stat().st_mode & 0o777 == 0o600
-        assert (tmp_path / 'rclone.log').stat().st_mode & 0o777 == 0o600
+        assert (tmp_path / 'sync-token').stat().st_mode & 0o777 == 0o600
+        assert (tmp_path / 'sync.log').stat().st_mode & 0o777 == 0o600
         assert all(value not in args for value in ['fake-access', 'fake-refresh', 'fake-secret'])
-        kwargs['stdout'].write(b'Cannot bind RC port; fake-access fake-refresh fake-secret access_token=fresh-token\n')
+        kwargs['stdout'].write(b'Cannot bind 5573; fake-access fake-refresh fake-secret access_token=fresh-token\n')
         kwargs['stdout'].flush()
         return process
 
+    class FakeResp(io.BytesIO):
+        status = 200
+
+    def fake_urlopen(req, timeout=2.0):
+        assert '5573/status' in req.full_url
+        assert req.get_header('Authorization') == 'Bearer ' + (tmp_path / 'sync-token').read_text().strip()
+        if ready:
+            return FakeResp(b'{"ok":true}')
+        raise OSError('not ready')
+
     monkeypatch.setattr(runtime.subprocess, 'Popen', launch)
-    checks = iter([False, mounted])
-    monkeypatch.setattr(runtime.os.path, 'ismount', lambda path: next(checks, mounted))
-    clock = iter([0, 61] if timeout else [0])
+    monkeypatch.setattr(runtime, 'urlopen', fake_urlopen)
+    clock = iter([0, 31] if timeout else [0])
     monkeypatch.setattr(runtime.time, 'monotonic', lambda: next(clock, 0))
     monkeypatch.setattr(runtime.time, 'sleep', lambda _: None)
-    return runtime, secret, process, seen
+    worker = SimpleNamespace(_process_metadata=lambda pid: {'start_id': f'sid-{pid}'})
+    return runtime, worker, secret, process, seen
 
 
-def test_drive_mount_uses_one_rc_process_and_waits_for_actual_fuse_mount(monkeypatch, tmp_path):
-    runtime, secret, process, seen = _mount_fixture(monkeypatch, tmp_path, mounted=True)
-    assert runtime.mount_drive(tmp_path, secret) == tmp_path / 'drive'
-    assert len(seen) == 1 and not process.stopped
-    assert seen[0][seen[0].index('--vfs-cache-max-size') + 1] == '20G'
-    assert seen[0][seen[0].index('--vfs-cache-max-age') + 1] == '60m'
+def test_start_drive_sync_waits_for_authenticated_5573_status(monkeypatch, tmp_path):
+    runtime, worker, secret, process, seen = _sync_daemon_fixture(monkeypatch, tmp_path, ready=True)
+    proc, meta = runtime.start_drive_sync(tmp_path, worker, secret, local_min_free_gb=25)
+    assert proc is process and not process.stopped
+    assert len(seen) == 1
+    assert '--local-min-free-gb' in seen[0] and seen[0][seen[0].index('--local-min-free-gb') + 1] == '25'
+    assert meta['sync_pid'] == 5573
+    assert meta['sync_addr'] == '127.0.0.1:5573'
 
 
-def test_rclone_receives_explicit_cache_settings(monkeypatch, tmp_path):
-    runtime, secret, _, seen = _mount_fixture(monkeypatch, tmp_path, mounted=True)
-    runtime.mount_drive(tmp_path, {**secret, 'cache_gb': 37, 'cache_max_age_minutes': 185})
-    assert seen[0][seen[0].index('--vfs-cache-max-size') + 1] == '37G'
-    assert seen[0][seen[0].index('--vfs-cache-max-age') + 1] == '185m'
-
-
-def test_drive_mount_early_exit_reports_sanitized_child_error(monkeypatch, tmp_path):
-    runtime, secret, _, _ = _mount_fixture(monkeypatch, tmp_path, exit_code=1)
-    with pytest.raises(RuntimeError, match='Cannot bind RC port') as caught:
-        runtime.mount_drive(tmp_path, secret)
+def test_start_drive_sync_early_exit_reports_sanitized_child_error(monkeypatch, tmp_path):
+    runtime, worker, secret, _, _ = _sync_daemon_fixture(monkeypatch, tmp_path, exit_code=1)
+    with pytest.raises(RuntimeError, match='Cannot bind 5573') as caught:
+        runtime.start_drive_sync(tmp_path, worker, secret)
     assert not any(value in str(caught.value) for value in ['fake-access', 'fake-refresh', 'fake-secret', 'fresh-token'])
 
 
 @pytest.mark.parametrize('slow_stop', [False, True])
-def test_drive_mount_timeout_reaps_its_own_process(monkeypatch, tmp_path, slow_stop):
-    runtime, secret, process, _ = _mount_fixture(monkeypatch, tmp_path, timeout=True, slow_stop=slow_stop)
-    with pytest.raises(RuntimeError, match='挂载就绪超时'):
-        runtime.mount_drive(tmp_path, secret)
+def test_start_drive_sync_timeout_reaps_its_own_process(monkeypatch, tmp_path, slow_stop):
+    runtime, worker, secret, process, _ = _sync_daemon_fixture(monkeypatch, tmp_path, timeout=True, slow_stop=slow_stop)
+    with pytest.raises(RuntimeError, match='同步守护就绪超时'):
+        runtime.start_drive_sync(tmp_path, worker, secret)
     assert process.stopped and process.killed is slow_stop
-
-
-def test_drive_mount_reuses_existing_mount_without_rewriting_credentials(monkeypatch, tmp_path):
-    from app.gpu import native_runtime as runtime
-
-    monkeypatch.setattr(runtime.os.path, 'ismount', lambda _: True)
-    monkeypatch.setattr(runtime.subprocess, 'Popen', lambda *a, **kw: pytest.fail('must not start another RC server'))
-    assert runtime.mount_drive(tmp_path, {}) == tmp_path / 'drive'
-    assert not (tmp_path / 'rclone.conf').exists()
 
 
 @pytest.mark.parametrize('content_type,expected', [('text/html; charset=utf-8', 'strict-origin-when-cross-origin'), ('application/json', 'same-origin')])
@@ -961,10 +953,10 @@ def test_ready_rejects_manager_access_bypass(proxy):
         assert not native.ready(client)
 
 
-@pytest.mark.parametrize('failure,local', [(None, False), (None, True)] + [
-    (f, False) for f in ('requirements', 'log', 'api', 'stale-log', 'node-import', 'tunnel-install', 'tunnel-ready', 'state')
+@pytest.mark.parametrize('failure', [
+    None, 'requirements', 'log', 'api', 'stale-log', 'node-import', 'tunnel-install', 'tunnel-ready', 'state',
 ])
-def test_native_bootstrap_installs_and_verifies_manager_once(monkeypatch, tmp_path, failure, local):
+def test_native_bootstrap_installs_and_verifies_manager_once(monkeypatch, tmp_path, failure):
     import json
     import sys
     from types import SimpleNamespace
@@ -987,10 +979,9 @@ def test_native_bootstrap_installs_and_verifies_manager_once(monkeypatch, tmp_pa
     job.mkdir()
     if failure == 'stale-log':
         (job / 'comfy.log').write_text('[START] ComfyUI-Manager\n')
-    drive = tmp_path / 'drive'
-    drive.mkdir()
     monkeypatch.setattr(runtime, 'ROOT', service)
-    monkeypatch.setattr(runtime, 'install_rclone', lambda *args: None)
+    monkeypatch.setattr(runtime, 'hydrate_workspace', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime, 'start_drive_sync', lambda *args, **kwargs: (None, {}))
     monkeypatch.setattr(runtime.shutil, 'which', lambda name: '/usr/bin/' + name)
     monkeypatch.setenv('NATIVE_PARALLEL_BOOTSTRAP', '1')
     if failure == 'tunnel-install':
@@ -1007,8 +998,6 @@ def test_native_bootstrap_installs_and_verifies_manager_once(monkeypatch, tmp_pa
         monkeypatch.setattr(worker, '_process_metadata', fail_metadata)
     else:
         monkeypatch.setattr(worker, '_process_metadata', lambda *args: {'start_id': '1'})
-    monkeypatch.setattr(runtime, '_index_models', lambda *args: None)
-    monkeypatch.setattr(runtime, 'mount_drive', lambda *args: drive)
     monkeypatch.setattr(worker, '_verify_checkout', lambda *args: None)
     commands, launches = [], []
     monkeypatch.setattr(worker, '_run', lambda args, **kwargs: commands.append(args))
@@ -1041,11 +1030,10 @@ def test_native_bootstrap_installs_and_verifies_manager_once(monkeypatch, tmp_pa
         stages.timings[name] = 0.1
     stages = SimpleNamespace(start=start_stage, end=lambda: None, timings={})
     payload = {'snapshot': {'manifest': {'comfy_commit': 'a' * 40}},
-               'native_secrets': {'max_upload_mb': 2048, 'tunnel_token': 'fake-token'}}
-    if local:
-        payload['native_secrets'].update(model_storage_mode='local', catalog=[], drive_auth={}, drive_account='acct',
-                                         models_folder_id='models', model_channel='test-channel', directories={}, rules={})
-        monkeypatch.setattr(runtime, '_index_models', lambda *args: pytest.fail("local mode created a Drive index"))
+               'native_secrets': {'max_upload_mb': 2048, 'tunnel_token': 'fake-token',
+                                  'model_storage_mode': 'local', 'catalog': [], 'drive_auth': {},
+                                  'drive_account': 'acct', 'models_folder_id': 'models',
+                                  'model_channel': 'test-channel', 'directories': {}, 'rules': {}}}
     if failure:
         with pytest.raises(RuntimeError, match='Manager|Custom node load failed|cloudflared|tunnel metadata'):
             runtime.run(job, payload, stages)
@@ -1063,20 +1051,17 @@ def test_native_bootstrap_installs_and_verifies_manager_once(monkeypatch, tmp_pa
     assert len(manager_pip) == 1
     assert 'jedi>=0.16,<0.20' in manager_pip[0]
     assert str(comfy / 'requirements.txt') in manager_pip[0]
-    if local:
-        assert 'httpx>=0.27,<1' in manager_pip[0]
+    assert 'httpx>=0.27,<1' in manager_pip[0]
     args, kwargs = launches[0]
-    data = drive / 'native-comfy'
-    model_args = [] if local else ['--extra-model-paths-config', str(service / 'extra_model_paths.yaml')]
-    if local:
-        assert not (comfy / 'models').is_symlink()
-        assert (comfy / 'models' / 'checkpoints').is_dir()
-        assert not (drive / 'models').exists()
-        assert (service / 'local-model-config.json').stat().st_mode & 0o777 == 0o600
+    data = service / 'workspace' / 'native-comfy'
+    assert not (comfy / 'models').is_symlink()
+    assert (comfy / 'models' / 'checkpoints').is_dir()
+    assert not (service / 'drive').exists()
+    assert (service / 'local-model-config.json').stat().st_mode & 0o777 == 0o600
     assert args == [str(service / 'venv' / 'bin' / 'python'), 'main.py', '--listen', '127.0.0.1', '--port', '8188', '--enable-manager',
                     '--user-directory', str(data / 'user'), '--input-directory', str(data / 'input'),
                     '--output-directory', str(data / 'output'), '--temp-directory', str(service / 'temp'),
-                    '--max-upload-size', '2048', *model_args,
+                    '--max-upload-size', '2048',
                     '--preview-method', 'auto', '--disable-auto-launch']
     assert kwargs['env']['PYTHONNOUSERSITE'] == '1'
     assert kwargs['env']['VIRTUAL_ENV'] == str(service / 'venv')
@@ -1306,14 +1291,18 @@ def test_begin_write_waits_for_real_sqlite_dispatch_lock(tmp_path):
     contender.engine.dispose()
 
 
-def test_manual_stop_bypasses_busy_and_heartbeat_protection(proxy, monkeypatch):
+def test_manual_stop_drains_before_releasing(proxy, monkeypatch):
     repo = proxy.state.repo
     repo.instance['manual_stop_requested'] = True
     repo.lease['native_http_heartbeat'] = 10000
     monkeypatch.setattr(native, 'busy', lambda: True)
     monkeypatch.setattr(native, '_runtime_deleted', lambda repo, lease: False)
-    assert not native.protect_lease(repo, repo.lease, clock=lambda: 10005)
+    assert native.protect_lease(repo, repo.lease, clock=lambda: 10005) is True
     assert repo.lease['native_draining'] is True
+    assert repo.lease.get('native_sync_drained_at') is None
+    monkeypatch.setattr(native, 'busy', lambda: False)
+    assert native.protect_lease(repo, repo.lease, clock=lambda: 10010) is False
+    assert repo.lease['native_sync_drained_at'] == 10010
 
 
 def test_native_cold_start_can_outlast_three_minutes(monkeypatch):
@@ -1560,9 +1549,14 @@ def test_protect_lease_gates_and_throttles_keepalive(monkeypatch):
     assert native.protect_lease(repo, repo.get("leases", "lease-ka", "owner"), clock=lambda: now[0], provider_factory=lambda job: FakeProvider())
     assert len(calls) == count_before
 
-    # Manual stop: drains immediately and never sends keep-alive
+    # Manual stop: marks draining, waits while busy (without keep-alive), and releases once drained
     repo.update("instances", "inst-ka", {"manual_stop_requested": True}, "owner")
     now[0] = 1500.0
+    assert native.protect_lease(repo, repo.get("leases", "lease-ka", "owner"), clock=lambda: now[0], provider_factory=lambda job: FakeProvider())
+    assert len(calls) == count_before
+    assert repo.get("leases", "lease-ka", "owner")["native_draining"] is True
+    monkeypatch.setattr(native, "busy", lambda: False)
+    now[0] = 1505.0
     assert not native.protect_lease(repo, repo.get("leases", "lease-ka", "owner"), clock=lambda: now[0], provider_factory=lambda job: FakeProvider())
     assert len(calls) == count_before
 
@@ -2997,6 +2991,7 @@ def test_watchdog_cleans_unprotected_native_lease_even_with_future_idle_deadline
             return {"deleted": True}
 
     monkeypatch.setattr(native, "protect_lease", lambda *a, **kw: False)
+    monkeypatch.setattr(native, "ensure_native_drained", lambda *a, **kw: "allow")
     sched = Scheduler(
         repo,
         provider_factory=lambda job: FakeProvider(),
@@ -3074,6 +3069,8 @@ def test_sticky_plugin_error_does_not_refresh_idle_or_block_reclaim(tmp_path, mo
     def handler(request):
         if request.url.path == "/queue":
             return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        if request.url.path == "/studio_native/sync/drain":
+            return httpx.Response(200, json={"drained": True, "completions": []})
         assert request.url.path == "/studio_native/state"
         return httpx.Response(200, json=state_payload)
 
@@ -3117,7 +3114,7 @@ def test_sticky_plugin_error_does_not_refresh_idle_or_block_reclaim(tmp_path, mo
 
     # 5. Local loopback drain check on Colab VM also permits sticky dependency error when durable=True.
     monkeypatch.setattr(runtime_worker, "_native_open_writes", lambda _m: False)
-    monkeypatch.setattr(runtime_worker, "_local_rclone_unsynced_reason", lambda: None)
+    monkeypatch.setattr(runtime_worker, "_wait_drive_sync_drained", lambda _root, timeout=15.0: None)
     monkeypatch.setattr(
         runtime_worker,
         "_http_json",

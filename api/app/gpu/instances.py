@@ -2311,11 +2311,23 @@ class InstanceService:
                 self._emit(session, owner, instance.project_id, id, data.get("current_job_id"), "releasing", "quarantined instance manually force-stopped")
             else:
                 data = self._data(instance)
+                lease_id = data.get("lease_id")
+                is_native_inst = bool(data.get("instance_pool") == "native" or data.get("native_comfy"))
                 data.update(
                     manual_stop_requested=True, retention_mode="save", idle_deadline_at=None,
                     retention_reserved=0.0, last_seen_at=self.clock(),
+                    **({"native_draining": True} if is_native_inst else {}),
                 )
                 self._set(instance, data, state="releasing", session=session)
+                if lease_id and is_native_inst:
+                    lease_row = self._find(session, "leases", lease_id, owner)
+                    if lease_row is not None and lease_row.state != "deleted":
+                        ldata = self._data(lease_row)
+                        if ldata.get("native_comfy") and not ldata.get("native_draining"):
+                            ldata.update(native_draining=True, last_seen=self.clock())
+                            if ldata.get("native_drain_started_at") is None:
+                                ldata["native_drain_started_at"] = self.clock()
+                            self._set(lease_row, ldata, state=lease_row.state, session=session)
                 from . import recovery
 
                 recovery.cancel_plans_for_instance_in_tx(session, owner, id, self.clock())

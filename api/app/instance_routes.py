@@ -469,7 +469,18 @@ def stop_instance(instance_id: str, body: StopInput, request: Request, user=Depe
 
         lease = service.repo.get("leases", row["lease_id"], user["id"])
         if lease:
-            close_ssh_session(lease)
+            is_native = bool(lease.get("native_comfy"))
+            is_force_stop = bool(lease.get("force_stop") or value.get("force_stop"))
+            already_drained = bool(
+                lease.get("native_sync_drained_at")
+                or lease.get("native_remote_deleted_verified_at")
+                or lease.get("native_bootstrap_failed")
+            )
+            # For normal stop of an active native instance, keep SSH alive so control plane
+            # can execute /studio_native/sync/drain; close immediately only for non-native,
+            # force_stop, or already-drained/unbooted leases.
+            if not is_native or is_force_stop or already_drained:
+                close_ssh_session(lease)
     return ok(_public(service, value), request, 202)
 
 

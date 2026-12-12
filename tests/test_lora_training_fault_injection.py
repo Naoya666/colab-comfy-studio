@@ -664,8 +664,8 @@ def test_fi_5_credential_expiry_session_url_resign_and_storage_governance(tmp_pa
     assert detail["latest_verified_state_epoch"] == 1
 
     # Storage governance protects datasets/ and training-runs/ & tracks active base model refs
-    gov_src = Path("api/app/gpu/drive_storage_governance.py").read_text(encoding="utf-8")
-    assert '"datasets"' in gov_src and '"training-runs"' in gov_src
+    protected = drive_storage_governance.protected_drive_roots()
+    assert "datasets" in protected and "training-runs" in protected
     assert drive_storage_governance is not None
 
     # Account lifecycle blocks archiving storage account while uncleaned train_run exists
