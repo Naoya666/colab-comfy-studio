@@ -48,10 +48,18 @@ UNAUTHENTICATED_TUNNEL_PROBES = (
 )
 
 
+def _native_flag_default(name: str) -> bool:
+    if name == "GPU_IN_VM_SELF_HEAL":
+        return bool(settings.gpu_in_vm_self_heal)
+    if name == "NATIVE_DISABLE_RCLONE_MOUNT":
+        return False
+    return True
+
+
 def native_optimization_flags() -> dict[str, str]:
     """Snapshot independent startup optimization switches from server environment."""
     return {
-        name: ("1" if env_flag(name, settings.gpu_in_vm_self_heal if name == "GPU_IN_VM_SELF_HEAL" else True) else "0")
+        name: ("1" if env_flag(name, _native_flag_default(name)) else "0")
         for name in NATIVE_FLAG_NAMES
     }
 

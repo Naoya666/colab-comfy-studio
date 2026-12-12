@@ -80,19 +80,21 @@ else:
     _publish_comfy_runtime()
 
 def open_writes():
+    root = Path("/content/ai-studio/native")
+    mountless = (root / "mountless-mode.json").is_file()
+    prefix = str(root / "workspace") + "/" if mountless else "/content/ai-studio/native/drive/"
     for process in Path("/proc").glob("[0-9]*"):
         try:
             for fd in (process / "fd").iterdir():
                 try:
                     target = os.readlink(fd)
-                    if not target.startswith("/content/ai-studio/native/drive/"):
+                    if not target.startswith(prefix):
                         continue
                     # Manager holds its diagnostic log open for the entire
                     # session. This is not an outstanding user-data write.
-                    if target in {
-                        "/content/ai-studio/native/drive/native-comfy/user/comfyui.log",
-                        "/content/ai-studio/native/drive/native-comfy/user/comfyui_8188.log",
-                    }:
+                    if target.endswith(("/user/comfyui.log", "/user/comfyui_8188.log")):
+                        continue
+                    if mountless and target.endswith(("-wal", "-shm", "-journal")):
                         continue
                     info = (process / "fdinfo" / fd.name).read_text()
                     flags = next(line.split()[1] for line in info.splitlines() if line.startswith("flags:"))
@@ -153,6 +155,9 @@ def probe(check_plugins=True):
             nodes = Path(read(config)["comfy"]) / "custom_nodes"
             if status.get("durable") is False or status.get("backup_failed") or pending.get("source") != digest(inventory(nodes)):
                 return {**metrics, "busy": True, "busy_reason": "plugins"}
+        if (root / "mountless-mode.json").is_file():
+            busy = bool(open_writes())
+            return {**metrics, "mountless_mode": True, "busy": busy, "busy_reason": "drive" if busy else None}
         def rpc(path):
             with urlopen(Request("http://127.0.0.1:5572/" + path, data=b"{}", headers={"Content-Type":"application/json"}), timeout=5) as r:
                 return json.load(r)
@@ -944,6 +949,50 @@ def mount_drive(root, secret):
         raise
 
 
+_SUBDIR_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_RESERVED_SUBDIRS = frozenset({"models", "datasets", "training-runs"})
+
+
+def _validate_subdir(value) -> str:
+    cleaned = str(value or "native-comfy").strip() or "native-comfy"
+    if not _SUBDIR_RE.fullmatch(cleaned) or ".." in cleaned or cleaned.lower() in _RESERVED_SUBDIRS:
+        raise RuntimeError(f"Invalid native_drive_subdir: {value!r}")
+    return cleaned
+
+
+def prepare_local_workspace(comfy, root, subdir="native-comfy"):
+    """Prepare a local SSD workspace without any FUSE / rclone Drive mount."""
+    resolved_subdir = _validate_subdir(subdir)
+    data = root / "workspace" / resolved_subdir
+    for name in ("user", "input", "output", "warmup"):
+        (data / name).mkdir(parents=True, exist_ok=True)
+    models = comfy / "models"
+    if models.is_symlink():
+        raise RuntimeError("Local model directories must not be symlinks")
+    for category in CATEGORIES:
+        path = models / CATEGORY_DIRECTORIES.get(category, category)
+        if path.resolve() != path or any(p.is_symlink() for p in path.rglob("*")):
+            raise RuntimeError("Local model directories must not contain symlinks")
+        path.mkdir(parents=True, exist_ok=True)
+    link = comfy / "input"
+    target = data / "input"
+    if link.is_symlink():
+        if link.resolve() != target.resolve():
+            raise RuntimeError("Existing native directory points elsewhere")
+    else:
+        if link.exists():
+            backup = comfy / "input.checkout"
+            if backup.exists():
+                raise RuntimeError("Existing native directory must be inspected")
+            link.rename(backup)
+        link.symlink_to(target, target_is_directory=True)
+    nodes = comfy / "custom_nodes"
+    if nodes.is_symlink():
+        raise RuntimeError("Unexpected custom_nodes symlink")
+    nodes.mkdir(exist_ok=True)
+    return data
+
+
 def prepare_paths(comfy, mount, *, local=False):
     data = mount / "native-comfy"
     for name in ("user", "input", "output", "custom_nodes"):
@@ -1153,9 +1202,10 @@ def _install_base_python(worker, root: Path, comfy: Path, manager: Path, *, loca
     )
 
 
-def _install_system_apt(worker) -> None:
+def _install_system_apt(worker, *, include_fuse: bool = True) -> None:
     worker._run(["apt-get", "update", "-qq"], timeout=180)
-    worker._run(["apt-get", "install", "-y", "-qq", "--no-install-recommends", "fuse3", "mesa-vulkan-drivers"], timeout=300)
+    packages = ["fuse3", "mesa-vulkan-drivers"] if include_fuse else ["mesa-vulkan-drivers"]
+    worker._run(["apt-get", "install", "-y", "-qq", "--no-install-recommends", *packages], timeout=300)
 
 
 def _ensure_comfy_checkout(comfy: Path, commit: str, worker) -> None:
@@ -1237,6 +1287,8 @@ def run(root, payload, stages):
     with worker._file_lock(ROOT / ".bootstrap.lock"):
         mode = secret.get("model_storage_mode", "drive_mount")
         local = mode == "local"
+        mountless = _flag("NATIVE_DISABLE_RCLONE_MOUNT", False)
+        subdir = _validate_subdir(secret.get("native_drive_subdir") or "native-comfy")
         commit = payload["snapshot"]["manifest"]["comfy_commit"]
         marker = ROOT / "state.json"
         if marker.exists():
@@ -1245,6 +1297,8 @@ def run(root, payload, stages):
                 raise RuntimeError("Native ComfyUI connection mode differs; stop the old service first")
             if state.get("model_storage_mode", "drive_mount") != mode:
                 raise RuntimeError("Native model storage differs; stop the old instance first")
+            if bool(state.get("mountless_mode", False)) != mountless:
+                raise RuntimeError("Native Drive mount mode differs; stop the old instance first")
             if state.get("commit") != commit:
                 raise RuntimeError("Native ComfyUI version differs; stop the old session first")
             worker._http_json("http://127.0.0.1:8188/system_stats", timeout=5)
@@ -1252,46 +1306,68 @@ def run(root, payload, stages):
                 raise RuntimeError("Native Manager verification metadata missing; stop the old session first")
             verify_manager(worker, Path(state["comfy_log"]), state.get("comfy_log_offset", 0))
         else:
+            if mountless and not local:
+                raise RuntimeError("NATIVE_DISABLE_RCLONE_MOUNT requires local model storage mode")
             comfy = ROOT / "ComfyUI"
             parallel_boot = _flag("NATIVE_PARALLEL_BOOTSTRAP", True)
             boot_pool = ThreadPoolExecutor(max_workers=6) if parallel_boot else None
             cloudflared_future = None
             comfy_future = None
             mount_future = None
+            apt_future = None
+            mount = None
             try:
                 stages.start("native_system")
-                if boot_pool is not None:
-                    apt_future = boot_pool.submit(_install_system_apt, worker)
-                    rclone_future = boot_pool.submit(install_rclone, ROOT, worker)
-                    if use_cloudflare:
-                        cloudflared_future = boot_pool.submit(install_cloudflared, ROOT, worker)
-                    comfy_future = boot_pool.submit(_ensure_comfy_checkout, comfy, commit, worker)
-                    index_future = boot_pool.submit(_index_models, secret, worker) if not local else None
-                    # rclone + rclone.conf are enough for plugins_restore and env-cache; hide apt-get + FUSE mount
-                    # behind plugins_restore, base Python install, and env-cache restore.
-                    rclone_future.result()
-                    if index_future is not None:
-                        index_future.result()
+                if mountless:
+                    worker._atomic_json(ROOT / "mountless-mode.json", {
+                        "enabled": True,
+                        "native_drive_subdir": subdir,
+                    })
+                    if boot_pool is not None:
+                        apt_future = boot_pool.submit(_install_system_apt, worker, include_fuse=False)
+                        if use_cloudflare:
+                            cloudflared_future = boot_pool.submit(install_cloudflared, ROOT, worker)
+                        comfy_future = boot_pool.submit(_ensure_comfy_checkout, comfy, commit, worker)
+                    else:
+                        _install_system_apt(worker, include_fuse=False)
+                        if use_cloudflare:
+                            install_cloudflared(ROOT, worker)
                     stages.start("native_drive")
                     _write_drive_auth(ROOT, secret)
-                    _write_rclone_config(ROOT, secret)
-
-                    def _finish_apt_and_mount():
-                        apt_future.result()
-                        return mount_drive(ROOT, secret)
-
-                    mount_future = boot_pool.submit(_finish_apt_and_mount)
-                    mount = None
                 else:
-                    _install_system_apt(worker)
-                    install_rclone(ROOT, worker)
-                    if use_cloudflare:
-                        install_cloudflared(ROOT, worker)
-                    stages.start("native_drive")
-                    _write_drive_auth(ROOT, secret)
-                    if not local:
-                        _index_models(secret, worker)
-                    mount = mount_drive(ROOT, secret)
+                    (ROOT / "mountless-mode.json").unlink(missing_ok=True)
+                    if boot_pool is not None:
+                        apt_future = boot_pool.submit(_install_system_apt, worker)
+                        rclone_future = boot_pool.submit(install_rclone, ROOT, worker)
+                        if use_cloudflare:
+                            cloudflared_future = boot_pool.submit(install_cloudflared, ROOT, worker)
+                        comfy_future = boot_pool.submit(_ensure_comfy_checkout, comfy, commit, worker)
+                        index_future = boot_pool.submit(_index_models, secret, worker) if not local else None
+                        # rclone + rclone.conf are enough for plugins_restore and env-cache; hide apt-get + FUSE mount
+                        # behind plugins_restore, base Python install, and env-cache restore.
+                        rclone_future.result()
+                        if index_future is not None:
+                            index_future.result()
+                        stages.start("native_drive")
+                        _write_drive_auth(ROOT, secret)
+                        _write_rclone_config(ROOT, secret)
+
+                        def _finish_apt_and_mount():
+                            apt_future.result()
+                            return mount_drive(ROOT, secret)
+
+                        mount_future = boot_pool.submit(_finish_apt_and_mount)
+                        mount = None
+                    else:
+                        _install_system_apt(worker)
+                        install_rclone(ROOT, worker)
+                        if use_cloudflare:
+                            install_cloudflared(ROOT, worker)
+                        stages.start("native_drive")
+                        _write_drive_auth(ROOT, secret)
+                        if not local:
+                            _index_models(secret, worker)
+                        mount = mount_drive(ROOT, secret)
 
                 stages.start("native_models")
                 if comfy_future is not None:
@@ -1303,7 +1379,9 @@ def run(root, payload, stages):
                     raise RuntimeError("Pinned ComfyUI must support the official Manager (--enable-manager)")
                 (comfy / "custom_nodes").mkdir(exist_ok=True)
                 data = None
-                if mount is not None:
+                if mountless:
+                    data = prepare_local_workspace(comfy, ROOT, subdir)
+                elif mount is not None:
                     data = prepare_paths(comfy, mount, local=True) if local else prepare_paths(comfy, mount)
                 extra = ROOT / "extra_model_paths.yaml"
                 local_config = ROOT / "local-model-config.json"
@@ -1319,6 +1397,7 @@ def run(root, payload, stages):
                                                             "drive_auth": secret["drive_auth"], "tokens": secret.get("source_tokens", {}),
                                                             "drive_account": secret["drive_account"],
                                                             "models_folder": secret["models_folder_id"],
+                                                            "native_drive_subdir": subdir,
                                                             "download_priority": secret.get("download_priority", "drive_first"),
                                                             "local_auto_cleanup": bool(secret.get("local_auto_cleanup", True)),
                                                             "local_min_free_gb": int(secret.get("local_min_free_gb", 20)),
@@ -1399,13 +1478,15 @@ def run(root, payload, stages):
                         if dep_key:
                             mark_prestartup_verified(ROOT, comfy / "custom_nodes", dep_key)
 
-                # Ensure apt-get + FUSE Drive mount completed before Manager/dependencies or ComfyUI startup.
+                # Ensure apt-get (+ FUSE Drive mount when enabled) completed before Manager/dependencies or ComfyUI startup.
                 if mount_future is not None:
                     mount = mount_future.result()
                     data = prepare_paths(comfy, mount, local=True) if local else prepare_paths(comfy, mount)
                     persistence.user = data / "user"
                     if not local:
                         extra.write_text(json.dumps(model_paths(mount)))
+                elif mountless and apt_future is not None:
+                    apt_future.result()
 
                 if not env_cache_hit:
                     if use_env_cache and key_info is not None:
@@ -1490,7 +1571,7 @@ def run(root, payload, stages):
                             startup.callback(_stop_startup_process, uploader)
                     rclone_meta = {}
                     rclone_state_file = ROOT / "rclone-state.json"
-                    if rclone_state_file.is_file():
+                    if not mountless and rclone_state_file.is_file():
                         try:
                             parsed_rc = json.loads(rclone_state_file.read_text())
                             if isinstance(parsed_rc, dict):
@@ -1525,6 +1606,9 @@ def run(root, payload, stages):
                         "comfy": str(comfy),
                         "comfy_log": str(comfy_log),
                         "model_storage_mode": mode,
+                        "mountless_mode": mountless,
+                        "native_drive_subdir": subdir,
+                        **({"workspace_dir": str(data)} if mountless else {}),
                         "comfy_log_offset": log_offset,
                         "self_heal_enabled": _flag("GPU_IN_VM_SELF_HEAL", True),
                         **rclone_meta,
@@ -1538,7 +1622,8 @@ def run(root, payload, stages):
         report = root / "outputs" / "native-ready.json"
         report.parent.mkdir(exist_ok=True)
         evidence = {"native_comfy": True, "commit": commit, "stage_seconds": stages.timings,
-                    "connection_mode": connection_mode}
+                    "connection_mode": connection_mode, "mountless_mode": mountless,
+                    "native_drive_subdir": subdir}
         if not use_cloudflare:
             evidence["ssh_host_pubkeys"] = ssh_host_public_keys()
         report.write_text(json.dumps(evidence))
