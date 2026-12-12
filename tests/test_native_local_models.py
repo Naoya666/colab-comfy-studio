@@ -908,7 +908,7 @@ async def test_drive_workflows_list_save_delete_and_prepare_by_ref(local, monkey
     folder_paths = SimpleNamespace(models_dir=str(tmp_path / "models"), folder_names_and_paths={}, filename_list_cache={})
     native_models.install(engine, tmp_path, folder_paths, {})
 
-    comfy_dir = tmp_path / "drive/native-comfy/user/default/workflows/anima"
+    comfy_dir = tmp_path / "workspace/native-comfy/user/default/workflows/anima"
     comfy_dir.mkdir(parents=True)
     ui_workflow = {
         "nodes": [{"id": 1, "type": "CheckpointLoaderSimple", "widgets_values": [PATH]}],
@@ -927,7 +927,7 @@ async def test_drive_workflows_list_save_delete_and_prepare_by_ref(local, monkey
     assert saved_resp.status == 201
     saved_item = json.loads(saved_resp.body)["workflow"]
     assert saved_item["source"] == "warmup" and saved_item["path"] == "tavern_api.json"
-    assert (tmp_path / "drive/native-comfy/warmup/tavern_api.json").is_file()
+    assert (tmp_path / "workspace/native-comfy/warmup/tavern_api.json").is_file()
 
     # Duplicate save without overwrite returns 409; with overwrite=True succeeds.
     conflict_resp = await save_route(request("POST", "/studio_native/models/workflows", {
@@ -996,7 +996,7 @@ async def test_drive_workflows_list_save_delete_and_prepare_by_ref(local, monkey
         "source": "warmup", "path": "tavern_api.json",
     }))
     assert ok_del.status == 200
-    assert not (tmp_path / "drive/native-comfy/warmup/tavern_api.json").exists()
+    assert not (tmp_path / "workspace/native-comfy/warmup/tavern_api.json").exists()
 
 
 def test_cr_lora_stack_dependencies_scanned_in_api_and_visual_modes():

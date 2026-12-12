@@ -97,8 +97,8 @@ _HF_SAFE_CACHE_SUBDIRS = ("hub", "xet", "assets", "diffusers", "transformers")
 MAX_WORKFLOW_FILE_BYTES = 16 * 1024**2
 MAX_WORKFLOW_LIST_ITEMS = 500
 WORKFLOW_SOURCES = {
-    "comfy": ("native-comfy", "user", "default", "workflows"),
-    "warmup": ("native-comfy", "warmup"),
+    "comfy": ("workspace", "native-comfy", "user", "default", "workflows"),
+    "warmup": ("workspace", "native-comfy", "warmup"),
 }
 MD5 = re.compile(r"[0-9a-fA-F]{32}")
 FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
@@ -3640,14 +3640,89 @@ class LocalModels:
             "warmup": (subdir, "warmup"),
         }
 
+    def _workflow_drive_relpath(self, source: str, rel: str) -> str:
+        if source == "comfy":
+            return f"user/default/workflows/{rel}"
+        if source == "warmup":
+            return f"warmup/{rel}"
+        raise ModelError("工作流来源类型无效")
+
+    def _sync_control_request(
+        self,
+        method: str,
+        endpoint: str,
+        payload: dict[str, object],
+        *,
+        timeout: float = 30.0,
+    ) -> tuple[int, dict[str, object]] | None:
+        token_path = self.root / "sync-token"
+        if token_path.is_symlink() or not token_path.is_file():
+            return None
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        if not token:
+            return None
+
+        addr = None
+        if isinstance(self.config, dict) and isinstance(self.config.get("sync_addr"), str):
+            addr = self.config["sync_addr"].strip() or None
+        if not addr:
+            state_path = self.root / "sync-state.json"
+            if state_path.is_file() and not state_path.is_symlink():
+                try:
+                    state_data = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(state_data, dict) and isinstance(state_data.get("sync_addr"), str):
+                        addr = state_data["sync_addr"].strip() or None
+                except (OSError, ValueError):
+                    pass
+        addr = addr or "127.0.0.1:5573"
+        parsed = urlsplit(f"http://{addr}" if "://" not in addr else addr)
+        host = (parsed.hostname or "").lower()
+        if host not in {"127.0.0.1", "localhost"}:
+            raise ModelError("同步服务地址无效")
+        port = parsed.port or 5573
+        clean_ep = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+
+        import http.client
+
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "Content-Length": str(len(body)),
+            "Connection": "close",
+        }
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            conn.request(method.upper(), clean_ep, body=body, headers=headers)
+            resp = conn.getresponse()
+            status = int(resp.status)
+            raw = resp.read()
+        except (http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise OSError(f"sync control {endpoint} unreachable: {exc}") from None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            data = {}
+        return status, data if isinstance(data, dict) else {}
+
     def _workflow_base(self, source):
         sources = self._workflow_sources()
         if source not in sources:
             raise ModelError("工作流来源类型无效")
-        drive_root = self.root / "drive"
-        current = drive_root
+        workspace_root = self.root / "workspace"
+        current = workspace_root
         if current.is_symlink():
-            raise ModelError("Drive 挂载根目录异常")
+            raise ModelError("工作区根目录异常")
         for segment in sources[source]:
             current = current / segment
             if current.is_symlink():
@@ -3658,7 +3733,7 @@ class LocalModels:
         rel = workflow_relpath(raw_path, ensure_json_ext=ensure_json_ext)
         sources = self._workflow_sources()
         base = self._workflow_base(source)
-        expected_base = self.root.resolve() / "drive" / Path(*sources[source])
+        expected_base = self.root.resolve() / "workspace" / Path(*sources[source])
         if create_parents:
             base.mkdir(parents=True, exist_ok=True)
         if base.exists() and base.resolve() != expected_base:
@@ -3678,33 +3753,15 @@ class LocalModels:
             raise ModelError("工作流路径越界")
         return rel, target
 
-    def _refresh_workflows_vfs(self):
-        if not (self.root / "rclone.conf").is_file():
-            return
-        from urllib.request import Request, urlopen
-
-        for parts in self._workflow_sources().values():
-            rel_dir = "/".join(parts)
-            try:
-                payload = json.dumps({"dir": rel_dir, "recursive": "true"}).encode()
-                req = Request("http://127.0.0.1:5572/vfs/refresh", data=payload,
-                              headers={"Content-Type": "application/json"})
-                with urlopen(req, timeout=10) as resp:
-                    resp.read()
-            except Exception:
-                # An uncreated directory on Drive does not prevent local directory scans.
-                continue
-
     def list_workflows(self, *, refresh=False):
-        if refresh:
-            self._refresh_workflows_vfs()
+        _ = refresh  # Local SSD workspace is always directly readable without VFS refresh.
         sources = self._workflow_sources()
         items = []
         for source in ("comfy", "warmup"):
             base = self._workflow_base(source)
             if not base.is_dir():
                 continue
-            expected_base = self.root.resolve() / "drive" / Path(*sources[source])
+            expected_base = self.root.resolve() / "workspace" / Path(*sources[source])
             if base.resolve() != expected_base:
                 continue
             for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
@@ -3773,8 +3830,7 @@ class LocalModels:
         if len(raw) > MAX_WORKFLOW_FILE_BYTES:
             raise ModelError("工作流文件不能超过 16 MiB")
         try:
-            # Serialize Studio writers on the local disk. The Drive mount
-            # provides rename for publishing the complete file.
+            # Serialize Studio writers on the local SSD workspace before publishing via atomic replace.
             with (self.root / "workflow-save.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 rel, target = self._resolve_workflow_file(source, raw_name, ensure_json_ext=True, create_parents=True)
@@ -3791,7 +3847,22 @@ class LocalModels:
                 finally:
                     scratch.unlink(missing_ok=True)
         except OSError:
-            raise ModelError("无法写入 Drive 工作流目录，请检查磁盘与挂载状态") from None
+            raise ModelError("无法写入 Drive 工作流目录，请检查本地工作区与磁盘状态") from None
+
+        # Trigger immediate authenticated sync flush when the local Drive sync daemon is configured.
+        drive_relpath = self._workflow_drive_relpath(source, rel)
+        try:
+            resp = self._sync_control_request(
+                "POST",
+                "/flush",
+                {"relpath": drive_relpath, "timeout": 30.0},
+                timeout=35.0,
+            )
+            if resp is not None and not (200 <= resp[0] < 300):
+                LOG.warning("Workflow saved locally (%s) but sync /flush returned HTTP %s", drive_relpath, resp[0])
+        except Exception as exc:
+            LOG.warning("Workflow saved locally (%s) but sync /flush failed: %s", drive_relpath, exc)
+
         return {"source": source, "path": rel, "size": stat.st_size, "modified_at": round(stat.st_mtime, 3)}
 
     def delete_workflow(self, source, raw_path):
@@ -3800,6 +3871,25 @@ class LocalModels:
         rel, target = self._resolve_workflow_file(source, raw_path)
         if not target.is_file():
             raise WorkflowNotFoundError(f"工作流不存在或已移除：{rel}")
+        drive_relpath = self._workflow_drive_relpath(source, rel)
+        try:
+            resp = self._sync_control_request(
+                "POST",
+                "/delete",
+                {"category": "warmup", "relpath": drive_relpath},
+                timeout=30.0,
+            )
+        except OSError:
+            raise ModelError("无法连接 Drive 同步服务删除工作流，请稍后重试") from None
+        if resp is not None:
+            status_code, _ = resp
+            if not (200 <= status_code < 300):
+                raise ModelError("无法同步删除 Drive 工作流文件，请稍后重试")
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {"deleted": True, "source": source, "path": rel}
         try:
             target.unlink()
         except OSError:
