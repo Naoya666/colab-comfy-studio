@@ -1,6 +1,6 @@
 # 原生 ComfyUI 去 FUSE / 去 rclone：Google Drive API v3 持久化改造设计与实施计划
 
-> **状态**：设计草案（待评审后进入 Phase 1 实施）  
+> **状态**：修订版 v1.1（已吸收评审意见，待确认后按 Phase 0 → Phase 1 → Phase 2 → Phase 2.5 启动实施）  
 > **实施分支**：`feat/native-drive-api-sync`（基于 `main` `153ea04` / `v0.5.3`）  
 > **关联故障记录**：`/home/dev/workspace/infra/issues/bero-colab-l4-reclaim-20261212.md`
 
@@ -20,17 +20,20 @@
 
 ### 1.2 改造目标
 
-将原生 ComfyUI 的持久化层从 **「`rclone mount` FUSE 挂载 + `rclone` CLI」** 彻底迁移为 **「Colab 本地 SSD 工作目录 + 纯 Python Google Drive REST API v3 传输与增量同步」**：
+将原生 ComfyUI 的持久化层从 **「`rclone mount` FUSE 挂载 + `rclone` CLI」** 彻底迁移为 **「Colab 本地 SSD 工作目录 + 纯 Python Google Drive REST API v3 传输与 SQLite 持久化增量同步」**：
 
 1. **彻底移除 `fuse3` 与 `rclone`**：VM 上不再安装 `fuse3`、不再下载或运行 `rclone` 二进制、不再创建任何 FUSE 挂载点。
-2. **100% 兼容现有 Google Drive 目录与数据**：沿用 `AI-Studio/<owner>/native-comfy/{user,input,output,warmup,plugins,env-cache}`，零存量数据迁移；保持 `drive.file` 最小权限与「多 Colab 算力账号池共享单一主 Drive 账号」架构。
-3. **保留全部既有产品与数据安全能力**：
+2. **100% 兼容现有 Google Drive 目录与数据**：沿用 `AI-Studio/<owner>/native-comfy/{user,input,output,warmup,plugins,env-cache}`，不进行任何破坏性迁移；保持 `drive.file` 最小权限与「多 Colab 算力账号池共享单一主 Drive 账号」架构。
+3. **保留并加固全部既有产品与数据安全能力**：
    - 本地模型按需下载（6 路并发 Range 206）与 LRU 自动清理；
-   - 作品自动持久化、画廊 Changes API 增量索引与工作流归因（Attribution）；
+   - 作品自动持久化、画廊 Changes API 增量索引与精确工作流归因（Attribution）；
    - 工作流读写、自定义节点归档与 `env-cache` 环境缓存；
-   - 正常停机与实例域转移的 **Fail-Closed 排空保护（未同步完绝不销毁 VM）**；
+   - **全链路统一停机排空保护**（覆盖手动停止、自动闲置停止、调度器释放、Watchdog 清理与域转移，正常释放前未排空绝不销毁 VM）；
    - 原生 API、创作模式、CLI/MCP 与 SillyTavern Relay 接入。
-4. **可观测与可灰度**：Studio 状态面板展示待同步数、同步失败数与最近同步成功时间；支持独立测试子目录（Canary）进行真实 L4 验收，零影响生产作品。
+4. **可观测、可提前验证、可安全隔离灰度**：
+   - Studio 状态面板展示待同步数、同步失败数与最近同步成功时间；
+   - 在 **Phase 2.5** 尽早执行真实 L4 无挂载最小启动验证，提前确认去 rclone/FUSE 后 Colab 存活稳定性；
+   - 通过独立 Canary Studio 实例 + 全控制面子目录隔离完成生产前端到端验收，零触碰生产作品与工作流。
 
 ### 1.3 明确非目标（首版边界）
 
@@ -46,45 +49,49 @@
 
 ```mermaid
 flowchart TB
-    subgraph VPS["Studio 控制面 (VPS / bero)"]
+    subgraph VPS["Studio 控制面 (VPS / Canary 独立部署)"]
         API["Studio API & native.py"]
+        DrainGate["统一停机排空闸门\nensure_native_drained()"]
         Lock["离线写锁\nacquire_workspace_write_lock"]
         WS["离线工作区管理\nnative_workspace.py"]
-        OutIdx["画廊同步与归因\nnative_outputs.py / attribution"]
+        OutIdx["画廊同步与精确归因\nnative_outputs.py / attribution"]
     end
 
     subgraph Drive["Google Drive (scope=drive.file)"]
-        DModels["models/"]
-        DUser["native-comfy/user & warmup"]
-        DInput["native-comfy/input"]
-        DOutput["native-comfy/output"]
-        DPlugins["native-comfy/plugins & env-cache"]
+        DModels["models/ (Canary 仅只读)"]
+        DUser["<subdir>/user & warmup"]
+        DInput["<subdir>/input"]
+        DOutput["<subdir>/output"]
+        DPlugins["<subdir>/plugins & env-cache"]
     end
 
     subgraph VM["Colab GPU VM (/content/ai-studio/native)"]
         Client["native_drive_client.py\n(纯 stdlib Drive API v3 + OAuth 自动续期)"]
-        Sync["native_drive_sync.py\n(增量同步守护 + 127.0.0.1:5573)"]
+        Sync["native_drive_sync.py\n(增量同步守护 + 127.0.0.1:5573 Bearer 鉴权)"]
+        QueueDB[("sync-queue.db (SQLite WAL)\nfile_baselines + upload_jobs")]
         Persist["node_persistence.py\n(Remote 改用 Drive API)"]
         Models["native_models.py\n(既有 httpx Range6 本地模型下载)"]
         Comfy["ComfyUI (127.0.0.1:8188)\n--user / --input / --output 均指本地 SSD"]
-        SSD[("本地 SSD 工作目录\nworkspace/native-comfy/{user,input,output,warmup}")]
+        SSD[("本地 SSD 工作目录\nworkspace/<subdir>/{user,input,output,warmup}")]
         WD["watchdog.py\n(L1 自愈: ComfyUI / Sync / Tunnel)"]
     end
 
-    API <-->|"Native SSH / Tunnel\n/studio_native/state"| Comfy
+    API <-->|"Native SSH / Tunnel\n/studio_native/state & /drain"| Comfy
+    DrainGate -->|"正常停机/调度器/Watchdog 统一先排空"| Comfy
     Lock -.->|"在线互斥"| WS
     WS <-->|"离线 Drive API"| DUser
     WS <-->|"离线 Drive API"| DPlugins
-    OutIdx <-->|"Changes API"| DOutput
+    OutIdx <-->|"Changes API + appProperties"| DOutput
 
     Comfy <-->|"本地高速读写"| SSD
     Comfy -->|"模型本地读"| Models
     Models <-->|"Drive API / 外链"| DModels
-    Comfy -->|"探针查询 /status & /flush"| Sync
-    Sync <-->|"监听与防半写扫描"| SSD
+    Comfy -->|"鉴权请求 /status /flush /drain"| Sync
+    Sync <--> QueueDB
+    Sync <-->|"监听 / 防半写 / SQLite 快照"| SSD
     Sync --> Client
     Persist --> Client
-    Client <-->|"Drive API v3\nResumable Upload / PATCH / Download"| Drive
+    Client <-->|"Drive API v3\nResumable (308/Range) / PATCH / Download"| Drive
     WD -.->|"PID 保活"| Comfy
     WD -.->|"PID 保活"| Sync
 ```
@@ -92,27 +99,28 @@ flowchart TB
 ### 2.2 核心不变量
 
 1. **零 FUSE / 零 `rclone`**：原生 ComfyUI 整个生命周期（含启动、运行、重启、停机、域转移清理）不再出现 `fuse3`、`fusermount3`、`rclone` 或 `127.0.0.1:5572`。
-2. **单写者互斥边界**：延续 [native.py:398](../../api/app/gpu/native.py) 的离线写锁——原生实例活跃/释放/隔离/恢复期间禁止 Studio 离线修改 Drive 工作区；反之离线修改持锁期间禁止原生启动准入。
-3. **作品只增不删、禁止隐式覆盖、保留原名**：
+2. **单写者互斥边界**：延续 [native.py:398](../../api/app/gpu/native.py) 的离线写锁——原生实例活跃/排空/释放/隔离/恢复期间禁止 Studio 离线修改 Drive 工作区；反之离线修改持锁期间禁止原生启动准入。
+3. **作品只增不删、禁止隐式覆盖、保留原名、崩溃幂等**：
    - 绝不复用 [runtime_worker.py:2471](../../api/app/gpu/runtime_worker.py) 中 `DriveCache.store()` 的「上传后移走同名旧文件」逻辑；
-   - `output/` 上传一律只 `POST` 新建，保留 ComfyUI 原相对路径与文件名（保护归因兼容），并利用预生成 `fileId` 实现重试幂等，避免重复上传产生垃圾副本。
-4. **可编辑文件按 `fileId` 原地更新与冲突保护**：`user/`、`warmup/` 与 `plugins/*.json` 通过已记录的 `fileId` 执行 media `PATCH`；若更新前检测到远端 `md5Checksum` / `modifiedTime` 与基线不符（意外外部修改），不盲目覆盖，改为另存冲突副本并上报警告。
-5. **长会话 OAuth 自动续期与凭据最小暴露**：传输客户端持有 `client_id`、`client_secret`、`refresh_token`（权限 `0600` 落盘 `drive-auth.json`），自动处理 token 1 小时过期与 401 重试；所有日志与错误返回严格脱敏。
-6. **诚实对待异常回收边界**：正常停机与域转移必须完成同步排空（Fail-Closed）；但 Colab 强行回收 VM 时控制面无权阻拦，因此策略为「作品落盘即秒级上传、工作流保存即触发刷盘、校验后才标已持久化」，将丢失窗口压至最低。
-7. **未排空绝不毁机**：停机与域转移清理前必须确认同步队列为 0、无活跃外部写句柄、无同步错误；若同步守护异常退出且本地仍有脏文件，立即中止清理并保护隔离（`quarantined`）。
+   - `output/` 上传一律只 `POST` 新建，保留 ComfyUI 原相对路径与文件名；
+   - 上传前先在 SQLite `upload_jobs` 中持久化预生成 `pregen_file_id` 与 resumable 会话信息，重启按 `308`/`Range` 续传或复用同一 `fileId`，杜绝崩溃后产生重复作品。
+4. **严格保守的云端删除边界**：首版禁止基于本地缺失自动删除 `output/`、`input/`、`user/` 的云端文件；仅显式用户动作（如 `warmup/` 显式删除）或受控版本裁剪（`env-cache/`）可将文件移入 Drive 回收站（`trashed=true`）。
+5. **全链路统一停机排空，无绕过路径**：所有正常释放路径（用户手动停止、闲置到期、CU 软熔断、调度器清理、Watchdog 清理、域转移）必须先经统一排空闸门——先止新写、保持通道在线完成 `/flush`、确认持久化后再断 SSH 与调 `provider.delete()`；排空失败或异常则 Fail-Closed 转入 `quarantined`。
+6. **长会话 OAuth 自动续期与最小权限/本地隔离**：客户端自动刷新 `refresh_token`，同步控制面 `127.0.0.1:5573` 写接口强制 Bearer Token 鉴权 + 路径白名单，防止同机第三方自定义节点越权调用。
+7. **诚实对待异常回收边界**：Colab 强行回收 VM 时控制面无权阻拦，因此通过「作品写完 0s 即刻入队直传 + 工作流保存即刻 `/flush` + SQLite 事务队列 + Studio 实时展示待同步数」将不可抗力丢失窗口压至最低。
 
 ---
 
-## 3. 存储布局与数据结构
+## 3. 存储布局与 Canary 全控制面隔离
 
-### 3.1 Google Drive 布局（100% 兼容现有）
+### 3.1 Google Drive 布局与 Canary 隔离规范
 
-根目录仍为 `owner_folder_id`（`AI-Studio/<owner>`），业务子目录通过配置 `native_drive_subdir` 控制（默认 `native-comfy`，灰度验收可设为 `native-comfy-canary`）：
+根目录仍为 `owner_folder_id`（`AI-Studio/<owner>`），业务子目录由统一解析函数 `native_drive_subdir()` 提供（默认 `native-comfy`，通过环境变量 `NATIVE_DRIVE_SUBDIR` 配置，严格校验 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`）：
 
 ```text
 AI-Studio/<owner>/
-├── models/                          # 模型库（由 native_models.py 按需下载至本地 SSD）
-└── <native_drive_subdir>/           # 默认 native-comfy；测试验收可切换为 native-comfy-canary
+├── models/                          # 模型库（Canary 环境下严格只读，禁止写入/删除）
+└── <native_drive_subdir>/           # 生产默认 native-comfy；Canary 设为 native-comfy-canary
     ├── user/                        # ComfyUI 用户配置、default/workflows/*.json、Manager 配置
     ├── warmup/                      # Studio API 预热工作流 JSON
     ├── input/                       # 用户上传的参考图/视频
@@ -120,6 +128,17 @@ AI-Studio/<owner>/
     ├── plugins/                     # head.json / pending.json / disabled.json / history/ / objects/
     └── env-cache/                   # native-env-v4-*.meta.json / *.tar.gz
 ```
+
+**Canary 独立部署与全控制面隔离要求**（防止验收污染生产数据）：
+
+1. **独立部署 Canary Studio 实例**：验收阶段必须以独立数据库（独立 `DATA_DIR` / SQLite）、独立缩略图与预览缓存目录、独立 `NATIVE_DRIVE_SUBDIR=native-comfy-canary` 运行，**绝不在生产 Studio 实例上直接切换该环境变量**。
+2. **控制面全路径收口至 `native_drive_subdir()`**：消除所有硬编码 `"native-comfy"`，并增加写边界校验（确认目标父目录归属于当前 `native_drive_subdir()` 子树，否则拒绝写入）：
+   - [native_outputs.py:604](../../api/app/gpu/native_outputs.py)、`:699`、`:843`、`:1880`、`:1895`：画廊扫描、Changes API 增量同步与文件归属校验均使用 `native_drive_subdir()`；同时将 `_LIST_CACHE`、`_SNAPSHOT_META`、`_SCAN_LOCKS`、`_BG_SYNC_INFLIGHT`、`_BG_SYNC_ERRORS` 的缓存键从 `(owner_id, account_id)` 升级为 `(owner_id, account_id, subdir)`。
+   - [native_workspace.py:1626](../../api/app/gpu/native_workspace.py)、`:2506`、`:2745`、`:2939`、`:3049`、`:3115`、`:3218`、`:3291`：离线工作流导入、插件管理与缓存清理统一使用 `native_drive_subdir()`。
+   - [drive_storage_governance.py:380](../../api/app/gpu/drive_storage_governance.py)、`:1275`、`:1301`、`:1772`：存储治理识别 `native_drive_subdir()`（Canary 模式下仅允许治理 Canary 子目录，保护生产 `native-comfy` 与 `models`）。
+   - [drive_outputs_governance.py:1059](../../api/app/gpu/drive_outputs_governance.py)：作品治理统一使用 `native_drive_subdir()`。
+   - [drive_usage.py:157](../../api/app/gpu/drive_usage.py)：空间统计识别当前 `native_drive_subdir()`。
+3. **生产模型库只读保护**：当 `NATIVE_DRIVE_SUBDIR != "native-comfy"`（Canary 模式）时，VM 侧 `native_models.py` 仅允许从生产 `models/` 下载，禁止任何模型库写回操作。
 
 ### 3.2 Colab VM 本地目录布局
 
@@ -129,15 +148,16 @@ AI-Studio/<owner>/
 ├── venv/                            # 独立 Python 虚拟环境
 ├── temp/                            # ComfyUI --temp-directory
 ├── workspace/                       # 原 FUSE 挂载点 drive/ 的本地 SSD 替代目录
-│   └── native-comfy/
+│   └── <native_drive_subdir>/
 │       ├── user/                    # --user-directory
 │       ├── input/                   # --input-directory（ComfyUI/input 软链指向此处）
 │       ├── output/                  # --output-directory
 │       └── warmup/                  # API 预热工作流目录
-├── drive-auth.json                  # 0600：OAuth 凭据 + owner_folder_id + native_drive_subdir
-├── sync-manifest.json               # 原子写入：已知文件基线 (relpath -> file_id, md5, size, modified_time, local_mtime)
+├── drive-auth.json                  # 0600：OAuth 凭据 + owner_folder_id + native_drive_subdir + lease_id
+├── sync-token                       # 0600：256-bit 随机 Bearer Token，用于鉴权 127.0.0.1:5573 控制接口
+├── sync-queue.db                    # 0600：SQLite WAL 持久化基线与上传任务日志（崩溃安全）
 ├── sync-state.json                  # 同步守护元数据 (sync_pid, sync_start_id, sync_args, sync_addr)
-├── sync-status.json                 # 原子写入：最新同步状态快照（便于守护短暂重启时降级读取）
+├── sync-status.json                 # 原子写入：脱敏后的最新同步状态只读摘要
 ├── sync.log                         # 0600：脱敏后的同步守护日志
 ├── native_drive_client.py           # 随 bootstrap 下发的 Drive API v3 客户端
 ├── native_drive_sync.py             # 随 bootstrap 下发的增量同步守护
@@ -146,146 +166,191 @@ AI-Studio/<owner>/
 └── state.json                       # 原生实例运行态标记
 ```
 
-> **注意**：彻底删除 `drive/`、`vfs-cache/`、`rclone`、`rclone.conf`、`rclone.log`、`rclone-state.json`、`mount-cache.json` 的创建逻辑（清理逻辑保留对旧版残留目录的安全兜底识别，防止跨版本滚动升级时残留旧实例无法处理）。
-
 ---
 
 ## 4. 核心模块详细设计
 
 ### 4.1 统一 VM 侧 Drive API 客户端（新建 `api/app/gpu/native_drive_client.py`）
 
-- **依赖约束**：纯 Python 标准库（`urllib.request`、`http.client`、`hashlib`、`threading`、`json`），**零第三方依赖**，保证在 `venv` 构建完成前即可被 `native_runtime.py` 和 `node_persistence.py` 调用；大文件下载阶段若检测到 `httpx` 可用，可复用连接池加速，缺失时无缝回落 `urllib`。
-- **OAuth 令牌管理**：
-  - 支持读取 `drive-auth.json`（含 `client_id`、`client_secret`、`refresh_token`、`access_token`、`expires_at`、`owner_folder_id`、`native_drive_subdir`）；
-  - 内部维护线程锁与到期前 120s 预刷新机制；任意请求返回 HTTP `401` 时强制刷新一次 token 并重试；
-  - 严格校验 Google 域名白名单（`www.googleapis.com`、`oauth2.googleapis.com`、`*.googleusercontent.com`），防止 SSRF/重定向泄漏 token；
-  - 429 / 500 / 502 / 503 / 504 自动指数退避重试（含 jitter）。
-- **目录树解析与防重创建**：
-  - 维护进程内 `(parent_id, name) -> folder_id` 缓存，结合锁串行化同路径创建，防止并发上传同子目录时在 Drive 上建出同名重复文件夹。
-- **四类写入语义（严格区分，杜绝误删）**：
+- **零第三方依赖**：核心逻辑仅使用 Python 标准库（`urllib.request`、`http.client`、`hashlib`、`threading`、`json`、`sqlite3`），确保在 `venv` 构建完成前即可供 `native_runtime.py` 和 `node_persistence.py` 使用；大文件下载阶段若检测到 `httpx` 可用可启用连接池加速，缺失时无缝回落 `urllib`。
+- **OAuth 令牌自动续期**：
+  - 读取 `drive-auth.json`（含 `client_id`、`client_secret`、`refresh_token`、`access_token`、`expires_at`、`owner_folder_id`、`native_drive_subdir`、`lease_id`）；
+  - 线程安全锁 + 到期前 120s 预刷新；任意请求返回 HTTP `401` 时强制刷新一次并重试；
+  - 严格校验 Google 域名白名单（`www.googleapis.com`、`oauth2.googleapis.com`、`*.googleusercontent.com`）；
+  - HTTP `429` / `500` / `502` / `503` / `504` 自动指数退避重试（含 jitter）。
+- **目录树缓存与防重创建**：进程内 `(parent_id, name) -> folder_id` 缓存 + 路径锁串行化建目录，避免并发上传时在 Drive 建出同名重复目录。
+- **官方 Resumable 断点续传协议**：
+  - 遵循 [Google Drive Resumable Upload 协议](https://developers.google.com/workspace/drive/api/guides/manage-uploads)：分块大小对齐 256 KiB 整数倍（默认 8 MiB 普通文件 / 64 MiB 大归档）；
+  - 中断或崩溃恢复时，先向已持久化的 `upload_session_uri` 发送 `PUT`（`Content-Length: 0`、`Content-Range: bytes */<total_size>`）：
+    - 收到 `308 Resume Incomplete`：按返回 `Range: bytes=0-<last>`（若无 `Range` 头则为 0）精确更新 `confirmed_offset` 并从 `<last>+1` 继续上传；
+    - 收到 `200`/`201`：说明服务端已接收完毕，直接校验返回的 `id`/`md5Checksum`/`size`；
+    - 收到 `404`/`410`（session 过期）：先查 `pregen_file_id` 是否已存在，未存在则用**同一个 `pregen_file_id`** 重新发起 resumable session，保证端到端幂等。
+- **四类写入语义（严格隔离）**：
 
 | 场景 | 方法 | Drive API 行为 | 幂等与校验 |
 |---|---|---|---|
-| **作品输出 (`output/`)** | `upload_new_immutable(relpath, local_path, *, pregen_id, app_props)` | `POST /upload/drive/v3/files?uploadType=resumable`（携带预生成 `id`），**绝不覆盖、绝不移入回收站** | 先查预生成 `id` 是否已落地且 MD5 一致，失败重试复用同一 `id`；上传后校验返回 `md5Checksum` 与 `size` |
-| **可编辑文件 (`user/`, `warmup/`, `plugins/*.json`)** | `upsert_by_file_id(relpath, local_path, *, expected_file_id, expected_md5)` | 若有 `expected_file_id`：先核验远端 `md5Checksum`/`trashed`，一致则 `PATCH /upload/drive/v3/files/{id}?uploadType=resumable` 原地更新；若远端已被他人改动则另存冲突副本；无 `file_id` 时先查同名唯一文件或用预生成 ID 新建 | 保证单文件不堆积同名副本；更新后校验 `md5Checksum` |
-| **内容寻址大归档 (`plugins/objects/*.tar.gz`, `env-cache/*`)** | `upload_archive(relpath, local_path, *, chunk_mb=64)` | Resumable 分块上传（64 MiB chunk，支持断点恢复）；上传前检查同名目标 MD5 一致则直接跳过 | 返回远端 `md5Checksum` 与本地 MD5 比对，不一致则报错不标记成功 |
-| **删除（仅白名单范围）** | `trash_by_file_id(file_id)` | `PATCH /drive/v3/files/{id}` 设置 `{"trashed": true}`（软删进回收站，不永久销毁） | 仅用于 `warmup/` 显式删除与 `env-cache` 过期裁剪 |
-
-- **下载能力**：
-  - `download_file(file_id, target_path, *, expected_md5=None, multistream=False)`：流式写临时文件 `.part`，校验 `md5Checksum` 后 `os.replace()` 原子发布；
-  - `list_tree(folder_id, *, max_depth=8)`：分页拉取子树文件元数据（`id,name,mimeType,size,parents,md5Checksum,modifiedTime,appProperties`），用于开机 Hydrate 与清单比对。
+| **作品输出 (`output/`)** | `upload_new_immutable(relpath, local_path, *, pregen_id, app_props, session_uri, offset)` | `POST /upload/drive/v3/files?uploadType=resumable`（携带预生成 `id`），**绝不覆盖、绝不移入回收站** | 先查 `pregen_id` 是否已落地且 MD5 一致；断点按 `308`/`Range` 续传；完成后校验服务端 `md5Checksum` 与 `size` |
+| **可编辑文件 (`user/`, `warmup/`, `plugins/*.json`)** | `upsert_by_file_id(relpath, local_path, *, expected_file_id, expected_md5, pregen_id)` | 有 `expected_file_id` 时先核验远端 `md5Checksum`/`trashed`，一致则 `PATCH /upload/drive/v3/files/{id}?uploadType=resumable` 原地更新；若远端已被他人改动则另存 `.conflict-<ts>` 副本；无 `file_id` 时先查同名唯一文件或以 `pregen_id` 新建 | 保证单文件不堆积同名副本；更新后校验 `md5Checksum` |
+| **内容寻址大归档 (`plugins/objects/*.tar.gz`, `env-cache/*`)** | `upload_archive(relpath, local_path, *, chunk_mb=64)` | Resumable 分块上传；上传前检查同名目标 MD5 一致则跳过 | 核对服务端 `md5Checksum`，不一致则失败不标记完成 |
+| **受控软删** | `trash_by_file_id(file_id)` | `PATCH /drive/v3/files/{id}` 设置 `{"trashed": true}` | **仅用于** `warmup/` 显式删除与 `env-cache/` 过期版本裁剪 |
 
 ### 4.2 插件与环境缓存迁移（改造 `api/app/gpu/node_persistence.py`）
 
-保留 `Remote` 类的全部公共方法签名，使其对 `Persistence`、`try_restore_env_cache`、`upload-env-cache` 子进程完全透明：
+保留 `Remote` 类全部对外方法签名（`available`、`get`、`get_objects`、`put`、`get_env_cache`、`put_env_cache`、`prune_env_cache`），底层完全替换为 `NativeDriveClient`：
 
-| `Remote` 原方法（rclone） | 新实现（`NativeDriveClient`） |
-|---|---|
-| `available()` | 检查 `drive-auth.json` 存在且可解析 |
-| `get(key, target)` | 按路径查找 `native-comfy/plugins/{key}`，不存在返回 `False`，存在则下载并校验 MD5 |
-| `get_objects(names, target_dir)` | 一次性列出 `plugins/objects/` 元数据，使用 `ThreadPoolExecutor(max_workers=6)` 并发下载缺失对象并校验 MD5 |
-| `put(source, key)` | `.tar.gz` 走 `upload_archive()`（校验远端 MD5）；清单 JSON（`head.json`/`pending.json` 等）走 `upsert_by_file_id()` 原地覆盖，消除同名重复 JSON |
-| `get_env_cache(name, target)` | 按路径查找 `native-comfy/env-cache/{name}`，大包启用多流 Range 并发下载 + MD5 校验 |
-| `put_env_cache(source, name, verify=False)` | 走 `upload_archive()`（64 MiB chunk）并核对服务端 MD5（不再需要重新下载整包校验） |
-| `prune_env_cache(keep=3)` | 列出 `env-cache/` 元数据按 `modifiedTime` 排序，对旧 schema 与超额条目调用 `trash_by_file_id()` |
+- `available()` 检查 `drive-auth.json` 有效即可；
+- `get_objects()` 一次性列出 `plugins/objects/` 元数据，并发下载缺失对象并校验 MD5；
+- `put()` 对 `.tar.gz` 走 `upload_archive()`（校验远端 MD5），对 JSON 清单（`head.json`/`pending.json`/`disabled.json`）走 `upsert_by_file_id()` 原地覆盖；
+- `prune_env_cache(keep=3)` 按版本组（`.meta.json` + `.tar.gz` 成对）裁剪，始终确保保留至少 `keep` 个完整有效恢复点；
+- `mcp.py` 随原生 bootstrap 统一下发 `native_drive_client.py`、`native_drive_sync.py` 与 `node_persistence.py`，确保启动早期阶段可无依赖导入。
 
-> **兼容收益**：所有既有 `plugins/head.json`、`pending.json`、`disabled.json`、`history/`、`objects/` 与 `env-cache/` 文件格式零变更，离线工作区管理（[native_workspace.py](../../api/app/gpu/native_workspace.py)）无需修改协议。
+### 4.3 SQLite 持久化同步队列与崩溃恢复（`sync-queue.db`）
 
-### 4.3 开机恢复（Hydrate）策略
+放弃脆弱的纯 JSON manifest，使用本地 SQLite（`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`）管理文件基线与上传任务生命周期：
 
-在 `native_runtime.py` 启动 ComfyUI 之前执行（可与 ComfyUI 检出、基础 Python 依赖安装并行，但必须在 `ComfyUI` 启动及 `Persistence.dependencies()` 之前完成 `user/` 恢复）：
+```sql
+-- 1. 已知远端与本地同步基线
+CREATE TABLE file_baselines (
+    relpath TEXT PRIMARY KEY,           -- 相对 <subdir> 路径，如 output/ComfyUI_00001_.png
+    category TEXT NOT NULL,             -- output | user | warmup | input
+    drive_file_id TEXT NOT NULL,
+    md5 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    remote_modified_time TEXT,
+    local_mtime_ns INTEGER NOT NULL,
+    updated_at REAL NOT NULL
+);
 
-1. **`user/` 与 `warmup/`（强一致阻塞恢复）**
-   - 列出远端 `native-comfy/user/` 与 `native-comfy/warmup/` 全量文件树（排除 `comfyui.log`、`comfyui_8188.log` 等日志文件，体积通常几百 KB 至数 MB）；
-   - 并发下载至本地 `workspace/native-comfy/{user,warmup}`，记录所有文件元数据到 `sync-manifest.json`；
-   - 保留旧版 `custom_nodes` 一次性迁移的兼容检查（若检测到远端仍存在历史遗留目录则按原规则处理）。
-2. **`input/`（有界优先恢复 + 后台异步补齐）**
-   - 列出远端 `native-comfy/input/` 文件树，按 `modifiedTime` 降序排序；
-   - **开机阶段**：在预算内（默认上限 `512 MiB`、单阶段最长 `25s`，均可通过环境变量调节）优先并发拉取近期参考素材，保障常用工作流打开即可运行；
-   - **运行阶段**：超出预算的剩余历史 `input/` 文件移交 `native_drive_sync.py` 在后台低优先级异步补齐，并在状态接口暴露 `input_hydrate: {total, done, pending, bytes_remaining}`。
-   - **按需兜底**：若用户刚上传同名新文件覆盖本地，后台补齐会跳过已存在且本地已修改的文件，绝不覆盖用户新上传素材。
-3. **`output/`（不下载历史字节）**
-   - 仅创建空目录 `workspace/native-comfy/output/`，不拉取历史作品（历史作品由 VPS 侧 `native_outputs.py` 通过 Drive Changes API 展示在画廊中）。
-   - 避免每次开机下载数 GB 历史图片，同时启动时间更快。
+-- 2. 持久化上传任务日志（崩溃安全 + 断点续传 + 幂等）
+CREATE TABLE upload_jobs (
+    job_id TEXT PRIMARY KEY,
+    relpath TEXT NOT NULL,
+    category TEXT NOT NULL,
+    op TEXT NOT NULL,                   -- upload_new | upsert | delete_explicit
+    local_mtime_ns INTEGER NOT NULL,
+    local_size INTEGER NOT NULL,
+    local_md5 TEXT NOT NULL,
+    expected_file_id TEXT,              -- upsert 时记录基线 file_id
+    pregen_file_id TEXT,                -- 上传前必须通过 files.generateIds 申请并落盘
+    upload_session_uri TEXT,            -- Resumable Upload Location
+    confirmed_offset INTEGER NOT NULL DEFAULT 0,
+    app_props_json TEXT,                -- 已校验 <= 124 UTF-8 bytes/pair 的紧凑属性
+    state TEXT NOT NULL,                -- pending | id_allocated | uploading | verifying | completed | failed
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT,
+    drive_file_id TEXT,                 -- 最终确认落地的 Drive File ID
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX idx_upload_jobs_state ON upload_jobs(state, next_retry_at);
+CREATE INDEX idx_upload_jobs_relpath ON upload_jobs(relpath, state);
+```
 
-### 4.4 运行期增量同步守护（新建 `api/app/gpu/native_drive_sync.py`）
+**崩溃恢复流程（杜绝重复作品）**：
+1. 发现新文件/变更并确认写完后，先在一个 SQLite 事务内插入 `upload_jobs(state='pending')`；
+2. 调度上传前，批量调用 `GET /drive/v3/files/generateIds?count=20` 预生成 ID，先事务落盘 `pregen_file_id` 与 `state='id_allocated'`，**之后才发起任何网络上传**；
+3. 获取 resumable `Location` 后立刻落盘 `upload_session_uri` 与 `state='uploading'`，每完成一个分块更新 `confirmed_offset`；
+4. 若同步守护在上传已成功但未写回 `completed` 前崩溃，Watchdog 拉起新进程后扫描 `state IN ('id_allocated','uploading','verifying')` 的未完成任务：
+   - 若有 `upload_session_uri`：发 `308`/`Range` 探针确认服务端实际进度（若已返回 `200/201` 则直接校验完成）；
+   - 否则调用 `GET /drive/v3/files/{pregen_file_id}?fields=id,md5Checksum,size,trashed`：若文件已落地且 MD5 一致，直接置 `completed` 并更新 `file_baselines`，绝不重复上传！
 
-以独立进程随原生 ComfyUI 启动，监听本地回环 `127.0.0.1:5573`（仅本机访问），并定期原子刷新 `sync-status.json`。
+### 4.4 开机恢复（Hydrate）与磁盘空间保护
 
-#### 4.4.1 防半写与变更检测机制
-- **轮询周期**：默认 `1.0s` 扫描本地 `output/`、`user/`、`warmup/`、`input/`（忽略 `.tmp`、`.part`、`.studio-workflow-*.tmp`、`comfyui*.log`、`*.lock` 及软链接）。
-- **写入完成判定（防半写核心）**：
-  1. 扫描 `/proc/[0-9]*/fd` + `fdinfo`（复用并优化 `open_writes()`），确认没有进程以写模式打开该文件；
-  2. 连续两次采样（间隔 ≥ 1.0s，视频类大文件 ≥ 1.5s）文件 `st_size` 和 `st_mtime_ns` 均无变化；
-  3. 仅当上述两条件同时满足时，才计算本地 MD5 并推入上传队列。
+在 ComfyUI 启动前执行：
 
-#### 4.4.2 分目录同步规则
+1. **`user/` 与 `warmup/`（阻塞恢复）**：拉取全量文件（排除 `comfyui*.log` 及 `.db-wal`/`.db-shm`/`.db-journal` 临时文件），写入本地目录并批量入库 `file_baselines`。
+2. **`input/`（有界优先恢复 + 磁盘保护后台补齐）**：
+   - 按 `modifiedTime` 降序排列远端 `input/` 清单；
+   - **开机阶段**：在预算内（默认 `NATIVE_INPUT_HYDRATE_BOOT_MB=512`，超时 `25s`）拉取最新参考素材；
+   - **后台补齐阶段**：交由 `native_drive_sync.py` 低优先级异步补齐，但强制受**双重空间熔断**约束：
+     1. `input/` 补齐总容量硬上限（默认 `NATIVE_INPUT_HYDRATE_MAX_MB=2048`，即 `2 GiB`）；
+     2. 本地 SSD 最小剩余可用空间（默认 `max(local_min_free_gb, 20)` GiB）；一旦可用空间触及阈值或达到容量上限，立即停止后台补齐并在 `/status` 标注 `input_hydrate.paused_reason="disk_budget"`，优先保障模型下载、视频生成与临时文件空间。
+3. **`output/`（不下载历史字节）**：仅创建空目录，历史画廊继续由 VPS 侧 `native_outputs.py` 驱动。
 
-| 目录 | 触发延迟 | 写入方式 | 删除同步策略 | 冲突处理 |
+### 4.5 运行期增量同步守护（新建 `api/app/gpu/native_drive_sync.py`）
+
+#### 4.5.1 防半写与 SQLite 文件一致性
+- **普通文件**：
+  1. 扫描 `/proc/[0-9]*/fd` + `fdinfo` 确认无进程以写模式打开该文件；
+  2. 连续两次采样（间隔 ≥ 1.0s，大视频/媒体 ≥ 1.5s）文件 `st_size` 和 `st_mtime_ns` 均不变；
+  3. 忽略 `.tmp`、`.part`、`.studio-workflow-*.tmp`、`comfyui*.log`、`*.lock` 及任何软链接。
+- **SQLite 数据库文件（如插件/用户配置库 `*.db`、`*.sqlite`、`*.sqlite3`）**：
+  - 绝不直接读取原文件或仅靠大小稳定判定！
+  - 复用 [node_persistence.py:308](../../api/app/gpu/node_persistence.py) 的 `sqlite_snapshot()` 机制：使用只读 URI（`?mode=ro`）+ `sqlite3.backup()` 在临时目录生成事务一致快照，再对快照计算 MD5 与上传，上传完成后删除临时快照；同时彻底忽略伴生的 `-wal`、`-shm`、`-journal` 文件，防止把半截事务库传上云端。
+
+#### 4.5.2 统一且无矛盾的云端删除同步策略（首版规则）
+
+| 目录 | 触发延迟 | 写入方式 | 云端删除策略（严格统一） | 冲突处理 |
 |---|---|---|---|---|
-| **`output/`** | **0s（写完即传）** | `upload_new_immutable()`（预生成 `fileId` + 保留原名 + 写 `appProperties`） | **不同步删除**（本地删除不影响 Drive 作品） | 不覆盖，同名文件在 Drive 以不同 `fileId` 共存 |
-| **`user/`** | 防抖 `2s` | `upsert_by_file_id()`（按 `fileId` 原地 `PATCH`） | 单文件删除可移入回收站，但启用**批量删除熔断**（单次扫描发现删除超过 5 个文件或 >30% 存量时拒绝传播并告警，防误清空） | 若远端 `md5Checksum` 与 `sync-manifest.json` 不一致，先保留远端不动，将本地版本以 `<stem>.conflict-<ts><ext>` 上传并记录告警 |
-| **`warmup/`** | 防抖 `1s`（`save_workflow` 会主动触发 `/flush`） | `upsert_by_file_id()` | 仅对 `native_models.py` 的显式 `delete_workflow` 移入回收站 | 同 `user/` |
-| **`input/`** | 防抖 `2s` | 若基线已有 `fileId` 则 `PATCH`，否则新建 | **不同步删除**（素材清理由 Studio 离线治理 `drive_storage_governance.py` 负责） | 远端变化时保留冲突副本 |
+| **`output/`** | **0s（写完即入队）** | `upload_new_immutable()` | **禁止同步删除** | 保留原名，不同 `fileId` 共存 |
+| **`input/`** | 防抖 `2s` | 基线有 ID 则 `PATCH`，否则新建 | **禁止同步删除**（离线治理负责） | 远端变化时另存 `.conflict-<ts>` |
+| **`user/`** | 防抖 `2s` | `upsert_by_file_id()`（SQLite 走快照） | **禁止根据本地缺失自动删除云端文件**（工作流显式删除须走专用鉴权接口或离线管理） | 远端 MD5 变化时保留远端，本地版另存 `.conflict-<ts>` |
+| **`warmup/`** | 防抖 `1s`（保存触发 `/flush`） | `upsert_by_file_id()` | **仅允许明确的用户删除操作**（经鉴权 `/delete` 接口移入回收站） | 同 `user/` |
+| **`plugins/`** | 按 `Persistence` 事务提交 | `Remote` 改用 Drive API | 保留既有 `head`/`history`/`disabled` 版本管理机制 | 沿用既有 `generation` 机制 |
+| **`env-cache/`** | 后台异步上传 | `upload_archive()` | 按版本组（`.meta.json`+`.tar.gz`）安全裁剪，保留 `keep=3` 有效恢复点 | 内容寻址键隔离 |
 
-#### 4.4.3 本地控制与观测 HTTP 接口（`127.0.0.1:5573`）
+#### 4.5.3 本地控制接口鉴权与安全边界（`127.0.0.1:5573`）
 
-- `GET /status`：返回实时同步状态：
-  ```json
-  {
-    "ok": true,
-    "pid": 12345,
-    "uploads_queued": 0,
-    "uploads_in_progress": 0,
-    "errored_files": 0,
-    "last_error": null,
-    "last_sync_at": 1765545000.12,
-    "open_writes": false,
-    "out_of_space": false,
-    "bytes_uploaded": 104857600,
-    "input_hydrate": {"total": 20, "done": 20, "pending": 0},
-    "recent_uploads": [
-      {"relpath": "ComfyUI_00001_.png", "drive_file_id": "1abc...", "md5": "...", "uploaded_at": 1765544998.5}
-    ]
-  }
-  ```
-- `POST /flush`（可选参数 `{"path": "...", "timeout": 30}`）：立即触发一次扫描并阻塞等待指定路径或全量上传队列清空，返回最新 `/status`。供：
-  - `native_models.py` 的 `save_workflow()` / `delete_workflow()` 在落盘后立刻落入 Drive；
-  - 停机 / 域转移前执行确定性排空（drain）。
-- `POST /delete`（参数 `{"source": "warmup", "relpath": "..."}`）：供 `native_models.py` 显式删除预热工作流时同步将远端对应 `fileId` 移入回收站。
+回环地址本身无法隔离同机运行的第三方 ComfyUI 自定义节点。为此采取严格的进程间鉴权：
 
-### 4.5 作品归因（Attribution）与重名兼容设计
+- `native_runtime.py` 启动前生成 32 字节随机 `sync_token`，以 `0600` 权限写入 `/content/ai-studio/native/sync-token`（**不注入 ComfyUI 子进程环境变量**，仅由 `native_drive_sync.py`、`studio_native_state.py`、`native_models.py` 与停机脚本按需读取）；
+- **所有控制/写接口**（`POST /flush`、`POST /drain`、`POST /delete`）必须校验 `Authorization: Bearer <sync_token>`（`hmac.compare_digest` 恒定时间比较），缺失或错误返回 `401`；
+- `/delete` 额外强制校验：仅允许 `category == "warmup"`（或后续显式白名单工作流），拒绝 `..`、绝对路径、软链接与目录越界；
+- `GET /status` 同样支持 Bearer 鉴权且响应只含脱敏统计字段，绝不暴露 OAuth token、`upload_session_uri` 或凭据路径。
 
-由于 [native_output_attribution.py:506](../../api/app/gpu/native_output_attribution.py) 当前依赖 `(subfolder, filename)` 相对路径将 ComfyUI `/history/{prompt_id}` 绑定到 Drive 画廊项，在本地空 `output/` 场景下多次开机可能反复产生 `ComfyUI_00001_.png`：
+### 4.6 作品精确归因设计（遵守 Google Drive 124 字节属性限制）
 
-1. **上传不改名**：同步守护保持 `output/` 相对路径与文件名不变，仅在 Drive 上新建独立 `fileId`，绝不覆盖旧文件；
-2. **元数据打标**：上传时在 Drive 文件 `appProperties` 写入 `{"studio_relpath": relpath, "studio_lease_id": lease_id, "studio_uploaded_at": ts}`；
-3. **精确 `fileId` 透出与绑定**：
-   - 同步守护在 `/status` 的 `recent_uploads`（有界环形缓冲，如最近 200 条）中暴露 `relpath -> {drive_file_id, uploaded_at}`；
-   - `/studio_native/state` 透出精简的 `drive_sync` 摘要，并在作品归因/拉取历史时支持通过 `drive_file_id` 直接写入 `by_file_id`（优先于 `by_relpath` 模糊匹配），彻底避免多次开机重名串台。
+解决「环形缓冲易丢 + `appProperties` 长度限制 + 重名串台」三个问题：
 
-### 4.6 停机、探针、Watchdog 与域转移全链路替换（替代 `127.0.0.1:5572`）
+1. **合规的短属性写入（严格 < 124 UTF-8 字节/键值）**：
+   Google Drive 官方规定每条 `appProperties` 的 `len(key.encode('utf-8')) + len(value.encode('utf-8')) <= 124`（[官方限制](https://developers.google.com/workspace/drive/api/guides/properties)）。禁止写入可能超长的中文相对路径，改为写入紧凑固定长度字段：
+   - `st_l`：短租约标识（`lease_id` 或其 24 位 hex，≤ 36B）
+   - `st_rh`：`sha256(normalized_relpath.encode("utf-8")).hexdigest()[:24]`（相对路径短哈希，29B）
+   - `st_p`：若关联到 `prompt_id` 则写入（≤ 40B，可选）
+   - `st_u`：上传 Unix 秒时间戳（≤ 15B）
+2. **双轨归因持久化（Studio DB 主存 + Drive 元数据补偿）**：
+   - **主轨（实时落库）**：`native_drive_sync.py` 每次上传完成都将 `(lease_id, relpath, relpath_hash, drive_file_id, md5, uploaded_at)` 写入 `sync-queue.db`；Studio 在轮询历史/完成任务与归因绑定时拉取新确认记录，直接持久化写入 Studio DB 的 [native_output_attribution.py](../../api/app/gpu/native_output_attribution.py) `by_file_id`；
+   - **补偿轨（抗回收丢失）**：在 [native_outputs.py:74](../../api/app/gpu/native_outputs.py) 的 `_OUTPUT_ITEM_FIELDS` 中补充拉取 `appProperties`。当画廊通过 Drive Changes API 扫描到尚未绑定 `by_file_id` 的新作品时，若其携带 `st_l` + `st_rh`（或 `st_p`），即与 Studio DB 中已记录的 `(lease_id, relpath_hash)` / `prompt_id` 精确匹配并回填 `by_file_id`——即使 VM 在 Studio 拉取前突然被 Colab 回收，只要文件已上传至 Drive，画廊依然能准确完成归因！
+   - `/status` 中的 `recent_uploads` 仅用于 UI 实时展示，不再作为归因唯一依据。
 
-| 现有位置 | 原 rclone 逻辑 | 新 Drive API 同步逻辑 |
-|---|---|---|
-| [native_runtime.py:82](../../api/app/gpu/native_runtime.py) `open_writes()` | 扫描 `/content/ai-studio/native/drive/` 写句柄 | 改为扫描 `/content/ai-studio/native/workspace/native-comfy/` 写句柄（同样排除 `comfyui*.log`） |
-| [native_runtime.py:156](../../api/app/gpu/native_runtime.py) `probe()` (`/studio_native/state`) | 请求 `127.0.0.1:5572/vfs/stats` 与 `/core/stats` | 请求 `127.0.0.1:5573/status`，当 `open_writes` / `uploads_queued` / `uploads_in_progress` / `errored_files` 任一非零时返回 `busy=True, busy_reason="drive"`，同时在响应中返回 `drive_sync` 指标对象 |
-| [native_runtime.py:520](../../api/app/gpu/native_runtime.py) `watchdog.py` L1 自愈 | 检测 `rclone_pid` 死亡后 `fusermount3 -uz` + 重挂 | 检测 `sync_pid` 死亡后直接重拉 `native_drive_sync.py`（无需任何 FUSE 卸载），计数器记入 `sync_restarts`（同时兼容映射旧 UI 提示文案） |
-| [runtime_worker.py:4249](../../api/app/gpu/runtime_worker.py) `_local_rclone_unsynced_reason()` & `_wait_rclone_drained()` | 轮询 `5572` 等待 `--vfs-write-back 5s` 排空 | 改为调用 `127.0.0.1:5573/flush` 并轮询 `/status` 等待待传队列与错误为 0；若同步守护已死但存在未上传脏文件，**Fail-Closed 中止清理并保留 VM 供人工核查** |
-| [runtime_worker.py:4580](../../api/app/gpu/runtime_worker.py) 实例清理与域转移 | 停 `watchdog` → 查 `5572` → 停 `ComfyUI` → 再查 `5572` → 停 `rclone` → `fusermount3 -u` → 删目录 | 停 `watchdog` → 调 `5573/flush` 复核 → 停 `ComfyUI` → 再调 `5573/flush` 排空关闭时落盘文件 → `SIGTERM` 优雅停止同步守护 → 删目录（保留兼容检测：若宿主机意外存在旧版 FUSE 挂载点仍拒绝盲删） |
-| [native_models.py:3623](../../api/app/gpu/native_models.py) 工作流读写 | 路径校验指向 `root/drive/...` + 调 `5572/vfs/refresh` | 路径校验指向 `root/workspace/...`；`save_workflow` 写完后调 `5573/flush`；`delete_workflow` 调 `5573/delete`；`list_workflows(refresh=True)` 仅扫描本地目录（无需 VFS 刷新） |
-| [native.py:575](../../api/app/gpu/native.py) 状态判断 | 读取 `state_payload.get("rclone")` | 优先读取 `state_payload.get("drive_sync")`（保留对旧 `rclone` 字段的只读兼容直至老实例全部退场） |
+### 4.7 全链路统一停机排空机制（封堵所有直接释放绕过路径）
 
-### 4.7 `drive_mount` 模型模式收敛与前端 / CLI 适配
+#### 4.7.1 四类终止语义矩阵
 
-- **后端收敛**：
-  - [native.py:77](../../api/app/gpu/native.py) 默认值改为 `"model_storage_mode": "local"`；
-  - 读取存量用户配置或历史恢复快照中的 `"drive_mount"` 时，平滑归一化为 `"local"`（记录日志提示已自动迁移），确保不因旧配置阻塞开机；
-  - [mcp.py:169](../../api/app/gpu/mcp.py) 始终向原生实例下发 `native_drive_client.py`、`native_drive_sync.py` 以及 `native_models.py` / `model_dependencies.py` / `model_sources.py`；
-  - [native_restart.py:264](../../api/app/gpu/native_restart.py) 跳过 `_sync_models` / `_index_models` 快捷方式刷新（在 `local` 模式下本来就是空操作）。
-- **前端与客户端**：
-  - `NativeComfyPage.tsx`、`RuntimeTelemetryCard.tsx`、`InstanceWorkbench.tsx`：移除 `drive_mount` 切换选项与 VFS 缓存条，新增「Drive 同步状态」指示（已同步 / 同步中 `N` 项 / 失败 `M` 项 + 最近同步时间）；
-  - `packages/studio-client` CLI/MCP：`--storage` 默认 `local`，若外部调用传入 `drive_mount` 则返回明确弃用提示或自动按 `local` 处理（保持向后兼容）。
+| 终止类型 | 触发场景 | 是否执行排空 | 排空失败/超时处理 |
+|---|---|---|---|
+| **1. 正常停止** | 用户手动点停止、闲置超时、CU 软熔断（`soft_daily_limit`）、实例域转移 | **强制执行完整排空**（止新写 → 保通道在线 `/drain` → 确认 0 待传 0 错误 → 断 SSH → `provider.delete()`） | **Fail-Closed**：中止释放，实例与租约转入 `quarantined` 保护隔离并推送告警 |
+| **2. 强制停止** | 用户对已 `quarantined` 实例二次确认强停，或显式 `force_stop=True` | 跳过排空（UI 明确警告可能丢失未上传数据） | 直接关闭 SSH 并执行 `provider.delete()` |
+| **3. 余额硬熔断** | 触及 `hard_balance_floor` 预算硬底线 | 有界快速排空（短超时如 `10s` 尽力刷盘） | 超时后按硬底线优先止损释放，记录未同步文件告警事件 |
+| **4. 上游主动回收** | Colab 控制面确认 `runtime_status == "missing"` | 跳过排空（远端 VM 已不存在） | 直接核销租约与实例，记录回收事件 |
+
+#### 4.7.2 统一排空流程 `ensure_native_drained()` 与四处源码封堵
+
+新增控制面统一排空协调器（位于 `api/app/gpu/native.py`，供 `native.py`、`scheduler.py`、`scheduler_watchdog.py`、`instances.py` 共同调用）：
+
+1. **封堵 [instance_routes.py:468](../../api/app/instance_routes.py)**：
+   - 手动停止请求（`POST /instances/{id}/stop`）在 `service.stop()` 后，对于正常停止的原生实例**不再立即调用 `close_ssh_session(lease)`**！必须保持 SSH 会话存活以便控制面执行 `/studio_native/sync/drain`；仅当 `force_stop=True`、已确认 `native_sync_drained_at` 或最终进入 `provider.delete()` 前，才统一关闭 SSH 会话。
+2. **封堵 [native.py:1704](../../api/app/gpu/native.py)（`protect_lease()`）**：
+   - 将 `manual_stop_requested` 从「直接放行销毁」改为「触发排空状态机」：
+     - **Step A（止新写）**：立即置 `lease.native_draining = True`（[native_proxy.py](../../api/app/native_proxy.py) 拒绝新画布/API 写入请求）；
+     - **Step B（VM 侧排空）**：调用 ComfyUI 扩展新增端点 `POST /studio_native/sync/drain`（内部校验 `lease_id` + `boot_id`，检查 ComfyUI `/queue` 空闲后向 `127.0.0.1:5573/drain` 发鉴权请求：等待活跃写句柄关闭、触发最终扫描与 `/flush` 直到 `uploads_queued == 0`、`uploads_in_progress == 0`、`errored_files == 0`）；
+     - **Step C（确认或隔离）**：排空成功则写入 `lease.native_sync_drained_at = now` 并返回放行；若尚在上传中则返回 `True` 继续保护等待（设总排空上限如 180s）；若队列有未恢复错误、同步守护失联且远端仍存活（非 `missing`）或排空超时，则 Fail-Closed 将租约与实例转入 `quarantined`（附明确原因），绝不盲目放行 `provider.delete()`。
+3. **封堵 [scheduler.py:2699](../../api/app/gpu/scheduler.py) & `:2751`**：
+   - 将判断条件从 `if lease.get("native_ready") and not lease.get("force_stop"):` 升级为：**凡是原生租约（`lease.get("native_comfy")`）且满足「非 `force_stop`、非已确认上游缺失（`remote_deleted`）、非已完成 `native_sync_drained_at`」**，在调用 `provider.delete(handle)` 前都必须经过 `ensure_native_drained()`（包括 `native_draining=True` 阶段）；确认放行后才 `close_ssh_session(lease)` 并调用 `provider.delete()`。
+4. **封堵 [scheduler_watchdog.py:181](../../api/app/gpu/scheduler_watchdog.py)**：
+   - Watchdog 清理滞留租约在 `provider.delete(handle)` 前同样接入 `ensure_native_drained()`：若为非 `force_stop` 的原生租约且 `observation == "present"`（VM 仍存活）且未标记 `native_sync_drained_at`，必须先尝试排空；排空未完成则延迟重试，排空失败/超时则转 `quarantined` 并通知管理员。
+5. **同机清理与域转移（[runtime_worker.py:4249](../../api/app/gpu/runtime_worker.py) & `:4580`）**：
+   - 将 `_local_rclone_unsynced_reason()` / `_wait_rclone_drained()` 切换为鉴权调用 `127.0.0.1:5573/flush` 与 `/status`；
+   - 顺序为：停 `watchdog.py` → 调 `5573/flush` 复核 → 停 `ComfyUI` → 再次调 `5573/flush` 排空 ComfyUI 退出时落盘文件 → `SIGTERM` 优雅停止同步守护 → 清理 `/content/ai-studio/native`（仍保留防误删残留 FUSE 挂载点的安全检查）。
+
+### 4.8 其余 `5572` 探针、`watchdog.py` 与 `drive_mount` 收敛
+
+- **[native_runtime.py:82](../../api/app/gpu/native_runtime.py) `open_writes()`**：改为扫描 `/content/ai-studio/native/workspace/<subdir>/`（排除 `comfyui*.log` 与 SQLite `-wal`/`-shm`）。
+- **[native_runtime.py:156](../../api/app/gpu/native_runtime.py) `probe()` (`/studio_native/state`)**：查询 `127.0.0.1:5573/status`，当 `open_writes` / `uploads_queued` / `uploads_in_progress` / `errored_files` 非零时返回 `busy=True, busy_reason="drive"`，并透出 `drive_sync` 指标对象供前端展示待同步数、失败数与最近同步时间。
+- **[native_runtime.py:520](../../api/app/gpu/native_runtime.py) `watchdog.py`**：将监控 `rclone_pid` + `fusermount3` 重挂替换为监控 `sync_pid` 异常退出自动拉起（记入 `sync_restarts`）。
+- **[native_models.py:3623](../../api/app/gpu/native_models.py)**：`WORKFLOW_SOURCES` 指向本地 `workspace/<subdir>/...`；`save_workflow()` 落盘后鉴权调 `5573/flush`；`delete_workflow()` 鉴权调 `5573/delete`；移除 `_refresh_workflows_vfs()`。
+- **`drive_mount` 模式收敛**：[native.py:77](../../api/app/gpu/native.py) 默认改为 `"local"`，历史落库或入参 `"drive_mount"` 自动平滑归一化为 `"local"` 并记录提示；下线 `_index_models()` 与 `/studio_native/index`；前端移除 `drive_mount` 选项与 VFS 缓存条，新增「Drive 同步状态」卡片；CLI `--storage` 默认并兼容收敛至 `local`。
 
 ---
 
@@ -293,80 +358,44 @@ AI-Studio/<owner>/
 
 | 异常场景 | 潜在风险 | 处理机制 |
 |---|---|---|
-| **正常停机 / 实例域转移** | 刚生成的作品或刚保存的工作流尚在队列中 | 停 `ComfyUI` 前后两次调用 `/flush`，等待队列为 0 且 `errored_files == 0` 才优雅停止同步守护并删目录；超时或有错误时 Fail-Closed 中止清理，实例进入 `quarantined` 保护 |
-| **Colab 突然强制回收 VM** | 尚在本地未传完的文件随 VM 丢失 | 客观上无法阻止上游强杀；通过「作品写完 0s 即刻上传 + 工作流保存即刻 `/flush` + 前端实时展示待同步数」将风险窗口压到秒级 |
-| **同步守护进程意外崩溃** | 新生成作品停止上传 | `watchdog.py` L1 自动检测 PID 死亡并在同机拉起，新进程加载 `sync-manifest.json` 重新扫描本地目录补传未持久化文件；同时在 `/studio_native/state` 报 `busy` 防止守护宕机期间误关机 |
-| **OAuth Access Token 1 小时过期** | 长会话后上传报 401 | `NativeDriveClient` 内置 `refresh_token` 预刷新与 401 自动续期，不依赖启动时的一次性 token |
-| **Drive API 429 限流 / 5xx / 网络抖动** | 上传中断或重复创建文件 | 指数退避重试 + 预生成 `fileId` 幂等上传；连续失败计入 `errored_files` 并告警，同时阻塞自动停机以免丢数据 |
-| **大视频（几十~数百 MB）写入中** | 上传截断的坏文件 | `fdinfo` 写句柄检测 + 连续两次 `stat` 稳定窗口，确保文件完全落盘后再入队；大文件走 64 MiB 分块 Resumable 上传 + MD5 校验 |
-| **本地目录被插件/异常清空** | 把清空误同步到 Drive 删光用户工作流 | `output/` 与 `input/` 默认**只增不删**；`user/` 启用批量删除熔断（超阈值拒删并告警）；删除动作仅移入回收站（`trashed=true`）可人工找回 |
-| **离线编辑与在线运行并发冲突** | 双端互相覆盖工作流 | 既有 `acquire_workspace_write_lock` 在控制面严格互斥；若用户手工在 Google Drive 网页版改了文件，`upsert_by_file_id` 检测到远端 MD5 变化后保留双方版本（本地版另存 `.conflict-<ts>`） |
+| **用户正常点击停止 / 闲置到期** | 作品尚在上传但 SSH 被提前关断、GPU 被直接删掉 | `instance_routes.py` 不提前关 SSH；`native.py`、`scheduler.py`、`scheduler_watchdog.py` 全部经 `ensure_native_drained()` 先止新写并 `/drain` 排空，确认后才关 SSH 并删实例；失败转 `quarantined` |
+| **Colab 突然强制回收 VM** | 尚在本地未传完的文件随 VM 丢失 | 客观上无法阻止上游强杀；通过「作品 0s 即传 + 工作流保存即 `/flush` + SQLite 队列 + 前端实时显示待同步数」压低丢失窗口，并通过 `appProperties` 补偿画廊归因 |
+| **同步守护在上传完成后崩溃** | 重启后重复生成 ID 导致 Drive 出现重复作品 | 上传前已事务落盘 `pregen_file_id` 与 `upload_session_uri`；重启先探 `308`/`Range` 或查 `pregen_file_id` 是否已落地，已落地直接标 `completed` |
+| **OAuth Token 1 小时过期** | 长会话上传报 401 | `NativeDriveClient` 内置 `refresh_token` 120s 预刷新 + 401 强制续期重试 |
+| **ComfyUI 插件写 SQLite 库** | 直接上传原文件导致云端数据库损坏 | 检测到 `.db`/`.sqlite`/`.sqlite3` 时调用 `sqlite_snapshot()` 生成只读一致性快照后上传，忽略 `-wal`/`-shm`/`-journal` |
+| **历史 `input/` 素材过大** | 后台补齐撑爆本地 SSD 导致模型下载或出图失败 | 强制双重硬上限：补齐总量 ≤ `2 GiB` 且本地 SSD 空闲 ≥ `20 GiB`，触发阈值自动暂停补齐 |
+| **第三方自定义节点乱调 `5573`** | 恶意或有 Bug 的插件误删云端文件 | `/flush`、`/drain`、`/delete` 强制 `Bearer <sync_token>` 鉴权 + 路径白名单；`sync-token` 仅 `0600` 落盘，不注入 ComfyUI 环境变量 |
+| **本地目录被异常清空** | 误删云端全部工作流或作品 | `output/`、`input/`、`user/` 全部**禁止根据本地缺失自动删除云端文件** |
+| **离线编辑与在线运行冲突** | 双端覆盖工作流 | 离线写锁在控制面互斥；若用户在 Drive 网页版手工改了文件，`upsert_by_file_id` 发现远端 MD5 变化后保留远端并另存 `.conflict-<ts>` 副本 |
 
 ---
 
 ## 6. 分阶段实施计划与验收里程碑
 
-遵循**「底层传输 → 插件迁移 → 工作目录同步 → 全链路探针/清理切换 → 模式收敛与 UI → 独立目录真实 L4 验收」**的顺序渐进落地，每个阶段独立可测试、可回滚。
+新增 **Phase 2.5（真实 L4 无挂载最小启动验证）**，在投入完整同步守护开发前尽早验证去掉 `rclone` + `fuse3` 后 Colab L4 是否能够长期稳定运行。
 
-### Phase 0：准备与测试基座（0.5 天）
-- **改动**：
-  - 增加配置项 `NATIVE_DRIVE_SUBDIR`（默认 `native-comfy`，仅限安全字符白名单，用于 Canary 独立目录验收）；
-  - 搭建一套可复用的内存态 Mock Google Drive v3 API 测试桩（支持 `generateIds`、resumable upload、`PATCH` 更新、同名多文件、`401` 刷新、`429/503` 重试、`trashed` 回收站、MD5 校验）。
-- **验收标准**：测试桩覆盖核心 Drive API 语义，不影响任何现有线上逻辑。
+| 阶段 | 核心内容 | 预计工期 | 关键验收标准 |
+|---|---|---|---|
+| **Phase 0** | 测试基座与全控制面 Canary 目录隔离 | 0.5~1 天 | 全控制面收口 `native_drive_subdir()` + 缓存键含 `subdir` + Canary 写边界校验 + 内存 Mock Drive v3 API 测试桩就绪 |
+| **Phase 1** | 统一 VM 侧 Drive API 客户端 `native_drive_client.py` | 1~1.5 天 | 纯 stdlib 实现；单测覆盖 401 续期、`308`/`Range` 断点续传、预生成 ID 幂等、同名不删旧、冲突副本、MD5 校验、凭据脱敏 |
+| **Phase 2** | `node_persistence.py` 插件与 `env-cache` 去 rclone | 1 天 | 替换 `Remote` 实现、`mcp.py` 下发新模块与 `drive-auth.json`；插件与 `env-cache` 回归单测全绿，零 `rclone` 调用 |
+| **Phase 2.5** | **真实 L4 无挂载最小启动验证（新增）** | **0.5 天** | 在独立 Canary 环境下启动无 `fuse3`、无 `rclone`、仅本地目录 + Drive API 插件恢复的真实 L4 原生 ComfyUI，**验证持续存活 ≥ 30 分钟不被 Colab 回收**（双账号抽检），提前排除其他启动回收因素 |
+| **Phase 3** | 本地工作目录与 SQLite 持久化同步守护 `native_drive_sync.py` | 2 天 | SQLite WAL 队列、崩溃幂等恢复、SQLite 快照上传、防半写、`input/` 双阈值磁盘保护、`5573` Bearer 鉴权、`native_models.py` 对接 + 完整单测 |
+| **Phase 4** | 全链路停机排空、探针、Watchdog、清理与精确归因 | 2 天 | `instance_routes.py` / `native.py` / `scheduler.py` / `scheduler_watchdog.py` 统一接入 `ensure_native_drained()`；`runtime_worker.py` 与 `native_runtime.py` 彻底去 `5572`/`rclone`/`fuse3`；`native_outputs.py` 补 `appProperties` 与 `by_file_id` 双轨归因；后端全量 pytest 通过 |
+| **Phase 5** | `drive_mount` 收敛、前端同步状态与 CLI/文档更新 | 1 天 | 旧 `drive_mount` 平滑迁移至 `local`；前端展示待同步数/失败数/最近同步时间；CLI 兼容；更新 `NATIVE_COMFYUI.md` 与 `RUNTIME_PROTOCOL.md` |
+| **Phase 6** | 独立 Canary Studio 真实 L4 生产前全量验收 | 1 天 | 见下方 7 项端到端验收清单全部通过后，再合入 `main` 部署生产 |
 
-### Phase 1：统一 VM 侧 Drive API 客户端 `native_drive_client.py`（1~1.5 天）
-- **涉及文件**：
-  - 新增 `api/app/gpu/native_drive_client.py`
-  - 新增 `tests/gpu/test_native_drive_client.py`
-- **关键任务**：
-  - 实现纯 stdlib 的 `NativeDriveClient`、OAuth 自动刷新、Google 域名校验、目录树缓存与锁防重；
-  - 实现 4 类写入方法（`upload_new_immutable`、`upsert_by_file_id`、`upload_archive`、`trash_by_file_id`）及并发下载。
-- **验收标准**：单测覆盖 401 自动续期、预生成 ID 断点重传幂等、同名作品不删旧文件、远端冲突保留副本、MD5 不一致 fail-closed、凭据脱敏。
+### Phase 6 独立 Canary 端到端验收清单
 
-### Phase 2：`node_persistence.py` 插件与环境缓存去 rclone（1 天）
-- **涉及文件**：
-  - 修改 `api/app/gpu/node_persistence.py`（替换 `Remote` 实现）
-  - 修改 `api/app/gpu/mcp.py`（将 `native_drive_client.py` 随 bootstrap 下发）
-  - 更新 `tests/test_native_comfy.py` 中 `Remote` 相关测试并新增 Drive API 路径测试
-- **验收标准**：插件恢复/提交、`get_objects` 并发拉取、`env-cache` 下载/上传/清理全套单测通过，且不再调用 `rclone` 子进程。
+使用独立部署的 Canary Studio（独立 DB、独立缓存、`NATIVE_DRIVE_SUBDIR=native-comfy-canary`，生产 `models/` 只读），在真实 Colab L4 上逐项验证（每轮结束后确认释放测试 GPU）：
 
-### Phase 3：本地工作目录与增量同步守护 `native_drive_sync.py`（2 天）
-- **涉及文件**：
-  - 新增 `api/app/gpu/native_drive_sync.py`
-  - 修改 `api/app/gpu/native_models.py`（工作流路径改为 `workspace/`，保存/删除对接 `/flush` 与 `/delete`，移除 `_refresh_workflows_vfs`）
-  - 新增 `tests/gpu/test_native_drive_sync.py`
-- **关键任务**：
-  - 实现开机 Hydrate（`user/` + `warmup/` 全量、`input/` 有界优先 + 后台补齐、`output/` 仅建目录）；
-  - 实现防半写扫描、分目录同步策略、批量删除熔断、`127.0.0.1:5573` `/status` `/flush` `/delete` 接口、`recent_uploads` 映射记录与优雅退出。
-- **验收标准**：模拟大文件持续写入、写完即上传、网络中断重试、远端意外修改冲突副本、守护重启后从 `sync-manifest.json` 续传全部单测通过。
-
-### Phase 4：运行时、探针、Watchdog、清理与归因全链路切换（1.5~2 天）
-- **涉及文件**：
-  - 修改 `api/app/gpu/native_runtime.py`（移除 `install_rclone`、`mount_drive`、`fuse3` apt 安装、`_index_models`、`/studio_native/index`；写入 `drive-auth.json`；接入 Hydrate、启动 `native_drive_sync.py`、更新 `open_writes()`、`probe()` 与 `watchdog.py`）
-  - 修改 `api/app/gpu/runtime_worker.py`（将 `5572` 排空与清理逻辑切换至 `5573` 同步守护，保留旧挂载残留保护检查）
-  - 修改 `api/app/gpu/mcp.py`（下发 `native_drive_sync.py`，始终下发本地模型模块）
-  - 修改 `api/app/gpu/native.py`、`api/app/gpu/native_restart.py`、`api/app/gpu/native_output_attribution.py`
-  - 更新 `tests/test_native_comfy.py`、`tests/gpu/test_auto_recovery.py`、`tests/test_native_restart.py`、`tests/test_native_local_models.py`
-- **验收标准**：全量后端 pytest 通过；代码中原生路径不再产生任何 `rclone` 或 `fuse3` 调用。
-
-### Phase 5：`drive_mount` 模型模式收敛、前端与客户端适配（1 天）
-- **涉及文件**：
-  - 修改 `api/app/gpu/native.py`、`api/app/native_proxy.py`（默认并自动收敛为 `local`）
-  - 修改 `web/src/lib/gpu-api.ts`、`web/src/lib/v020-types.ts`、`web/src/pages/NativeComfyPage.tsx`、`web/src/components/RuntimeTelemetryCard.tsx`、`web/src/components/InstanceWorkbench.tsx`
-  - 修改 `packages/studio-client/src/colab_studio_client/cli.py`（`--storage` 收敛兼容）
-  - 更新 `docs/NATIVE_COMFYUI.md`、`docs/RUNTIME_PROTOCOL.md`
-- **验收标准**：前端构建与类型检查通过；同步状态（待上传/失败/最近同步时间）展示正常；旧 `drive_mount` 配置自动平滑过渡至 `local`。
-
-### Phase 6：独立目录真实 L4 验收与上线（1 天）
-在独立目录 `NATIVE_DRIVE_SUBDIR=native-comfy-canary` 下使用真实 Colab L4 执行完整端到端验收（每项验收后确认释放测试 GPU）：
-
-1. **冷启动与稳定性验证**：真实 L4 启动原生 ComfyUI，确认 VM 无 `fuse3` / `rclone` 进程，持续稳定运行 ≥ 30 分钟不被 Colab 回收（验证双账号）。
-2. **出图与作品持久化**：连续生成 PNG 图片与大体积视频，核对 Drive `native-comfy-canary/output/` 立即入库、MD5 一致、Studio 画廊正常展示且归因准确；重启新 VM 再生成同名 `ComfyUI_00001_.png`，核对历史旧图未被覆盖或移入回收站。
-3. **工作流与输入素材**：在 ComfyUI 画布保存/修改工作流、在 Studio 导入预热工作流、上传参考图；正常停机后重开新 VM，核对工作流、设置与参考素材完整恢复。
-4. **插件与 `env-cache`**：安装一个自定义节点，触发后台归档与 `env-cache` 上传，重开新 VM 验证插件与环境缓存正常命中恢复。
-5. **正常停机 Drain 与域转移**：在作品尚在上传时发起停机/域转移，验证系统正确等待排空或拒绝中断，无未落盘数据丢失。
-6. **异常回收演练**：在出图后模拟同步守护被杀（验证 `watchdog.py` 拉起并补传）及 VM 强制终止（验证已标持久化的作品完整、画廊无损坏文件）。
-7. **切回生产目录**：验收全部通过后，将 `NATIVE_DRIVE_SUBDIR` 恢复默认 `native-comfy`，合并回 `main` 并发布部署。
+1. **长时稳定运行**：双账号真实 L4 启动原生 ComfyUI，确认 VM 无 `fuse3`/`rclone` 进程，稳定运行 ≥ 30 分钟不被回收。
+2. **出图与防覆盖 + 精确归因**：连续生成 PNG 图片与大视频，验证 0s 触发上传、Drive `native-comfy-canary/output/` 立即入库、MD5 校验一致、画廊 `appProperties` 归因准确；重开新 VM 再次生成 `ComfyUI_00001_.png`，核对历史同名旧图未被覆盖或移入回收站且两张图各自归因不串台。
+3. **工作流与输入素材**：画布保存/修改工作流、Studio 导入预热工作流、上传参考图；正常停机后重开新 VM，核对 `user/`、`warmup/`、`input/` 完整恢复且生产 `native-comfy/` 零变动。
+4. **插件与 `env-cache`**：安装自定义节点、验证后台归档与 `env-cache` 上传、重开新 VM 命中缓存恢复。
+5. **全链路停机排空演练**：在作品正在上传时分别触发「实例中心手动停止」与「域转移」，验证 SSH 未被提前关闭、系统等待排空完成后再释放 GPU，无数据丢失；模拟同步失败时验证 Fail-Closed 转入 `quarantined`。
+6. **崩溃与异常恢复演练**：在上传中途强杀 `native_drive_sync.py`，验证 `watchdog.py` 拉起新进程后按 SQLite `pregen_file_id` + `308`/`Range` 续传且**不产生重复文件**；模拟 VM 强行回收，验证已标持久化作品完整、画廊无损坏文件且漏掉的归因可由 `appProperties` 补偿。
+7. **生产切换**：7 项全部通过后，合并 `feat/native-drive-api-sync` 到 `main`，按默认 `NATIVE_DRIVE_SUBDIR=native-comfy` 发布并复核生产首启出图。
 
 ---
 
@@ -375,23 +404,27 @@ AI-Studio/<owner>/
 | 类别 | 文件路径 | 变更类型 |
 |---|---|---|
 | VM Drive API 客户端 | `api/app/gpu/native_drive_client.py` | **新增** |
-| VM 增量同步守护 | `api/app/gpu/native_drive_sync.py` | **新增** |
+| VM 增量同步守护（含 SQLite 队列） | `api/app/gpu/native_drive_sync.py` | **新增** |
 | 原生运行时引导与 Watchdog | `api/app/gpu/native_runtime.py` | 重点改造 |
 | 插件与环境缓存持久化 | `api/app/gpu/node_persistence.py` | 重点改造 |
-| 停机排空与域转移清理 | `api/app/gpu/runtime_worker.py` | 重点改造 |
+| 停机排空闸门与全链路释放 | `api/app/gpu/native.py`、`api/app/instance_routes.py`、`api/app/gpu/scheduler.py`、`api/app/gpu/scheduler_watchdog.py`、`api/app/gpu/instances.py` | 重点改造 |
+| VM 同机停机与域转移清理 | `api/app/gpu/runtime_worker.py` | 重点改造 |
 | 本地模型与工作流读写 | `api/app/gpu/native_models.py` | 中等改造 |
 | Bootstrap 模块下发 | `api/app/gpu/mcp.py` | 轻量改造 |
-| 原生服务控制面与默认模式 | `api/app/gpu/native.py`、`api/app/gpu/native_restart.py`、`api/app/native_proxy.py` | 中等改造 |
-| 作品精确 `fileId` 归因 | `api/app/gpu/native_output_attribution.py` | 轻量增强 |
-| Web 前端状态与配置 | `web/src/pages/NativeComfyPage.tsx`、`web/src/components/RuntimeTelemetryCard.tsx`、`web/src/components/InstanceWorkbench.tsx`、`web/src/lib/gpu-api.ts`、`web/src/lib/v020-types.ts` | 中等改造 |
+| 画廊、归因与 Canary 控制面隔离 | `api/app/gpu/native_outputs.py`、`api/app/gpu/native_output_attribution.py`、`api/app/gpu/native_workspace.py`、`api/app/gpu/drive_storage_governance.py`、`api/app/gpu/drive_outputs_governance.py`、`api/app/gpu/drive_usage.py` | 中等改造 |
+| 重启与代理默认模式收敛 | `api/app/gpu/native_restart.py`、`api/app/native_proxy.py` | 轻量改造 |
+| Web 前端同步状态与配置 | `web/src/pages/NativeComfyPage.tsx`、`web/src/components/RuntimeTelemetryCard.tsx`、`web/src/components/InstanceWorkbench.tsx`、`web/src/lib/gpu-api.ts`、`web/src/lib/v020-types.ts` | 中等改造 |
 | CLI / MCP 客户端 | `packages/studio-client/src/colab_studio_client/cli.py` | 轻量兼容 |
-| 自动化测试 | `tests/gpu/test_native_drive_client.py`、`tests/gpu/test_native_drive_sync.py`、`tests/test_native_comfy.py`、`tests/gpu/test_auto_recovery.py`、`tests/test_native_restart.py`、`tests/test_native_local_models.py` | 新增 + 更新 |
+| 自动化测试 | `tests/gpu/test_native_drive_client.py`、`tests/gpu/test_native_drive_sync.py`、`tests/gpu/test_native_stop_drain.py`、`tests/test_native_comfy.py`、`tests/gpu/test_auto_recovery.py`、`tests/test_native_restart.py`、`tests/test_native_local_models.py` | 新增 + 更新 |
 | 运行文档 | `docs/NATIVE_COMFYUI.md`、`docs/RUNTIME_PROTOCOL.md` | 更新 |
 
 ---
 
 ## 8. 风险与回滚预案
 
-1. **最大外部风险**：如故障排查报告所述，Colab 未公开终止原因；若去掉 FUSE 与 `rclone` 后真实 L4 仍被回收，说明还存在其他触发因子（例如特定出站流量模式、SSH/隧道特征等），届时需在 Phase 6 的独立目录测试中继续用分段延迟定位，且此轮去 FUSE/rclone 改造依然是正向架构演进，不浪费投入。
-2. **数据零污染保障**：Phase 6 全程在 `native-comfy-canary` 子目录验收，生产目录 `native-comfy/` 在正式上线前完全只读不触碰。
-3. **快速回滚**：全部改造集中在分支 `feat/native-drive-api-sync` 独立演进，且 Google Drive 目录结构与插件清单格式 100% 向后兼容；上线后若发现同步器边界缺陷，可直接切回上一镜像版本，无需数据回迁。
+1. **上游回收未知因子风险**：Colab 未公开终止原因，因此引入 **Phase 2.5** 尽早在真实 L4 上验证彻底去除 `rclone` + `fuse3` 后的长时存活；若仍出现回收，可及时转入进一步排查，且去 FUSE/rclone 本身仍是正向架构演进。
+2. **数据零污染保障**：Phase 2.5 与 Phase 6 全程在独立 Canary Studio 实例与 `native-comfy-canary` 目录执行，生产 `native-comfy/` 零触碰、生产 `models/` 严格只读。
+3. **务实的回滚认知与操作前提**：
+   - 必须明确：**旧镜像（`v0.5.2`/`v0.5.3`）本身存在 `rclone mount` 触发 Colab 回收的问题**，因此切回旧版本仅用于恢复旧版代码行为（例如回退控制面 UI/API 回归），**不能保证恢复原生 ComfyUI 的线上可用性**；
+   - 任何版本切换或回滚操作执行前，必须先确认所有活跃原生实例的待上传数据均已完成排空持久化（无待传、无隔离态未处理数据）；
+   - 由于 Drive 目录布局与插件/工作流格式保持 100% 兼容，前进修复或切换版本均无需数据回迁。
