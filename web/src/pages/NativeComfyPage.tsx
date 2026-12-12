@@ -277,11 +277,18 @@ const NativeStageTimelines = memo(function NativeStageTimelines({
   }), [restart, submittingRestart, pendingRestart, elapsedDeltaSeconds, fallbackActiveSeconds]);
 
   const showRestartPrimary = Boolean(restartMatchesCurrent && restartStages.length);
+  const collapseReadyStartup = Boolean(status?.ready && !startupPending && !restartInProgress);
+  const collapseReadyRestart = Boolean(status?.ready && !restartInProgress && restart?.phase === 'succeeded');
 
   if (showRestartPrimary) {
     return (
       <>
-        <StageTimelineBar title="重启阶段耗时" items={restartStages} ariaLabel="重启阶段耗时" />
+        <StageTimelineBar
+          title="重启阶段耗时"
+          items={restartStages}
+          ariaLabel="重启阶段耗时"
+          defaultDetailsCollapsed={collapseReadyRestart}
+        />
         {startupStages.length > 0 && (
           <details className={styles.activityFold}>
             <summary>查看本次启动阶段耗时（{startupStages.length} 个阶段）</summary>
@@ -294,7 +301,14 @@ const NativeStageTimelines = memo(function NativeStageTimelines({
     );
   }
   return startupStages.length > 0
-    ? <StageTimelineBar title="启动阶段耗时" items={startupStages} ariaLabel="启动阶段耗时" />
+    ? (
+      <StageTimelineBar
+        title="启动阶段耗时"
+        items={startupStages}
+        ariaLabel="启动阶段耗时"
+        defaultDetailsCollapsed={collapseReadyStartup}
+      />
+    )
     : null;
 });
 

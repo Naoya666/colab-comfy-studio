@@ -65,10 +65,15 @@ export function TasksPanel({
   onCancel,
   onRetry,
   onDetail,
+  onLlmDetail,
+  onLlmDeleted,
+  onLlmCleared,
+  removedLlmEvent,
   onRetain,
   onInstance,
   onClearHistory,
   selectedId,
+  selectedLlmId,
 }: {
   jobs: GpuJob[];
   embedded?: boolean;
@@ -82,7 +87,12 @@ export function TasksPanel({
   onCancel: (id: string) => void;
   onRetry?: (id: string) => void;
   onDetail: (job: GpuJob) => void;
+  onLlmDetail?: (item: LlmGeneration) => void;
+  onLlmDeleted?: (id: string) => void;
+  onLlmCleared?: () => void;
+  removedLlmEvent?: { id: string; seq: number } | null;
   selectedId?: string;
+  selectedLlmId?: string;
   onRetain?: (job: GpuJob) => void;
   onInstance?: (job: GpuJob) => void;
   onClearHistory?: (request: JobClearRequest) => Promise<void> | void;
@@ -110,7 +120,17 @@ export function TasksPanel({
   const [pendingClear, setPendingClear] = useState<PendingClearAction | null>(null);
   const [failedReverseThumbs, setFailedReverseThumbs] = useState<Set<string>>(() => new Set());
   const [failedThumbs, setFailedThumbs] = useState<Set<string>>(() => new Set());
+  const [failedLlmThumbs, setFailedLlmThumbs] = useState<Set<string>>(() => new Set());
   const llmDetailReqIdRef = useRef<string>('');
+
+  const markLlmThumbFailed = useCallback((key: string) => {
+    setFailedLlmThumbs((curr) => {
+      if (curr.has(key)) return curr;
+      const next = new Set(curr);
+      next.add(key);
+      return next;
+    });
+  }, []);
 
   const markThumbFailed = useCallback((key: string) => {
     setFailedThumbs((curr) => {
@@ -145,7 +165,21 @@ export function TasksPanel({
     return () => controller.abort();
   }, [loadLlmHistory]);
 
+  useEffect(() => {
+    if (!removedLlmEvent?.id) return;
+    setLlmItems((prev) => prev.filter((item) => item.id !== removedLlmEvent.id));
+    if (expandedLlmId === removedLlmEvent.id) {
+      setExpandedLlmId('');
+      setExpandedLlmDetail(null);
+    }
+    setLlmNotice('已删除该条提示词记录及其缩略图。');
+  }, [removedLlmEvent, expandedLlmId]);
+
   async function toggleLlmDetail(item: LlmGeneration) {
+    if (onLlmDetail) {
+      onLlmDetail(item);
+      return;
+    }
     if (expandedLlmId === item.id) {
       llmDetailReqIdRef.current = '';
       setExpandedLlmId('');
@@ -176,6 +210,7 @@ export function TasksPanel({
         setExpandedLlmId('');
         setExpandedLlmDetail(null);
       }
+      onLlmDeleted?.(id);
       setLlmNotice('已删除该条提示词记录及其缩略图。');
     } catch (cause) {
       setLlmError(apiMessage(cause));
@@ -189,6 +224,7 @@ export function TasksPanel({
     setLlmNotice('');
     try {
       const res = await clearLlmGenerations({});
+      onLlmCleared?.();
       setLlmNotice(`已清理 ${res.deleted} 条提示词历史（同步删除 ${res.thumbs_deleted} 张缩略图）。`);
       await loadLlmHistory();
     } catch (cause) {
@@ -782,102 +818,173 @@ export function TasksPanel({
     );
   }
 
+  function handleLlmCardClick(event: MouseEvent<HTMLElement>, item: LlmGeneration) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select, summary')) return;
+    if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) return;
+    void toggleLlmDetail(item);
+  }
+
   function renderLlmCard(item: LlmGeneration) {
-    const isOpen = expandedLlmId === item.id;
-    const detail = isOpen && expandedLlmDetail?.id === item.id ? expandedLlmDetail : item;
+    const isInspected = onLlmDetail ? selectedLlmId === item.id : expandedLlmId === item.id;
+    const isInlineOpen = !onLlmDetail && expandedLlmId === item.id;
+    const detail = isInlineOpen && expandedLlmDetail?.id === item.id ? expandedLlmDetail : item;
+    const done = item.state === 'completed';
+    const running = item.state === 'running';
+    const failed = item.state === 'failed' || item.state === 'cancelled';
+    const stateLabel = done ? '已完成' : running ? '生成中' : item.state === 'cancelled' ? '已停止' : '失败';
+    const isJson = item.output_mode === 'workflow_json' || item.parsed?.json_output != null;
+    const validThumbs = item.attached_images.filter((img) => Boolean(img.thumb_url));
+    const firstThumb = validThumbs[0];
+    const firstThumbKey = firstThumb ? `${item.id}:${firstThumb.index}` : '';
+    const showThumb = Boolean(firstThumb?.thumb_url && !failedLlmThumbs.has(firstThumbKey));
+    const durationText = typeof item.duration_ms === 'number' && Number.isFinite(item.duration_ms) && item.duration_ms > 0
+      ? (item.duration_ms < 1000 ? `${Math.round(item.duration_ms)}ms` : `${(item.duration_ms / 1000).toFixed(1)}秒`)
+      : '';
+    const metaSummary = [
+      item.provider_name && item.model ? `${item.provider_name} · ${item.model}` : (item.provider_name || item.model),
+      item.usage?.total_tokens != null ? `${item.usage.total_tokens} tok` : '',
+      durationText,
+      item.attached_images.length > 0 ? `附图 ${item.attached_images.length} 张` : '',
+      `创建于 ${formatDateTime(item.created_at ?? undefined)}`,
+    ].filter(Boolean).join(' · ');
+    const positiveText = item.parsed?.positive || '';
+    const positivePreview = positiveText.replace(/\s+/g, ' ').trim();
+    const previewMetaParts = [
+      positiveText ? `${positiveText.length} 字` : '',
+      item.parsed?.negative ? '含负向' : '',
+      item.truncated ? '已截断' : '',
+    ].filter(Boolean);
+
     return (
-      <article key={`llm:${item.id}`} className={styles.card} style={{ padding: 12, display: 'grid', gap: 8 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <Sparkles size={14} aria-hidden />
-            <span className="pill">AI 提示词</span>
-            <span className={item.state === 'completed' ? 'pill solid' : 'pill'}>
-              {item.state === 'completed' ? '已完成' : item.state === 'running' ? '生成中' : item.state === 'cancelled' ? '已停止' : '失败'}
-            </span>
-            <span className="pill">{item.preset_name}</span>
-            {item.workflow_key && <span className="pill">{item.workflow_title || item.workflow_key}</span>}
-            <span className="muted small">{item.provider_name} · {item.model}</span>
-            {item.usage?.total_tokens != null && (
-              <span className="pill">
-                {item.usage.total_tokens} tok
-                {item.usage.prompt_tokens != null ? ` (${item.usage.prompt_tokens}+${item.usage.completion_tokens ?? 0})` : ''}
-              </span>
-            )}
-          </div>
-          <span className="muted small">{formatDateTime(item.created_at ?? undefined)}</span>
-        </div>
-
-        {item.user_input && (
-          <div className="muted small">指令：{item.user_input}</div>
-        )}
-
-        <div style={{ fontSize: 13, lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-          {item.parsed?.positive || item.error_message || '（无输出）'}
-        </div>
-
-        {item.attached_images.length > 0 && (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {item.attached_images.map((img) =>
-              img.thumb_url ? (
+      <article
+        key={`llm:${item.id}`}
+        className={styles.jobCard}
+        data-inspected={isInspected}
+        onClick={(event) => handleLlmCardClick(event, item)}
+      >
+        <div className={styles.jobTop}>
+          <div className={`${styles.jobThumb} ${styles.llmThumb}`}>
+            {showThumb && firstThumb?.thumb_url ? (
+              <>
                 <img
-                  key={img.index}
-                  src={img.thumb_url}
-                  alt={img.label}
-                  style={{ width: 48, height: 48, objectFit: 'cover', borderRadius: 6 }}
+                  src={firstThumb.thumb_url}
+                  alt={firstThumb.label || '附图缩略图'}
+                  loading="lazy"
+                  onError={() => markLlmThumbFailed(firstThumbKey)}
                 />
-              ) : null,
+                {validThumbs.length > 1 && (
+                  <span className={styles.llmThumbCount} aria-label={`共 ${validThumbs.length} 张附图`}>
+                    +{validThumbs.length - 1}
+                  </span>
+                )}
+              </>
+            ) : (
+              <div className={styles.jobThumbPlaceholder} data-tone={running ? 'active' : failed ? 'danger' : 'muted'}>
+                {running ? (
+                  <Loader size={18} strokeWidth={1.7} className={styles.spin} aria-hidden />
+                ) : (
+                  <Sparkles size={19} strokeWidth={1.6} aria-hidden />
+                )}
+                <span>提示词</span>
+              </div>
             )}
           </div>
-        )}
-
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          <button type="button" className="button secondary small" onClick={() => void toggleLlmDetail(item)}>
-            {isOpen ? '收起详情' : '查看详情'}
-          </button>
-          {item.parsed?.positive && (
-            <button
-              type="button"
-              className="button secondary small"
-              onClick={() => {
-                void navigator.clipboard.writeText(item.parsed.positive)
-                  .then(() => setLlmNotice('已复制正向提示词。'))
-                  .catch(() => setLlmError('复制失败'));
-              }}
-            >
-              <Copy size={13} aria-hidden />复制正向
-            </button>
-          )}
-          {item.state !== 'running' && (
-            <button type="button" className="button ghost small" onClick={() => void handleDeleteLlmItem(item.id)}>
-              <Trash2 size={13} aria-hidden />删除
-            </button>
-          )}
+          <div className={styles.jobInfo}>
+            <div className={styles.jobTitleRow}>
+              <div className={styles.jobTitleMain}>
+                <strong title={item.preset_name || item.id}>{item.preset_name || 'AI 提示词'}</strong>
+                <span className={styles.jobBadges}>
+                  <span className="pill">AI 提示词</span>
+                  {item.workflow_key && <span className="pill">{item.workflow_title || item.workflow_key}</span>}
+                  {isJson && <span className="pill">JSON</span>}
+                  <span className={`pill ${done ? 'solid' : failed ? 'danger' : ''}`}>{stateLabel}</span>
+                </span>
+              </div>
+              <div className={styles.jobCardActions}>
+                {positiveText && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(positiveText)
+                        .then(() => setLlmNotice('已复制正向提示词。'))
+                        .catch(() => setLlmError('复制失败'));
+                    }}
+                  >
+                    <Copy size={13} aria-hidden />复制正向
+                  </button>
+                )}
+                {!running && (
+                  <button
+                    type="button"
+                    className={styles.iconGhost}
+                    title="删除此提示词记录"
+                    aria-label="删除此提示词记录"
+                    onClick={() => void handleDeleteLlmItem(item.id)}
+                  >
+                    <Trash2 size={15} strokeWidth={1.6} aria-hidden />
+                  </button>
+                )}
+                <button
+                  className={styles.jobDetailTrigger}
+                  type="button"
+                  aria-pressed={isInspected}
+                  onClick={() => void toggleLlmDetail(item)}
+                >
+                  <span>详情</span>
+                  <ChevronRight size={14} strokeWidth={1.8} aria-hidden />
+                </button>
+              </div>
+            </div>
+            <p className={`muted small ${styles.jobMetaLine}`}>{metaSummary}</p>
+            {item.user_input && (
+              <p className={`muted small ${styles.llmInstructionLine}`} title={item.user_input}>
+                指令：{item.user_input}
+              </p>
+            )}
+          </div>
         </div>
 
-        {isOpen && (
+        {positivePreview ? (
+          <div className={styles.llmPromptSummary}>
+            <p className={styles.llmPromptPreview}>{positivePreview}</p>
+            {previewMetaParts.length > 0 && (
+              <span className={styles.llmPromptMeta}>{previewMetaParts.join(' · ')}</span>
+            )}
+          </div>
+        ) : !item.error_message && !running ? (
+          <p className="muted small">（无输出）</p>
+        ) : null}
+
+        {item.error_message && (
+          <p className="status error" role="alert">{item.error_message}</p>
+        )}
+
+        {isInlineOpen && (
           <div style={{ display: 'grid', gap: 8, paddingTop: 6, borderTop: '1px solid var(--line)' }}>
+            {detail.parsed?.positive && (
+              <div>
+                <div className="muted small">正向提示词：</div>
+                <pre className={styles.reverseResultText}>{detail.parsed.positive}</pre>
+              </div>
+            )}
             {detail.parsed?.negative && (
               <div>
                 <div className="muted small">负向提示词：</div>
-                <pre style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
-                  {detail.parsed.negative}
-                </pre>
+                <pre className={styles.reverseResultText}>{detail.parsed.negative}</pre>
               </div>
             )}
             {detail.thinking && (
               <details className="foldable">
                 <summary className="small">思考过程（{detail.thinking.length} 字）</summary>
-                <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
-                  {detail.thinking}
-                </pre>
+                <pre className={styles.llmDetailPre}>{detail.thinking}</pre>
               </details>
             )}
             {detail.raw_output && (
               <details className="foldable">
                 <summary className="small muted">原始输出（{detail.raw_output.length} 字）</summary>
-                <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 12 }}>
-                  {detail.raw_output}
-                </pre>
+                <pre className={styles.llmDetailPre}>{detail.raw_output}</pre>
               </details>
             )}
           </div>

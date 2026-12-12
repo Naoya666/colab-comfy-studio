@@ -262,4 +262,28 @@ test('StageTimelineBar renders consistent duration labels across tooltip/legend/
   assert.match(activeHtml, /已耗时/);
   assert.match(activeHtml, /正在下载 model\.onnx/);
   assert.match(activeHtml, /27%/);
+
+  // Ready-state collapsible mode keeps bar & total visible while hiding detailed stage rows by default
+  const collapsedHtml = render({
+    title: '启动阶段耗时',
+    items: [
+      { key: 'allocate', label: '分配 GPU', seconds: 4.5, status: 'completed' },
+      { key: 'sync_models', label: '同步模型', seconds: 18.2, status: 'completed' },
+      { key: 'boot', label: '启动 ComfyUI', seconds: 9.3, status: 'completed' },
+    ],
+    defaultDetailsCollapsed: true,
+  });
+  assert.match(collapsedHtml, /启动阶段耗时/);
+  assert.match(collapsedHtml, /总耗时 <strong>32秒<\/strong>/);
+  assert.match(collapsedHtml, /展开阶段明细（3 个阶段）/);
+  assert.match(collapsedHtml, /最慢：同步模型 18\.2秒/);
+  assert.doesNotMatch(collapsedHtml, /aria-label="启动阶段耗时明细"/);
+});
+
+test('NativeComfyPage collapses startup/restart stage details once session is ready', async () => {
+  const { readFileSync } = await import('node:fs');
+  const nativePage = readFileSync(new URL('../src/pages/NativeComfyPage.tsx', import.meta.url), 'utf8');
+  assert.match(nativePage, /collapseReadyStartup\s*=\s*Boolean\(status\?\.ready && !startupPending && !restartInProgress\)/);
+  assert.match(nativePage, /defaultDetailsCollapsed=\{collapseReadyStartup\}/);
+  assert.match(nativePage, /defaultDetailsCollapsed=\{collapseReadyRestart\}/);
 });

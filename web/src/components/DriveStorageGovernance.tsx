@@ -418,8 +418,12 @@ export function DriveStorageGovernance({
       try {
         const acctRes = await listDriveStorageAccounts(controller.signal);
         if (!alive || controller.signal.aborted) return;
-        setAccountsData(acctRes);
-        const initialId = acctRes.recommended_account_id || acctRes.accounts[0]?.account_id || '';
+        const visibleAccounts = acctRes.accounts.filter((a) => !a.archived);
+        setAccountsData({ ...acctRes, accounts: visibleAccounts });
+        const recommendedVisible = visibleAccounts.some((a) => a.account_id === acctRes.recommended_account_id)
+          ? acctRes.recommended_account_id
+          : null;
+        const initialId = recommendedVisible || visibleAccounts[0]?.account_id || '';
         setSelectedAccountId(initialId);
         if (initialId) {
           await loadAccountData(initialId, { signal: controller.signal });

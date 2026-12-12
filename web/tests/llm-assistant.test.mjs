@@ -233,3 +233,31 @@ test('Rules of Hooks regression guard, ErrorBoundary, merged JobsPage prompts, m
   assert.match(wfModals, /<WorkflowCoverLightbox/);
   assert.match(createPage, /<WorkflowCoverLightbox/);
 });
+
+test('JobsPage compacts LLM prompt cards and routes full prompt details into the right-hand inspector drawer', () => {
+  const jobs = read('src/pages/JobsPage.tsx');
+  const app = read('src/App.tsx');
+  const inspector = read('src/components/LlmGenerationInspector.tsx');
+  const css = read('src/gpu.module.css');
+
+  // Compact card layout with clamped instruction and positive prompt preview
+  assert.match(jobs, /styles\.llmInstructionLine/);
+  assert.match(jobs, /styles\.llmPromptSummary/);
+  assert.match(jobs, /styles\.llmPromptPreview/);
+  assert.match(jobs, /onLlmDetail\?: \(item: LlmGeneration\) => void/);
+  assert.match(css, /\.llmInstructionLine\s*\{[\s\S]*?-webkit-line-clamp:\s*1;/);
+  assert.match(css, /\.llmPromptPreview\s*\{[\s\S]*?-webkit-line-clamp:\s*3;/);
+
+  // App wires LlmGenerationInspector inside the unified task detail drawer
+  assert.match(app, /const LlmGenerationInspector = lazy/);
+  assert.match(app, /<LlmGenerationInspector/);
+  assert.match(app, /onLlmDetail=\{\(item\) => inspectLlm\(item\)\}/);
+  assert.match(app, /selectedLlmId=\{llmDetail\?\.id\}/);
+
+  // Inspector fetches full generation detail and supports lightbox, copy, thinking, and raw output
+  assert.match(inspector, /getLlmGeneration\(generationId\)/);
+  assert.match(inspector, /正向提示词/);
+  assert.match(inspector, /负向提示词/);
+  assert.match(inspector, /思考过程/);
+  assert.match(inspector, /原始输出/);
+});

@@ -3,6 +3,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { GpuStatusPopover } from './components/GpuStatusPopover';
 import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
+import type { LlmGeneration } from './lib/llm-api';
 import { useGalleryState, type NativePageMeta, type PendingNativePageTurn } from './hooks/useGalleryState';
 import {
   Activity, Flame, Sparkles, Image as ImageIcon, Settings as SettingsIcon,
@@ -74,6 +75,7 @@ const SettingsPanel = lazy(() => import('./pages/SettingsPage').then((m) => ({ d
 const TasksPanel = lazy(() => import('./pages/JobsPage').then((m) => ({ default: m.TasksPanel })));
 const ComputePage = lazy(() => import('./pages/ComputePage').then((m) => ({ default: m.ComputePage })));
 const JobDetailInspector = lazy(() => import('./components/JobDetailInspector').then((m) => ({ default: m.JobDetailInspector })));
+const LlmGenerationInspector = lazy(() => import('./components/LlmGenerationInspector').then((m) => ({ default: m.LlmGenerationInspector })));
 const GalleryViewer = lazy(() => import('./components/GalleryViewer').then((m) => ({ default: m.GalleryViewer })));
 const NativeGalleryPanel = lazy(() => import('./components/NativeGalleryPanel').then((m) => ({ default: m.NativeGalleryPanel })));
 const TrainStudioPage = lazy(() => import('./pages/TrainStudioPage').then((m) => ({ default: m.TrainStudioPage })));
@@ -191,6 +193,8 @@ export default function App() {
   const [confirm, setConfirm] = useState<'stop' | null>(null);
   const [detail, setDetail] = useState<GpuJob | null>(null);
   const [detailId, setDetailId] = useState(initialRoute.jobId);
+  const [llmDetail, setLlmDetail] = useState<LlmGeneration | null>(null);
+  const [removedLlmEvent, setRemovedLlmEvent] = useState<{ id: string; seq: number } | null>(null);
   const [pendingGalleryAssetId, setPendingGalleryAssetId] = useState(initialRoute.assetId);
   const [galleryPage, setGalleryPage] = useState(initialRoute.galleryPage);
   const [pendingNativePageTurn, setPendingNativePageTurn] = useState<PendingNativePageTurn | null>(null);
@@ -493,6 +497,7 @@ export default function App() {
   useEffect(() => {
     if (tab !== '监控' || computeSubTab !== 'tasks') {
       setDetailId('');
+      setLlmDetail(null);
     }
   }, [tab, computeSubTab]);
 
@@ -613,10 +618,10 @@ export default function App() {
   }
 
   const keyStateRef = useRef({
-    gs, detailId, tab, computeSubTab, confirm, showGpuStatus,
+    gs, detailId, llmDetail, tab, computeSubTab, confirm, showGpuStatus,
   });
   keyStateRef.current = {
-    gs, detailId, tab, computeSubTab, confirm, showGpuStatus,
+    gs, detailId, llmDetail, tab, computeSubTab, confirm, showGpuStatus,
   };
 
   useEffect(() => {
@@ -625,7 +630,7 @@ export default function App() {
       const target = e.target as HTMLElement | null;
       const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
       const hasOverlayDialog = Boolean(
-        document.querySelector('[role="dialog"][aria-modal="true"]:not([data-gallery-viewer-dialog="true"])'),
+        document.querySelector('[role="dialog"][aria-modal="true"]:not([data-gallery-viewer-dialog="true"]):not([data-detail-drawer="true"])'),
       );
       if (e.key === 'Escape') {
         if (document.fullscreenElement) return;
@@ -635,7 +640,10 @@ export default function App() {
         else if (state.showGpuStatus) setShowGpuStatus(false);
         else if (hasOverlayDialog) return;
         else if (state.gs.activeViewerItem) state.gs.closeViewers();
-        else if (state.detailId && state.tab === '监控' && state.computeSubTab === 'tasks') setDetailId('');
+        else if (state.tab === '监控' && state.computeSubTab === 'tasks' && (state.detailId || state.llmDetail)) {
+          setDetailId('');
+          setLlmDetail(null);
+        }
       } else if (!typing && !hasOverlayDialog && state.gs.activeViewerItem && !state.confirm && !state.gs.confirmDeleteNative && !state.showGpuStatus) {
         if (e.key === 'ArrowLeft') { e.preventDefault(); state.gs.stepActiveViewer(-1); }
         else if (e.key === 'ArrowRight') { e.preventDefault(); state.gs.stepActiveViewer(1); }
@@ -648,7 +656,7 @@ export default function App() {
   useBodyScrollLock(Boolean(
     loggedIn && (
       confirm
-      || (detailId && tab === '监控' && computeSubTab === 'tasks')
+      || ((detailId || llmDetail) && tab === '监控' && computeSubTab === 'tasks')
       || (gs.activeViewerItem && !gs.inlineViewer)
     ),
   ));
@@ -684,9 +692,16 @@ export default function App() {
   const inspectedJob = detail?.id === detailId ? detail : null;
 
   function inspectJob(id: string) {
+    setLlmDetail(null);
     setDetailError('');
     if (id === detailId && tab === '监控' && computeSubTab === 'tasks') setDetailRefresh((value) => value + 1);
     setDetailId(id);
+  }
+
+  function inspectLlm(item: LlmGeneration) {
+    setDetailId('');
+    setDetailError('');
+    setLlmDetail(item);
   }
 
   function navigate(next: MainTab) {
@@ -694,6 +709,7 @@ export default function App() {
     if (next === tab) return;
     gs.closeViewers();
     setDetailId('');
+    setLlmDetail(null);
     setTab(next);
     window.scrollTo(0, 0);
   }
@@ -1134,6 +1150,13 @@ export default function App() {
                   onCancel={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshJobs(); })}
                   onDetail={(job) => inspectJob(job.id)}
                   selectedId={detailId}
+                  onLlmDetail={(item) => inspectLlm(item)}
+                  selectedLlmId={llmDetail?.id}
+                  onLlmDeleted={(id) => {
+                    if (llmDetail?.id === id) setLlmDetail(null);
+                  }}
+                  onLlmCleared={() => setLlmDetail(null)}
+                  removedLlmEvent={removedLlmEvent}
                   onRetain={(job) => void retainJob(job)}
                   onClearHistory={clearJobs}
                   onInstance={(job) => {
@@ -1234,6 +1257,7 @@ export default function App() {
             role="dialog"
             aria-modal="true"
             aria-label="任务详情"
+            data-detail-drawer="true"
             onClick={(event) => event.stopPropagation()}
           >
             <Suspense fallback={<div className={styles.drawerBody}><p className="muted small" role="status">正在加载详情…</p></div>}>
@@ -1245,6 +1269,32 @@ export default function App() {
                 workflows={[]}
                 onApplyReverse={(job) => { setReverseLaunch(null); setReverseReview(job); navigate('创作'); }}
                 onClose={() => setDetailId('')}
+              />
+            </Suspense>
+          </aside>
+        </div>
+      )}
+
+      {llmDetail && tab === '监控' && computeSubTab === 'tasks' && (
+        <div className={styles.drawerBackdrop} role="presentation" onClick={() => setLlmDetail(null)}>
+          <aside
+            className={`${styles.drawer} ${styles.jobDetailDrawer}`}
+            role="dialog"
+            aria-modal="true"
+            aria-label="提示词详情"
+            data-detail-drawer="true"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <Suspense fallback={<div className={styles.drawerBody}><p className="muted small" role="status">正在加载提示词详情…</p></div>}>
+              <LlmGenerationInspector
+                inDrawer
+                generationId={llmDetail.id}
+                initialItem={llmDetail}
+                onClose={() => setLlmDetail(null)}
+                onDeleted={(deletedId) => {
+                  setLlmDetail(null);
+                  setRemovedLlmEvent((prev) => ({ id: deletedId, seq: (prev?.seq || 0) + 1 }));
+                }}
               />
             </Suspense>
           </aside>

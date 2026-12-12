@@ -168,6 +168,13 @@ def test_phase1_strict_explicit_account_no_silent_fallback(gov_client):
     assert r_archived.status_code == 409
     assert r_archived.json()["code"] == "ACCOUNT_ARCHIVED"
 
+    # /accounts listing excludes archived accounts while keeping active, disabled, and reauth-required ones
+    r_accts = client.get("/api/gpu/storage/drive/accounts", headers=admin_headers)
+    assert r_accts.status_code == 200
+    listed_ids = {item["account_id"] for item in r_accts.json()["data"]["accounts"]}
+    assert "acc-archived" not in listed_ids
+    assert {"acc-good", "acc-disabled", "acc-reauth"}.issubset(listed_ids)
+
     # Explicit reauth-required account must fail 409 DRIVE_ACCOUNT_REAUTH_REQUIRED
     r_reauth = client.get("/api/gpu/storage/drive/overview?account_id=acc-reauth", headers=admin_headers)
     assert r_reauth.status_code == 409
@@ -1484,6 +1491,19 @@ def test_phase4_misc_input_online_protection_and_studio_other_cleanup(gov_client
     assert r_oth_exec.status_code == 200
     assert r_oth_exec.json()["data"]["succeeded_count"] == 1
     assert "rc-old-1" not in stateful.files
+
+
+def test_drive_storage_accounts_excludes_archived_without_legacy_fallback(gov_client):
+    client, store, _, admin_headers, _ = gov_client
+    repo = Repository(store)
+    _seed_drive_account(repo, "acc-arch-only", "归档小号", enabled=False, archived=True, auth_state="not_connected")
+
+    r_accts = client.get("/api/gpu/storage/drive/accounts", headers=admin_headers)
+    assert r_accts.status_code == 200
+    data = r_accts.json()["data"]
+    assert data["accounts"] == []
+    assert data["recommended_account_id"] is None
+
 
 
 

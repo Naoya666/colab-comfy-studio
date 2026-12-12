@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { AlertCircle, Loader2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertCircle, ChevronDown, Loader2 } from 'lucide-react';
 import { formatDuration } from '../lib/job-history';
 import { computeTimelineSegments, type StageTimelineItem } from '../lib/stage-timeline';
 import styles from '../gpu.module.css';
@@ -20,6 +20,7 @@ export function StageTimelineBar({
   fallbackTotalSeconds,
   activeDetail,
   activeProgress,
+  defaultDetailsCollapsed = false,
 }: {
   title: string;
   items: StageTimelineItem[];
@@ -27,12 +28,27 @@ export function StageTimelineBar({
   fallbackTotalSeconds?: number | null;
   activeDetail?: string | null;
   activeProgress?: number | null;
+  defaultDetailsCollapsed?: boolean;
 }) {
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const [detailsExpanded, setDetailsExpanded] = useState(!defaultDetailsCollapsed);
   const { segments, totalSeconds, hasInProgress, hasMeasuredDuration } = useMemo(
     () => computeTimelineSegments(items),
     [items],
   );
+
+  useEffect(() => {
+    setDetailsExpanded(!defaultDetailsCollapsed);
+  }, [defaultDetailsCollapsed]);
+
+  const slowestSegment = useMemo(() => {
+    let best: (typeof segments)[number] | null = null;
+    for (const seg of segments) {
+      if (seg.seconds === null || !Number.isFinite(seg.seconds) || seg.seconds <= 0) continue;
+      if (!best || (best.seconds ?? 0) < seg.seconds) best = seg;
+    }
+    return best;
+  }, [segments]);
 
   if (!segments.length) return null;
 
@@ -144,42 +160,68 @@ export function StageTimelineBar({
         </span>
       </div>
 
-      <ul className={styles.stageList} aria-label={`${title}明细`}>
-        {segments.map((seg) => {
-          const isHighlighted = hoveredKey === seg.key;
-          const isDimmed = hoveredKey !== null && !isHighlighted;
-          const durationText = formatStageDuration(seg);
-          const shareText = formatShare(seg);
-          return (
-            <li
-              key={seg.key}
-              className={styles.stageListItem}
-              data-status={seg.status}
-              data-highlighted={isHighlighted ? 'true' : undefined}
-              data-dimmed={isDimmed ? 'true' : undefined}
-              onMouseEnter={() => setHoveredKey(seg.key)}
-              onMouseLeave={() => setHoveredKey((cur) => (cur === seg.key ? null : cur))}
-            >
-              <span className={styles.stageItemMain}>
-                <span className={styles.stageMarker} style={{ color: seg.color }} aria-hidden="true">
-                  {seg.status === 'in_progress' ? (
-                    <Loader2 size={13} className={styles.spin} />
-                  ) : seg.status === 'failed' ? (
-                    <AlertCircle size={13} />
-                  ) : (
-                    '●'
-                  )}
+      {defaultDetailsCollapsed && (
+        <button
+          type="button"
+          className={styles.stageDetailsToggle}
+          aria-expanded={detailsExpanded}
+          onClick={() => setDetailsExpanded((open) => !open)}
+        >
+          <span className={styles.stageDetailsToggleMain}>
+            <span>{detailsExpanded ? `收起阶段明细（${segments.length} 个阶段）` : `展开阶段明细（${segments.length} 个阶段）`}</span>
+            {!detailsExpanded && slowestSegment && (
+              <span className={styles.stageDetailsSlowest}>
+                最慢：{slowestSegment.label} {formatStageDuration(slowestSegment)}
+              </span>
+            )}
+          </span>
+          <ChevronDown
+            size={14}
+            strokeWidth={1.8}
+            aria-hidden="true"
+            className={detailsExpanded ? styles.stageDetailsChevOpen : styles.stageDetailsChev}
+          />
+        </button>
+      )}
+
+      {(!defaultDetailsCollapsed || detailsExpanded) && (
+        <ul className={styles.stageList} aria-label={`${title}明细`}>
+          {segments.map((seg) => {
+            const isHighlighted = hoveredKey === seg.key;
+            const isDimmed = hoveredKey !== null && !isHighlighted;
+            const durationText = formatStageDuration(seg);
+            const shareText = formatShare(seg);
+            return (
+              <li
+                key={seg.key}
+                className={styles.stageListItem}
+                data-status={seg.status}
+                data-highlighted={isHighlighted ? 'true' : undefined}
+                data-dimmed={isDimmed ? 'true' : undefined}
+                onMouseEnter={() => setHoveredKey(seg.key)}
+                onMouseLeave={() => setHoveredKey((cur) => (cur === seg.key ? null : cur))}
+              >
+                <span className={styles.stageItemMain}>
+                  <span className={styles.stageMarker} style={{ color: seg.color }} aria-hidden="true">
+                    {seg.status === 'in_progress' ? (
+                      <Loader2 size={13} className={styles.spin} />
+                    ) : seg.status === 'failed' ? (
+                      <AlertCircle size={13} />
+                    ) : (
+                      '●'
+                    )}
+                  </span>
+                  <span className={styles.stageItemLabel}>{seg.label}</span>
                 </span>
-                <span className={styles.stageItemLabel}>{seg.label}</span>
-              </span>
-              <span className={styles.stageItemMeta}>
-                <span className={styles.stageItemDuration}>{durationText}</span>
-                {shareText && <span className={styles.stageItemShare}>{shareText}</span>}
-              </span>
-            </li>
-          );
-        })}
-      </ul>
+                <span className={styles.stageItemMeta}>
+                  <span className={styles.stageItemDuration}>{durationText}</span>
+                  {shareText && <span className={styles.stageItemShare}>{shareText}</span>}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </div>
   );
 }

@@ -461,7 +461,7 @@ def list_drive_storage_accounts(repo, owner_id: str) -> dict[str, Any]:
 
     for row in all_public:
         aid = str(row.get("account_id") or "")
-        if not aid:
+        if not aid or row.get("archived"):
             continue
         delegated = row.get("drive_account_id")
         if isinstance(delegated, str) and delegated.strip() and delegated.strip() != aid:
@@ -501,7 +501,7 @@ def list_drive_storage_accounts(repo, owner_id: str) -> dict[str, Any]:
         )
 
     # Legacy single-account fallback when no explicit account rows exist
-    if not items:
+    if not items and not raw_rows:
         from .google import GoogleService
 
         status = GoogleService(repo, owner_id).status().get("drive") or {}
