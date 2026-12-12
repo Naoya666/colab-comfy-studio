@@ -248,6 +248,15 @@ function normalizeH3RefImages(raw: unknown): string[] {
   return raw.map((x) => (typeof x === 'string' ? x.trim() : '')).filter(Boolean);
 }
 
+export interface LlmApplyToCreateRequest {
+  token: string;
+  workflowKey?: string | null;
+  workflowTitle?: string | null;
+  positive: string;
+  negative: string;
+  jsonText?: string | null;
+}
+
 export interface NativeCreatePageProps {
   desktop?: boolean;
   adminRole?: boolean;
@@ -260,6 +269,8 @@ export interface NativeCreatePageProps {
   onConsumeInitialWorkflow?: () => void;
   mossLayoutLaunch?: MossLayoutLaunchRequest | null;
   onConsumeMossLayoutLaunch?: () => void;
+  llmApplyLaunch?: LlmApplyToCreateRequest | null;
+  onConsumeLlmApplyLaunch?: () => void;
   reverseLaunch?: ReverseLaunchSource | null;
   onConsumeReverseLaunch?: () => void;
   reverseReview?: GpuJob | null;
@@ -285,6 +296,8 @@ export function NativeCreatePage({
   onConsumeInitialWorkflow,
   mossLayoutLaunch = null,
   onConsumeMossLayoutLaunch,
+  llmApplyLaunch = null,
+  onConsumeLlmApplyLaunch,
   reverseLaunch = null,
   onConsumeReverseLaunch,
   reverseReview = null,
@@ -555,6 +568,96 @@ export function NativeCreatePage({
     });
     onConsumeMossLayoutLaunch?.();
   }, [mossLayoutLaunch, selectedRef, schema, loadingSchema, onConsumeMossLayoutLaunch]);
+
+  useEffect(() => {
+    if (!llmApplyLaunch) return;
+    const req = llmApplyLaunch;
+    const rawKey = String(req.workflowKey || '');
+    const sep = rawKey.indexOf(':');
+    const wfSource = sep > 0 ? rawKey.slice(0, sep) : '';
+    const wfPath = sep > 0 ? rawKey.slice(sep + 1) : '';
+    const targetRef: SelectedWorkflowRef | null =
+      (wfSource === 'comfy' || wfSource === 'warmup') && wfPath
+        ? { source: wfSource, path: wfPath }
+        : null;
+
+    const patchValues: Record<string, unknown> = {};
+    let resolvedPositive = '';
+    const candidateJson = req.jsonText || req.positive || '';
+    let appliedMossLayout = false;
+    if (candidateJson && isAnyMossLayoutJson(candidateJson)) {
+      const normalized = normalizeLlmMossLayoutToCompiled(candidateJson, 1024, 1024);
+      if (normalized.ok) {
+        resolvedPositive = normalized.compiled;
+        patchValues.positive_prompt = normalized.compiled;
+        patchValues.width = normalized.width;
+        patchValues.height = normalized.height;
+        appliedMossLayout = true;
+      }
+    }
+    if (!appliedMossLayout) {
+      if (req.jsonText && req.jsonText.trim()) {
+        resolvedPositive = req.jsonText;
+        patchValues.positive_prompt = req.jsonText;
+      } else if (req.positive && req.positive.trim()) {
+        resolvedPositive = req.positive;
+        patchValues.positive_prompt = req.positive;
+      }
+    }
+    if (req.negative && req.negative.trim()) {
+      patchValues.negative_prompt = req.negative;
+    }
+
+    const schemaReadyForSelected = Boolean(
+      schema
+      && !loadingSchema
+      && selectedRef
+      && schema.source === selectedRef.source
+      && schema.path === selectedRef.path,
+    );
+
+    const switchingWorkflow = Boolean(
+      targetRef && (selectedRef?.source !== targetRef.source || selectedRef?.path !== targetRef.path),
+    );
+
+    if (switchingWorkflow && targetRef) {
+      if (Object.keys(patchValues).length > 0) {
+        pendingReuseRef.current = {
+          source: targetRef.source,
+          path: targetRef.path,
+          values: patchValues,
+        };
+      }
+      setSelectedRef(targetRef);
+    } else if (Object.keys(patchValues).length > 0) {
+      if (!schemaReadyForSelected) {
+        pendingReuseRef.current = {
+          source: (targetRef || selectedRef)?.source,
+          path: (targetRef || selectedRef)?.path,
+          values: patchValues,
+        };
+      }
+      setFormValues((prev) => ({ ...prev, ...patchValues }));
+    }
+
+    if (resolvedPositive) {
+      setScratch((prev) => ({ ...prev, positive: resolvedPositive }));
+    }
+    if (req.negative && req.negative.trim()) {
+      setScratch((prev) => ({ ...prev, negative: req.negative }));
+    }
+
+    const wfLabel = req.workflowTitle || wfPath;
+    onToast(
+      switchingWorkflow && wfLabel
+        ? `已切换到「${wfLabel}」并填入提示词`
+        : appliedMossLayout
+          ? '已套用历史 MOSS 坐标排版提示词到创作表单'
+          : '已将历史提示词填入创作表单',
+      'success',
+    );
+    onConsumeLlmApplyLaunch?.();
+  }, [llmApplyLaunch, selectedRef, schema, loadingSchema, onToast, onConsumeLlmApplyLaunch]);
 
   // Load workspace overview (instant local cache + SWR background sync)
   const loadOverview = useCallback(async (forceRefresh = false, silentFollowUp = false) => {

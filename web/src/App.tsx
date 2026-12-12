@@ -20,6 +20,7 @@ import {
 } from './lib/gpu-api';
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import type { ReverseLaunchSource } from './components/ImageReverseModal';
+import type { LlmApplyToCreateRequest } from './pages/NativeCreatePage';
 import type { MossLayoutLaunchRequest } from './lib/moss-layout';
 import { Segmented } from './components/ui';
 import { ConfirmDialog, ToastStack, type ToastItem } from './components/Feedback';
@@ -171,6 +172,7 @@ export default function App() {
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
   const [mossLayoutLaunch, setMossLayoutLaunch] = useState<MossLayoutLaunchRequest | null>(null);
+  const [llmApplyLaunch, setLlmApplyLaunch] = useState<LlmApplyToCreateRequest | null>(null);
 
   const [accounts, setAccounts] = useState<GpuAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
@@ -955,6 +957,8 @@ export default function App() {
               onConsumeInitialWorkflow={() => setInitialCreateWorkflow(null)}
               mossLayoutLaunch={mossLayoutLaunch}
               onConsumeMossLayoutLaunch={() => setMossLayoutLaunch(null)}
+              llmApplyLaunch={llmApplyLaunch}
+              onConsumeLlmApplyLaunch={() => setLlmApplyLaunch(null)}
               reverseLaunch={reverseLaunch}
               onConsumeReverseLaunch={() => setReverseLaunch(null)}
               reverseReview={reverseReview}
@@ -1291,6 +1295,22 @@ export default function App() {
                 generationId={llmDetail.id}
                 initialItem={llmDetail}
                 onClose={() => setLlmDetail(null)}
+                onApplyToCreate={(item) => {
+                  const jsonText =
+                    item.parsed?.json_output != null
+                      ? JSON.stringify(item.parsed.json_output, null, 2)
+                      : null;
+                  setLlmApplyLaunch({
+                    token: keyId(),
+                    workflowKey: item.workflow_key || null,
+                    workflowTitle: item.workflow_title || null,
+                    positive: item.parsed?.positive || '',
+                    negative: item.parsed?.negative || '',
+                    jsonText,
+                  });
+                  setLlmDetail(null);
+                  navigate('创作');
+                }}
                 onDeleted={(deletedId) => {
                   setLlmDetail(null);
                   setRemovedLlmEvent((prev) => ({ id: deletedId, seq: (prev?.seq || 0) + 1 }));

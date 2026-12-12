@@ -160,6 +160,14 @@ def validate_listen_port(port, *, kind: str, store, owner: str = "owner") -> int
     bind_port = int(bind_port_raw) if bind_port_raw.isdigit() else 8788
     if port in {site_port, bind_port}:
         raise APIError("PORT_CONFLICT", f"端口 {port} 与 Studio 主服务端口冲突，请更换其他端口", 409)
+    if settings.studio_internal_relay_port and port == int(settings.studio_internal_relay_port):
+        raise APIError("PORT_CONFLICT", f"端口 {port} 与内部 SSH 中继端口冲突，请更换其他端口", 409)
+    if kind != "fizgig" and store is not None:
+        from .gpu import fizgig_config
+
+        fg_cfg = fizgig_config.resolve(store, owner, use_cache=False)
+        if fg_cfg.entry_mode == "port" and fg_cfg.listen_port and int(fg_cfg.listen_port) == port:
+            raise APIError("PORT_CONFLICT", f"端口 {port} 已被原生 Fizgig 独立端口占用，请更换其他端口", 409)
     return port
 
 

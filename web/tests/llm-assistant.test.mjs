@@ -261,3 +261,29 @@ test('JobsPage compacts LLM prompt cards and routes full prompt details into the
   assert.match(inspector, /思考过程/);
   assert.match(inspector, /原始输出/);
 });
+
+test('LlmGenerationInspector apply-to-create wiring, JobsPage kind-scoped counts, G4 VRAM, and Fizgig port hint', () => {
+  const inspector = read('src/components/LlmGenerationInspector.tsx');
+  const app = read('src/App.tsx');
+  const createPage = read('src/pages/NativeCreatePage.tsx');
+  const jobs = read('src/pages/JobsPage.tsx');
+  const trainGpu = read('src/components/TrainGpuSelection.tsx');
+  const fizgigWizard = read('src/components/FizgigSetupWizard.tsx');
+
+  // Apply-to-create handoff from LlmGenerationInspector -> App -> NativeCreatePage
+  assert.match(inspector, /onApplyToCreate\?: \(item: LlmGeneration\) => void/);
+  assert.match(inspector, /应用到关联工作流/);
+  assert.match(inspector, /应用到创作页/);
+  assert.match(app, /onApplyToCreate=\{\(item\) => \{/);
+  assert.match(app, /llmApplyLaunch=\{llmApplyLaunch\}/);
+  assert.match(createPage, /export interface LlmApplyToCreateRequest/);
+  assert.match(createPage, /onConsumeLlmApplyLaunch\?\.\(\)/);
+
+  // JobsPage scopes status pill counts by jobKind and deduplicates removedLlmEvent by seq
+  assert.match(jobs, /kindScopedCounts/);
+  assert.match(jobs, /lastHandledRemovedLlmSeqRef/);
+
+  // G4 VRAM aligned to 96 GiB (RTX PRO 6000) and Fizgig port mode clarifies HTTP + Docker api.ports
+  assert.match(trainGpu, /G4:\s*96/);
+  assert.match(fizgigWizard, /api\.ports/);
+});

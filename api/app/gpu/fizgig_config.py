@@ -55,8 +55,10 @@ class ResolvedFizgigConfig:
         if self.entry_mode == "port" and self.listen_port and self.listen_port > 0:
             parsed_site = urlsplit(settings.site_url or "http://127.0.0.1:8788")
             host = parsed_site.hostname or "127.0.0.1"
-            scheme = parsed_site.scheme if parsed_site.scheme in {"http", "https"} else "http"
-            return f"{scheme}://{host}:{self.listen_port}"
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            # Dedicated local port listeners serve plain HTTP via in-process Uvicorn.
+            return f"http://{host}:{self.listen_port}"
         return ""
 
     @property
@@ -117,6 +119,28 @@ def _load_db_row(store_or_repo, owner: str = "owner", *, use_cache: bool = True)
     except Exception:
         row = None
     valid = row if isinstance(row, dict) and row.get("kind") == RECORD_KIND else None
+    if valid is None and owner != "owner":
+        try:
+            try:
+                owner_row = store.get("settings", SETTING_PREFIX + "owner", "owner")
+            except TypeError:
+                owner_row = store.get("settings", SETTING_PREFIX + "owner")
+        except Exception:
+            owner_row = None
+        if isinstance(owner_row, dict) and owner_row.get("kind") == RECORD_KIND:
+            valid = owner_row
+    if valid is None and hasattr(store, "list"):
+        try:
+            candidates = [
+                r
+                for r in (store.list("settings") or [])
+                if isinstance(r, dict) and r.get("kind") == RECORD_KIND
+            ]
+        except Exception:
+            candidates = []
+        if candidates:
+            candidates.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+            valid = candidates[0]
     if can_cache:
         with _CACHE_LOCK:
             _ROW_CACHE[key] = (now, valid)
@@ -418,7 +442,7 @@ def persist_setup(repo, owner: str, validated: dict[str, Any]) -> dict[str, Any]
         store.create("settings", owner, payload, record_id=record_id)
     else:
         store.update("settings", record_id, payload, owner)
-    invalidate_cache(store, owner)
+    invalidate_cache(store)
     return payload
 
 
@@ -431,7 +455,7 @@ def clear_setup(repo, owner: str) -> ResolvedFizgigConfig:
                 store.delete("settings", record_id, owner)
             except KeyError:
                 pass
-            invalidate_cache(store, owner)
+            invalidate_cache(store)
     return resolve(repo, owner, use_cache=False)
 
 

@@ -24,7 +24,7 @@
 | **密码登录会话** | `POST /api/auth/login` 传入 `{"password": "<STUDIO_PASSWORD>"}` | 返回 `{"access_token", "token_type", "expires_in"}` 并下发 `studio_session` Cookie；**Cookie 仅允许用于 GET/HEAD**，写请求必须携带 Bearer Token |
 | **OIDC SSO** | `/api/auth/oidc/*` | 可选 Authentik 等 OIDC 单点登录 |
 | **Agent 专用入口 Token** | `GPU_AGENT_TOKEN` 仅可用于 `GET /api/gpu/agent/tools` 与 `POST /api/gpu/agent/invoke` | 受限 Agent 工具网关 |
-| **原生 ComfyUI 专用 API** | 强 Key（Bearer）/ 弱短码（`/comfy/n/<短码>`）/ 本机免鉴权 | SillyTavern 等外部 ComfyUI 推理客户端（详见第 9 节与 [NATIVE_COMFYUI.md](NATIVE_COMFYUI.md#专用-api-接入)） |
+| **原生 ComfyUI 专用 API** | 强 Key（Bearer）/ 弱短码（`/comfy/n/<短码>`）/ 本机免鉴权 | SillyTavern 等外部 ComfyUI 推理客户端（详见第 3.5 节与 [NATIVE_COMFYUI.md](NATIVE_COMFYUI.md#专用-api-接入)） |
 
 ### 1.3 统一响应外壳、错误与幂等
 
@@ -212,20 +212,35 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 
 ---
 
-## 7. 多账号、实例、任务、CU 账本与熔断
+## 7. Colab LoRA 炼丹工作台（`/api/gpu/train`）
+
+需要服务端开启 `LORA_TRAINING_ENABLED=1`（默认开启）；完整使用说明见 [LORA_TRAINING.md](LORA_TRAINING.md)。
+
+| 分类 | 主要路径 | 说明 |
+| --- | --- | --- |
+| **槽位、配方与底模预设** | `GET /api/gpu/train/slot` · `GET /api/gpu/train/recipes` · `POST /api/gpu/train/presets/{arch}/bind-models` | 查询单用户训练槽位与热复用状态、6 套内置配方与 `arch × gpu` 能力矩阵（含 `T4`/`L4`/`A100`/`G4`/`H100`）、一键绑定/缓存架构底模预设 |
+| **数据集与分片导入导出** | `GET/POST /api/gpu/train/datasets` · `GET/PATCH/DELETE /datasets/{id}` · `POST .../import/files` · `POST .../import/gallery/{preview,}` · `POST .../import/zip/init` · `PUT .../import/zip/{import_id}/chunks/{idx}` · `POST .../complete` · `POST .../export-zip` | 数据集 CRUD、本地多图/作品库导入、64 MiB 分片可恢复 ZIP 异步导入、标准同目录 ZIP + `dataset.toml` 导出 |
+| **条目与批量标签编辑** | `PATCH/DELETE /datasets/{id}/items/{item_id}` · `GET .../thumb` · `POST .../items/batch-caption-edit` | 单图标签/启用状态乐观锁编辑（`expected_version`）、缩略图读取、批量前置触发词/移除标签/查找替换 |
+| **多引擎批量打标** | `POST /datasets/{id}/caption/{preview,jobs}` · `GET /datasets/{id}/caption/runs` · `GET /caption/runs/{run_id}` · `POST .../resolve-conflicts` · `POST /caption/jobs/{job_id}/cancel` | 免 GPU（HF Space / 视觉 LLM）或 Colab（CPU WD14 / T4 Qwen3-VL / `anima-dual`）批量打标、增量落库与乐观锁冲突二选一解决（提交需 `Idempotency-Key`） |
+| **轻炼丹、续训与挑丹入库** | `POST /runs/preview` · `GET/POST /runs` · `GET /runs/{id}` · `POST /runs/{id}/{stop,resume,cleanup-artifacts}` · `GET /runs/{id}/samples/{ckpt_id}/{prompt_idx}/thumb` · `POST /runs/{id}/checkpoints/{ckpt_id}/promote` | 三层配方预检/提交/续训（支持槽位自定义底模覆盖与 `Idempotency-Key`）、早停、样图缩略图、两段式仅复制入库模型库与产物清理 |
+| **原生 Fizgig 配置与会话** | `GET/PUT/DELETE /fizgig/setup` · `POST /fizgig/setup/diagnose` · `POST /fizgig/sessions/preview` · `GET/POST /fizgig/sessions` · `GET /fizgig/sessions/{active,id}` · `POST /fizgig/sessions/{id}/{handoff,close}` | 网页端动态配置 Fizgig 独立域名或热启本地端口（含免开机预检）、自由挂载模型库文件（`extra_model_ids`）、同机热切与一次性免密 Handoff（仅管理员，仅走 Native SSH） |
+
+---
+
+## 8. 多账号、实例、任务、CU 账本与熔断
 
 | 分类 | 主要路径 | 说明 |
 | --- | --- | --- |
 | **Google 账号与 OAuth** | `/api/gpu/accounts/*`、`/api/gpu/auth/google/config` | 网页内置 Colab CLI OAuth 授权（`/auth/colab-cli/{start,complete,import}`）、Drive Web OAuth、健康探测（`/auth/check`）、归档折叠（`/archive`）、一键换号迁移（`/replace`） |
 | **实例与历史** | `/api/gpu/instances*` | 实例列表、详情、事件、观测面板（`/inspector`）、保活策略调整、手动停止（`/stop`）、历史清理 |
-| **任务队列** | `/api/gpu/jobs*` | 查询原生启动/反推等异步任务状态、事件流、取消与清理历史 |
+| **任务队列** | `/api/gpu/jobs*` | 查询原生启动/反推/打标/炼丹等异步任务状态、事件流、取消与清理历史 |
 | **CU 账本与熔断** | `/api/gpu/compute/cu-balance`、`/api/gpu/cu/{guard,sessions,daily,breakdown,rates*}` | 余额采样、两道熔断设置（今日上限 + 余额底线）、动态小时费率、每日双轴趋势与多维度下钻 |
 | **算力调度策略** | `/api/gpu/settings/{gpu-order,allocation-retry,model-download-priority}` | GPU 档位顺序表与自动探测、自动排队抢卡、下载源优先级热切换 |
 | **L3 自动恢复** | `/api/gpu/recovery/status`、`POST /api/gpu/recovery/{plan_id}/cancel` | 查询或取消正在进行的跨机自动重建计划 |
 
 ---
 
-## 8. 运维、通知、图床与本地存储治理
+## 9. 运维、通知、图床与本地存储治理
 
 | 分类 | 主要路径 | 说明 |
 | --- | --- | --- |
@@ -237,7 +252,7 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 
 ---
 
-## 9. 快速调用示例（curl）
+## 10. 快速调用示例（curl）
 
 ```bash
 export BASE="https://your-studio.example.com"

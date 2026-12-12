@@ -122,6 +122,7 @@ export function TasksPanel({
   const [failedThumbs, setFailedThumbs] = useState<Set<string>>(() => new Set());
   const [failedLlmThumbs, setFailedLlmThumbs] = useState<Set<string>>(() => new Set());
   const llmDetailReqIdRef = useRef<string>('');
+  const lastHandledRemovedLlmSeqRef = useRef<number>(0);
 
   const markLlmThumbFailed = useCallback((key: string) => {
     setFailedLlmThumbs((curr) => {
@@ -166,14 +167,18 @@ export function TasksPanel({
   }, [loadLlmHistory]);
 
   useEffect(() => {
-    if (!removedLlmEvent?.id) return;
+    if (!removedLlmEvent?.id || removedLlmEvent.seq <= lastHandledRemovedLlmSeqRef.current) return;
+    lastHandledRemovedLlmSeqRef.current = removedLlmEvent.seq;
     setLlmItems((prev) => prev.filter((item) => item.id !== removedLlmEvent.id));
-    if (expandedLlmId === removedLlmEvent.id) {
-      setExpandedLlmId('');
-      setExpandedLlmDetail(null);
-    }
+    setExpandedLlmId((curr) => {
+      if (curr === removedLlmEvent.id) {
+        setExpandedLlmDetail(null);
+        return '';
+      }
+      return curr;
+    });
     setLlmNotice('已删除该条提示词记录及其缩略图。');
-  }, [removedLlmEvent, expandedLlmId]);
+  }, [removedLlmEvent]);
 
   async function toggleLlmDetail(item: LlmGeneration) {
     if (onLlmDetail) {
@@ -282,6 +287,24 @@ export function TasksPanel({
     terminal: llmItems.filter((item) => item.state !== 'running').length,
   }), [llmItems]);
 
+  const kindScopedJobs = useMemo(() => {
+    if (jobKind === 'all' || jobKind === 'prompts') return uniqueJobs;
+    return uniqueJobs.filter((job) => {
+      if (jobKind === 'reverse') return job.job_kind === 'image_reverse';
+      if (jobKind === 'caption') return job.job_kind === 'dataset_caption';
+      if (jobKind === 'lora_train') return job.job_kind === 'lora_train' || job.lora_train === true || job.workflow_key === 'tool/lora-train';
+      if (jobKind === 'fizgig_native') return job.job_kind === 'fizgig_native' || job.fizgig_native === true || job.workflow_key === 'tool/fizgig-native';
+      return true;
+    });
+  }, [uniqueJobs, jobKind]);
+
+  const kindScopedCounts = useMemo(() => ({
+    total: kindScopedJobs.length,
+    running: kindScopedJobs.filter(isActive).length,
+    completed: kindScopedJobs.filter((j) => DONE.includes(stateOf(j))).length,
+    failed: kindScopedJobs.filter((j) => FAILED.includes(stateOf(j))).length,
+  }), [kindScopedJobs]);
+
   const headerCounts = useMemo(() => {
     if (jobKind === 'prompts') {
       return {
@@ -299,13 +322,8 @@ export function TasksPanel({
         failed: counts.failed + llmCounts.failed,
       };
     }
-    return {
-      total: uniqueJobs.length,
-      running: counts.running,
-      completed: counts.completed,
-      failed: counts.failed,
-    };
-  }, [jobKind, uniqueJobs.length, counts, llmCounts]);
+    return kindScopedCounts;
+  }, [jobKind, uniqueJobs.length, counts, kindScopedCounts, llmCounts]);
 
   const filteredLlmItems = useMemo(() => {
     const q = query.trim().toLowerCase();

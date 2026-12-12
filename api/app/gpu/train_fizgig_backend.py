@@ -174,7 +174,7 @@ class FizgigBackend(TrainerBackend):
         min_vram = int(TRAINING_ARCH_MIN_VRAM_GB.get(norm_arch, 15))
         supported_vram = vram_gb >= min_vram
         is_t4 = accel == "T4"
-        is_l4 = accel == "L4"
+        is_24g_class = vram_gb <= 24
 
         disabled_reasons: dict[str, str] = {}
         warnings: list[str] = []
@@ -204,14 +204,14 @@ class FizgigBackend(TrainerBackend):
             block_swap_max = 28
             allowed_network_types = ["lora", "lokr"]
         elif norm_arch == "krea2":
-            # Krea-2 12B requires >= L4 (24 GiB); on L4 forbid raw bf16 OOM (Fizgig measured 28.9 GB)
-            if is_l4:
+            # Krea-2 12B requires >= L4 (24 GiB); on 24 GiB cards forbid raw bf16 OOM (Fizgig measured 28.9 GB)
+            if is_24g_class:
                 allowed_precisions = ["auto", "int8", "nf4"]
                 resolved_auto_precision = "int8"
                 resolved_auto_block_swap = 8
-                disabled_reasons["bf16"] = "L4（24 GiB）全载 Krea-2 12B 原生 BF16 峰值 ~28.9 GiB 容易 OOM，已限制使用 auto（INT8 + 8 块 block-swap）或 NF4"
-                warnings.append("L4 将强制分步预缓存 Qwen3-VL 4B TE，并使用 INT8 + 8 块 block-swap（实测峰值 ~14.9 GiB）与 Turbo Speed LoRA 加速 8–10 步预览采样")
-                auto_precision_note = "L4 自动精度解析为 INT8 + 8 块 block-swap（实测峰值 ~14.9 GiB、~7.5 s/step），预览自动启用 Turbo Speed LoRA"
+                disabled_reasons["bf16"] = f"{accel}（{vram_gb} GiB）全载 Krea-2 12B 原生 BF16 峰值 ~28.9 GiB 容易 OOM，已限制使用 auto（INT8 + 8 块 block-swap）或 NF4"
+                warnings.append(f"{accel} 将强制分步预缓存 Qwen3-VL 4B TE，并使用 INT8 + 8 块 block-swap（实测峰值 ~14.9 GiB）与 Turbo Speed LoRA 加速 8–10 步预览采样")
+                auto_precision_note = f"{accel} 自动精度解析为 INT8 + 8 块 block-swap（实测峰值 ~14.9 GiB、~7.5 s/step），预览自动启用 Turbo Speed LoRA"
             else:
                 allowed_precisions = ["auto", "bf16", "int8", "nf4"]
                 resolved_auto_precision = "bf16"
@@ -227,12 +227,12 @@ class FizgigBackend(TrainerBackend):
             block_swap_max = 28
             allowed_network_types = ["lora", "lokr"]
         else:  # moss
-            if is_l4:
+            if is_24g_class:
                 allowed_precisions = ["auto", "int8", "nf4", "bf16"]
                 resolved_auto_precision = "int8"
                 resolved_auto_block_swap = 8
                 warnings.append("MOSS-Image 将强制分步预缓存 9B Qwen3.5 TE（预缓存后自动卸载），并启用推荐 Clean-end share 时间步调度（11:7:40:8:3）")
-                auto_precision_note = "L4 自动精度解析为 INT8 + 8 块 block-swap，并启用 MOSS 推荐时间步调度"
+                auto_precision_note = f"{accel} 自动精度解析为 INT8 + 8 块 block-swap，并启用 MOSS 推荐时间步调度"
             else:
                 allowed_precisions = ["auto", "bf16", "int8", "nf4"]
                 resolved_auto_precision = "bf16"

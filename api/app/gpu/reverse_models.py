@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
-VRAM_GB = {"T4": 15, "L4": 22, "A100": 40, "G4": 24, "H100": 80}
+VRAM_GB = {"T4": 15, "L4": 22, "A100": 40, "G4": 96, "H100": 80}
 WD14_DEFAULTS = {
     "general": 0.35,
     "character": 0.85,

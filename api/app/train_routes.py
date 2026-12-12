@@ -1011,7 +1011,7 @@ async def clear_fizgig_setup(request: Request, user=Depends(current_user), st=De
     if mgr is not None:
         target_port = (
             int(fallback_cfg.listen_port)
-            if fallback_cfg.listen_port and int(fallback_cfg.listen_port) > 0
+            if fallback_cfg.entry_mode == "port" and fallback_cfg.listen_port and int(fallback_cfg.listen_port) > 0
             else None
         )
         await mgr.apply("fizgig", target_port, allow_lan=bool(fallback_cfg.allow_lan), strict=False)

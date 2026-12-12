@@ -205,6 +205,7 @@ class PortListenerManager:
         if (
             settings.lora_training_enabled
             and settings.lora_fizgig_native_enabled
+            and fg_cfg.entry_mode == "port"
             and fg_cfg.listen_port
             and int(fg_cfg.listen_port) > 0
         ):

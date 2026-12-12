@@ -256,7 +256,7 @@ GPU_VRAM_GB: dict[str, int] = {
     "V100": 16,
     "P100": 16,
     "L4": 24,
-    "G4": 24,
+    "G4": 96,
     "A100": 40,
     "H100": 80,
 }
@@ -2696,6 +2696,16 @@ class TrainRepository:
                         if isinstance(mid, str) and mid.strip() and mid.strip() not in seen_in_sess:
                             seen_in_sess.add(mid.strip())
                             refs.append((mid.strip(), ref_entry))
+                for extra in sdata.get("extra_models") or ():
+                    if isinstance(extra, dict):
+                        mid = extra.get("model_id") or extra.get("model_library_id") or extra.get("id")
+                    elif isinstance(extra, str):
+                        mid = extra
+                    else:
+                        mid = None
+                    if isinstance(mid, str) and mid.strip() and mid.strip() not in seen_in_sess:
+                        seen_in_sess.add(mid.strip())
+                        refs.append((mid.strip(), ref_entry))
         return refs
 
 

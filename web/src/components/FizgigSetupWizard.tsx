@@ -450,7 +450,7 @@ export function FizgigSetupWizard({
                       placeholder={String(data.suggested_port || 8790)}
                     />
                     <span className="muted small">
-                      1024–65535 之间，不能与 Studio 主端口（<code>{data.bind_port}</code>）或原生 ComfyUI 独立端口冲突。保存后后端会立即热启监听。
+                      1024–65535 之间，不能与 Studio 主端口（<code>{data.bind_port}</code>）或原生 ComfyUI 独立端口冲突。保存后后端会立即热启明文 HTTP 监听（<code>http://…</code>）；若使用 Docker Compose 部署，需同步在 <code>api.ports</code> 中映射该端口。
                     </span>
                   </label>
 

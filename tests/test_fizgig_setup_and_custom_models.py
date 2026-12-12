@@ -175,7 +175,7 @@ def test_fizgig_setup_env_fallback_db_override_and_clear(fizgig_env, monkeypatch
         assert pbody["has_db_override"] is True
         assert pbody["values"]["listen_port"] == 8792
         assert pbody["values"]["allow_lan"] is True
-        assert pbody["effective_public_url"] == "https://studio.example.test:8792"
+        assert pbody["effective_public_url"] == "http://studio.example.test:8792"
         fake_listeners.apply.assert_called_with("fizgig", 8792, allow_lan=True, strict=True)
 
         # 3. Switch to domain mode -> stops dedicated port listener
@@ -386,3 +386,65 @@ def test_fizgig_preview_and_start_free_mount_and_highmem_spec(fizgig_env, monkey
     assert preview_warn["requested_spec"]["shape"] == "SHAPE_HIGHMEM"
     assert len(preview_warn["base_model_warnings"]) >= 1
     assert preview_warn["mounted_base_models"]["anima"]["dit"]["is_override"] is True
+
+
+def test_extra_models_are_protected_in_drive_reference_scan(fizgig_env, monkeypatch):
+    _, store, _, _ = fizgig_env
+    seed = _seed_owner_with_models(store, "owner")
+    monkeypatch.setattr(settings, "lora_fizgig_public_url", "https://fizgig.example.test")
+
+    svc = FizgigSessionService(store, "owner")
+    svc.start_session({
+        "arch_list": [],
+        "extra_model_ids": [seed["dit_id"], seed["vae_id"]],
+        "download_priority": "drive_first",
+        "requested_spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+    }, idempotency_key="fg-extra-ref-1")
+
+    refs = TrainRepository(store).list_referenced_base_model_refs("owner")
+    ref_ids = {mid for mid, _ in refs}
+    assert seed["dit_id"] in ref_ids
+    assert seed["vae_id"] in ref_ids
+
+
+def test_fizgig_port_ipv6_oidc_admin_fallback_and_reverse_port_conflict(fizgig_env, monkeypatch):
+    from app.api_access import validate_listen_port
+    from app.common import APIError
+
+    _, store, repo, _ = fizgig_env
+    monkeypatch.setattr(settings, "site_url", "https://[::1]:8788")
+
+    # Non-"owner" admin (e.g. OIDC) saves port config; server-wide gateway/listener lookups still see it.
+    validated = fizgig_config.validate_setup_input(repo, "oidc:admin-1", {"entry_mode": "port", "listen_port": 8794, "allow_lan": False})
+    fizgig_config.persist_setup(repo, "oidc:admin-1", validated)
+    resolved_default = fizgig_config.resolve(store, "owner", use_cache=False)
+    assert resolved_default.entry_mode == "port"
+    assert resolved_default.listen_port == 8794
+    assert resolved_default.effective_public_url == "http://[::1]:8794"
+
+    # Bidirectional check: Native ComfyUI port validator rejects Fizgig's active listen_port.
+    with pytest.raises(APIError) as exc_info:
+        validate_listen_port(8794, kind="native", store=store, owner="owner")
+    assert exc_info.value.code == "PORT_CONFLICT"
+    assert exc_info.value.status == 409
+
+
+def test_g4_vram_and_capability_matrix_consistency(fizgig_env):
+    from app.gpu.train_fizgig_backend import FizgigBackend
+    from app.gpu.train_repository import GPU_VRAM_GB
+
+    assert GPU_VRAM_GB["G4"] == 96
+    backend = FizgigBackend()
+    g4_krea = backend.capabilities_for("krea2", "G4")
+    assert g4_krea["supported"] is True
+    assert g4_krea["gpu_vram_gb"] == 96
+    assert g4_krea["resolved_auto_precision"] == "bf16"
+    assert g4_krea["resolved_auto_block_swap"] == 0
+    assert "bf16" in g4_krea["allowed_precisions"]
+
+    l4_krea = backend.capabilities_for("krea2", "L4")
+    assert l4_krea["supported"] is True
+    assert l4_krea["gpu_vram_gb"] == 24
+    assert l4_krea["resolved_auto_precision"] == "int8"
+    assert l4_krea["resolved_auto_block_swap"] == 8
+    assert "bf16" not in l4_krea["allowed_precisions"]

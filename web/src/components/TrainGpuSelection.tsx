@@ -22,7 +22,7 @@ import styles from './TrainStudio.module.css';
 export const FALLBACK_VRAM_GB: Record<string, number> = {
   T4: 15,
   L4: 24,
-  G4: 24,
+  G4: 96,
   A100: 40,
   H100: 80,
 };

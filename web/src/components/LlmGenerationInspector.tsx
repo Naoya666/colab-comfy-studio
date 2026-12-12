@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Copy, Loader2, Maximize2, Trash2, X } from 'lucide-react';
+import { Copy, Loader2, Maximize2, Sparkles, Trash2, X } from 'lucide-react';
 import { apiMessage } from '../lib/gpu-api';
 import {
   deleteLlmGeneration,
@@ -35,12 +35,14 @@ export function LlmGenerationInspector({
   inDrawer = false,
   onClose,
   onDeleted,
+  onApplyToCreate,
 }: {
   generationId: string;
   initialItem?: LlmGeneration | null;
   inDrawer?: boolean;
   onClose: () => void;
   onDeleted?: (id: string) => void;
+  onApplyToCreate?: (item: LlmGeneration) => void;
 }) {
   const [detail, setDetail] = useState<LlmGeneration | null>(
     initialItem?.id === generationId ? initialItem : null,
@@ -125,6 +127,16 @@ export function LlmGenerationInspector({
   const durationText = formatDurationMs(item?.duration_ms);
   const isJsonOutput = Boolean(
     item && (item.output_mode === 'workflow_json' || item.parsed?.json_output != null),
+  );
+  const canApplyToCreate = Boolean(
+    onApplyToCreate
+    && item
+    && item.state !== 'running'
+    && (
+      item.parsed?.positive?.trim()
+      || item.parsed?.negative?.trim()
+      || item.parsed?.json_output != null
+    ),
   );
   const allWarnings = [
     ...(item?.warnings || []),
@@ -324,17 +336,29 @@ export function LlmGenerationInspector({
             </details>
           )}
 
-          {item.state !== 'running' && onDeleted && (
+          {(canApplyToCreate || (item.state !== 'running' && onDeleted)) && (
             <div className={styles.reverseActions}>
-              <button
-                type="button"
-                className="button ghost small"
-                disabled={deleting}
-                onClick={() => void handleDelete()}
-              >
-                <Trash2 size={13} aria-hidden />
-                {deleting ? '删除中…' : '删除此条记录'}
-              </button>
+              {canApplyToCreate && (
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => onApplyToCreate?.(item)}
+                >
+                  <Sparkles size={13} aria-hidden />
+                  {item.workflow_key ? '应用到关联工作流' : '应用到创作页'}
+                </button>
+              )}
+              {item.state !== 'running' && onDeleted && (
+                <button
+                  type="button"
+                  className="button ghost small"
+                  disabled={deleting}
+                  onClick={() => void handleDelete()}
+                >
+                  <Trash2 size={13} aria-hidden />
+                  {deleting ? '删除中…' : '删除此条记录'}
+                </button>
+              )}
             </div>
           )}
         </div>

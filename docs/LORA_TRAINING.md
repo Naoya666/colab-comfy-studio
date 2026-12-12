@@ -14,14 +14,14 @@ Colab GPU Studio 内置基于锁定版本 **`shootthesound/Fizgig`**（Apache-2.
 
 ### 1.2 原生 Fizgig WebUI 访问地址（仅走 Native SSH）
 
-**轻炼丹** 与 **数据集批量打标** 无需额外域名即可使用。若需在浏览器打开 **原生 Fizgig WebUI**（使用实时训练热力图 Heatmaps、Repair Studio 逐块修丹、高级参数与任意原生功能），需在 `.env` 配置以下二选一（原生 Fizgig **强制仅通过 Native SSH 转发**，不降级也不依赖 Cloudflare Tunnel）：
+**轻炼丹** 与 **数据集批量打标** 无需额外域名即可使用。若需在浏览器打开 **原生 Fizgig WebUI**（使用实时训练热力图 Heatmaps、Repair Studio 逐块修丹、高级参数与任意原生功能），可在 **「炼丹 → 原生 Fizgig → 连接配置」网页向导** 直接配置（写入数据库并即时热生效，内置 Nginx / Caddy 反代模板复制与免开机连通性预检，并可随时一键清除回退到 `.env`），或在 `.env` 中静态配置以下二选一（原生 Fizgig **强制仅通过 Native SSH 转发**，不降级也不依赖 Cloudflare Tunnel）：
 
 | 部署方式 | 推荐配置 | 说明 |
 | :--- | :--- | :--- |
-| **公网 VPS（推荐）** | `LORA_FIZGIG_PUBLIC_URL=https://fizgig.example.com` | 独立 HTTPS 域名反代至 Studio `8788` 端口，网关按 `Host` 自动识别并路由至 Fizgig 代理 |
-| **本机直连** | `LORA_FIZGIG_LISTEN_PORT=8790`（`1024..65535`） | 访问 `http://127.0.0.1:8790`。Docker 部署还需映射端口 |
+| **公网 VPS（推荐）** | 网页向导「独立 HTTPS 域名」或 `LORA_FIZGIG_PUBLIC_URL=https://fizgig.example.com` | 独立 HTTPS 域名反代至 Studio `8788` 端口，网关按 `Host` 自动识别并路由至 Fizgig 代理 |
+| **本机直连（无域名）** | 网页向导「独立本地端口」或 `LORA_FIZGIG_LISTEN_PORT=8790`（`1024..65535`） | 进程内热启明文 HTTP 监听（`http://<host>:8790`），不可与 Studio 主端口、中继端口或原生 ComfyUI 独立端口冲突。Docker 部署还需映射端口 |
 
-Docker 镜像会在容器内监听已启用的 Fizgig 端口。在 Compose 的 `api.ports` 列表中追加 `"127.0.0.1:8790:8790"`，即可从宿主机访问。直接在宿主机安装时默认仅监听回环地址，可用 `LORA_FIZGIG_ALLOW_LAN=1` 允许内网访问。
+Docker 镜像会在容器内监听已启用的 Fizgig 端口。在 Compose 的 `api.ports` 列表中追加 `"127.0.0.1:8790:8790"`，即可从宿主机访问。直接在宿主机安装时默认仅监听回环地址，可在向导中勾选允许局域网访问或设置 `LORA_FIZGIG_ALLOW_LAN=1`。
 
 公网 Nginx 反向代理需保留原始 `Host`、关闭缓冲以支持 SSE 日志流（`/api/log`）与大文件传输，并放宽超时：
 
@@ -99,7 +99,10 @@ server {
 | **Krea-2 RAW** | `krea2_raw_bf16.safetensors`（25.9 GB，非蒸馏）<br>`qwen3vl_4b_fp8_scaled.safetensors`（5.2 GB）<br>`qwen_image_vae.safetensors`（0.25 GB） | `krea2_turbo_lora_rank_64_bf16.safetensors`（0.47 GB，默认启用预览）<br>`krea2_turbo_fp8_scaled.safetensors`（13.1 GB，工作台可选） | 禁止裸训蒸馏底模 `krea2_turbo_fp8*`；<br>拦截不兼容 TE `qwen3vl_4b_int8_convrot.safetensors` |
 | **MOSS-Image Base** | `moss_image_base_bf16.safetensors`（10.16 GB，非蒸馏）<br>`qwen3.5_9b_int8_convrot.safetensors`（9.75 GB，带 SHA-256）<br>`flux2-vae_small.safetensors`（0.25 GB，兼容 `flux2-vae.safetensors`） | `8-steps-dmd-lora.safetensors`（1.19 GB，可选加速预览）<br>`moss_image_sft_int8_convrot.safetensors`（5.41 GB，工作台可选） | 禁止裸训 `moss_image_sft_*` 与 `kromoss_*`；<br>拦截不兼容 GPTQ TE `qwen3.5_9b_w4a8_gptq.safetensors` |
 
-> **注意**：`nf4` 量化与 `--blocks_to_swap` 互斥，服务端会在选用 `nf4` 时自动将 `blocks_to_swap` 置为 `0`。
+> **注意**：
+> - `nf4` 量化与 `--blocks_to_swap` 互斥，服务端会在选用 `nf4` 时自动将 `blocks_to_swap` 置为 `0`。
+> - 轻炼丹与原生 Fizgig 均支持按槽位（DiT / TE / VAE / 预览组件）从 **统一模型库** 覆盖自定义权重；原生 Fizgig 还支持**不选架构预设、自由挂载最多 12 个模型库文件**（`extra_model_ids`），并在会话活跃期间自动受 Drive 存储治理引用保护。
+> - 炼丹与原生 Fizgig 的 GPU 选择器已统一接入高内存规格（HighMem）、**`G4`（96 GiB，原生 `bf16` + `0 block-swap`）** 与实时/参考 CU 小时费率展示。
 
 ### 3.3 真实 Colab `T4` / `L4` 实测性能与单 Epoch 步数建议
 
@@ -223,8 +226,8 @@ AI-Studio/<owner>/
 ## 7. 常见问题排查
 
 - **看不到「炼丹」导航入口？** 默认出于界面简洁在前端隐藏：请前往 **「设置 → 常规」** 开启 **「显示炼丹工作台（进阶功能）」**，并确认 `.env` 中 `LORA_TRAINING_ENABLED=1`。
-- **无法在浏览器打开原生 Fizgig WebUI？** 检查是否已配置 `LORA_FIZGIG_PUBLIC_URL`（公网 HTTPS 域名反代到 `8788`）或 `LORA_FIZGIG_LISTEN_PORT`（本地独立端口），并确认所选 Colab 账号已通过 **Colab CLI 授权**（支持 Native SSH，且配置了公网反代时确保已设置 `proxy_buffering off`）。
-- **选择 Krea-2 或 MOSS-Image 时提示显存不足或 T4 置灰？** Krea-2 RAW（12B DiT）与 MOSS-Image Base（5B DiT + 9B TE）最低显存门槛为 **24 GiB（`L4` / `A100` / `H100`）**；15 GiB 的 `T4` 仅推荐用于 Anima（768px `int8`）与 VLM 批量打标。
+- **无法在浏览器打开原生 Fizgig WebUI？** 请在「炼丹 → 原生 Fizgig → 连接配置」向导中配置独立 HTTPS 域名或独立本地端口并点击「保存配置并运行预检」（或检查 `.env` 中的 `LORA_FIZGIG_PUBLIC_URL` / `LORA_FIZGIG_LISTEN_PORT`），确认所选 Colab 账号已通过 **Colab CLI 授权**（支持 Native SSH），公网反代已设置 `proxy_buffering off`，Docker 独立端口模式已在 `api.ports` 中映射对应端口。
+- **选择 Krea-2 或 MOSS-Image 时提示显存不足或 T4 置灰？** Krea-2 RAW（12B DiT）与 MOSS-Image Base（5B DiT + 9B TE）最低显存门槛为 **24 GiB（`L4` / `A100` / `G4` / `H100`）**；15 GiB 的 `T4` 仅推荐用于 Anima（768px `int8`）与 VLM 批量打标。
 - **提示「单 Epoch 预计超过优雅早停窗口」？** 适当降低 `num_repeats`（增加 `max_train_epochs` 保持总步数不变），或升级到 `L4`/`A100`（如 Anima T4 改用 `768×768`），使单 Epoch 耗时控制在 `240s` 以内。
 - **训练中途遇到 Colab 回收 / 抢占怎么办？** 只要至少完成过一个 Checkpoint 周期的 `state/` 核验，运行状态会自动变为 **`interrupted_resumable`**，直接在运行详情页点击 **「断点续训」** 即可从已验证的最近 Epoch 无缝续练。
 - **更多底层协议与设计细节**：参见 [技术设计定稿](specs/LORA_TRAINING_STUDIO.md)、[分阶段验收记录](specs/LORA_TRAINING_STUDIO_PROGRESS.md) 与 [Colab 运行时执行协议](RUNTIME_PROTOCOL.md)。
