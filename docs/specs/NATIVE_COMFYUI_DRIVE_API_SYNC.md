@@ -1,6 +1,6 @@
 # 原生 ComfyUI 去 FUSE / 去 rclone：Google Drive API v3 持久化改造设计与实施计划
 
-> **状态**：修订版 v1.1（已吸收评审意见，待确认后按 Phase 0 → Phase 1 → Phase 2 → Phase 2.5 启动实施）  
+> **状态**：实施中（Phase 0 / Phase 1 / Phase 2 / Phase 2.5 已完成并通过真机 L4 验收，待进入 Phase 3；最后更新：2026-12-12）  
 > **实施分支**：`feat/native-drive-api-sync`（基于 `main` `153ea04` / `v0.5.3`）  
 > **关联故障记录**：`/home/dev/workspace/infra/issues/bero-colab-l4-reclaim-20261212.md`
 
@@ -374,30 +374,42 @@ CREATE INDEX idx_upload_jobs_relpath ON upload_jobs(relpath, state);
 
 新增 **Phase 2.5（真实 L4 无挂载最小启动验证）**，在投入完整同步守护开发前尽早验证去掉 `rclone` + `fuse3` 后 Colab L4 是否能够长期稳定运行。
 
-| 阶段 | 核心内容 | 预计工期 | 关键验收标准 |
-|---|---|---|---|
-| **Phase 0** | 测试基座与全控制面 Canary 目录隔离 | 0.5~1 天 | 全控制面收口 `native_drive_subdir()` + 缓存键含 `subdir` + Canary 写边界校验 + 内存 Mock Drive v3 API 测试桩就绪 |
-| **Phase 1** | 统一 VM 侧 Drive API 客户端 `native_drive_client.py` | 1~1.5 天 | 纯 stdlib 实现；单测覆盖 401 续期、`308`/`Range` 断点续传、预生成 ID 幂等、同名不删旧、冲突副本、MD5 校验、凭据脱敏 |
-| **Phase 2** | `node_persistence.py` 插件与 `env-cache` 去 rclone | 1 天 | 替换 `Remote` 实现、`mcp.py` 下发新模块与 `drive-auth.json`；插件与 `env-cache` 回归单测全绿，零 `rclone` 调用 |
-| **Phase 2.5** | **真实 L4 无挂载最小启动验证（新增）** | **0.5 天** | ✅ **2026-12-12 已通过**：在独立 Canary Studio（`NATIVE_DRIVE_SUBDIR=native-comfy-canary`、`NATIVE_DISABLE_RCLONE_MOUNT=1`、独立 DB/网络、生产 `models/` 只读）下双账号真实 NVIDIA L4 抽检均稳定存活 > 30 分钟未被回收，验证记录见下文 |
-| **Phase 3** | 本地工作目录与 SQLite 持久化同步守护 `native_drive_sync.py` | 2 天 | SQLite WAL 队列、崩溃幂等恢复、SQLite 快照上传、防半写、`input/` 双阈值磁盘保护、`5573` Bearer 鉴权、`native_models.py` 对接 + 完整单测 |
-| **Phase 4** | 全链路停机排空、探针、Watchdog、清理与精确归因 | 2 天 | `instance_routes.py` / `native.py` / `scheduler.py` / `scheduler_watchdog.py` 统一接入 `ensure_native_drained()`；`runtime_worker.py` 与 `native_runtime.py` 彻底去 `5572`/`rclone`/`fuse3`；`native_outputs.py` 补 `appProperties` 与 `by_file_id` 双轨归因；后端全量 pytest 通过 |
-| **Phase 5** | `drive_mount` 收敛、前端同步状态与 CLI/文档更新 | 1 天 | 旧 `drive_mount` 平滑迁移至 `local`；前端展示待同步数/失败数/最近同步时间；CLI 兼容；更新 `NATIVE_COMFYUI.md` 与 `RUNTIME_PROTOCOL.md` |
-| **Phase 6** | 独立 Canary Studio 真实 L4 生产前全量验收 | 1 天 | 见下方 7 项端到端验收清单全部通过后，再合入 `main` 部署生产 |
+| 阶段 | 核心内容 | 状态 / 提交 | 预计工期 | 关键验收标准 |
+|---|---|---|---|---|
+| **Phase 0** | 测试基座与全控制面 Canary 目录隔离 | ✅ 已完成（`41c66a3`） | 0.5~1 天 | 全控制面收口 `native_drive_subdir()` + 缓存键含 `subdir` + Canary 写边界校验 + 内存 Mock Drive v3 API 测试桩就绪 |
+| **Phase 1** | 统一 VM 侧 Drive API 客户端 `native_drive_client.py` | ✅ 已完成（`bead3ff`） | 1~1.5 天 | 纯 stdlib 实现；单测覆盖 401 续期、`308`/`Range` 断点续传、预生成 ID 幂等、同名不删旧、冲突副本、MD5 校验、凭据脱敏 |
+| **Phase 2** | `node_persistence.py` 插件与 `env-cache` 去 rclone | ✅ 已完成（`6273748`） | 1 天 | 替换 `Remote` 实现、`mcp.py` 下发新模块与 `drive-auth.json`；插件与 `env-cache` 回归单测全绿，零 `rclone` 调用 |
+| **Phase 2.5** | **真实 L4 无挂载最小启动验证（新增）** | ✅ 已通过（`7763fdb`） | **0.5 天** | 独立 Canary Studio 双账号真实 NVIDIA L4 无 `fuse3`、无 `rclone` 持续存活 > 30 分钟未被回收，验证记录见下文 |
+| **Phase 3** | 本地工作目录与 SQLite 持久化同步守护 `native_drive_sync.py` | 待开始 | 2 天 | SQLite WAL 队列、崩溃幂等恢复、SQLite 快照上传、防半写、`input/` 双阈值磁盘保护、`5573` Bearer 鉴权、`native_models.py` 对接 + 完整单测 |
+| **Phase 4** | 全链路停机排空、探针、Watchdog、清理与精确归因 | 待开始 | 2 天 | `instance_routes.py` / `native.py` / `scheduler.py` / `scheduler_watchdog.py` 统一接入 `ensure_native_drained()`；`runtime_worker.py` 与 `native_runtime.py` 彻底去 `5572`/`rclone`/`fuse3`；`native_outputs.py` 补 `appProperties` 与 `by_file_id` 双轨归因；后端全量 pytest 通过 |
+| **Phase 5** | `drive_mount` 收敛、前端同步状态与 CLI/文档更新 | 待开始 | 1 天 | 旧 `drive_mount` 平滑迁移至 `local`；前端展示待同步数/失败数/最近同步时间；CLI 兼容；更新 `NATIVE_COMFYUI.md` 与 `RUNTIME_PROTOCOL.md` |
+| **Phase 6** | 独立 Canary Studio 真实 L4 生产前全量验收 | 待开始 | 1 天 | 见下方 7 项端到端验收清单全部通过后，再合入 `main` 部署生产 |
 
-### Phase 2.5 真实 L4 无挂载验证记录（2026-12-12）
+### Phase 2.5 真实 L4 无挂载验收记录（2026-12-12）
 
-- **测试环境**：bero 独立 Canary Compose（`colab-gpu-studio-canary`，独立 SQLite 克隆库与网络，`NATIVE_DRIVE_SUBDIR=native-comfy-canary`，`NATIVE_DISABLE_RCLONE_MOUNT=1`，`models/` 只读，`connection_mode=native_ssh`，`model_storage_mode=local`）。
-- **账号 1（`26153643`，十一）**：
-  - 端点 `gpu-l4-s-asso1b0-2675rwv4rcl8o`（实测 `NVIDIA L4, 23034 MiB`），85.1s 达到 `native_ready=true`（`native_system=0.0s`、`native_drive=0.0s`、`comfy_start=26.3s`）；
-  - 实机校验：`fuse3` 未安装、`which rclone=null`、无 `/content/ai-studio/native/rclone` 与 `/drive`、无 `rclone`/`fuse` 进程与挂载点；`node_persistence` 经纯 Drive API v3 完成 `native-comfy-canary/plugins/` 与 `env-cache/` 备份（`durable=true`、`generation=3f7a7264...`）；
-  - **持续存活**：就绪后稳定运行 **31m 53s**（分配后 **36m 16s**，31 次 60s 采样 Colab 分配列表 + `/api/gpu/native/status` + `/system_stats` 全绿，`comfy_pid=1292` / `watchdog_pid=1461` 零重启），手动停止后分配清零（`count=0`）。
-- **账号 2（`2a67d49a`，十五）**：
-  - 首次分配遇到 Colab 上游 503 后自动重试成功，端点 `gpu-l4-s-asso1c0-1g8o88o02aylw`（实测 `NVIDIA L4, 23034 MiB`），约 69s 达到 `native_ready=true`（`native_plugins_restore=9.3s`，`native_env_cache=8.3s` 经纯 Drive API v3 命中缓存并匹配 `generation=3f7a7264...`）；
-  - 实机校验：同样确认零 `fuse3`、零 `rclone`、零 FUSE 挂载、`mountless_mode=true`、`native_drive_subdir=native-comfy-canary`；
-  - **持续存活**：分配后稳定运行 **36m 00s**（就绪后约 **34m 39s**，所有采样全绿，`comfy_pid=1235` / `watchdog_pid=1405` 零重启），手动停止后分配清零（`count=0`）。
-- **零污染与清理复核**：双账号残留分配均为 0；Drive 生产目录 `native-comfy/` 下全部子目录 `modifiedTime` 与测试前完全一致（零触碰）；Canary 容器、目录与临时镜像已全部拆除，生产 Studio（`v0.5.2-f36b853`）健康检查 200 未受影响。
-- **结论**：彻底去除 `fuse3` 与 `rclone mount` 后，真实 Colab L4 原生 ComfyUI 恢复长时稳定存活，且 Drive API v3 插件恢复与 `env-cache` 命中端到端打通，满足进入 **Phase 3** 的全部前提。
+#### 1. 验收环境与隔离边界
+- **验证宿主与部署方式**：`bero` 独立 Canary Compose（项目名 `colab-gpu-studio-canary`，监听 `127.0.0.1:18788`，独立 Docker 网段 `10.231.99.0/24`，不接入 `ai-net` / `sillytavern` / `studio-comfy`）。
+- **独立数据与配置**：热备份克隆独立 SQLite 库（清空历史实例/租约/任务并移除 `telegram-notify` 与生产工作区缓存设置），设置 `NATIVE_DRIVE_SUBDIR=native-comfy-canary`、`NATIVE_DISABLE_RCLONE_MOUNT=1`、`NATIVE_COMFY_IDLE_MINUTES=45`、`NATIVE_COMFY_MAX_RUNTIME_MINUTES=90`；启动前校验 `is_models_readonly() == True`，`connection_mode=native_ssh`，`model_storage_mode=local`。
+- **离线自动化回归**：新增 `tests/gpu/test_native_mountless_boot.py`（6 项测试覆盖并行/串行无挂载启动、零 `fuse3`/`rclone`、Canary 目录与 `models/` 传递、拒绝 `drive_mount`、无 `5572` 探针），相关 303 项 pytest 回归与 `ruff check` 全部通过（提交 `7763fdb`）。
+
+#### 2. 双账号真机 L4 实测结果
+
+| 维度 | 账号 1（`26153643`，十一） | 账号 2（`2a67d49a`，十五） |
+|---|---|---|
+| **验收窗口（UTC / 北京时间）** | `14:25:12Z–15:05:01Z`（`22:25–23:05 CST`） | `15:05:28Z–15:42:25Z`（`23:05–23:42 CST`） |
+| **Job / Lease / Instance** | `698e733c` / `09630c3f` / `b05e2593` | `e67de134` / `3412deaf`（首轮 503 后重试）/ `022e71bd` |
+| **Colab 端点与实测 GPU** | `gpu-l4-s-asso1b0-2675rwv4rcl8o` · `NVIDIA L4 (23034 MiB)` | `gpu-l4-s-asso1c0-1g8o88o02aylw` · `NVIDIA L4 (23034 MiB)` |
+| **启动耗时与关键阶段** | 85.1s 就绪（`native_system=0.0s`、`native_drive=0.0s`、`native_models=3.6s`、`native_plugins_restore=1.2s`、`native_python=25.4s`、`native_env_cache=1.4s`、`native_plugins_deps=6.6s`、`comfy_start=26.3s`、`native_tunnel=4.8s`） | ~69s 就绪（`native_system=0.0s`、`native_drive=0.0s`、`native_models=3.2s`、`native_plugins_restore=9.3s`、`native_python=17.5s`、`native_env_cache=8.3s` **命中缓存跳过依赖安装**、`comfy_start=26.1s`、`native_tunnel=4.7s`） |
+| **Drive API v3 插件与缓存** | 首次建立 `native-comfy-canary/plugins/` 与 `env-cache/`，`durable=true`、`backup_failed=false`、`generation=3f7a7264...` | 经纯 Drive API v3 恢复 `generation=3f7a7264...` 并命中 `env-cache`，`durable=true`、`backup_failed=false` |
+| **实机零 FUSE / 零 rclone 核验** | `fuse3=not-installed`、`which rclone=null`、无 `/content/ai-studio/native/{rclone,drive}`、`rclone_or_fuse_procs=[]`、`fuse_or_studio_mounts=[]`、`mountless_mode=true`、`auth_subdir=native-comfy-canary` | 同左（全部一致），`mountless_mode=true`、`auth_subdir=native-comfy-canary` |
+| **持续存活时长与稳定性** | **就绪后 31m 53s / 分配后 36m 16s**（31 次 60s 采样全绿：Colab 分配存在 + `ready=true` + `/system_stats=200`；`comfy_pid=1292`、`watchdog_pid=1461`、`boot_id=22b3b9b9...` 全程零重启） | **分配后 36m 00s / 就绪后约 34m 39s**（所有 60s 采样全绿：Colab 分配存在 + `ready=true` + `/system_stats=200`；`comfy_pid=1235`、`watchdog_pid=1405`、`boot_id=ec693864...` 全程零重启） |
+| **停机与释放复核** | 手动停止返回 202，Colab 分配列表归零（`count=0`） | 手动停止返回 202，11s 内 Colab 分配列表归零（`count=0`） |
+
+#### 3. 零污染复核与结论
+- [x] **Colab 零残留**：验收结束后复核双账号 `list_runtime_inventory()` 均为 `0`。
+- [x] **生产 Drive 零触碰**：验收前后对比 `AI-Studio/owner/native-comfy/` 全部 8 个子目录（`custom_nodes`、`env-cache`、`input`、`output`、`plugins`、`user`、`warmup`、`workflows-archived`）的 `modifiedTime` 完全一致；仅新增隔离目录 `AI-Studio/owner/native-comfy-canary/{env-cache,plugins}`。
+- [x] **Canary 彻底清理与生产健康**：已拆除 `colab-gpu-studio-canary` 容器/网络、删除 `/opt/colab-gpu-studio-canary` 及临时镜像 `colab-gpu-studio:canary-p25`；生产 Studio（`v0.5.2-f36b853`，`127.0.0.1:8788`）健康检查 `200` 未受影响。
+- **验收结论**：彻底去除 `fuse3` 与 `rclone mount` 后，真实 Colab L4 原生 ComfyUI 在双账号下均恢复 > 30 分钟长时稳定运行，且纯 Drive API v3 插件备份/恢复与 `env-cache` 命中端到端跑通，正式具备进入 **Phase 3** 的全部前提。
 
 ### Phase 6 独立 Canary 端到端验收清单
 
