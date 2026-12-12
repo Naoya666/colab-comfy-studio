@@ -24,9 +24,11 @@ from .repository import Repository
 from .train_fizgig_backend import FIZGIG_WEB_PORT, FizgigBackend
 from .train_recipes import (
     detect_base_model_warnings,
+    native_model_mounts,
     normalize_arch,
     resolve_base_models_for_owner,
     resolve_custom_models_for_owner,
+    unique_model_mounts,
 )
 from .train_repository import (
     ACTIVE_FIZGIG_SESSION_STATES,
@@ -98,7 +100,10 @@ class FizgigSessionService:
                 })
             else:
                 raise APIError("VALIDATION_ERROR", f"不支持的挂载 LoRA 来源：{source_kind}", 422)
-        return out
+        for lora in out:
+            if not lora.get("drive_file_id") and not lora.get("download_url"):
+                raise APIError("MODEL_UNAVAILABLE", f"待修 LoRA {lora['filename']} 没有可用的下载来源", 422)
+        return unique_model_mounts(out)
 
     def _resolve_requested_spec(self, raw_spec: Mapping[str, Any] | str | None, arch_list: list[str]) -> dict[str, Any]:
         min_vram = max((TRAINING_ARCH_MIN_VRAM_GB.get(normalize_arch(a), 15) for a in arch_list), default=15)
@@ -190,6 +195,7 @@ class FizgigSessionService:
         include_optional_roles = [
             str(r).strip() for r in (body.get("include_optional_roles") or []) if isinstance(r, str) and r.strip()
         ]
+        native_model_mounts(base_models_by_arch, extra_models, include_optional_roles)
         return {
             "enabled": True,
             "connection_mode": SSH,

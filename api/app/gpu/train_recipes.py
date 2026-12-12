@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from pathlib import PurePosixPath
 from typing import Any
+
+from app.common import APIError
 
 from . import native_presets, rates
 from .train_repository import GPU_VRAM_GB, TRAINING_ARCH_MIN_VRAM_GB
@@ -714,32 +717,31 @@ def resolve_base_models_for_owner(
         matched_row: dict[str, Any] | None = None
         custom_url: str | None = None
         custom_source_mode: str | None = None
-        is_override = False
-        if isinstance(override, str) and override.strip():
-            matched_row = by_id.get(override.strip()) or by_filename.get(override.strip().lower())
-            if matched_row is not None:
-                is_override = True
+        selector = ""
+        if isinstance(override, str):
+            selector = override.strip()
+            if selector:
+                matched_row = by_id.get(selector) or by_filename.get(selector.lower())
         elif isinstance(override, Mapping):
             oid = str(override.get("model_id") or "").strip()
             ofname = str(override.get("filename") or "").strip().lower()
-            if oid and oid in by_id:
-                matched_row = by_id[oid]
-                is_override = True
-            elif ofname and ofname in by_filename:
-                matched_row = by_filename[ofname]
-                is_override = True
+            selector = oid or ofname
+            # An explicit library ID must not fall back to a different row with the same name.
+            matched_row = by_id.get(oid) if oid else by_filename.get(ofname)
             if isinstance(override.get("download_url"), str) and override["download_url"].strip():
                 custom_url = override["download_url"].strip()
-                is_override = True
             if isinstance(override.get("source_mode"), str) and override["source_mode"].strip() in {
                 "external_first",
                 "drive_first",
             }:
                 custom_source_mode = override["source_mode"].strip()
 
-        if matched_row is None:
+        is_override = bool(selector or custom_url)
+        if selector and (not matched_row or matched_row.get("state") not in {"ready", "remote_only"}):
+            raise APIError("MODEL_NOT_FOUND", f"槽位 {role} 的模型 {selector} 不存在或尚未就绪，请重新选择", 404)
+        if not is_override:
             matched_row = by_filename.get(default_entry["filename"].lower())
-        if matched_row is None:
+        if not is_override and matched_row is None:
             for alt_name in default_entry.get("alt_filenames") or ():
                 cand = by_filename.get(str(alt_name).strip().lower())
                 if cand is not None:
@@ -752,16 +754,18 @@ def resolve_base_models_for_owner(
             or (matched_row.get("download_url") if matched_row else None)
             or (None if is_override and matched_row is not None else default_entry.get("download_url"))
         )
+        if is_override and not in_drive and not ext_url:
+            raise APIError("MODEL_UNAVAILABLE", f"槽位 {role} 的自定义模型没有可用的下载来源", 422)
         fname = (matched_row.get("filename") if matched_row else None) or default_entry["filename"]
         sha = (
             (matched_row.get("sha256") or matched_row.get("expected_sha256"))
             if matched_row
-            else default_entry.get("sha256")
+            else (None if custom_url else default_entry.get("sha256"))
         )
         size = (
             (matched_row.get("size") or matched_row.get("expected_size"))
             if matched_row
-            else default_entry.get("size")
+            else (None if custom_url else default_entry.get("size"))
         )
         computed_approx_gb = default_entry.get("approx_gb", 0.0)
         if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0:
@@ -801,6 +805,77 @@ def resolve_base_models_for_owner(
             "ready": bool(in_drive or ext_url),
         }
     return resolved
+
+
+def unique_model_mounts(entries: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The worker flattens each mount directory. Only share a path for the same weights."""
+    by_name: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        name = PurePosixPath(str(entry["filename"])).name
+        key = name.casefold()
+        prev = by_name.get(key)
+        if prev is None:
+            by_name[key] = {**entry, "filename": name}
+            continue
+        if prev.get("sha256") and entry.get("sha256"):
+            same = prev["sha256"].lower() == entry["sha256"].lower()
+        else:
+            # A shared fallback URL alone cannot identify two different Drive files.
+            sources = ("model_id", "drive_file_id", "download_url")
+            same = any(prev.get(k) for k in sources) and all(prev.get(k) == entry.get(k) for k in sources)
+        incompatible_size = any(
+            prev.get(k) and entry.get(k) and prev[k] != entry[k] for k in ("size", "size_bytes")
+        )
+        if not same or incompatible_size or prev["filename"] != name:
+            raise APIError(
+                "MODEL_FILENAME_CONFLICT",
+                f"挂载文件名冲突：{name}。请移除其中一个模型或在模型库中改名后重试。",
+                422,
+            )
+        for field in ("sha256", "size", "size_bytes"):
+            if not prev.get(field) and entry.get(field):
+                prev[field] = entry[field]
+        if prev.get("optional") and not entry.get("optional"):
+            prev["optional"] = False
+    return list(by_name.values())
+
+
+def native_model_mounts(
+    by_arch: Mapping[str, Any], extra_models: list[dict], optional_roles: list[str],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    """Use identical optional-role selection and filename checks at preview and launch."""
+    entries = []
+    paths: dict[str, dict[str, str]] = {}
+    for arch, components in by_arch.items():
+        if not isinstance(components, Mapping):
+            continue
+        paths[arch] = {}
+        for role, entry in components.items():
+            if not isinstance(entry, Mapping) or not entry.get("filename"):
+                continue
+            if (entry.get("optional") and not entry.get("default_enabled_native")
+                    and role not in optional_roles and f"{arch}:{role}" not in optional_roles):
+                continue
+            entries.append(entry)
+            paths[arch][role] = PurePosixPath(entry["filename"]).name
+    return unique_model_mounts([*entries, *extra_models]), paths
+
+
+def headless_model_mounts(
+    components: Mapping[str, Any], config: Mapping[str, Any], runtime_params: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    want_speed = (
+        runtime_params.get("use_speed_lora_preview")
+        and int(config.get("sample_every_n_epochs") or 0) > 0
+        and any(str(p).strip() for p in config.get("sample_prompts") or [])
+    )
+    selected = {
+        role: entry for role, entry in components.items()
+        if isinstance(entry, Mapping) and entry.get("filename")
+        and (not entry.get("optional") or (role == "speed_lora" and want_speed))
+    }
+    paths = {role: PurePosixPath(entry["filename"]).name for role, entry in selected.items()}
+    return unique_model_mounts(selected.values()), paths
 
 
 _ROLE_EXPECTED_CATEGORIES: dict[str, set[str]] = {
@@ -847,7 +922,6 @@ def resolve_custom_models_for_owner(
     max_items: int = 12,
 ) -> list[dict[str, Any]]:
     """Resolve user-picked extra ModelLibrary entries for free-form Native Fizgig mounting."""
-    from app.common import APIError
 
     if not model_ids:
         return []
@@ -918,7 +992,6 @@ def bind_base_model_preset_to_library(
     - ``remote_only``: binds external HuggingFace URLs as zero-quota virtual entries.
     - ``import_drive``: registers entries and enqueues background Drive caching for non-ready items.
     """
-    from app.common import APIError
 
     from .model_library import ModelLibrary
 

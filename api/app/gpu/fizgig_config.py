@@ -12,18 +12,20 @@ import os
 import socket
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
 from app import offline
+from app.api_access import gateway_hosts_overlap
 from app.common import APIError
 from app.config import settings
 from app.db import utc_isoformat, utcnow
 
 from . import native_config
+from .google import GoogleService
 from .model_library import ModelLibrary
 from .train_repository import ACTIVE_FIZGIG_SESSION_STATES, TrainRepository
 
@@ -147,32 +149,25 @@ def _load_db_row(store_or_repo, owner: str = "owner", *, use_cache: bool = True)
     return valid
 
 
-def _origin_tuple(url: str) -> tuple[str, str, int] | None:
-    text = (url or "").strip()
-    if not text:
-        return None
-    parsed = urlsplit(text)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return None
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    return (parsed.scheme.lower(), parsed.hostname.lower(), int(port))
-
-
 def _normalize_public_url(raw: str, *, store_or_repo=None, owner: str = "owner") -> str:
     text = (raw or "").strip().rstrip("/")
     if not text:
         return ""
     if "://" not in text:
         text = "https://" + text
-    parsed = urlsplit(text)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError as exc:
+        raise APIError("FIZGIG_SETUP_INPUT", "原生 Fizgig 域名或端口格式无效", 422) from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or port == 0:
         raise APIError("FIZGIG_SETUP_INPUT", "原生 Fizgig 网页域名必须是有效的 http(s):// 源地址", 422)
     if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
         raise APIError("FIZGIG_SETUP_INPUT", "原生 Fizgig 网页域名请只填写协议和域名（不要带路径、参数或账号密码）", 422)
+    if parsed.scheme == "http" and not native_config._is_local_hostname(parsed.hostname):
+        raise APIError("FIZGIG_SETUP_INPUT", "独立域名请使用 HTTPS，本机调试可使用 localhost 或回环地址", 422)
     normalized = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}".rstrip("/")
-    target_origin = _origin_tuple(normalized)
-    site_origin = _origin_tuple(settings.site_url or "")
-    if target_origin and site_origin and target_origin == site_origin:
+    if gateway_hosts_overlap(normalized, settings.site_url):
         raise APIError(
             "FIZGIG_SETUP_INPUT",
             f"原生 Fizgig 域名不能与 Studio 主站地址（{settings.site_url}）相同，请使用独立子域名",
@@ -180,8 +175,7 @@ def _normalize_public_url(raw: str, *, store_or_repo=None, owner: str = "owner")
         )
     if store_or_repo is not None:
         native_url = native_config.public_url(store_or_repo, owner)
-        native_origin = _origin_tuple(native_url)
-        if target_origin and native_origin and target_origin == native_origin:
+        if gateway_hosts_overlap(normalized, native_url):
             raise APIError(
                 "FIZGIG_SETUP_INPUT",
                 f"原生 Fizgig 域名不能与原生 ComfyUI 域名（{native_url}）相同，请使用独立子域名",
@@ -318,6 +312,17 @@ def resolve(
                 updated_at=None,
             )
 
+    # A legacy setting or a changed SITE_URL must never take over the main site.
+    if resolved.entry_mode == "domain":
+        try:
+            conflict = gateway_hosts_overlap(resolved.public_url, settings.site_url) or gateway_hosts_overlap(
+                resolved.public_url, native_config.public_url(store, owner)
+            )
+        except ValueError:
+            conflict = True
+        if conflict:
+            resolved = replace(resolved, entry_mode="unconfigured", public_url="")
+
     if can_cache:
         with _CACHE_LOCK:
             _RESOLVED_CACHE[cache_key] = (now, resolved)
@@ -353,6 +358,21 @@ def ensure_no_active_session(repo, owner: str) -> None:
         )
 
 
+def _drive_storage_connected(repo, owner: str) -> bool:
+    # storage_account() also returns a deterministic ID before the first OAuth grant.
+    try:
+        account_id = ModelLibrary(repo, owner).storage_account()
+        if not account_id:
+            return False
+        account = repo.get("accounts", account_id, owner)
+        if account and account.get("archived"):
+            return False
+        auth = GoogleService(repo, owner, account_id=account_id).status()
+        return bool((auth.get("drive") or {}).get("connected"))
+    except Exception:
+        return False
+
+
 def public_setup(
     repo,
     owner: str = "owner",
@@ -361,11 +381,6 @@ def public_setup(
 ) -> dict[str, Any]:
     cfg = resolve(repo, owner, use_cache=False)
     prereq = native_config._prerequisites(repo, owner)
-    drive_account_id = None
-    try:
-        drive_account_id = ModelLibrary(repo, owner).storage_account()
-    except Exception:
-        drive_account_id = None
     return {
         "enabled": bool(settings.lora_training_enabled and settings.lora_fizgig_native_enabled),
         "entry_mode": cfg.entry_mode,
@@ -393,7 +408,7 @@ def public_setup(
             **prereq,
             "lora_training_enabled": bool(settings.lora_training_enabled),
             "fizgig_native_enabled": bool(settings.lora_fizgig_native_enabled),
-            "drive_storage_configured": bool(drive_account_id),
+            "drive_storage_configured": _drive_storage_connected(repo, owner),
         },
     }
 
@@ -523,20 +538,16 @@ def diagnose_setup(
 
     eligible = prereq["native_ssh_eligible_accounts"]
     reasons = (item["reason_code"] for item in prereq["native_ssh_account_eligibility"].values())
-    drive_account = None
-    try:
-        drive_account = ModelLibrary(repo, owner).storage_account()
-    except Exception:
-        drive_account = None
+    drive_connected = _drive_storage_connected(repo, owner)
 
-    if eligible > 0 and drive_account:
+    if eligible > 0 and drive_connected:
         checks.append({
             "id": "accounts",
             "label": "Colab Native SSH 与 Drive 账号",
             "status": "pass",
             "detail": f"已有 {eligible} 个 Native SSH 合格账号，且已绑定 Google Drive 存储账号",
         })
-    elif not drive_account:
+    elif not drive_connected:
         checks.append({
             "id": "accounts",
             "label": "Colab Native SSH 与 Drive 账号",

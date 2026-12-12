@@ -29,6 +29,7 @@ from .train_recipes import (
     bind_base_model_preset_to_library,
     estimate_training_cu,
     get_recipe,
+    headless_model_mounts,
     list_recipes_payload,
     normalize_arch,
     resolve_base_models_for_owner,
@@ -161,6 +162,7 @@ class TrainRunService:
         )
         caps = self.backend.capabilities_for(arch, spec)
         runtime_params = self.backend.resolve_runtime_params(arch, normalized_cfg, spec)
+        headless_model_mounts(base_models, normalized_cfg, runtime_params)
 
         inst_svc = InstanceService(self.repo, config=GpuConfig.from_env(), clock=self.clock)
         slot = inst_svc.training_slot_status(self.owner_id)
@@ -686,6 +688,7 @@ class TrainRunService:
             spec = self._resolve_spec(body.get("requested_spec") or pdata.get("requested_spec"), arch)
             validated_cfg = self.backend.validate_config(arch, cfg, spec, base_models=pdata.get("base_models"))
             runtime_params = self.backend.resolve_runtime_params(arch, validated_cfg, spec)
+            headless_model_mounts(pdata.get("base_models") or {}, validated_cfg, runtime_params)
 
             explicit_account_id = str(body.get("account_id") or pdata.get("account_id") or "").strip() or None
             reuse_instance_id: str | None = None

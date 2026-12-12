@@ -187,6 +187,9 @@ async def test_native_status_wait_until_ready_blocks_when_booting_and_exits_fast
     # Case A: Booting -> Ready
     seq = iter(
         [
+            {"ready": False, "state": "allocating"},
+            {"ready": False, "state": "preparing"},
+            {"ready": False, "state": "loading"},
             {"ready": False, "state": "running", "stage": "native_plugins_deps", "events": []},
             {"ready": False, "state": "running", "stage": "comfy_start", "events": []},
             {"ready": True, "state": "running", "stage": "ready", "gpu_reported": "L4", "events": []},
@@ -202,6 +205,23 @@ async def test_native_status_wait_until_ready_blocks_when_booting_and_exits_fast
     assert not is_err, data
     assert data["ready"] is True
     assert data["gpu_reported"] == "L4"
+
+    # A restart has its own phase even after the bootstrap job completed.
+    from app.gpu.native_restart import RESTART_PHASES
+
+    seq = iter([
+        *({"ready": False, "state": "completed", "restart": {"phase": phase}} for phase in RESTART_PHASES),
+        {"ready": True, "state": "completed", "restart": {"phase": "succeeded"}},
+    ])
+    assert cli.main(["native", "status", "--wait"], client=studio) == 0
+    assert json.loads(capsys.readouterr().out)["ready"] is True
+    seq = iter([{
+        "ready": False, "state": "completed", "instance_id": "instance",
+        "restart": {"phase": "failed", "instance_id": "instance", "error": "restart failed"},
+    }])
+    with pytest.raises(StudioClientError) as exc:
+        studio.wait_native_ready(return_if_idle=True)
+    assert exc.value.code == "NATIVE_RESTART_FAILED"
 
     # Case B: Idle -> returns immediately without waiting for timeout
     calls = {"n": 0}

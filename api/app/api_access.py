@@ -221,6 +221,19 @@ def _extract_query_token(query_bytes: bytes) -> tuple[str | None, bytes]:
     return found, urlencode(kept).encode("ascii")
 
 
+def gateway_hosts_overlap(first: str, second: str) -> bool:
+    """Host routing cannot distinguish schemes or two implicit default ports."""
+    if not first or not second:
+        return False
+    a, b = urlsplit(first), urlsplit(second)
+    if not a.hostname or not b.hostname or a.hostname.rstrip(".") != b.hostname.rstrip("."):
+        return False
+    a_default = 443 if a.scheme == "https" else 80
+    b_default = 443 if b.scheme == "https" else 80
+    a_port, b_port = a.port or a_default, b.port or b_default
+    return a_port == b_port or (a_port == a_default and b_port == b_default)
+
+
 def match_gateway_route(
     scope: dict,
     *,

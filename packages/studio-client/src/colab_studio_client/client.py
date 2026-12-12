@@ -727,11 +727,14 @@ class StudioClient:
             "validating",
             "waiting_for_capacity",
             "allocating",
+            "preparing",
+            "loading",
             "starting",
             "running",
             "restarting",
             "pending",
         }
+        restart_phases = {"checking", "syncing", "rebooting", "recovering"}
         deadline = time.monotonic() + timeout
         while True:
             status = self.native_status()
@@ -741,17 +744,23 @@ class StudioClient:
                 return status
             job = status.get("job") if isinstance(status.get("job"), dict) else {}
             state = status.get("state") or job.get("state")
-            if state in {"failed", "cancelled"}:
+            restart = status.get("restart") if isinstance(status.get("restart"), dict) else {}
+            phase = restart.get("phase") or restart.get("state")
+            restarting = phase in restart_phases or phase in active_states
+            if not restarting and state in {"failed", "cancelled"}:
                 raise StudioClientError(
                     status.get("error") or job.get("error_message") or f"原生 ComfyUI 启动失败：{state}",
                     code=status.get("error_code") or job.get("error_code") or "NATIVE_START_FAILED",
                     detail=status,
                 )
-            if return_if_idle:
-                restart = status.get("restart") if isinstance(status.get("restart"), dict) else {}
-                restart_state = restart.get("state")
-                if state not in active_states and restart_state not in active_states:
-                    return status
+            if return_if_idle and state not in active_states and not restarting:
+                if phase == "failed" and status.get("instance_id") and restart.get("instance_id") == status["instance_id"]:
+                    raise StudioClientError(
+                        str(restart.get("error") or "原生 ComfyUI 重启失败"),
+                        code="NATIVE_RESTART_FAILED",
+                        detail=status,
+                    )
+                return status
             if time.monotonic() >= deadline:
                 raise StudioClientError("等待原生 ComfyUI 就绪超时", code="WAIT_TIMEOUT", detail=status, retryable=True)
             time.sleep(poll_interval)

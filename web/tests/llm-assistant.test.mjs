@@ -7,6 +7,17 @@ import { join } from 'node:path';
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const read = (rel) => readFileSync(join(webRoot, rel), 'utf8');
 
+test('JobsPage searches the full prompt history and clears only the confirmed IDs', () => {
+  const jobs = read('src/pages/JobsPage.tsx');
+  assert.match(jobs, /q: query\.trim\(\)/);
+  assert.match(jobs, /include_summary: true/);
+  assert.match(jobs, /loadLlmHistory\(nextOffset\)/);
+  assert.match(jobs, /const ids = llmPage\?\.terminal_ids/);
+  assert.match(jobs, /executeClearLlmHistory\(action\.ids\)/);
+  assert.match(jobs, /clearLlmGenerations\(\{ generation_ids: ids \}\)/);
+  assert.doesNotMatch(jobs, /clearLlmGenerations\(\{\}\)/);
+});
+
 test('LlmApiSettings is wired into SettingsPage integrations section with separated models/test actions', () => {
   const settings = read('src/pages/SettingsPage.tsx');
   const llmSettings = read('src/components/LlmApiSettings.tsx');

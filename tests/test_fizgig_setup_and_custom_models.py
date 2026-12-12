@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from app.common import APIError
 from app.config import settings
 from app.db import Store
 from app.gpu import fizgig_config, native_config, native_relay
@@ -15,6 +16,7 @@ from app.gpu.repository import Repository
 from app.gpu.train_recipes import (
     detect_base_model_warnings,
     list_recipes_payload,
+    native_model_mounts,
     resolve_base_models_for_owner,
     resolve_custom_models_for_owner,
 )
@@ -448,3 +450,102 @@ def test_g4_vram_and_capability_matrix_consistency(fizgig_env):
     assert l4_krea["resolved_auto_precision"] == "int8"
     assert l4_krea["resolved_auto_block_swap"] == 8
     assert "bf16" not in l4_krea["allowed_precisions"]
+
+
+def test_domain_setup_protects_studio_and_both_gateways(fizgig_env, monkeypatch):
+    _, store, repo, _ = fizgig_env
+    monkeypatch.setattr(settings, "site_url", "http://studio.example.test")
+
+    def domain(url):
+        return fizgig_config.validate_setup_input(repo, "owner", {"entry_mode": "domain", "public_url": url})
+
+    for url in (
+        "https://STUDIO.example.test", "https://studio.example.test:443", "https://comfy.example.test:443",
+        "http://fg.example.test", "https://fg.example.test:invalid", "https://[bad",
+    ):
+        with pytest.raises(APIError) as exc:
+            domain(url)
+        assert exc.value.code == "FIZGIG_SETUP_INPUT"
+    assert domain("http://localhost:8787")["public_url"] == "http://localhost:8787"
+    assert domain("https://studio.example.test:9443")["public_url"].endswith(":9443")
+    saved = domain("https://fg.example.test")
+    fizgig_config.persist_setup(repo, "owner", saved)
+    with pytest.raises(APIError) as exc:
+        native_config.save_setup(repo, "owner", {"native_comfy_url": "https://fg.example.test:443"})
+    assert exc.value.code == "NATIVE_SETUP_INPUT"
+
+    # A previously accepted URL can also collide after SITE_URL changes.
+    fizgig_config.persist_setup(repo, "owner", {**saved, "public_url": "https://studio.example.test"})
+    assert not fizgig_config.dedicated_host_url(store)
+    assert not fizgig_config.public_setup(repo)["configured"]
+
+
+def test_drive_setup_requires_healthy_selected_account(fizgig_env, monkeypatch):
+    _, store, repo, _ = fizgig_env
+    monkeypatch.setattr(native_config, "_prerequisites", lambda *_: {
+        "real_gpu_enabled": True, "native_ssh_supported": True,
+        "native_ssh_eligible_accounts": 1, "native_ssh_account_eligibility": {},
+    })
+
+    def check(expected):
+        assert fizgig_config.public_setup(repo)["prerequisites"]["drive_storage_configured"] is expected
+        checks = fizgig_config.diagnose_setup(repo, "owner", relay_listening=True)["checks"]
+        assert next(c["status"] for c in checks if c["id"] == "accounts") == ("pass" if expected else "fail")
+
+    check(False)
+    seed = _seed_owner_with_models(store)
+    cred = {"purpose": "drive", "provider": "google", "encrypted_refresh_token": "mock",
+            "scope": "https://www.googleapis.com/auth/drive.file"}
+    repo.create("credentials", "owner", {**cred, "account_id": "unrelated"})
+    check(False)
+    row = repo.create("credentials", "owner", {**cred, "account_id": seed["account_id"]})
+    check(True)
+    repo.update("credentials", row["id"], {"revoked": True}, "owner")
+    check(False)
+
+
+def test_explicit_model_override_never_silently_uses_preset(fizgig_env):
+    _, store, repo, _ = fizgig_env
+    seed = _seed_owner_with_models(store)
+    svc = FizgigSessionService(store, "owner")
+    pending = repo.create("model_library", "owner", {"filename": "pending.safetensors", "state": "pending"})
+    missing = repo.create("model_library", "owner", {"filename": "missing.safetensors", "state": "ready"})
+
+    def preview(selector):
+        return svc.preview({"arch_list": ["anima"], "base_model_overrides": {"anima": {"dit": selector}}})
+
+    for selector in ("deleted", {"model_id": "deleted", "filename": "custom_anima_dit_fp16.safetensors"}, pending["id"]):
+        with pytest.raises(APIError) as exc:
+            preview(selector)
+        assert exc.value.code == "MODEL_NOT_FOUND"
+    with pytest.raises(APIError) as exc:
+        preview(missing["id"])
+    assert exc.value.code == "MODEL_UNAVAILABLE"
+    assert preview(seed["dit_id"])["mounted_base_models"]["anima"]["dit"]["drive_file_id"] == "drv_custom_dit_01"
+
+
+def test_fizgig_rejects_distinct_weights_at_same_path_before_launch(fizgig_env):
+    _, store, repo, _ = fizgig_env
+    seed = _seed_owner_with_models(store)
+    svc = FizgigSessionService(store, "owner")
+    other = repo.create("model_library", "owner", {
+        "filename": "custom_anima_dit_fp16.safetensors", "state": "ready", "drive_file_id": "different",
+    })
+    ids = [seed["dit_id"], other["id"]]
+    for body in (
+        {"arch_list": [], "extra_model_ids": ids},
+        {"arch_list": ["anima"], "base_model_overrides": {"anima": {"dit": ids[0]}}, "extra_model_ids": ids[1:]},
+        {"arch_list": [], "mounted_loras": [{"source_kind": "model_library", "id": mid} for mid in ids]},
+    ):
+        with pytest.raises(APIError) as exc:
+            svc.preview(body)
+        assert exc.value.code == "MODEL_FILENAME_CONFLICT"
+        with pytest.raises(APIError) as exc:
+            svc.start_session(body, idempotency_key="conflict")
+        assert exc.value.code == "MODEL_FILENAME_CONFLICT"
+    assert not repo.list("jobs", "owner")
+    svc.preview({"arch_list": ["anima"], "base_model_overrides": {"anima": {"dit": ids[0]}}, "extra_model_ids": ids[:1]})
+    preview = svc.preview({"arch_list": ["anima", "krea2"]})
+    entries, names = native_model_mounts(preview["mounted_base_models"], [], [])
+    assert names["anima"]["vae"] == names["krea2"]["vae"]
+    assert sum(item["filename"] == names["anima"]["vae"] for item in entries) == 1

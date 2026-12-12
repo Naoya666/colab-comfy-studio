@@ -26,6 +26,7 @@ from .native import close_ssh_session
 from .native_connection import SSH
 from .native_ssh import normalize_host_keys
 from .train_fizgig_backend import FIZGIG_REMOTE_ROOT, FIZGIG_WEB_PORT, FizgigBackend
+from .train_recipes import headless_model_mounts, native_model_mounts, unique_model_mounts
 from .train_repository import (
     ACTIVE_FIZGIG_SESSION_STATES,
     TERMINAL_TRAIN_RUN_STATES,
@@ -307,9 +308,6 @@ class SchedulerTrainMixin:
                         secrets_payload["drive_token"] = tok
                         token_issued_at = self.clock()
 
-                base_models_list: list[dict[str, Any]] = []
-                model_paths_by_arch: dict[str, dict[str, str]] = {}
-
                 if is_native_fg:
                     assert fg_session is not None
                     # Pin Native SSH metadata on lease (no CF fallback)
@@ -325,52 +323,15 @@ class SchedulerTrainMixin:
                         lease_patch.update(ssh_host_pubkeys=None, fizgig_ready=False, native_ready=False)
                     lease = self._update("leases", lease["id"], lease_patch, owner_id)
 
-                    from pathlib import Path
-
-                    mounted_bm = fg_session.get("mounted_base_models") or {}
-                    include_opt_roles = set(fg_session.get("include_optional_roles") or [])
-                    seen_bm_filenames: set[str] = set()
-                    for a_name, comp_map in mounted_bm.items():
-                        if not isinstance(comp_map, dict):
-                            continue
-                        model_paths_by_arch[a_name] = {}
-                        for role, entry in comp_map.items():
-                            if not isinstance(entry, dict) or not entry.get("filename"):
-                                continue
-                            is_opt = bool(entry.get("optional", False))
-                            if (
-                                is_opt
-                                and not entry.get("default_enabled_native")
-                                and role not in include_opt_roles
-                                and f"{a_name}:{role}" not in include_opt_roles
-                            ):
-                                continue
-                            bm_spec = dict(entry)
-                            if use_signed_url and bm_spec.get("drive_file_id"):
-                                bm_spec["signed_drive_url"] = sign_caption_download_url(
-                                    job["id"], str(bm_spec["drive_file_id"]), ttl_seconds=ttl, now_epoch=self.clock()
-                                )
-                            base_name = Path(str(bm_spec["filename"])).name
-                            fname_key = base_name.strip().lower()
-                            if fname_key not in seen_bm_filenames:
-                                seen_bm_filenames.add(fname_key)
-                                base_models_list.append(bm_spec)
-                            model_paths_by_arch[a_name][role] = f"{FIZGIG_REMOTE_ROOT}/models/{base_name}"
-
-                    for extra in fg_session.get("extra_models") or []:
-                        if not isinstance(extra, dict) or not extra.get("filename"):
-                            continue
-                        extra_spec = dict(extra)
-                        extra_spec.setdefault("role", f"custom:{extra_spec.get('model_id') or extra_spec['filename']}")
-                        if use_signed_url and extra_spec.get("drive_file_id"):
-                            extra_spec["signed_drive_url"] = sign_caption_download_url(
-                                job["id"], str(extra_spec["drive_file_id"]), ttl_seconds=ttl, now_epoch=self.clock()
-                            )
-                        base_name = Path(str(extra_spec["filename"])).name
-                        fname_key = base_name.strip().lower()
-                        if fname_key not in seen_bm_filenames:
-                            seen_bm_filenames.add(fname_key)
-                            base_models_list.append(extra_spec)
+                    base_models_list, names_by_arch = native_model_mounts(
+                        fg_session.get("mounted_base_models") or {},
+                        fg_session.get("extra_models") or [],
+                        fg_session.get("include_optional_roles") or [],
+                    )
+                    model_paths_by_arch = {
+                        arch_name: {role: f"{FIZGIG_REMOTE_ROOT}/models/{name}" for role, name in names.items()}
+                        for arch_name, names in names_by_arch.items()
+                    }
 
                     # Datasets for native Fizgig
                     datasets_payload = []
@@ -435,7 +396,7 @@ class SchedulerTrainMixin:
                         "remote_port": int(fg_session.get("remote_port") or FIZGIG_WEB_PORT),
                         "base_models": base_models_list,
                         "datasets": datasets_payload,
-                        "imported_loras": list(fg_session.get("mounted_loras") or []),
+                        "imported_loras": unique_model_mounts(fg_session.get("mounted_loras") or []),
                         "prefs_json": prefs_json,
                         "webui_command": backend.render_webui_command(
                             venv_python=f"{FIZGIG_REMOTE_ROOT}/venv/bin/python",
@@ -451,28 +412,8 @@ class SchedulerTrainMixin:
                     bm_map = run.get("base_models") or {}
                     sample_prompts_list = [str(p).strip() for p in (cfg.get("sample_prompts") or []) if str(p).strip()]
                     sample_every = int(cfg.get("sample_every_n_epochs") or 0)
-                    want_speed_lora = bool(
-                        runtime_params.get("use_speed_lora_preview")
-                        and sample_every > 0
-                        and sample_prompts_list
-                    )
-                    local_model_paths: dict[str, str] = {}
-                    for role, entry in bm_map.items():
-                        if not isinstance(entry, dict) or not entry.get("filename"):
-                            continue
-                        is_opt = bool(entry.get("optional", False))
-                        if is_opt:
-                            if role == "speed_lora" and want_speed_lora:
-                                pass
-                            else:
-                                continue
-                        bm_spec = dict(entry)
-                        if use_signed_url and bm_spec.get("drive_file_id"):
-                            bm_spec["signed_drive_url"] = sign_caption_download_url(
-                                job["id"], str(bm_spec["drive_file_id"]), ttl_seconds=ttl, now_epoch=self.clock()
-                            )
-                        base_models_list.append(bm_spec)
-                        local_model_paths[role] = f"{FIZGIG_REMOTE_ROOT}/models/{bm_spec['filename']}"
+                    base_models_list, names = headless_model_mounts(bm_map, cfg, runtime_params)
+                    local_model_paths = {role: f"{FIZGIG_REMOTE_ROOT}/models/{name}" for role, name in names.items()}
 
                     snap = job.get("snapshot") or {}
                     manifest_items = list(snap.get("manifest_items") or [])
@@ -594,6 +535,37 @@ class SchedulerTrainMixin:
                         "graceful_upload_timeout_seconds": int(settings.lora_train_graceful_upload_timeout_seconds),
                     }
 
+                if use_signed_url:
+                    for model in [*base_models_list, *worker_payload.get("imported_loras", [])]:
+                        if model.get("drive_file_id"):
+                            model["signed_drive_url"] = sign_caption_download_url(
+                                job["id"], str(model["drive_file_id"]), ttl_seconds=ttl, now_epoch=self.clock()
+                            )
+                # The worker can begin downloading before start_training returns.
+                allowed_ids = sorted({
+                    str(fid)
+                    for fid in [
+                        *(bm.get("drive_file_id") for bm in base_models_list if isinstance(bm, dict)),
+                        *(
+                            it.get("drive_file_id")
+                            for ds in (worker_payload.get("datasets") or [])
+                            for it in (ds.get("items") or [])
+                            if isinstance(it, dict)
+                        ),
+                        *(
+                            lr.get("drive_file_id")
+                            for lr in (worker_payload.get("imported_loras") or [])
+                            if isinstance(lr, dict)
+                        ),
+                        *(
+                            sf.get("drive_file_id")
+                            for sf in (worker_payload.get("resume_state_files") or [])
+                            if isinstance(sf, dict)
+                        ),
+                    ]
+                    if fid
+                })
+                job = self._update("jobs", job["id"], {"train_allowed_file_ids": allowed_ids}, owner_id)
                 self._executor(job).start_training(
                     self._lease_handle(lease),
                     job,
@@ -605,29 +577,6 @@ class SchedulerTrainMixin:
                     "train_runtime_params": runtime_params,
                     "issued_upload_grants": {},
                     "synced_file_keys": [],
-                    "train_allowed_file_ids": sorted({
-                        str(fid)
-                        for fid in [
-                            *(bm.get("drive_file_id") for bm in base_models_list if isinstance(bm, dict)),
-                            *(
-                                it.get("drive_file_id")
-                                for ds in (worker_payload.get("datasets") or [])
-                                for it in (ds.get("items") or [])
-                                if isinstance(it, dict)
-                            ),
-                            *(
-                                lr.get("drive_file_id")
-                                for lr in (worker_payload.get("imported_loras") or [])
-                                if isinstance(lr, dict)
-                            ),
-                            *(
-                                sf.get("drive_file_id")
-                                for sf in (worker_payload.get("resume_state_files") or [])
-                                if isinstance(sf, dict)
-                            ),
-                        ]
-                        if fid
-                    }),
                 }
                 if token_issued_at is not None:
                     job_patch["train_drive_token_issued_at"] = token_issued_at

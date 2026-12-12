@@ -50,7 +50,7 @@ type TimelineDisplayEntry = JobDisplayEntry | LlmDisplayEntry;
 
 type PendingClearAction =
   | { kind: 'gpu'; title: string; description: string; request: JobClearRequest }
-  | { kind: 'llm'; title: string; description: string };
+  | { kind: 'llm'; title: string; description: string; ids: string[] };
 
 export function TasksPanel({
   jobs,
@@ -100,7 +100,10 @@ export function TasksPanel({
   const [filter, setFilter] = useState<Filter>('all');
   const [jobKind, setJobKind] = useState<'all' | 'reverse' | 'caption' | 'lora_train' | 'fizgig_native' | 'prompts'>('all');
   const [query, setQuery] = useState('');
-  const [llmItems, setLlmItems] = useState<LlmGeneration[]>([]);
+  const [llmPage, setLlmPage] = useState<Awaited<ReturnType<typeof listLlmGenerations>> | null>(null);
+  const llmItems = llmPage?.items || [];
+  const llmRequest = useRef<AbortController | null>(null);
+  const [llmRevision, setLlmRevision] = useState(0);
   const [llmLoading, setLlmLoading] = useState(false);
   const [llmError, setLlmError] = useState('');
   const [llmNotice, setLlmNotice] = useState('');
@@ -142,34 +145,48 @@ export function TasksPanel({
     });
   }, []);
 
-  const loadLlmHistory = useCallback(async (signal?: AbortSignal) => {
+  const loadLlmHistory = useCallback(async (offset = 0) => {
+    llmRequest.current?.abort();
+    const controller = new AbortController();
+    llmRequest.current = controller;
     setLlmLoading(true);
     setLlmError('');
     try {
-      const res = await listLlmGenerations(
-        {
-          limit: 100,
-        },
-        signal,
-      );
-      if (!signal?.aborted) setLlmItems(res.items);
+      const res = await listLlmGenerations({
+        q: query.trim(),
+        state: filter === 'all' ? null : filter === 'failed' ? 'failed_cancelled' : filter,
+        limit: 100,
+        offset,
+        include_summary: true,
+      }, controller.signal);
+      if (controller.signal.aborted) return;
+      setLlmPage((prev) => {
+        if (!offset || !prev) return res;
+        const items = new Map(prev.items.map((item) => [item.id, item]));
+        for (const item of res.items) items.set(item.id, item);
+        return { ...res, items: [...items.values()] };
+      });
     } catch (cause) {
-      if (!signal?.aborted) setLlmError(apiMessage(cause));
+      if (!controller.signal.aborted) setLlmError(apiMessage(cause));
     } finally {
-      if (!signal?.aborted) setLlmLoading(false);
+      if (!controller.signal.aborted) setLlmLoading(false);
     }
-  }, []);
+  }, [query, filter]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void loadLlmHistory(controller.signal);
-    return () => controller.abort();
-  }, [loadLlmHistory]);
+    setLlmPage(null);
+    setLlmLoading(true);
+    const timer = window.setTimeout(() => void loadLlmHistory(), query.trim() ? 200 : 0);
+    return () => {
+      window.clearTimeout(timer);
+      llmRequest.current?.abort();
+    };
+  }, [loadLlmHistory, query, llmRevision]);
 
   useEffect(() => {
     if (!removedLlmEvent?.id || removedLlmEvent.seq <= lastHandledRemovedLlmSeqRef.current) return;
     lastHandledRemovedLlmSeqRef.current = removedLlmEvent.seq;
-    setLlmItems((prev) => prev.filter((item) => item.id !== removedLlmEvent.id));
+    setLlmRevision((revision) => revision + 1);
     setExpandedLlmId((curr) => {
       if (curr === removedLlmEvent.id) {
         setExpandedLlmDetail(null);
@@ -210,7 +227,7 @@ export function TasksPanel({
     setLlmError('');
     try {
       await deleteLlmGeneration(id);
-      setLlmItems((prev) => prev.filter((item) => item.id !== id));
+      setLlmRevision((revision) => revision + 1);
       if (expandedLlmId === id) {
         setExpandedLlmId('');
         setExpandedLlmDetail(null);
@@ -222,16 +239,16 @@ export function TasksPanel({
     }
   }
 
-  async function executeClearLlmHistory() {
+  async function executeClearLlmHistory(ids: string[]) {
     if (llmClearing) return;
     setLlmClearing(true);
     setLlmError('');
     setLlmNotice('');
     try {
-      const res = await clearLlmGenerations({});
+      const res = await clearLlmGenerations({ generation_ids: ids });
       onLlmCleared?.();
       setLlmNotice(`已清理 ${res.deleted} 条提示词历史（同步删除 ${res.thumbs_deleted} 张缩略图）。`);
-      await loadLlmHistory();
+      setLlmRevision((revision) => revision + 1);
     } catch (cause) {
       setLlmError(apiMessage(cause));
     } finally {
@@ -240,11 +257,13 @@ export function TasksPanel({
   }
 
   function requestClearLlmHistory() {
-    if (llmClearing || llmCounts.terminal === 0) return;
+    const ids = llmPage?.terminal_ids;
+    if (llmClearing || llmLoading || !ids?.length) return;
     setPendingClear({
       kind: 'llm',
+      ids,
       title: '清理已结束提示词历史？',
-      description: `将清理 ${llmCounts.terminal} 条已结束的 AI 提示词助手记录及其附图缩略图（运行中的记录会被跳过，不影响 GPU 任务记录）。`,
+      description: `将永久删除当前搜索和状态筛选下全部 ${ids.length} 条已结束的提示词记录及缩略图，包括尚未展开的记录。运行中的记录和 GPU 任务不受影响。`,
     });
   }
 
@@ -279,13 +298,16 @@ export function TasksPanel({
     mockTerminal: uniqueJobs.filter((j) => j.provider === 'mock' && terminalStates.has(stateOf(j))).length,
   }), [uniqueJobs]);
 
-  const llmCounts = useMemo(() => ({
-    total: llmItems.length,
-    running: llmItems.filter((item) => item.state === 'running').length,
-    completed: llmItems.filter((item) => item.state === 'completed').length,
-    failed: llmItems.filter((item) => item.state === 'failed' || item.state === 'cancelled').length,
-    terminal: llmItems.filter((item) => item.state !== 'running').length,
-  }), [llmItems]);
+  const llmCounts = useMemo(() => {
+    const counts = llmPage?.state_counts || {};
+    return {
+      total: Object.values(counts).reduce((a, b) => a + b, 0),
+      running: counts.running || 0,
+      completed: counts.completed || 0,
+      failed: (counts.failed || 0) + (counts.cancelled || 0),
+      terminal: llmPage?.terminal_ids?.length || 0,
+    };
+  }, [llmPage]);
 
   const kindScopedJobs = useMemo(() => {
     if (jobKind === 'all' || jobKind === 'prompts') return uniqueJobs;
@@ -324,20 +346,6 @@ export function TasksPanel({
     }
     return kindScopedCounts;
   }, [jobKind, uniqueJobs.length, counts, kindScopedCounts, llmCounts]);
-
-  const filteredLlmItems = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return llmItems.filter((item) => {
-      if (filter === 'running' && item.state !== 'running') return false;
-      if (filter === 'completed' && item.state !== 'completed') return false;
-      if (filter === 'failed' && item.state !== 'failed' && item.state !== 'cancelled') return false;
-      if (!['all', 'running', 'completed', 'failed'].includes(filter) && item.state !== filter) return false;
-      if (!q) return true;
-      return `${item.id} ${item.preset_name} ${item.workflow_key} ${item.workflow_title} ${item.provider_name} ${item.model} ${item.user_input} ${item.parsed?.positive || ''} ${item.error_message || ''}`
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [llmItems, filter, query]);
 
   const workflowByKey = useMemo(() => {
     const map = new Map<string, GpuWorkflow>();
@@ -385,14 +393,14 @@ export function TasksPanel({
 
   const llmEntries = useMemo<LlmDisplayEntry[]>(() => {
     if (jobKind !== 'all' && jobKind !== 'prompts') return [];
-    return filteredLlmItems.map((item) => ({
+    return llmItems.map((item) => ({
       kind: 'llm' as const,
       key: `llm:${item.id}`,
       item,
       latestCreatedAt: item.created_at || '',
       allTerminal: item.state !== 'running',
     }));
-  }, [filteredLlmItems, jobKind]);
+  }, [llmItems, jobKind]);
 
   const entries = useMemo<TimelineDisplayEntry[]>(() => {
     if (jobKind === 'prompts') return llmEntries;
@@ -409,10 +417,10 @@ export function TasksPanel({
       for (const job of uniqueJobs) set.add(job.state || 'queued');
     }
     if (jobKind === 'all' || jobKind === 'prompts') {
-      for (const item of llmItems) set.add(item.state);
+      for (const state of Object.keys(llmPage?.state_counts || {})) set.add(state);
     }
     return [...set];
-  }, [jobKind, uniqueJobs, llmItems]);
+  }, [jobKind, uniqueJobs, llmPage]);
   const hasMultiBatches = useMemo(() => {
     const seen = new Map<string, number>();
     for (const job of filtered) {
@@ -459,7 +467,7 @@ export function TasksPanel({
     setPendingClear(null);
     setCleanupMenuOpen(false);
     if (action.kind === 'llm') {
-      await executeClearLlmHistory();
+      await executeClearLlmHistory(action.ids);
       return;
     }
     if (!onClearHistory) return;
@@ -1017,7 +1025,10 @@ export function TasksPanel({
   }
 
   const canClearGpu = Boolean(onClearHistory && counts.terminal > 0);
-  const canClearLlm = llmCounts.terminal > 0;
+  const showingLlm = jobKind === 'all' || jobKind === 'prompts';
+  const canClearLlm = showingLlm && llmCounts.terminal > 0 && !llmLoading;
+  const nextOffset = llmPage ? llmPage.offset + llmPage.limit : 0;
+  const moreLlm = showingLlm && nextOffset < (llmPage?.total || 0);
   const canOpenCleanup = canClearGpu || canClearLlm;
 
   return (
@@ -1249,7 +1260,7 @@ export function TasksPanel({
       {jobKind === 'prompts' && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span className="muted small">
-            共 {filteredLlmItems.length} 条 AI 提示词助手记录（独立于 GPU 任务队列，不消耗 CU）
+            共 {llmPage?.total ?? 0} 条 AI 提示词助手记录（独立于 GPU 任务队列，不消耗 CU）
           </span>
           <div style={{ display: 'flex', gap: 6 }}>
             <button
@@ -1333,8 +1344,11 @@ export function TasksPanel({
         </div>
       )}
 
-      {entries.length - activeEntries.length > limit && (
-        <button className="button secondary block" type="button" onClick={() => setLimit(limit + 30)}>加载更多任务</button>
+      {(entries.length - activeEntries.length > limit || moreLlm) && (
+        <button className="button secondary block" type="button" disabled={moreLlm && llmLoading} onClick={() => {
+          if (moreLlm && limit + 30 + activeEntries.length > llmItems.length) void loadLlmHistory(nextOffset);
+          setLimit(limit + 30);
+        }}>加载更多任务</button>
       )}
 
       <ConfirmDialog

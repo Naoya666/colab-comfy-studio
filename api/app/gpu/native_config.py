@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app import offline
+from app.api_access import gateway_hosts_overlap
 from app.common import APIError
 from app.config import settings
 from app.db import utc_isoformat, utcnow
@@ -403,12 +404,18 @@ def validate_native_comfy_url(raw: str) -> str:
     text = (raw or "").strip().rstrip("/")
     if not text:
         return ""
-    parsed = urlsplit(text)
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+        conflict = gateway_hosts_overlap(text, settings.site_url)
+    except ValueError as exc:
+        raise APIError("NATIVE_SETUP_INPUT", "原生网页域名或端口格式无效", 422) from exc
     host = (parsed.hostname or "").lower()
     is_local_http = parsed.scheme == "http" and _is_local_hostname(host)
     if (
         (parsed.scheme != "https" and not is_local_http)
-        or not parsed.netloc
+        or not host
+        or port == 0
         or parsed.username
         or parsed.password
         or parsed.path
@@ -420,8 +427,7 @@ def validate_native_comfy_url(raw: str) -> str:
             "原生网页域名必须为独立 HTTPS 源地址（如 https://comfy.example.com，或本机 http://comfy.localhost:8788），不能带路径或查询参数",
             422,
         )
-    site_netloc = urlsplit((settings.site_url or "").strip().rstrip("/")).netloc.lower()
-    if site_netloc and parsed.netloc.lower() == site_netloc:
+    if conflict:
         raise APIError("NATIVE_SETUP_INPUT", "原生网页域名不能与 Studio 控制台域名（SITE_URL）相同", 422)
     return f"{parsed.scheme}://{parsed.netloc.lower()}"
 
@@ -626,6 +632,11 @@ def save_setup(repo, owner: str, body: dict) -> dict:
         if not isinstance(raw_url, str):
             raise APIError("NATIVE_SETUP_INPUT", "原生网页域名必须为字符串", 422)
         native_url = validate_native_comfy_url(raw_url)
+        if native_url:
+            from . import fizgig_config
+
+            if gateway_hosts_overlap(native_url, fizgig_config.dedicated_host_url(store, owner)):
+                raise APIError("NATIVE_SETUP_INPUT", "原生网页域名不能与原生 Fizgig 域名相同", 422)
 
         cf_fields = {"native_comfy_backend_url", "access_client_id", "access_client_secret", "access_json", "tunnel_token"}
         mode = body.get("connection_mode", CLOUDFLARE if cf_fields.intersection(body) else current.connection_mode)

@@ -419,7 +419,13 @@ def _download_range_parallel(
         req_headers["Range"] = f"bytes={start}-{end}"
         req = Request(url, headers=req_headers, method="GET")
         with urlopen(req, timeout=180) as resp:
-            data = resp.read()
+            # The preallocated file already has the expected size even when
+            # one range is truncated. Let the caller retry as a stream.
+            if resp.status != 206 or resp.headers.get("Content-Range") != f"bytes {start}-{end}/{total_size}":
+                raise RuntimeError("unexpected model download range")
+            data = resp.read(end - start + 2)
+            if len(data) != end - start + 1:
+                raise RuntimeError("incomplete model download range")
         with tmp.open("r+b") as fh:
             fh.seek(start)
             fh.write(data)
@@ -448,6 +454,31 @@ def _probe_remote_range_size(url: str, headers: dict[str, str], timeout: float =
     return None
 
 
+def _model_cache_stamp(spec: dict[str, Any], target: Path) -> dict[str, Any]:
+    # Never store URLs or short-lived signatures in the cache metadata.
+    source = [spec.get(k) for k in ("model_id", "drive_file_id", "download_url")]
+    stat = target.stat()
+    return {
+        "source": hashlib.sha256(json.dumps(source).encode()).hexdigest(),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _cached_model_matches(target: Path, spec: dict[str, Any], stamp: Path) -> bool:
+    if not target.is_file():
+        return False
+    actual_size = target.stat().st_size
+    if not actual_size or (spec.get("size") and actual_size != int(spec["size"])):
+        return False
+    if spec.get("sha256"):
+        return _sha256_file(target) == str(spec["sha256"]).strip().lower()
+    try:
+        return json.loads(stamp.read_text(encoding="utf-8")) == _model_cache_stamp(spec, target)
+    except (OSError, ValueError):
+        return False
+
+
 def prefetch_base_models(
     models_dir: Path,
     model_specs: list[dict[str, Any]],
@@ -469,23 +500,12 @@ def prefetch_base_models(
         expected_sha = str(spec.get("sha256") or "").strip().lower() or None
         expected_size = spec.get("size")
 
-        if target.is_file() and target.stat().st_size > 0:
-            if expected_sha:
-                if _sha256_file(target) == expected_sha:
-                    if log_cb:
-                        log_cb(f"[models] cache hit {fname}")
-                    resolved[role] = str(target)
-                    continue
-            elif expected_size and target.stat().st_size == int(expected_size):
-                if log_cb:
-                    log_cb(f"[models] cache hit {fname}")
-                resolved[role] = str(target)
-                continue
-            else:
-                if log_cb:
-                    log_cb(f"[models] warm local reuse {fname}")
-                resolved[role] = str(target)
-                continue
+        stamp = models_dir / f".{fname}.cache.json"
+        if _cached_model_matches(target, spec, stamp):
+            if log_cb:
+                log_cb(f"[models] cache hit {fname}")
+            resolved[role] = str(target)
+            continue
 
         source_mode = str(spec.get("source_mode") or "external_first")
         ext_url = spec.get("download_url")
@@ -538,16 +558,25 @@ def prefetch_base_models(
 
         if not downloaded:
             if is_optional:
+                # WebUI resolves paths directly, even for skipped optional roles.
+                target.unlink(missing_ok=True)
+                stamp.unlink(missing_ok=True)
                 if log_cb:
                     log_cb(f"[models] optional {fname} skipped ({last_err})")
                 continue
             raise RuntimeError(f"base_model_download_failed ({fname}): {last_err}")
 
+        actual_size = target.stat().st_size
+        if not actual_size or (expected_size and actual_size != int(expected_size)):
+            target.unlink(missing_ok=True)
+            raise RuntimeError(f"base_model_size_mismatch ({fname}): {actual_size} != {expected_size}")
         if expected_sha:
             actual_sha = _sha256_file(target)
             if actual_sha != expected_sha:
                 target.unlink(missing_ok=True)
                 raise RuntimeError(f"base_model_checksum_mismatch ({fname}): {actual_sha[:12]} != {expected_sha[:12]}")
+        else:
+            _atomic_json(stamp, _model_cache_stamp(spec, target))
         resolved[role] = str(target)
     return resolved
 
@@ -1629,21 +1658,21 @@ class TrainWorkerRunner:
             self._emit_status(stage="fetch_dataset", state="running", training_active=False)
             self._stage_datasets()
 
-            # Pre-mount imported LoRAs (for Repair Studio)
+            # Repair inputs use the same signed Drive / local token fallback and
+            # integrity checks as base models. Missing inputs must stop startup.
             imported_loras = self.payload.get("imported_loras") or []
             if imported_loras:
-                imp_dir = self.output_dir / "imported"
-                imp_dir.mkdir(parents=True, exist_ok=True)
-                for lora in imported_loras:
-                    fname = Path(str(lora.get("filename") or "lora.safetensors")).name
-                    dest = imp_dir / fname
-                    if lora.get("download_url"):
-                        _download_stream_to_file(str(lora["download_url"]), dest)
-                    elif lora.get("drive_file_id"):
-                        tok = self._read_drive_token()
-                        if tok:
-                            url = f"https://www.googleapis.com/drive/v3/files/{quote(str(lora['drive_file_id']), safe='')}?alt=media"
-                            _download_stream_to_file(url, dest, {"Authorization": f"Bearer {tok}"})
+                prefetch_base_models(
+                    self.output_dir / "imported",
+                    [
+                        {**lora, "role": f"repair:{lora['id']}", "size": lora.get("size_bytes"),
+                         "source_mode": "drive_first", "optional": False}
+                        for lora in imported_loras
+                    ],
+                    hf_token=self.secrets.get("hf_token"),
+                    drive_token_fn=self._read_drive_token,
+                    log_cb=self._log,
+                )
 
             if self.mode == "native_webui":
                 self._run_native_webui(repo_dir, venv_python)

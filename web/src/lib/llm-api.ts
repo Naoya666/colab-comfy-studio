@@ -430,6 +430,7 @@ export const listLlmGenerations = (
     q?: string | null;
     limit?: number;
     offset?: number;
+    include_summary?: boolean;
   },
   signal?: AbortSignal,
 ) => {
@@ -439,8 +440,12 @@ export const listLlmGenerations = (
   if (params?.q) sp.set('q', params.q);
   if (params?.limit) sp.set('limit', String(params.limit));
   if (params?.offset) sp.set('offset', String(params.offset));
+  if (params?.include_summary) sp.set('include_summary', 'true');
   const qs = sp.toString() ? `?${sp.toString()}` : '';
-  return apiFetch<{ items: LlmGeneration[]; total: number; limit: number; offset: number }>(
+  return apiFetch<{
+    items: LlmGeneration[]; total: number; limit: number; offset: number;
+    state_counts?: Record<string, number>; terminal_ids?: string[];
+  }>(
     `/api/llm/generations${qs}`,
     { signal },
   );
@@ -454,7 +459,7 @@ export const deleteLlmGeneration = (generationId: string) =>
     method: 'DELETE',
   });
 
-export const clearLlmGenerations = (body?: { state?: string | null; older_than_days?: number }) =>
+export const clearLlmGenerations = (body?: { state?: string | null; older_than_days?: number; generation_ids?: string[] }) =>
   apiFetch<{ deleted: number; thumbs_deleted: number }>('/api/llm/generations/clear', {
     method: 'POST',
     body: JSON.stringify(body || {}),

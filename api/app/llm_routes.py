@@ -483,6 +483,12 @@ def post_generations_clear(
     payload = body or {}
     state = str(payload.get("state") or "").strip() or None
     older_than_days = payload.get("older_than_days")
+    generation_ids = None
+    if "generation_ids" in payload:
+        ids = payload["generation_ids"]
+        if not isinstance(ids, list) or not all(isinstance(i, str) and i.strip() for i in ids):
+            raise APIError("VALIDATION_ERROR", "generation_ids 必须是记录 ID 数组", 422)
+        generation_ids = set(ids)
     if older_than_days is not None:
         if isinstance(older_than_days, bool) or not isinstance(older_than_days, int) or older_than_days < 0:
             raise APIError("VALIDATION_ERROR", "older_than_days 必须为非负整数", 422)
@@ -491,6 +497,7 @@ def post_generations_clear(
         user["id"],
         state=state,
         older_than_days=older_than_days,
+        generation_ids=generation_ids,
     )
     return ok(result, request)
 
@@ -503,6 +510,7 @@ def get_generations(
     q: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    include_summary: bool = Query(default=False),
     user=Depends(current_user),
     store=Depends(get_store),
 ):
@@ -514,6 +522,7 @@ def get_generations(
         q=q,
         limit=limit,
         offset=offset,
+        include_summary=include_summary,
     )
     return ok(result, request)
 

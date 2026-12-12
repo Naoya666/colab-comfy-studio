@@ -1256,6 +1256,7 @@ def list_generations(
     q: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    include_summary: bool = False,
 ) -> dict[str, Any]:
     rows = store.list("llm_generations", owner_id, project_id=project_id or None)
     wf_filter = (workflow_key or "").strip()
@@ -1263,15 +1264,17 @@ def list_generations(
     query = (q or "").strip().lower()
 
     filtered: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
     for row in rows:
         if wf_filter and str(row.get("workflow_key") or "") != wf_filter:
-            continue
-        if state_filter and str(row.get("state") or "") != state_filter:
             continue
         if query:
             parsed = row.get("parsed") if isinstance(row.get("parsed"), dict) else {}
             hay = " ".join(
                 [
+                    str(row.get("id") or ""),
+                    str(row.get("provider_name") or ""),
+                    str(row.get("error_message") or ""),
                     str(row.get("user_input") or ""),
                     str(parsed.get("positive") or ""),
                     str(parsed.get("negative") or ""),
@@ -1283,13 +1286,28 @@ def list_generations(
             ).lower()
             if query not in hay:
                 continue
+        row_state = str(row.get("state") or "running")
+        counts[row_state] = counts.get(row_state, 0) + 1
+        if state_filter == "failed_cancelled":
+            if row_state not in {"failed", "cancelled"}:
+                continue
+        elif state_filter and row_state != state_filter:
+            continue
         filtered.append(row)
 
     total = len(filtered)
     lim = max(1, min(200, int(limit)))
     off = max(0, int(offset))
     page = [_public_generation(r, include_detail=False) for r in filtered[off : off + lim]]
-    return {"items": page, "total": total, "limit": lim, "offset": off}
+    result = {"items": page, "total": total, "limit": lim, "offset": off}
+    if include_summary:
+        # Tab counts precede state filtering. Cleanup uses exactly the matching
+        # terminal IDs, independent of pagination and later state transitions.
+        result["state_counts"] = counts
+        result["terminal_ids"] = [
+            r["id"] for r in filtered if r.get("state") in {"completed", "failed", "cancelled"}
+        ]
+    return result
 
 
 def get_generation_detail(store, owner_id: str, generation_id: str) -> dict[str, Any]:
@@ -1317,6 +1335,7 @@ def clear_generations(
     project_id: str | None = None,
     state: str | None = None,
     older_than_days: int | None = None,
+    generation_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     rows = store.list("llm_generations", owner_id, project_id=project_id or None)
     cutoff_iso = None
@@ -1328,8 +1347,10 @@ def clear_generations(
     deleted = 0
     thumbs_deleted = 0
     for row in rows:
+        if generation_ids is not None and row["id"] not in generation_ids:
+            continue
         row_state = str(row.get("state") or "")
-        if row_state == "running":
+        if row_state not in {"completed", "failed", "cancelled"}:
             continue
         if state and row_state != state:
             continue

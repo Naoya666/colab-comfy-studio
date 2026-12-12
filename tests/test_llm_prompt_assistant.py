@@ -878,3 +878,30 @@ def test_m4_history_cascade_delete_and_local_storage_governance(llm_env):
     res_hist = execute_local_storage_cleanup(store, OWNER_A, action="llm_history")
     assert res_hist["deleted_count"] == 1
     assert store.list("llm_generations", OWNER_A) == []
+
+
+def test_history_search_and_clear_snapshot_across_pages(llm_env):
+    store, _, _, _ = llm_env
+    url = "/api/llm/generations"
+    with TestClient(app) as client:
+        old = store.create("llm_generations", OWNER_A, {"state": "cancelled", "parsed": {"negative": "拒绝水印"}})
+        for _ in range(124):
+            store.create("llm_generations", OWNER_A, {"state": "completed"})
+        running = store.create("llm_generations", OWNER_A, {"state": "running"})
+        other = store.create("llm_generations", OWNER_B, {"state": "completed"})
+        page = client.get(url, params={"include_summary": True, "limit": 100}).json()["data"]
+        assert len(page["items"]) == 100 and page["total"] == 126
+        assert len(page["terminal_ids"]) == 125
+        assert running["id"] not in page["terminal_ids"] and other["id"] not in page["terminal_ids"]
+        assert old["id"] in {r["id"] for r in client.get(url + "?offset=100").json()["data"]["items"]}
+        search = client.get(url, params={"include_summary": True, "q": "水印", "state": "failed_cancelled"})
+        assert search.json()["data"]["terminal_ids"] == [old["id"]]
+        for invalid in (None, "all", [None], [""]):
+            assert client.post(url + "/clear", json={"generation_ids": invalid}).status_code == 422
+        assert client.post(url + "/clear", json={"generation_ids": []}).json()["data"]["deleted"] == 0
+        store.update("llm_generations", running["id"], {"state": "completed"}, OWNER_A)
+        fresh = store.create("llm_generations", OWNER_A, {"state": "completed"})
+        cleared = client.post(url + "/clear", json={"generation_ids": page["terminal_ids"] + [other["id"]]})
+        assert cleared.json()["data"]["deleted"] == 125
+        assert {r["id"] for r in store.list("llm_generations", OWNER_A)} == {fresh["id"], running["id"]}
+        assert store.get("llm_generations", other["id"], OWNER_B)

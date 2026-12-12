@@ -1002,3 +1002,139 @@ def test_stage2_train_http_routes_and_disabled_flags(tmp_path: Path, monkeypatch
             assert r_fg_off.status_code == 403
     finally:
         main.app.dependency_overrides.clear()
+
+
+def test_headless_preview_rejects_filename_collision(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "lora_training_enabled", True)
+    store = _make_store(tmp_path)
+    repo = Repository(store)
+    ds = _seed_dataset(store)
+    picks = {
+        role: repo.create("model_library", "owner", {
+            "filename": "weights.safetensors", "model_type": category, "state": "ready", "drive_file_id": role,
+        })["id"]
+        for role, category in (("dit", "diffusion_models"), ("vae", "vae"))
+    }
+    with pytest.raises(APIError) as exc:
+        TrainRunService(store, "owner").preview_run({
+            "dataset_id": ds["id"], "recipe_id": "anima-character", "base_model_overrides": picks,
+        })
+    assert exc.value.code == "MODEL_FILENAME_CONFLICT"
+
+
+def test_prefetch_revalidates_cached_weights_and_downloads(tmp_path, monkeypatch):
+    from app.gpu import train_worker
+
+    downloads = []
+
+    def download(url, target, headers):
+        downloads.append(url)
+        return target.write_bytes(b"data")
+
+    monkeypatch.setattr(train_worker, "_download_stream_to_file", download)
+    target = tmp_path / "weights.safetensors"
+    target.write_bytes(b"truncated")
+    spec = {"role": "dit", "filename": target.name, "size": 4, "download_url": "https://example.test/1"}
+    train_worker.prefetch_base_models(tmp_path, [spec])
+    assert target.read_bytes() == b"data"
+    train_worker.prefetch_base_models(tmp_path, [spec])
+    assert downloads == [spec["download_url"]]
+    spec["download_url"] = "https://example.test/2"
+    train_worker.prefetch_base_models(tmp_path, [spec])
+    assert len(downloads) == 2
+    assert "example.test" not in next(tmp_path.glob(".*.cache.json")).read_text()
+    with pytest.raises(RuntimeError, match="base_model_size_mismatch"):
+        train_worker.prefetch_base_models(tmp_path, [{**spec, "size": 5}])
+    assert not target.exists()
+    with pytest.raises(RuntimeError, match="base_model_checksum_mismatch"):
+        train_worker.prefetch_base_models(tmp_path, [{**spec, "sha256": "a" * 64}])
+    assert not target.exists()
+    target.write_bytes(b"stale")
+    assert not train_worker.prefetch_base_models(tmp_path, [{**spec, "optional": True, "download_url": None}])
+    assert not target.exists()
+
+
+def test_short_model_range_cannot_persist_as_full_size_cache(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    from app.gpu import train_worker
+
+    response = BytesIO(b"abc")
+    response.status = 206
+    response.headers = {"Content-Range": "bytes 0-3/4"}
+    monkeypatch.setattr(train_worker, "urlopen", lambda *args, **kwargs: response)
+    target = tmp_path / "weights.safetensors"
+    with pytest.raises(RuntimeError, match="incomplete model download range"):
+        train_worker._download_range_parallel("https://example.test/1", target, 4)
+    assert not target.exists()
+
+
+def test_repair_drive_lora_signed_at_launch_and_required_by_worker(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.gpu import train_worker
+    from app.gpu.caption_service import resolve_signed_download_context
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "encryption_key", Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, "session_secret", "test-secret-for-fizgig-lifecycle-32b")
+    monkeypatch.setattr(settings, "site_url", "https://studio.example.com")
+    monkeypatch.setattr(settings, "lora_fizgig_public_url", "https://fizgig.example.com")
+    monkeypatch.setattr(settings, "lora_training_enabled", True)
+    monkeypatch.setattr(settings, "lora_fizgig_native_enabled", True)
+    store = _make_store(tmp_path)
+    repo = Repository(store)
+    _seed_account(repo)
+    ModelLibrary(repo, "owner").save_storage("acct_drive")
+    lora = repo.create("model_library", "owner", {
+        "filename": "repair.safetensors", "model_type": "loras", "state": "ready", "drive_file_id": "drv_repair", "size": 4,
+    })
+    now = [1750000000.0]
+    provider = MockColabProvider()
+    executor = MockGPUExecutor()
+    start = Mock(wraps=executor.start_training)
+    monkeypatch.setattr(executor, "start_training", start)
+    scheduler = Scheduler(
+        store, provider_factory=lambda *_: provider, executor_factory=lambda *_: executor,
+        config=GpuConfig(enabled=True, real_enabled=False), clock=lambda: now[0],
+    )
+    FizgigSessionService(store, "owner", clock=lambda: now[0]).start_session(
+        {"arch_list": [], "mounted_loras": [{"source_kind": "model_library", "id": lora["id"]}]},
+        idempotency_key="repair-test",
+    )
+    for _ in range(12):
+        scheduler.tick()
+        if start.called:
+            break
+        now[0] += 2
+    start.assert_called_once()
+    _, job, _, payload = start.call_args.args
+    assert "drive_token" not in start.call_args.kwargs["secrets"]
+    assert job["train_allowed_file_ids"] == ["drv_repair"]
+    imported, = payload["imported_loras"]
+    url = imported["signed_drive_url"]
+    query = parse_qs(urlsplit(url).query)
+    assert resolve_signed_download_context(
+        store, job["id"], "drv_repair", exp=int(query["exp"][0]), sig=query["sig"][0], now_epoch=now[0],
+    ) == ("owner", "acct_drive")
+
+    download = Mock(side_effect=lambda url, target: target.write_bytes(b"data"))
+    monkeypatch.setattr(train_worker, "_download_stream_to_file", download)
+    monkeypatch.setattr(train_worker, "signal", Mock())
+    monkeypatch.setattr(train_worker, "ensure_fizgig_environment", Mock(return_value=(tmp_path, tmp_path / "venv")))
+    monkeypatch.setattr(train_worker, "check_ssd_headroom", Mock())
+    monkeypatch.setattr(train_worker.TrainWorkerRunner, "_emit_status", Mock())
+    launch = Mock()
+    monkeypatch.setattr(train_worker.TrainWorkerRunner, "_run_native_webui", launch)
+    payload.update(fizgig_root=str(tmp_path), output_dir=str(tmp_path / "output"))
+    runner = train_worker.TrainWorkerRunner(tmp_path, payload, {})
+    assert runner.run() == 0
+    dest = runner.output_dir / "imported" / "repair.safetensors"
+    download.assert_called_once_with(url, dest)
+    assert dest.read_bytes() == b"data"
+    dest.unlink()
+    imported.pop("signed_drive_url")
+    assert train_worker.TrainWorkerRunner(tmp_path, payload, {}).run() == 1
+    launch.assert_called_once()
