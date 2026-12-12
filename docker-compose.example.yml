@@ -1,6 +1,6 @@
 name: colab-gpu-studio
 x-studio: &studio
-  image: ${STUDIO_IMAGE:-ghcr.io/naoya666/colab-comfy-studio:v0.5.2}
+  image: ${STUDIO_IMAGE:-ghcr.io/naoya666/colab-comfy-studio:v0.5.3}
   build: .
   env_file: .env
   environment:

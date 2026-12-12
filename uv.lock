@@ -347,7 +347,7 @@ wheels = [
 
 [[package]]
 name = "colab-gpu-studio"
-version = "0.5.2"
+version = "0.5.3"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
@@ -403,7 +403,7 @@ provides-extras = ["test"]
 
 [[package]]
 name = "colab-studio-client"
-version = "0.5.2"
+version = "0.5.3"
 source = { editable = "packages/studio-client" }
 dependencies = [
     { name = "httpx" },

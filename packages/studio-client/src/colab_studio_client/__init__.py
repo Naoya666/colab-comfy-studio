@@ -7,7 +7,7 @@ from .client import StudioClient, StudioClientError
 from .mcp_server import create_mcp_server, run_stdio_server
 from .payload_guard import enforce_response_budget
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 __all__ = [
     "StudioClient",
     "StudioClientError",
