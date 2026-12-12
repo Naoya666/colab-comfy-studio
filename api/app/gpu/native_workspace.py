@@ -31,6 +31,11 @@ from .drive_usage import (
     resolve_owner_drive_account,
 )
 from .google import GoogleError
+from .native_drive_scope import (
+    DEFAULT_NATIVE_DRIVE_SUBDIR,
+    assert_drive_write_in_native_subdir,
+    native_drive_subdir,
+)
 from .node_persistence import digest
 
 log = logging.getLogger(__name__)
@@ -63,18 +68,27 @@ _BUILTIN_VIRTUAL_NODES = frozenset(
 _BUILTIN_CNR_IDS = frozenset({"comfy-core"})
 
 _OVERVIEW_LOCK = threading.Lock()
-_OVERVIEW_CACHE: dict[tuple[str, str, int], tuple[float, dict[str, Any]]] = {}
+_OVERVIEW_CACHE: dict[tuple[str, str, int, str], tuple[float, dict[str, Any]]] = {}
 _HISTORY_CACHE_LOCK = threading.Lock()
-_HISTORY_JSON_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+_HISTORY_JSON_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 _BG_REFRESH_LOCK = threading.Lock()
-_BG_REFRESH_INFLIGHT: set[tuple[str, str, int]] = set()
+_BG_REFRESH_INFLIGHT: set[tuple[str, str, int, str]] = set()
 
 
-def _workspace_cache_key(owner_id: str, drive_account_id: str | None = None) -> str:
+def _workspace_cache_key(
+    owner_id: str,
+    drive_account_id: str | None = None,
+    *,
+    subdir: str | None = None,
+) -> str:
     acc = drive_account_id.strip() if isinstance(drive_account_id, str) and drive_account_id.strip() else None
-    if not acc:
-        return "native-workspace-cache-" + digest(owner_id)[:32]
-    return "native-workspace-cache-" + digest(f"{owner_id}:{acc}")[:32]
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    if resolved_subdir == DEFAULT_NATIVE_DRIVE_SUBDIR:
+        if not acc:
+            return "native-workspace-cache-" + digest(owner_id)[:32]
+        return "native-workspace-cache-" + digest(f"{owner_id}:{acc}")[:32]
+    scope = f"{owner_id}:{acc}:{resolved_subdir}" if acc else f"{owner_id}::{resolved_subdir}"
+    return "native-workspace-cache-" + digest(scope)[:32]
 
 
 def _load_persisted_workspace_cache(
@@ -196,8 +210,11 @@ def _schedule_background_overview_refresh(
     owner_id: str,
     account_id: str | None,
     keep_history: int,
+    *,
+    subdir: str | None = None,
 ) -> bool:
-    bg_key = (owner_id, str(account_id or "default"), int(keep_history))
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    bg_key = (owner_id, str(account_id or "default"), int(keep_history), resolved_subdir)
     with _BG_REFRESH_LOCK:
         if bg_key in _BG_REFRESH_INFLIGHT:
             return True
@@ -581,16 +598,88 @@ def _parse_disabled_doc(doc: Any) -> list[dict[str, Any]]:
 
 
 class _WorkspaceDrive:
-    """Thin Google Drive v3 helper built on DriveStorage for native-comfy/ management."""
+    """Thin Google Drive v3 helper built on DriveStorage for `<native_drive_subdir>/` management."""
 
-    def __init__(self, storage: DriveStorage, owner_id: str, *, write_guard: Callable[[], None] | None = None):
+    def __init__(
+        self,
+        storage: DriveStorage,
+        owner_id: str,
+        *,
+        write_guard: Callable[[], None] | None = None,
+        native_subdir: str | None = None,
+    ):
         self.storage = storage
         self.owner_id = owner_id
         self._write_guard = write_guard
+        self.native_subdir = native_drive_subdir(native_subdir)
+        self._owner_fid: str | None = None
+        self._native_subdir_fid: str | None = None
+        self._verified_folders: set[str] = set()
+        self._verified_files: set[str] = set()
 
     def _assert_writable(self) -> None:
         if self._write_guard is not None:
             self._write_guard()
+
+    def _ensure_native_subdir_fid(self) -> str | None:
+        if self._native_subdir_fid:
+            return self._native_subdir_fid
+        owner_fid = self._owner_fid or self.find_owner_folder(create=False)
+        if not owner_fid:
+            return None
+        return self.find_native_subdir_folder(owner_fid, create=False)
+
+    def register_verified_tree(
+        self,
+        nc_fid: str,
+        children_map: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        if not nc_fid:
+            return
+        self._native_subdir_fid = nc_fid
+        self._verified_folders.add(nc_fid)
+        stack = [nc_fid]
+        seen: set[str] = {nc_fid}
+        while stack:
+            cur = stack.pop()
+            for child in children_map.get(cur, ()):
+                cid = child.get("id")
+                if not isinstance(cid, str) or not cid:
+                    continue
+                if child.get("mimeType") == FOLDER_MIME:
+                    self._verified_folders.add(cid)
+                    if cid not in seen:
+                        seen.add(cid)
+                        stack.append(cid)
+                else:
+                    self._verified_files.add(cid)
+
+    def _assert_parent_in_boundary(self, parent_id: str) -> None:
+        if parent_id in self._verified_folders:
+            return
+        nc_fid = self._ensure_native_subdir_fid()
+        assert_drive_write_in_native_subdir(
+            self.storage,
+            native_subdir_folder_id=nc_fid,
+            target_id=parent_id,
+            owner_folder_id=self._owner_fid,
+            subdir=self.native_subdir,
+        )
+        self._verified_folders.add(parent_id)
+
+    def _assert_file_in_boundary(self, file_id: str, *, allow_trashed: bool = False) -> None:
+        if file_id in self._verified_files:
+            return
+        nc_fid = self._ensure_native_subdir_fid()
+        assert_drive_write_in_native_subdir(
+            self.storage,
+            native_subdir_folder_id=nc_fid,
+            target_id=file_id,
+            owner_folder_id=self._owner_fid,
+            subdir=self.native_subdir,
+            allow_trashed=allow_trashed,
+        )
+        self._verified_files.add(file_id)
 
     @contextmanager
     def _guarded_storage(self):
@@ -610,8 +699,21 @@ class _WorkspaceDrive:
     def find_owner_folder(self, *, create: bool = False) -> str | None:
         if create:
             with self._guarded_storage():
-                return self.storage._owner_folder()
-        return _find_owner_folder_readonly(self.storage, self.owner_id)
+                fid = self.storage._owner_folder()
+        else:
+            fid = _find_owner_folder_readonly(self.storage, self.owner_id)
+        if fid:
+            self._owner_fid = fid
+        return fid
+
+    def find_native_subdir_folder(self, owner_fid: str, *, create: bool = False) -> str | None:
+        if owner_fid:
+            self._owner_fid = owner_fid
+        fid = self.find_child_folder(owner_fid, self.native_subdir, create=create)
+        if fid:
+            self._native_subdir_fid = fid
+            self._verified_folders.add(fid)
+        return fid
 
     def list_children(self, parent_id: str) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -632,13 +734,37 @@ class _WorkspaceDrive:
             page_token = payload.get("nextPageToken")
             if not page_token:
                 break
+        if parent_id in self._verified_folders:
+            for item in out:
+                cid = str(item["id"])
+                if item.get("mimeType") == FOLDER_MIME:
+                    self._verified_folders.add(cid)
+                else:
+                    self._verified_files.add(cid)
         return out
 
     def find_child_folder(self, parent_id: str, name: str, *, create: bool = False) -> str | None:
         if create:
+            if self._owner_fid and parent_id == self._owner_fid:
+                if name != self.native_subdir:
+                    raise APIError(
+                        "DRIVE_WRITE_BOUNDARY_VIOLATION",
+                        f"拒绝在根目录创建非当前原生目录 {name!r}（当前配置：{self.native_subdir}）",
+                        403,
+                    )
+            else:
+                self._assert_parent_in_boundary(parent_id)
             with self._guarded_storage():
-                return self.storage._folder(name, parent_id)
-        return self.storage._find_folder(name, parent_id)
+                fid = self.storage._folder(name, parent_id)
+        else:
+            fid = self.storage._find_folder(name, parent_id)
+        if fid:
+            if self._owner_fid and parent_id == self._owner_fid and name == self.native_subdir:
+                self._native_subdir_fid = fid
+                self._verified_folders.add(fid)
+            elif parent_id in self._verified_folders:
+                self._verified_folders.add(fid)
+        return fid
 
     def find_folder_path(self, root_id: str, parts: tuple[str, ...], *, create: bool = False) -> str | None:
         cur = root_id
@@ -662,6 +788,9 @@ class _WorkspaceDrive:
         payload = self.storage._ensure_ok(response, "文件查询")
         files = [item for item in (payload.get("files") or []) if isinstance(item, dict) and item.get("id")]
         files.sort(key=lambda item: _iso_to_epoch(item.get("modifiedTime")) or 0.0, reverse=True)
+        if parent_id in self._verified_folders:
+            for item in files:
+                self._verified_files.add(str(item["id"]))
         return files
 
     def download_bytes(self, file_id: str, *, max_bytes: int = MAX_WORKFLOW_JSON_BYTES, known_size: int | None = None) -> bytes:
@@ -722,6 +851,7 @@ class _WorkspaceDrive:
     def write_json_inplace(self, parent_id: str, name: str, payload: dict[str, Any]) -> str:
         """Update existing Drive file in place (preventing duplicate same-name files) or create atomically."""
         self._assert_writable()
+        self._assert_parent_in_boundary(parent_id)
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         existing = self.find_files_by_name(parent_id, name)
         if existing:
@@ -769,9 +899,13 @@ class _WorkspaceDrive:
         file_id = created.get("id")
         if not isinstance(file_id, str) or not file_id:
             raise DriveError(f"Drive 创建文件 {name} 响应无效")
+        self._verified_files.add(file_id)
         return file_id
 
     def move_file(self, file_id: str, src_parent: str, dst_parent: str) -> None:
+        self._assert_parent_in_boundary(src_parent)
+        self._assert_parent_in_boundary(dst_parent)
+        self._assert_file_in_boundary(file_id)
         response = self.storage._request(
             "PATCH",
             self.storage.base_url + f"/files/{file_id}",
@@ -787,6 +921,7 @@ class _WorkspaceDrive:
             self.move_file(file_id, dst_parent, src_parent)
 
     def trash_file(self, file_id: str, *, trashed: bool = True) -> None:
+        self._assert_file_in_boundary(file_id, allow_trashed=not trashed)
         response = self.storage._request(
             "PATCH",
             self.storage.base_url + f"/files/{file_id}",
@@ -813,6 +948,7 @@ class _WorkspaceDrive:
             self.write_json_inplace(parent_id, name, previous)
 
     def delete_file_permanent(self, file_id: str) -> None:
+        self._assert_file_in_boundary(file_id, allow_trashed=True)
         response = self.storage._request(
             "DELETE",
             self.storage.base_url + f"/files/{file_id}",
@@ -1207,7 +1343,7 @@ def _read_plugins_bundle(
 
             def _load_hist(meta: dict[str, Any]) -> dict[str, Any] | None:
                 gen = str(meta["name"])[: -len(".json")]
-                hist_key = (wdrive.owner_id, str(wdrive.storage.account_id or "default"), gen)
+                hist_key = (wdrive.owner_id, str(wdrive.storage.account_id or "default"), gen, wdrive.native_subdir)
                 with _HISTORY_CACHE_LOCK:
                     cached = _HISTORY_JSON_CACHE.get(hist_key)
                 if cached is not None and not strict:
@@ -1623,9 +1759,10 @@ def _build_overview_payload(
         children_map, truncated = _bulk_list_app_entries(wdrive.storage)
         if strict_drive_errors and truncated:
             raise APIError("WORKSPACE_DRIVE_INCOMPLETE", "Drive 文件列表不完整，无法准确校验插件依赖", 502)
-        nc_dir = _tree_find_child(children_map, owner_fid, "native-comfy", is_folder=True)
+        nc_dir = _tree_find_child(children_map, owner_fid, wdrive.native_subdir, is_folder=True)
         if nc_dir:
             native_comfy_fid = nc_dir["id"]
+            wdrive.register_verified_tree(native_comfy_fid, children_map)
             pl_dir = _tree_find_child(children_map, native_comfy_fid, "plugins", is_folder=True)
             if pl_dir:
                 plugins_fid = pl_dir["id"]
@@ -1870,7 +2007,8 @@ def get_workspace_overview(
             "orphan_objects": {"keep_history": keep, "total_objects_count": 0, "total_objects_bytes": 0, "protected_count": 0, "protected_bytes": 0, "orphan_count": 0, "orphan_bytes": 0, "items": []},
         }
 
-    cache_key = (owner_id, str(resolved_account_id or "default"), keep)
+    resolved_subdir = native_drive_subdir()
+    cache_key = (owner_id, str(resolved_account_id or "default"), keep, resolved_subdir)
     now = time.time()
     if not refresh and drive is None:
         with _OVERVIEW_LOCK:
@@ -2193,7 +2331,7 @@ def _reconcile_pending_plugin_commit(
         if not wdrive.find_files_by_name(history_fid, history_name):
             wdrive.write_json_inplace(history_fid, history_name, target_pending)
         with _HISTORY_CACHE_LOCK:
-            _HISTORY_JSON_CACHE[(owner_id, str(drive_account_id or wdrive.storage.account_id or "default"), target_gen)] = target_pending
+            _HISTORY_JSON_CACHE[(owner_id, str(drive_account_id or wdrive.storage.account_id or "default"), target_gen, wdrive.native_subdir)] = target_pending
 
     # Single-file pending.json commit (e.g. removing active-only plugins without touching disabled.json).
     if not disabled_changed:
@@ -2436,7 +2574,7 @@ def _commit_plugin_manifest(
         raise
 
     with _HISTORY_CACHE_LOCK:
-        _HISTORY_JSON_CACHE[(owner_id, str(drive_account_id or wdrive.storage.account_id or "default"), new_gen)] = manifest
+        _HISTORY_JSON_CACHE[(owner_id, str(drive_account_id or wdrive.storage.account_id or "default"), new_gen, wdrive.native_subdir)] = manifest
 
     # Mirror offline pending state to account-scoped VPS settings and clear pending_commit.
     _mirror_committed_manifest(
@@ -2503,7 +2641,7 @@ def _execute_plugin_mutation(
     owner_fid = wdrive.find_owner_folder(create=False)
     if not owner_fid:
         raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 插件记录", 404)
-    nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=False)
+    nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=False)
     plugins_fid = wdrive.find_child_folder(nc_fid, "plugins", create=False) if nc_fid else None
     if not plugins_fid:
         raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 插件清单", 404)
@@ -2516,6 +2654,7 @@ def _execute_plugin_mutation(
     children_map, truncated = _bulk_list_app_entries(wdrive.storage)
     if truncated:
         raise APIError("WORKSPACE_DRIVE_INCOMPLETE", "Drive 文件列表不完整，无法安全修改插件清单", 502)
+    wdrive.register_verified_tree(nc_fid, children_map)
     bundle = _read_plugins_bundle(
         wdrive,
         children_map,
@@ -2742,7 +2881,7 @@ def apply_workflow_action(
             owner_fid = wdrive.find_owner_folder(create=False)
             if not owner_fid:
                 raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 目录", 404)
-            nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=False)
+            nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=False)
             if not nc_fid:
                 raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 目录", 404)
 
@@ -2936,7 +3075,7 @@ def rollback_plugins(
         try:
             wdrive = _WorkspaceDrive(storage, owner_id, write_guard=write_lease.ensure_held)
             owner_fid = wdrive.find_owner_folder(create=False)
-            nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=False) if owner_fid else None
+            nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=False) if owner_fid else None
             plugins_fid = wdrive.find_child_folder(nc_fid, "plugins", create=False) if nc_fid else None
             if not plugins_fid:
                 raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无插件历史记录", 404)
@@ -2967,6 +3106,7 @@ def rollback_plugins(
             children_map, truncated = _bulk_list_app_entries(wdrive.storage)
             if truncated:
                 raise APIError("WORKSPACE_DRIVE_INCOMPLETE", "Drive 文件列表不完整，无法安全回滚插件快照", 502)
+            wdrive.register_verified_tree(nc_fid, children_map)
             bundle = _read_plugins_bundle(
                 wdrive,
                 children_map,
@@ -3046,7 +3186,7 @@ def delete_env_caches(
         try:
             wdrive = _WorkspaceDrive(storage, owner_id, write_guard=write_lease.ensure_held)
             owner_fid = wdrive.find_owner_folder(create=False)
-            nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=False) if owner_fid else None
+            nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=False) if owner_fid else None
             ec_fid = wdrive.find_child_folder(nc_fid, "env-cache", create=False) if nc_fid else None
             if not ec_fid:
                 return {"deleted_keys": [], "deleted_files": 0, "freed_bytes": 0}
@@ -3112,7 +3252,7 @@ def cleanup_orphan_objects(
         if not owner_fid:
             return {"dry_run": dry_run, "keep_history": keep_history, "deleted_count": 0, "freed_bytes": 0, "items": []}
         if write_lease is not None:
-            nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=False)
+            nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=False)
             plugins_fid = wdrive.find_child_folder(nc_fid, "plugins", create=False) if nc_fid else None
             if plugins_fid:
                 _reconcile_pending_plugin_commit(
@@ -3122,7 +3262,9 @@ def cleanup_orphan_objects(
         children_map, truncated = _bulk_list_app_entries(wdrive.storage)
         if truncated:
             raise APIError("WORKSPACE_DRIVE_INCOMPLETE", "Drive 文件列表不完整，无法安全清理插件归档", 502)
-        nc_dir = _tree_find_child(children_map, owner_fid, "native-comfy", is_folder=True)
+        nc_dir = _tree_find_child(children_map, owner_fid, wdrive.native_subdir, is_folder=True)
+        if nc_dir:
+            wdrive.register_verified_tree(nc_dir["id"], children_map)
         pl_dir = _tree_find_child(children_map, nc_dir["id"], "plugins", is_folder=True) if nc_dir else None
         if not pl_dir:
             return {"dry_run": dry_run, "keep_history": keep_history, "deleted_count": 0, "freed_bytes": 0, "items": []}
@@ -3215,7 +3357,7 @@ def read_workflow_content(
     try:
         wdrive = _WorkspaceDrive(storage, owner_id)
         owner_fid = wdrive.find_owner_folder(create=False)
-        nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=False) if owner_fid else None
+        nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=False) if owner_fid else None
         if not nc_fid:
             raise APIError("WORKSPACE_NOT_FOUND", "尚未在 Google Drive 中找到原生工作流目录", 404)
         root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[source], create=False)
@@ -3288,7 +3430,7 @@ def import_workflow_offline(
             wdrive = _WorkspaceDrive(storage, owner_id, write_guard=write_lease.ensure_held)
             owner_fid = wdrive.find_owner_folder(create=True)
             assert owner_fid is not None
-            nc_fid = wdrive.find_child_folder(owner_fid, "native-comfy", create=True)
+            nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=True)
             assert nc_fid is not None
             root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[target], create=True)
             assert root_fid is not None

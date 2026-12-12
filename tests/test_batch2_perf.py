@@ -224,9 +224,9 @@ def test_native_outputs_single_flight_and_disk_thumb_fast_path(tmp_path, monkeyp
             "encrypted_refresh_token": "y",
         },
     )
-    assert ("owner-sf", "acc-1") in native_outputs._LIST_CACHE
+    assert ("owner-sf", "acc-1", "native-comfy") in native_outputs._LIST_CACHE
     assert GoogleService(repo, "owner-sf", account_id="acc-1").disconnect("drive", revoke_remote=False) is True
-    assert ("owner-sf", "acc-1") not in native_outputs._LIST_CACHE
+    assert ("owner-sf", "acc-1", "native-comfy") not in native_outputs._LIST_CACHE
     native_outputs.invalidate_native_outputs_cache()
 
 

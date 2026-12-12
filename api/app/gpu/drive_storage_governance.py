@@ -30,6 +30,11 @@ from .hashing import digest
 from .model_library import ACTIVE as ACTIVE_MODEL_DOWNLOAD_STATES
 from .model_library import ModelLibrary, external_source
 from .model_sources import ModelError, Sources
+from .native_drive_scope import (
+    is_canary_drive_subdir,
+    native_drive_subdir,
+    protected_drive_roots,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +47,9 @@ RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 VALID_DELETE_MODES = frozenset({"trash", "permanent"})
 
-# Reference analysis cache: (owner_id, account_scope, workflows_digest, models_digest) -> analysis dict
+# Reference analysis cache: (owner_id, account_scope, workflows_digest, models_digest, training_refs_digest, subdir) -> analysis dict
 _REF_CACHE_LOCK = threading.Lock()
-_REF_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+_REF_CACHE: dict[tuple[str, ...], dict[str, Any]] = {}
 _REF_CACHE_MAX_ENTRIES = 64
 
 _ACTIVE_INSTANCE_STATES = frozenset(
@@ -374,10 +379,11 @@ def analyze_model_references(
         if storage is not None:
             try:
                 owner_folder = drive_usage._find_owner_folder_readonly(storage, owner_id)
+                resolved_subdir = native_drive_subdir()
                 if owner_folder:
                     children_map, scan_truncated = drive_usage._bulk_list_app_entries(storage)
                     native_comfy = native_workspace._tree_find_child(
-                        children_map, owner_folder, "native-comfy", is_folder=True
+                        children_map, owner_folder, resolved_subdir, is_folder=True
                     )
                     tasks: list[tuple[str, dict[str, Any]]] = []
                     if native_comfy:
@@ -414,6 +420,7 @@ def analyze_model_references(
                         wf_digest,
                         models_digest,
                         training_refs_digest,
+                        resolved_subdir,
                     )
                     if not force_refresh and not scan_truncated:
                         with _REF_CACHE_LOCK:
@@ -992,6 +999,9 @@ def preview_cleanup(
     extra_meta: dict[str, Any] = {}
     owner_folder_id: str | None = None
 
+    resolved_subdir = native_drive_subdir()
+    canary_mode = is_canary_drive_subdir(resolved_subdir)
+
     # Dispatch by action family
     if action in {"trash_empty", "trash_delete", "trash_restore"}:
         if action in {"trash_empty", "trash_delete"}:
@@ -1008,8 +1018,21 @@ def preview_cleanup(
         )
         owner_folder_id = report.get("owner_folder_id")
         details = report.get("details") if isinstance(report.get("details"), dict) else {}
-        cleanable = list(details.get("trash_cleanable") or [])
+        raw_cleanable = list(details.get("trash_cleanable") or [])
         restricted = list(details.get("trash_restricted") or [])
+        if canary_mode:
+            canary_prefix = f"{resolved_subdir}/"
+            cleanable = [
+                item for item in raw_cleanable
+                if str(item.get("path") or "").startswith(canary_prefix)
+            ]
+            canary_blocked = [
+                item for item in raw_cleanable
+                if not str(item.get("path") or "").startswith(canary_prefix)
+            ]
+            restricted.extend(canary_blocked)
+        else:
+            cleanable = raw_cleanable
         cleanable_by_id = {str(item["id"]): item for item in cleanable}
         restricted_by_id = {str(item["id"]): item for item in restricted}
 
@@ -1057,6 +1080,12 @@ def preview_cleanup(
             )
 
     elif action in {"models_offload_remote", "models_delete"}:
+        if canary_mode:
+            raise APIError(
+                "CANARY_MODELS_READONLY",
+                f"Canary 隔离模式（{resolved_subdir}）下生产 models/ 目录严格只读，禁止修改或清理模型文件",
+                403,
+            )
         raw_ids = params.get("model_ids")
         if not isinstance(raw_ids, list) or not raw_ids:
             raise APIError("VALIDATION_ERROR", "请至少指定一个模型 ID", 422)
@@ -1179,6 +1208,12 @@ def preview_cleanup(
             warnings.append("已选择「永久删除」：将立即释放 Google Drive 配额且不可从回收站恢复。")
 
     elif action == "models_other_cleanup":
+        if canary_mode:
+            raise APIError(
+                "CANARY_MODELS_READONLY",
+                f"Canary 隔离模式（{resolved_subdir}）下生产 models/ 目录严格只读，禁止清理未索引模型文件",
+                403,
+            )
         report = drive_usage.collect_drive_usage(
             repo,
             owner_id,
@@ -1256,6 +1291,12 @@ def preview_cleanup(
         extra_meta.update(out_res.get("extra_meta") or {})
 
     elif action in {"native_input_cleanup", "studio_other_cleanup"}:
+        if action == "studio_other_cleanup" and canary_mode:
+            raise APIError(
+                "CANARY_SCOPE_RESTRICTED",
+                f"Canary 隔离模式下仅允许治理 {resolved_subdir}/ 目录，禁止清理其他顶层目录",
+                403,
+            )
         report = drive_usage.collect_drive_usage(
             repo,
             owner_id,
@@ -1272,7 +1313,7 @@ def preview_cleanup(
             if runtime_active:
                 raise APIError(
                     "RUNTIME_ACTIVE_PROTECTED",
-                    f"{runtime_reason}，为防止清理正在被画布或任务读取的参考素材，请先停止原生 ComfyUI 实例后再清理 native-comfy/input/。",
+                    f"{runtime_reason}，为防止清理正在被画布或任务读取的参考素材，请先停止原生 ComfyUI 实例后再清理 {resolved_subdir}/input/。",
                     409,
                 )
             pool_items = list(details.get("native_input") or [])
@@ -1298,7 +1339,7 @@ def preview_cleanup(
         else:
             selected = pool_items
 
-        protected_roots = {"models", "native-comfy", "datasets", "training-runs"}
+        protected_roots = protected_drive_roots(resolved_subdir)
         for item in selected:
             fid = str(item["id"])
             path = str(item.get("path") or "")
@@ -1579,6 +1620,8 @@ def _execute_single_item(
 
     storage: DriveStorage | None = None
     owns_storage = drive is None
+    resolved_subdir = native_drive_subdir()
+    canary_mode = is_canary_drive_subdir(resolved_subdir)
     try:
         storage = drive or DriveStorage(
             {"id": f"cleanup-{job_id}", "owner_id": owner_id},
@@ -1624,9 +1667,19 @@ def _execute_single_item(
 
             # Re-verify ownership proof via parent chain or Studio index
             proven = False
+            trash_rel_path = ""
             if owner_folder_id:
-                proven, _ = _verify_parent_chain_under_folder(storage, meta, owner_folder_id)
-            if not proven:
+                proven, trash_rel_path = _verify_parent_chain_under_folder(storage, meta, owner_folder_id)
+            if canary_mode:
+                if not proven or not trash_rel_path.startswith(f"{resolved_subdir}/"):
+                    _update_item_state(
+                        store,
+                        item_id,
+                        state="skipped",
+                        patch={"skip_reason": f"Canary 隔离模式下仅允许治理 {resolved_subdir}/ 内回收站文件，已保护跳过"},
+                    )
+                    return
+            elif not proven:
                 hist = drive_usage._collect_historical_studio_ids(repo, owner_id, set())
                 proven = drive_file_id in hist
             if not proven:
@@ -1650,6 +1703,14 @@ def _execute_single_item(
             return
 
         if action in {"models_offload_remote", "models_delete"}:
+            if canary_mode:
+                _update_item_state(
+                    store,
+                    item_id,
+                    state="skipped",
+                    patch={"skip_reason": f"Canary 隔离模式（{resolved_subdir}）下生产 models/ 目录严格只读，已保护跳过"},
+                )
+                return
             row = repo.get("model_library", target_id, owner_id)
             if not row:
                 _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "模型记录已不存在"})
@@ -1758,6 +1819,14 @@ def _execute_single_item(
                 _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件已移出 AI-Studio 目录，已跳过"})
                 return
             if action == "models_other_cleanup":
+                if canary_mode:
+                    _update_item_state(
+                        store,
+                        item_id,
+                        state="skipped",
+                        patch={"skip_reason": f"Canary 隔离模式（{resolved_subdir}）下生产 models/ 目录严格只读，已保护跳过"},
+                    )
+                    return
                 if not rel_path.startswith("models/") or rel_path.startswith("models/native-index/"):
                     _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件不在 models/ 可清理范围内"})
                     return
@@ -1769,12 +1838,20 @@ def _execute_single_item(
                 finally:
                     lib.close()
             elif action == "native_input_cleanup":
-                if not rel_path.startswith("native-comfy/input/"):
-                    _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "文件不在 native-comfy/input/ 内"})
+                if not rel_path.startswith(f"{resolved_subdir}/input/"):
+                    _update_item_state(store, item_id, state="skipped", patch={"skip_reason": f"文件不在 {resolved_subdir}/input/ 内"})
                     return
             elif action == "studio_other_cleanup":
+                if canary_mode:
+                    _update_item_state(
+                        store,
+                        item_id,
+                        state="skipped",
+                        patch={"skip_reason": f"Canary 隔离模式下仅允许治理 {resolved_subdir}/ 目录，已保护跳过"},
+                    )
+                    return
                 top = rel_path.split("/", 1)[0] if rel_path else ""
-                if top in {"models", "native-comfy"}:
+                if top in protected_drive_roots(resolved_subdir):
                     _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "受保护核心目录文件，已跳过"})
                     return
 

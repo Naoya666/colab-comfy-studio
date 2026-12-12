@@ -16,6 +16,7 @@ from .accounts import AccountService
 from .drive import FOLDER_MIME, DriveError, DriveStorage
 from .google import GoogleError
 from .model_library import ModelLibrary
+from .native_drive_scope import DEFAULT_NATIVE_DRIVE_SUBDIR, native_drive_subdir
 
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 CACHE_TTL_SECONDS = 300.0
@@ -25,7 +26,7 @@ SNAPSHOT_MAX_BYTES = 480 * 1024  # Strictly < 512 KB persisted per account
 MAX_DETAIL_ITEMS_PER_BUCKET = 500
 
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 
 _ACTIVE_CATEGORY_META: tuple[tuple[str, str, str], ...] = (
     ("models_indexed", "模型库已索引", "已在统一模型库登记并追踪的权重文件"),
@@ -60,9 +61,15 @@ _TRASH_FILE_FIELDS = (
 )
 
 
-def snapshot_setting_key(owner_id: str, account_id: str | None) -> str:
+def snapshot_setting_key(owner_id: str, account_id: str | None, *, subdir: str | None = None) -> str:
     scope = str(account_id or "default")
-    digest = hashlib.sha256(f"{owner_id}\0{scope}".encode("utf-8")).hexdigest()[:32]
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    raw = (
+        f"{owner_id}\0{scope}"
+        if resolved_subdir == DEFAULT_NATIVE_DRIVE_SUBDIR
+        else f"{owner_id}\0{scope}\0{resolved_subdir}"
+    )
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
     return f"drive-usage-snapshot:{digest}"
 
 
@@ -108,10 +115,20 @@ def _store_of(repo):
     return getattr(repo, "store", repo)
 
 
-def _empty_categories() -> list[dict[str, Any]]:
+def _category_meta(subdir: str | None = None) -> list[tuple[str, str, str]]:
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    out: list[tuple[str, str, str]] = []
+    for key, label, desc in _CATEGORY_META:
+        if resolved_subdir != DEFAULT_NATIVE_DRIVE_SUBDIR and desc.startswith("native-comfy/"):
+            desc = f"{resolved_subdir}/" + desc[len("native-comfy/"):]
+        out.append((key, label, desc))
+    return out
+
+
+def _empty_categories(subdir: str | None = None) -> list[dict[str, Any]]:
     return [
         {"key": key, "label": label, "description": desc, "bytes": 0, "quota_bytes": 0, "count": 0}
-        for key, label, desc in _CATEGORY_META
+        for key, label, desc in _category_meta(subdir)
     ]
 
 
@@ -148,13 +165,20 @@ def _item_bytes(item: dict[str, Any]) -> tuple[int, int]:
     return size, quota_bytes
 
 
-def _classify_path(rel_parts: tuple[str, ...], file_id: str, indexed_ids: set[str]) -> str:
+def _classify_path(
+    rel_parts: tuple[str, ...],
+    file_id: str,
+    indexed_ids: set[str],
+    *,
+    native_subdir: str | None = None,
+) -> str:
     if not rel_parts:
         return "studio_other"
     top = rel_parts[0]
     if top == "models":
         return "models_indexed" if file_id in indexed_ids else "models_other"
-    if top == "native-comfy":
+    resolved_subdir = native_subdir if native_subdir is not None else native_drive_subdir()
+    if top == resolved_subdir:
         sub = rel_parts[1] if len(rel_parts) > 1 else ""
         if sub == "env-cache":
             return "native_env_cache"
@@ -967,7 +991,8 @@ def collect_drive_usage(
                 "message": "尚未连接 Google Drive 账号，请先在「设置」中完成授权。",
             }
 
-    cache_key = (owner_id, str(resolved_account_id or "default"))
+    resolved_subdir = native_drive_subdir()
+    cache_key = (owner_id, str(resolved_account_id or "default"), resolved_subdir)
     now = time.time()
     if not force_refresh and drive is None:
         with _CACHE_LOCK:
@@ -1143,7 +1168,7 @@ def collect_drive_usage(
                 "quota_bytes": totals[key]["quota_bytes"],
                 "count": totals[key]["count"],
             }
-            for key, label, desc in _CATEGORY_META
+            for key, label, desc in _category_meta(resolved_subdir)
         ]
         studio_total_bytes = sum(item["bytes"] for item in categories if item["key"] in _ACTIVE_CATEGORY_KEYS)
         studio_total_quota_bytes = sum(item["quota_bytes"] for item in categories if item["key"] in _ACTIVE_CATEGORY_KEYS)

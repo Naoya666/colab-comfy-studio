@@ -38,6 +38,9 @@ try:
         validate_controlled_upscale_source,
         validate_weight_file,
     )
+    from .native_drive_scope import DEFAULT_NATIVE_DRIVE_SUBDIR
+    from .native_drive_scope import is_models_readonly as _scope_is_models_readonly
+    from .native_drive_scope import native_drive_subdir as _scope_native_drive_subdir
 except ImportError:  # The bootstrap ships standalone modules to Colab.
     import model_dependencies as deps
     import runtime_worker as studio_worker
@@ -52,6 +55,21 @@ except ImportError:  # The bootstrap ships standalone modules to Colab.
         validate_controlled_upscale_source,
         validate_weight_file,
     )
+    DEFAULT_NATIVE_DRIVE_SUBDIR = "native-comfy"
+    _NATIVE_SUBDIR_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+    _RESERVED_SUBDIRS = frozenset({"models", "datasets", "training-runs"})
+
+    def _scope_native_drive_subdir(override: str | None = None) -> str:
+        raw = os.environ.get("NATIVE_DRIVE_SUBDIR") if override is None else override
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return DEFAULT_NATIVE_DRIVE_SUBDIR
+        cleaned = str(raw).strip()
+        if not _NATIVE_SUBDIR_RE.fullmatch(cleaned) or ".." in cleaned or cleaned.lower() in _RESERVED_SUBDIRS:
+            raise ValueError(f"Invalid NATIVE_DRIVE_SUBDIR: {raw!r}")
+        return cleaned
+
+    def _scope_is_models_readonly(subdir: str | None = None) -> bool:
+        return _scope_native_drive_subdir(subdir) != DEFAULT_NATIVE_DRIVE_SUBDIR
 
 RESERVE = 5 * 1024**3
 DEFAULT_LOCAL_AUTO_CLEANUP = True
@@ -3333,6 +3351,10 @@ class LocalModels:
                             except DiskSpaceError as exc:
                                 raise ModelError(str(exc)) from exc
                     cache = studio_worker._drive_cache(cache_payload)
+                    lora_cache = studio_worker._lora_drive_cache(cache_payload)
+                    if self.models_drive_readonly():
+                        cache = self._readonly_drive_cache_proxy(cache)
+                        lora_cache = self._readonly_drive_cache_proxy(lora_cache)
                     models = studio_worker._restore_weights(
                         self.model_dir.parent, {"weight_files": weights}, timeout, cache, prep=False,
                         preserve_existing=True, use_drive_cache=cache_payload["use_drive_cache"], paths=paths,
@@ -3341,7 +3363,7 @@ class LocalModels:
                         source_tokens=cache_payload.get("source_tokens") or self.tokens,
                     )
                     models.extend(studio_worker._restore_user_loras(
-                        self.model_dir.parent, loras, studio_worker._lora_drive_cache(cache_payload),
+                        self.model_dir.parent, loras, lora_cache,
                         preserve_existing=True, paths=paths,
                     ))
                     if verify_paths(rows, require_files=True) != paths:
@@ -3584,14 +3606,49 @@ class LocalModels:
                     names.add(row["drive_file_id"] + "-" + row["filename"])
         return sorted(name for name in names if not extensions or Path(name).suffix.lower() in extensions)
 
+    def native_drive_subdir(self) -> str:
+        configured = self.config.get("native_drive_subdir") if isinstance(self.config, dict) else None
+        return _scope_native_drive_subdir(configured if isinstance(configured, str) and configured.strip() else None)
+
+    def models_drive_readonly(self) -> bool:
+        return _scope_is_models_readonly(self.native_drive_subdir())
+
+    def assert_models_drive_writable(self) -> None:
+        if self.models_drive_readonly():
+            raise ModelError(
+                f"Canary 隔离模式（{self.native_drive_subdir()}）下生产 models/ 目录严格只读，禁止模型库写回操作"
+            )
+
+    def _readonly_drive_cache_proxy(self, cache):
+        if cache is None:
+            return None
+        owner = self
+
+        class _ReadOnlyDriveCacheProxy:
+            def __getattr__(self, name):
+                return getattr(cache, name)
+
+            def store(self, *args, **kwargs):
+                owner.assert_models_drive_writable()
+
+        return _ReadOnlyDriveCacheProxy()
+
+    def _workflow_sources(self) -> dict[str, tuple[str, ...]]:
+        subdir = self.native_drive_subdir()
+        return {
+            "comfy": (subdir, "user", "default", "workflows"),
+            "warmup": (subdir, "warmup"),
+        }
+
     def _workflow_base(self, source):
-        if source not in WORKFLOW_SOURCES:
+        sources = self._workflow_sources()
+        if source not in sources:
             raise ModelError("工作流来源类型无效")
         drive_root = self.root / "drive"
         current = drive_root
         if current.is_symlink():
             raise ModelError("Drive 挂载根目录异常")
-        for segment in WORKFLOW_SOURCES[source]:
+        for segment in sources[source]:
             current = current / segment
             if current.is_symlink():
                 raise ModelError("工作流目录含软链接，拒绝访问")
@@ -3599,8 +3656,9 @@ class LocalModels:
 
     def _resolve_workflow_file(self, source, raw_path, *, ensure_json_ext=False, create_parents=False):
         rel = workflow_relpath(raw_path, ensure_json_ext=ensure_json_ext)
+        sources = self._workflow_sources()
         base = self._workflow_base(source)
-        expected_base = self.root.resolve() / "drive" / Path(*WORKFLOW_SOURCES[source])
+        expected_base = self.root.resolve() / "drive" / Path(*sources[source])
         if create_parents:
             base.mkdir(parents=True, exist_ok=True)
         if base.exists() and base.resolve() != expected_base:
@@ -3625,7 +3683,7 @@ class LocalModels:
             return
         from urllib.request import Request, urlopen
 
-        for parts in WORKFLOW_SOURCES.values():
+        for parts in self._workflow_sources().values():
             rel_dir = "/".join(parts)
             try:
                 payload = json.dumps({"dir": rel_dir, "recursive": "true"}).encode()
@@ -3640,12 +3698,13 @@ class LocalModels:
     def list_workflows(self, *, refresh=False):
         if refresh:
             self._refresh_workflows_vfs()
+        sources = self._workflow_sources()
         items = []
         for source in ("comfy", "warmup"):
             base = self._workflow_base(source)
             if not base.is_dir():
                 continue
-            expected_base = self.root.resolve() / "drive" / Path(*WORKFLOW_SOURCES[source])
+            expected_base = self.root.resolve() / "drive" / Path(*sources[source])
             if base.resolve() != expected_base:
                 continue
             for dirpath, dirnames, filenames in os.walk(base, followlinks=False):

@@ -31,6 +31,7 @@ from app.storage import save_asset
 from .drive import FOLDER_MIME, DriveError, DriveStorage
 from .drive_usage import invalidate_drive_usage_cache, resolve_owner_drive_account
 from .google import GoogleError
+from .native_drive_scope import DEFAULT_NATIVE_DRIVE_SUBDIR, native_drive_subdir
 
 log = logging.getLogger(__name__)
 
@@ -77,18 +78,18 @@ _OUTPUT_ITEM_FIELDS = (
 )
 
 _LIST_LOCK = threading.Lock()
-_LIST_CACHE: dict[tuple[str, str | None], tuple[float, list[dict[str, Any]], str | None]] = {}
-_SNAPSHOT_META: dict[tuple[str, str | None], dict[str, Any]] = {}
+_LIST_CACHE: dict[tuple[str, str | None, str], tuple[float, list[dict[str, Any]], str | None]] = {}
+_SNAPSHOT_META: dict[tuple[str, str | None, str], dict[str, Any]] = {}
 _SCAN_LOCKS_GUARD = threading.Lock()
-_SCAN_LOCKS: dict[tuple[str, str | None], threading.Lock] = {}
+_SCAN_LOCKS: dict[tuple[str, str | None, str], threading.Lock] = {}
 _BG_SYNC_GUARD = threading.Lock()
-_BG_SYNC_INFLIGHT: set[tuple[str, str | None]] = set()
-_BG_SYNC_ERRORS: dict[tuple[str, str | None], tuple[float, str]] = {}
+_BG_SYNC_INFLIGHT: set[tuple[str, str | None, str]] = set()
+_BG_SYNC_ERRORS: dict[tuple[str, str | None, str], tuple[float, str]] = {}
 _SNAPSHOT_DB_LOCK = threading.Lock()
 _IMGBED_MAP_LOCK = threading.Lock()
 _FAVORITES_LOCK = threading.Lock()
 _DAILY_STATS_LOCK = threading.Lock()
-_CACHE_GEN: dict[tuple[str, str | None], int] = {}
+_CACHE_GEN: dict[tuple[str, str | None, str], int] = {}
 _OWNER_CACHE_GEN: dict[str, int] = {}
 _GLOBAL_CACHE_GEN: list[int] = [0]
 _PREVIEW_LOCKS_GUARD = threading.Lock()
@@ -96,7 +97,16 @@ _PREVIEW_LOCKS: dict[tuple[str, str, str], tuple[threading.Lock, int]] = {}
 _PREVIEW_TRIM_LOCK = threading.Lock()
 
 
-def _snapshot_cache_generation(cache_key: tuple[str, str | None]) -> tuple[int, int, int]:
+def _outputs_cache_key(
+    owner_id: str,
+    account_id: str | None,
+    subdir: str | None = None,
+) -> tuple[str, str | None, str]:
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    return (owner_id, account_id, resolved_subdir)
+
+
+def _snapshot_cache_generation(cache_key: tuple[str, str | None, str]) -> tuple[int, int, int]:
     return (
         _GLOBAL_CACHE_GEN[0],
         _OWNER_CACHE_GEN.get(cache_key[0], 0),
@@ -119,17 +129,28 @@ def _extract_store(obj: Any):
     return None
 
 
-def _snapshot_key(owner_id: str, account_id: str | None) -> str:
+def _snapshot_key(owner_id: str, account_id: str | None, subdir: str | None = None) -> str:
     acct = account_id if account_id else "__default__"
-    digest = hashlib.sha256(f"{owner_id}\x00{acct}".encode()).hexdigest()[:32]
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    if resolved_subdir == DEFAULT_NATIVE_DRIVE_SUBDIR:
+        raw = f"{owner_id}\x00{acct}"
+    else:
+        raw = f"{owner_id}\x00{acct}\x00{resolved_subdir}"
+    digest = hashlib.sha256(raw.encode()).hexdigest()[:32]
     return f"native-outputs-index:{digest}"
 
 
-def _load_persisted_snapshot(store: Any, owner_id: str, account_id: str | None) -> dict[str, Any] | None:
+def _load_persisted_snapshot(
+    store: Any,
+    owner_id: str,
+    account_id: str | None,
+    *,
+    subdir: str | None = None,
+) -> dict[str, Any] | None:
     st = _extract_store(store)
     if st is None:
         return None
-    key = _snapshot_key(owner_id, account_id)
+    key = _snapshot_key(owner_id, account_id, subdir=subdir)
     try:
         with _SNAPSHOT_DB_LOCK:
             row = st.get("settings", key, owner_id)
@@ -182,16 +203,19 @@ def _save_persisted_snapshot(
     output_folder_id: str | None,
     folders: dict[str, dict[str, Any]],
     change_page_token: str | None,
+    subdir: str | None = None,
 ) -> None:
     st = _extract_store(store)
     if st is None:
         return
-    key = _snapshot_key(owner_id, account_id)
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    key = _snapshot_key(owner_id, account_id, subdir=resolved_subdir)
     payload = {
         "schema": SNAPSHOT_SCHEMA,
         "kind": SNAPSHOT_KIND,
         "account_id": account_id,
         "account_alias": account_alias,
+        "native_drive_subdir": resolved_subdir,
         "output_folder_id": output_folder_id,
         "change_page_token": change_page_token,
         "synced_at": float(synced_at),
@@ -209,25 +233,35 @@ def _save_persisted_snapshot(
         log.debug("Failed saving native outputs snapshot for owner=%s", owner_id, exc_info=True)
 
 
-def _delete_persisted_snapshots(store: Any, owner_id: str, account_id: str | None = None) -> None:
+def _delete_persisted_snapshots(
+    store: Any,
+    owner_id: str,
+    account_id: str | None = None,
+    *,
+    subdir: str | None = None,
+) -> None:
     st = _extract_store(store)
     if st is None:
         return
     try:
         with _SNAPSHOT_DB_LOCK:
             if account_id is not None:
-                key = _snapshot_key(owner_id, account_id)
+                key = _snapshot_key(owner_id, account_id, subdir=subdir)
                 if st.get("settings", key, owner_id) is not None:
                     st.delete("settings", key, owner_id)
                 return
             for row in st.list("settings", owner_id):
                 if isinstance(row, dict) and row.get("kind") == SNAPSHOT_KIND and row.get("id"):
+                    if subdir is not None:
+                        row_subdir = row.get("native_drive_subdir") or DEFAULT_NATIVE_DRIVE_SUBDIR
+                        if row_subdir != subdir:
+                            continue
                     st.delete("settings", str(row["id"]), owner_id)
     except Exception:  # noqa: BLE001 - best-effort cleanup
         log.debug("Failed clearing persisted native outputs snapshot for owner=%s", owner_id, exc_info=True)
 
 
-def _scan_lock_for(cache_key: tuple[str, str | None]) -> threading.Lock:
+def _scan_lock_for(cache_key: tuple[str, str | None, str]) -> threading.Lock:
     with _SCAN_LOCKS_GUARD:
         lock = _SCAN_LOCKS.get(cache_key)
         if lock is None:
@@ -241,6 +275,7 @@ def invalidate_native_outputs_cache(
     *,
     store: Any = None,
     account_id: str | None = None,
+    subdir: str | None = None,
 ) -> None:
     with _LIST_LOCK:
         if owner_id is None:
@@ -248,19 +283,35 @@ def invalidate_native_outputs_cache(
             _LIST_CACHE.clear()
             _SNAPSHOT_META.clear()
         else:
-            if account_id is None:
+            if account_id is None and subdir is None:
                 _OWNER_CACHE_GEN[owner_id] = _OWNER_CACHE_GEN.get(owner_id, 0) + 1
             else:
-                ck = (owner_id, account_id)
-                _CACHE_GEN[ck] = _CACHE_GEN.get(ck, 0) + 1
+                target_subdirs = {subdir} if subdir is not None else {
+                    native_drive_subdir(),
+                    *{k[2] for k in _LIST_CACHE.keys() if k[0] == owner_id and (account_id is None or k[1] == account_id)},
+                    *{k[2] for k in _SNAPSHOT_META.keys() if k[0] == owner_id and (account_id is None or k[1] == account_id)},
+                    *{k[2] for k in _CACHE_GEN.keys() if k[0] == owner_id and (account_id is None or k[1] == account_id)},
+                }
+                for sub in target_subdirs:
+                    if account_id is not None:
+                        ck = (owner_id, account_id, sub)
+                        _CACHE_GEN[ck] = _CACHE_GEN.get(ck, 0) + 1
+                    else:
+                        for k in list(_CACHE_GEN.keys()):
+                            if k[0] == owner_id and k[2] == sub:
+                                _CACHE_GEN[k] = _CACHE_GEN.get(k, 0) + 1
             for key in [
                 k for k in list(_LIST_CACHE.keys())
-                if k[0] == owner_id and (account_id is None or k[1] == account_id)
+                if k[0] == owner_id
+                and (account_id is None or k[1] == account_id)
+                and (subdir is None or k[2] == subdir)
             ]:
                 _LIST_CACHE.pop(key, None)
             for key in [
                 k for k in list(_SNAPSHOT_META.keys())
-                if k[0] == owner_id and (account_id is None or k[1] == account_id)
+                if k[0] == owner_id
+                and (account_id is None or k[1] == account_id)
+                and (subdir is None or k[2] == subdir)
             ]:
                 _SNAPSHOT_META.pop(key, None)
     with _BG_SYNC_GUARD:
@@ -269,11 +320,13 @@ def invalidate_native_outputs_cache(
         else:
             for key in [
                 k for k in list(_BG_SYNC_ERRORS.keys())
-                if k[0] == owner_id and (account_id is None or k[1] == account_id)
+                if k[0] == owner_id
+                and (account_id is None or k[1] == account_id)
+                and (subdir is None or k[2] == subdir)
             ]:
                 _BG_SYNC_ERRORS.pop(key, None)
     if store is not None and owner_id is not None:
-        _delete_persisted_snapshots(store, owner_id, account_id=account_id)
+        _delete_persisted_snapshots(store, owner_id, account_id=account_id, subdir=subdir)
 
 
 def _favorites_key(owner_id: str) -> str:
@@ -597,11 +650,17 @@ def _find_owner_folder(drive: DriveStorage, owner_id: str) -> str | None:
     return drive._find_folder(owner_id, root_id)
 
 
-def _find_output_folder(drive: DriveStorage, owner_id: str) -> str | None:
+def _find_output_folder(
+    drive: DriveStorage,
+    owner_id: str,
+    *,
+    subdir: str | None = None,
+) -> str | None:
     owner_folder = _find_owner_folder(drive, owner_id)
     if not owner_folder:
         return None
-    native_folder = drive._find_folder("native-comfy", owner_folder)
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    native_folder = drive._find_folder(resolved_subdir, owner_folder)
     if not native_folder:
         return None
     return drive._find_folder("output", native_folder)
@@ -695,8 +754,9 @@ def _bulk_scan_output_tree(
         if not page_token:
             break
 
+    resolved_subdir = native_drive_subdir()
     native_folder = next(
-        (e["id"] for e in children.get(owner_folder, ()) if e.get("mimeType") == FOLDER_MIME and e.get("name") == "native-comfy" and e.get("id")),
+        (e["id"] for e in children.get(owner_folder, ()) if e.get("mimeType") == FOLDER_MIME and e.get("name") == resolved_subdir and e.get("id")),
         None,
     )
     if not native_folder:
@@ -834,13 +894,16 @@ def _scan_output_subtree(
     owner_id: str,
     account_id: str | None,
     account_alias: str | None,
+    *,
+    subdir: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, dict[str, dict[str, Any]], str | None]:
-    """Capture Changes API startPageToken and scan ONLY `native-comfy/output/` subtree."""
+    """Capture Changes API startPageToken and scan ONLY `<native_drive_subdir>/output/` subtree."""
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
     start_page_token = _fetch_changes_start_page_token(drive)
     owner_folder = _find_owner_folder(drive, owner_id)
     if not owner_folder:
         return [], None, {}, None
-    native_folder = drive._find_folder("native-comfy", owner_folder)
+    native_folder = drive._find_folder(resolved_subdir, owner_folder)
     output_folder = drive._find_folder("output", native_folder) if native_folder else None
     if not output_folder:
         return [], None, {}, None
@@ -1092,15 +1155,18 @@ def _hydrate_cache_for_key(
     owner_id: str,
     account_id: str | None,
     account_alias: str | None = None,
+    *,
+    subdir: str | None = None,
 ) -> tuple[float, list[dict[str, Any]], str | None, dict[str, Any]] | None:
-    cache_key = (owner_id, account_id)
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    cache_key = _outputs_cache_key(owner_id, account_id, resolved_subdir)
     with _LIST_LOCK:
         cached = _LIST_CACHE.get(cache_key)
         if cached is not None:
             meta = dict(_SNAPSHOT_META.get(cache_key) or {})
             return cached[0], cached[1], cached[2], meta
 
-    snap = _load_persisted_snapshot(store, owner_id, account_id)
+    snap = _load_persisted_snapshot(store, owner_id, account_id, subdir=resolved_subdir)
     if snap is None:
         return None
 
@@ -1134,8 +1200,10 @@ def _commit_sync_result(
     change_page_token: str | None,
     sync_mode: str,
     expected_gen: tuple[int, int, int] | None = None,
+    subdir: str | None = None,
 ) -> bool:
-    cache_key = (owner_id, account_id)
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    cache_key = _outputs_cache_key(owner_id, account_id, resolved_subdir)
     with _LIST_LOCK:
         if expected_gen is not None and _snapshot_cache_generation(cache_key) != expected_gen:
             return False
@@ -1157,6 +1225,7 @@ def _commit_sync_result(
         output_folder_id=output_folder_id,
         folders=folders,
         change_page_token=change_page_token,
+        subdir=resolved_subdir,
     )
     st = _extract_store(store)
     if st is not None:
@@ -1170,9 +1239,12 @@ def _remove_item_from_cached_snapshot(
     account_id: str | None,
     account_alias: str | None,
     file_id: str,
+    *,
+    subdir: str | None = None,
 ) -> None:
     """Remove a trashed item from memory cache and persisted SQLite snapshot without losing the change cursor."""
-    cache_key = (owner_id, account_id)
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    cache_key = _outputs_cache_key(owner_id, account_id, resolved_subdir)
     with _scan_lock_for(cache_key):
         updated_items: list[dict[str, Any]] | None = None
         synced_at: float | None = None
@@ -1189,7 +1261,7 @@ def _remove_item_from_cached_snapshot(
                 meta = dict(_SNAPSHOT_META.get(cache_key) or {})
 
         if updated_items is None:
-            snap = _load_persisted_snapshot(store, owner_id, account_id)
+            snap = _load_persisted_snapshot(store, owner_id, account_id, subdir=resolved_subdir)
             if snap is None:
                 return
             synced_at = snap["synced_at"]
@@ -1210,6 +1282,7 @@ def _remove_item_from_cached_snapshot(
             output_folder_id=output_folder_id,
             folders=meta.get("folders") if isinstance(meta.get("folders"), dict) else {},
             change_page_token=meta.get("change_page_token") if isinstance(meta.get("change_page_token"), str) else None,
+            subdir=resolved_subdir,
         )
         st = _extract_store(store)
         if st is not None:
@@ -1223,8 +1296,10 @@ def _scan_output_tree(
     account_alias: str | None,
     *,
     force_refresh: bool = False,
+    subdir: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, float]:
-    cache_key = (owner_id, account_id)
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    cache_key = _outputs_cache_key(owner_id, account_id, resolved_subdir)
     store = _extract_store(drive)
     now = time.time()
     if not force_refresh:
@@ -1233,7 +1308,7 @@ def _scan_output_tree(
             if cached and now - cached[0] < LIST_CACHE_TTL:
                 return cached[1], cached[2], cached[0]
 
-    # Single-flight lock per (owner, account) prevents concurrent requests
+    # Single-flight lock per (owner, account, subdir) prevents concurrent requests
     # from triggering duplicate Drive directory scans on a cold/stale cache.
     with _scan_lock_for(cache_key):
         now = time.time()
@@ -1261,7 +1336,7 @@ def _scan_output_tree(
         with _LIST_LOCK:
             scan_gen = _snapshot_cache_generation(cache_key)
 
-        hydrated = _hydrate_cache_for_key(store, owner_id, account_id, account_alias)
+        hydrated = _hydrate_cache_for_key(store, owner_id, account_id, account_alias, subdir=resolved_subdir)
         if not force_refresh and hydrated is not None and now - hydrated[0] < LIST_CACHE_TTL:
             return hydrated[1], hydrated[2], hydrated[0]
 
@@ -1302,12 +1377,13 @@ def _scan_output_tree(
                         change_page_token=new_token,
                         sync_mode="incremental",
                         expected_gen=scan_gen,
+                        subdir=resolved_subdir,
                     )
                     return items, output_folder, synced_at
 
-        # Cold start or token reset: scan ONLY `native-comfy/output/` subtree and capture fresh token.
+        # Cold start or token reset: scan ONLY `<native_drive_subdir>/output/` subtree and capture fresh token.
         items, output_folder, folders, start_token = _scan_output_subtree(
-            drive, owner_id, account_id, account_alias,
+            drive, owner_id, account_id, account_alias, subdir=resolved_subdir,
         )
         synced_at = time.time()
         _commit_sync_result(
@@ -1322,6 +1398,7 @@ def _scan_output_tree(
             change_page_token=start_token,
             sync_mode="subtree",
             expected_gen=scan_gen,
+            subdir=resolved_subdir,
         )
         return items, output_folder, synced_at
 
@@ -1329,7 +1406,7 @@ def _scan_output_tree(
 _DEFAULT_SCAN_OUTPUT_TREE = _scan_output_tree
 
 
-def _is_bg_sync_inflight(cache_key: tuple[str, str | None]) -> bool:
+def _is_bg_sync_inflight(cache_key: tuple[str, str | None, str]) -> bool:
     with _BG_SYNC_GUARD:
         return cache_key in _BG_SYNC_INFLIGHT
 
@@ -1341,9 +1418,11 @@ def _trigger_background_sync(
     account_alias: str | None,
     *,
     drive: DriveStorage | None = None,
+    subdir: str | None = None,
 ) -> bool:
     """Kick off a single-flight background sync for a stale snapshot. Returns True if syncing."""
-    cache_key = (owner_id, account_id)
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    cache_key = _outputs_cache_key(owner_id, account_id, resolved_subdir)
     now = time.time()
     with _BG_SYNC_GUARD:
         if cache_key in _BG_SYNC_INFLIGHT:
@@ -1360,7 +1439,14 @@ def _trigger_background_sync(
             storage, acc_id, acc_alias, owns = _open_drive(repo, owner_id, drive=drive)
             if acc_id != account_id:
                 return
-            _scan_output_tree(storage, owner_id, acc_id, acc_alias or account_alias, force_refresh=True)
+            _scan_output_tree(
+                storage,
+                owner_id,
+                acc_id,
+                acc_alias or account_alias,
+                force_refresh=True,
+                subdir=resolved_subdir,
+            )
         except Exception as exc:  # noqa: BLE001 - background refresh must never crash process
             log.debug("Background native outputs sync failed owner=%s: %s", owner_id, exc)
             with _BG_SYNC_GUARD:
@@ -1631,7 +1717,8 @@ def list_native_outputs(
             }
         raise
     try:
-        cache_key = (owner_id, account_id)
+        resolved_subdir = native_drive_subdir()
+        cache_key = _outputs_cache_key(owner_id, account_id, resolved_subdir)
         syncing = False
         sync_mode = "cache"
         if _scan_output_tree is not _DEFAULT_SCAN_OUTPUT_TREE:
@@ -1641,7 +1728,9 @@ def list_native_outputs(
             sync_mode = "custom"
             _persist_drive_daily_images(repo.store, owner_id, raw_items, cached_at)
         else:
-            hydrated = _hydrate_cache_for_key(repo.store, owner_id, account_id, account_alias)
+            hydrated = _hydrate_cache_for_key(
+                repo.store, owner_id, account_id, account_alias, subdir=resolved_subdir,
+            )
             now = time.time()
             if not refresh and hydrated is not None and (now - hydrated[0]) < LIST_CACHE_TTL:
                 cached_at, raw_items, _, _ = hydrated
@@ -1655,11 +1744,17 @@ def list_native_outputs(
                     account_id,
                     account_alias,
                     drive=drive,
+                    subdir=resolved_subdir,
                 )
                 sync_mode = "stale_cache"
             else:
                 raw_items, _, cached_at = _scan_output_tree(
-                    storage, owner_id, account_id, account_alias, force_refresh=refresh,
+                    storage,
+                    owner_id,
+                    account_id,
+                    account_alias,
+                    force_refresh=refresh,
+                    subdir=resolved_subdir,
                 )
                 with _LIST_LOCK:
                     sync_mode = str((_SNAPSHOT_META.get(cache_key) or {}).get("sync_mode") or "subtree")
@@ -1877,7 +1972,7 @@ def resolve_output_item(
     *,
     drive: DriveStorage | None = None,
 ) -> tuple[dict[str, Any], DriveStorage, bool]:
-    """Verify that file_id resides inside AI-Studio/<owner>/native-comfy/output/ (resolving redirects)."""
+    """Verify that file_id resides inside AI-Studio/<owner>/<native_drive_subdir>/output/ (resolving redirects)."""
     from . import drive_outputs_governance
 
     resolved_id = drive_outputs_governance.resolve_output_redirect(getattr(repo, "store", repo), owner_id, file_id)
@@ -1892,31 +1987,44 @@ def resolve_output_items(
     *,
     drive: DriveStorage | None = None,
 ) -> tuple[list[dict[str, Any]], DriveStorage, bool]:
-    """Verify that every file_id resides inside AI-Studio/<owner>/native-comfy/output/."""
+    """Verify that every file_id resides inside AI-Studio/<owner>/<native_drive_subdir>/output/."""
     if not file_ids:
         raise APIError("INVALID_FILE_ID", "请至少指定一个原生作品文件 ID", 422)
     for fid in file_ids:
         if not isinstance(fid, str) or not FILE_ID_RE.fullmatch(fid or ""):
             raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
+    resolved_subdir = native_drive_subdir()
     storage, account_id, account_alias, owns = _open_drive(repo, owner_id, drive=drive)
     try:
         items: list[dict[str, Any]] | None = None
         if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
-            hydrated = _hydrate_cache_for_key(getattr(repo, "store", repo), owner_id, account_id, account_alias)
+            hydrated = _hydrate_cache_for_key(
+                getattr(repo, "store", repo), owner_id, account_id, account_alias, subdir=resolved_subdir,
+            )
             if hydrated is not None:
                 items = hydrated[1]
         if items is None:
-            items, _, _ = _scan_output_tree(storage, owner_id, account_id, account_alias, force_refresh=False)
+            if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
+                items, _, _ = _scan_output_tree(
+                    storage, owner_id, account_id, account_alias, force_refresh=False, subdir=resolved_subdir,
+                )
+            else:
+                items, _, _ = _scan_output_tree(storage, owner_id, account_id, account_alias, force_refresh=False)
         by_id = {row["id"]: row for row in items}
         missing = [fid for fid in file_ids if fid not in by_id]
         if missing:
-            items, _, _ = _scan_output_tree(storage, owner_id, account_id, account_alias, force_refresh=True)
+            if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
+                items, _, _ = _scan_output_tree(
+                    storage, owner_id, account_id, account_alias, force_refresh=True, subdir=resolved_subdir,
+                )
+            else:
+                items, _, _ = _scan_output_tree(storage, owner_id, account_id, account_alias, force_refresh=True)
             by_id = {row["id"]: row for row in items}
             missing = [fid for fid in file_ids if fid not in by_id]
         if missing:
             if owns and storage._owns_client:
                 storage.client.close()
-            raise APIError("NOT_FOUND", "原生作品不存在或不在 native-comfy/output 目录内", 404)
+            raise APIError("NOT_FOUND", f"原生作品不存在或不在 {resolved_subdir}/output 目录内", 404)
         return [by_id[fid] for fid in file_ids], storage, owns
     except BaseException:
         if owns and storage._owns_client:
@@ -2117,17 +2225,20 @@ def _cached_item_for_account(
     *,
     repo: Any = None,
     allow_stale: bool = True,
+    subdir: str | None = None,
 ) -> dict[str, Any] | None:
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    cache_key = _outputs_cache_key(owner_id, account_id, resolved_subdir)
     now = time.time()
     with _LIST_LOCK:
-        cached = _LIST_CACHE.get((owner_id, account_id))
+        cached = _LIST_CACHE.get(cache_key)
         if cached is not None and (allow_stale or now - cached[0] < LIST_CACHE_TTL):
             for row in cached[1]:
                 if row.get("id") == file_id:
                     return row
             return None
     if allow_stale and repo is not None:
-        hydrated = _hydrate_cache_for_key(repo, owner_id, account_id)
+        hydrated = _hydrate_cache_for_key(repo, owner_id, account_id, subdir=resolved_subdir)
         if hydrated is not None:
             for row in hydrated[1]:
                 if row.get("id") == file_id:
@@ -2626,8 +2737,15 @@ def import_native_output_as_reference(
     return public_asset(asset)
 
 
-def _verify_output_parent_chain(storage: DriveStorage, owner_id: str, file_id: str) -> None:
-    output_folder = _find_output_folder(storage, owner_id)
+def _verify_output_parent_chain(
+    storage: DriveStorage,
+    owner_id: str,
+    file_id: str,
+    *,
+    subdir: str | None = None,
+) -> None:
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    output_folder = _find_output_folder(storage, owner_id, subdir=resolved_subdir)
     current_id = file_id
     # The gallery scans at most MAX_OUTPUT_DEPTH folders beneath the output root.
     for depth in range(MAX_OUTPUT_DEPTH + 1):
@@ -2651,7 +2769,7 @@ def _verify_output_parent_chain(storage: DriveStorage, owner_id: str, file_id: s
         current_id = parents[0]
         if current_id == output_folder:
             return
-    raise APIError("NOT_FOUND", "原生作品不存在或不在 native-comfy/output 目录内", 404)
+    raise APIError("NOT_FOUND", f"原生作品不存在或不在 {resolved_subdir}/output 目录内", 404)
 
 
 def trash_native_output(

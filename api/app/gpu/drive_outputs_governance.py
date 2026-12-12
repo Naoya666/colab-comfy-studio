@@ -36,6 +36,7 @@ from app.storage import (
 from . import drive_storage_governance as dsg
 from . import drive_usage, native_output_attribution, native_outputs
 from .drive import DriveStorage
+from .native_drive_scope import native_drive_subdir
 
 _VALID_AGE_DAYS = frozenset({0, 7, 14, 30, 60, 90})
 
@@ -768,7 +769,7 @@ def execute_output_item(
                     )
                     return
 
-            remote_state, _ = dsg._probe_drive_file_state(storage, file_id, owner_folder_id=owner_folder_id)
+            remote_state, remote_meta = dsg._probe_drive_file_state(storage, file_id, owner_folder_id=owner_folder_id)
             if remote_state == "uncertain":
                 dsg._update_item_state(
                     store,
@@ -777,9 +778,20 @@ def execute_output_item(
                     patch={"attempt_count": 1, "last_error": "执行前无法确认作品文件状态，待对账"},
                 )
                 return
-            if remote_state != "active":
+            if remote_state != "active" or remote_meta is None:
                 dsg._update_item_state(store, item_id, state="skipped", patch={"skip_reason": "作品文件已不在活跃目录中"})
                 return
+            if owner_folder_id:
+                resolved_subdir = native_drive_subdir()
+                under_owner, rel_path = dsg._verify_parent_chain_under_folder(storage, remote_meta, owner_folder_id)
+                if not under_owner or not rel_path.startswith(f"{resolved_subdir}/output/"):
+                    dsg._update_item_state(
+                        store,
+                        item_id,
+                        state="skipped",
+                        patch={"skip_reason": f"作品不在 {resolved_subdir}/output/ 目录内，已保护跳过"},
+                    )
+                    return
 
             dsg._update_item_state(store, item_id, state="in_progress", patch={"attempt_count": 1})
             outcome, msg = dsg._remote_delete_or_trash(
@@ -1056,7 +1068,7 @@ def _upload_image_multipart_with_app_properties(
 def _ensure_output_subfolder(storage: DriveStorage, owner_id: str, subfolder: str) -> str:
     root_id = storage._folder("AI-Studio", "root")
     owner_fid = storage._folder(owner_id, root_id)
-    nc_fid = storage._folder("native-comfy", owner_fid)
+    nc_fid = storage._folder(native_drive_subdir(), owner_fid)
     out_fid = storage._folder("output", nc_fid)
     current = out_fid
     for seg in [s.strip() for s in str(subfolder or "").replace("\\", "/").split("/") if s.strip() and s.strip() not in {".", ".."}]:
