@@ -20,6 +20,8 @@ Colab GPU Studio 是一个基于 **原生 ComfyUI 统一架构（v2）** 的自�
 
 ## 核心特性
 
+[v0.5.4 更新说明与升级步骤](docs/RELEASE_NOTES_0.5.4.md) · 升级前请先确认原生实例的文件已同步到 Drive，并正常停止实例。
+
 ### 1. 原生快捷创作工作台、内置预设与五大提示词工具
 
 - **原生工作流自动解析表单（`创作`）**：直接读取 Google Drive 原生 ComfyUI 工作流，自动提取正负提示词、画面尺寸与比例、多阶段采样器、Shift / CLIP Skip、Seed、参考图（`LoadImage`）与源视频（`LoadVideo`）上传、**交互式局部重绘蒙版涂鸦编辑器**、**MOSS 坐标排版可视化编排与参考图对照**、**MiniMax H3 1–9 张多关键帧/多参考图、尾段惯性续写、`17k+5`/32px 约束对齐与 H.264 CRF 画质控制**、LoRA 强度、一键生图前高清放大开关、JSON 提示词检测及自定义钉选节点输入，直连在线原生实例实时出图/出片。
@@ -40,7 +42,7 @@ Colab GPU Studio 是一个基于 **原生 ComfyUI 统一架构（v2）** 的自�
 
 - **官方节点编辑器透明代理（`原生 ComfyUI`）**：通过独立 HTTPS 域名透明代理 Colab 上的官方 ComfyUI（内置 `--enable-manager` 与完整 HTTP/WebSocket），采用 Studio 鉴权；全新部署默认使用 **Native SSH**（无需配置 Cloudflare 即可免开机预检直连），同时完整保留 **Cloudflare Tunnel + Access** 兼容模式。[原生 ComfyUI 部署与接入](docs/NATIVE_COMFYUI.md)
 - **离线工作区管理（免开 GPU）**：实例未启动时即可在网页分析跨工作流插件依赖图、联动清理独占插件、离线停用重型插件跳过冷启动加载、回滚最近 20 版自定义节点快照、查看插件 `import` 耗时遥测，并回收 `env-cache` 与孤立归档对象。[离线工作区管理设计](docs/specs/NATIVE_COMFYUI_WORKSPACE_MANAGER.md)
-- **双模型存储、显存治理与 6 路并发下载**：默认采用 **本地模式**——权重通过 **6 路并发 HTTP Range 206 分段下载（`range6`）**直写 **Colab 实例本地 SSD** 并支持自动 LRU 空间清理，也可切换 **Drive 挂载模式（rclone VFS）**；支持同实例原地 **「重启原生 ComfyUI」** 刷新模型索引、实时 VRAM/RAM 观测、一键 `/free` 释放显存与 API 切换工作流自动清显存。
+- **本地模型存储、显存治理与 6 路并发下载**：权重通过 **6 路并发 HTTP Range 206 分段下载（`range6`）**直写 **Colab 实例本地 SSD** 并支持自动 LRU 空间清理。工作流、参考图和输出文件通过 **Google Drive API v3** 增量同步。支持同实例原地 **「重启原生 ComfyUI」**、实时 VRAM/RAM 观测、一键 `/free` 释放显存与 API 切换工作流自动清显存。
 - **自定义节点持久化与多阶段冷启动优化**：第三方插件以不可变校验归档持久化至 Drive 并自动恢复依赖；内置并行系统/插件恢复、二进制跳过快速扫描、`uv` 依赖合并与 `.dist-info` 精确增量 `env-cache` 等多阶段加速（均可按环境变量单项开关）。[自定义节点持久化](docs/CUSTOM_NODES_PERSISTENCE.md) · [启动优化 V1](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION.md) · [启动优化 V2](docs/specs/NATIVE_COMFYUI_STARTUP_OPTIMIZATION_V2.md)
 
 ### 4. 统一模型库（零宿主机磁盘流式直传 & 云端加速）
@@ -169,7 +171,7 @@ uv run python scripts/offline_server.py --port 18788
 ## 原生 ComfyUI 与模型库
 
 - **连接配置与免开机预检**：全新部署默认 **Native SSH**，无需 Cloudflare 即可直接使用快捷创作与原生中继 API；配置独立 HTTPS 域名 `NATIVE_COMFY_URL` 后可在浏览器打开官方节点编辑器。[原生 ComfyUI 指南](docs/NATIVE_COMFYUI.md) · [Nginx 反代示例](docs/deploy/native-comfy.nginx.conf.example)
-- **模型存储与高速拉取**：默认使用 **本地模式（Colab SSD + 6 路并发 Range 206 分段下载 + 自动 LRU 空间回收）**，也支持 **Drive 挂载模式（rclone VFS）**；下载源优先级可在「设置 → 算力与调度」随时在 **云盘优先 / 外链优先** 间热切换。
+- **模型存储与高速拉取**：使用 **本地模式（Colab SSD + 6 路并发 Range 206 分段下载 + 自动 LRU 空间回收）**。旧配置 `drive_mount` 自动转为 `local`。下载源优先级可在「设置 → 算力与调度」随时在 **云盘优先 / 外链优先** 间热切换。
 - **零磁盘入库与同机重启**：通过独立 `model-worker` 16 MiB 流式校验直传 Drive 或可选 Colab CPU 云端下载免 GPU 入库；新模型入库后在原生页点击「重启原生 ComfyUI」即可在不释放 GPU 的前提下刷新模型索引。[统一模型库指南](docs/MODEL_LIBRARY.md) · [原生重启设计](docs/specs/NATIVE_COMFYUI_RESTART.md)
 
 ---

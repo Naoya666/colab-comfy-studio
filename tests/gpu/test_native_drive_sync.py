@@ -1426,6 +1426,3 @@ def test_publish_state_file_prepends_python_executable_for_py_script(
         assert doc["sync_args"][1] == "/content/ai-studio/native/native_drive_sync.py"
     finally:
         daemon.stop()
-
-
-

@@ -975,6 +975,3 @@ def test_non_first_page_instance_drive_drain_manual_stop_watchdog_and_transfer(t
         assert repo.get("instances", inst["id"], "owner")["state"] == "deleted"
     finally:
         store.engine.dispose()
-
-
-

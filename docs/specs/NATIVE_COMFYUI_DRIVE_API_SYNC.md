@@ -1,7 +1,7 @@
 # 原生 ComfyUI 去 FUSE / 去 rclone：Google Drive API v3 持久化改造设计与实施计划
 
-> **状态**：已完成（Phase 0 ~ Phase 6 全部验收通过并发布生产；最后更新：2026-12-13）  
-> **实施分支**：`feat/native-drive-api-sync`（已合并至 `main` `48cbfa2` 并部署生产 `v0.5.3-48cbfa2`）  
+> **状态**：已完成（Phase 0 ~ Phase 6 全部验收通过并发布生产；最后更新：2026-12-13）<br>
+> **实施分支**：`feat/native-drive-api-sync`（已合并至 `main` `48cbfa2` 并部署生产 `v0.5.3-48cbfa2`）<br>
 > **关联故障记录**：`/home/dev/workspace/infra/issues/bero-colab-l4-reclaim-20261212.md`
 
 ---

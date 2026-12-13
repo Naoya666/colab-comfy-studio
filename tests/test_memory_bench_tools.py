@@ -214,4 +214,3 @@ def test_oom_killed_container_is_reported_explicitly():
     })
     assert "**OOM**" in md
     assert "| OOM |" in md
-

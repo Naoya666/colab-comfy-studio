@@ -11,7 +11,7 @@ Colab GPU Studio 内置独立于 GPU 实例的 **统一模型库（Model Library
 ```text
 AI-Studio/<owner>/models/
   by-sha256/<SHA前两位>/<完整64位SHA-256>    # 内容寻址物理文件（多记录同 Hash 自动去重）
-  native-index/<类别>/<模型名>               # Drive 挂载模式下原生 ComfyUI 可见的 Drive 快捷方式
+  native-index/<类别>/<模型名>               # 旧版 Drive 挂载模式使用的快捷方式，当前原生实例使用本地模型
   library-uploads/<原文件>                   # 浏览器分块直传保留区
 ```
 

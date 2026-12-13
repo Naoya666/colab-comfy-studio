@@ -60,6 +60,9 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 | `POST` | `/api/auth/logout` | 退出并撤销当前会话 |
 | `GET` | `/api/me` | 查询当前已鉴权用户信息 |
 | `GET` | `/api/gpu/settings` | 查询工作台基础运行配置（是否开启真实 GPU、存储模式、时区等） |
+| `GET` | `/api/gpu/overview` | 查询活动任务、实例数量、原生就绪状态及最近更新的摘要，`recent_limit` 默认 20 |
+| `GET` | `/api/gpu/overview/usage` | 查询今日 CU、账户余额与熔断状态，适合定期轮询 |
+| `GET` | `/api/gpu/history/jobs` · `/api/gpu/history/instances` | 按创建时间倒序分页。保持筛选条件不变，将返回的 `next_cursor` 作为下一页的 `cursor`，为空时结束 |
 | `GET` | `/api/gpu/usage` | 查询全局用量摘要、在线实例与最近原生工作流归因 |
 
 ---
@@ -76,8 +79,8 @@ Idempotency-Key: <单次业务请求唯一标识，建议 UUID，长度 ≤ 200>
 | `POST` | `/api/gpu/native/setup/diagnose` | 免开机连通性与配置预检 |
 | `GET` | `/api/gpu/native/status` | 查询原生会话运行状态、连接通道、公网入口、在线实例与探针状态（含 `NATIVE_COMFY_TIMEOUT` 识别） |
 | `POST` | `/api/gpu/native/start` | 启动或复用原生 ComfyUI 实例（支持 `account_id`、`spec`、`model_storage_mode`、`retain_idle_minutes`、`max_runtime_minutes`、`plugin_generation`） |
-| `POST` | `/api/gpu/native/restart` | 不释放 GPU 实例，同步模型库索引并原地重启 ComfyUI 进程 |
-| `GET` | `/api/gpu/native/telemetry` | 查询运行中实例的 VRAM、RAM、VFS 缓存、本地 SSD 余量与队列状态 |
+| `POST` | `/api/gpu/native/restart` | 不释放 GPU 实例，检查队列和 Drive 同步状态后原地重启 ComfyUI 进程 |
+| `GET` | `/api/gpu/native/telemetry` | 查询运行中实例的 VRAM、RAM、Drive 同步状态、本地 SSD 余量与队列状态 |
 | `POST` | `/api/gpu/native/free-memory` | 触发 ComfyUI `/free` 卸载驻留模型并清理节点缓存 |
 | `GET` / `POST` | `/api/gpu/native/storage` · `/storage/cleanup` | 查询或按 LRU 清理 Colab 本地 SSD 已下载模型 |
 | `POST` | `/api/gpu/native/ticket` | 签发跨独立域名登录官方节点编辑器的 60 秒一次性票据 |

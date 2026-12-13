@@ -1043,5 +1043,3 @@ def test_upsert_by_file_id_patches_landed_pregen_id_when_local_file_edited_befor
     assert res["_conflict"] is False
     assert mock_drive.get_bytes(pregen_id) == v2_bytes
     assert len(mock_drive.children(ids["workflows"])) == 1
-
-

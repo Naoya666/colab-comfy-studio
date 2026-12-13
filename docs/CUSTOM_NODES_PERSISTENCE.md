@@ -2,12 +2,12 @@
 
 ## 现有架构与改动
 
-控制端仍在 VPS，Colab CLI 通过现有可信 bootstrap 发送程序；Colab 当前 Python 解释器运行固定 commit 的官方 ComfyUI，`manager_requirements.txt` 安装官方 Manager，使用 `--enable-manager`。Drive 仍由已有 rclone 挂载在 `/content/ai-studio/native/drive`，根目录是当前用户的 `AI-Studio/<owner>`，不是整个个人 Drive。
+控制端仍在 VPS，Colab CLI 通过现有可信 bootstrap 发送程序；Colab 当前 Python 解释器运行固定 commit 的官方 ComfyUI，`manager_requirements.txt` 安装官方 Manager，使用 `--enable-manager`。插件归档通过 Google Drive API v3 读写，范围限定在当前用户的 `AI-Studio/<owner>` 目录。
 
 过去 `custom_nodes` 链接到 Drive，逐个执行 requirements，插件从 FUSE 导入。现在：
 
 - `api/app/gpu/node_persistence.py`：独立标准库模块；源码清单、归档、校验、Manager CLI、依赖、稳定检测和后台同步。
-- `native_runtime.py`：挂载后恢复到本地 `ComfyUI/custom_nodes`，恢复依赖，检查启动日志，再建立 Tunnel；安装本地同步扩展和重启前置脚本。
+- `native_runtime.py`：启动时恢复到本地 `ComfyUI/custom_nodes`，恢复依赖，检查启动日志，再建立 Tunnel；安装本地同步扩展和重启前置脚本。
 - `mcp.py`：随可信 bootstrap 发送模块及可选回滚 generation。
 - `native.py`、`native_routes.py`：通过已有受保护 Tunnel 读取已验证清单，原子保存至现有 VPS `settings` 表，无新增数据库、服务或公网端口。
 - `tests/test_node_persistence.py` 和已有原生测试：离线验收与启动回归。
@@ -27,7 +27,7 @@ head.json                    已通过加载验证的集合
 
 插件条目含路径、HTTPS 仓库地址（如果可获得）、commit（Git 插件）、版本（pyproject）、源码 checksum、归档 SHA256、启用状态、文件/目录类型。清单另含备份时间和 generation。非 Git 插件以源码 checksum 标识版本；没有版本声明时 version 为 null。禁用支持 `*.disabled`、`.disabled/`；删除表现为完整集合中缺失的条目。Registry 原生元数据随源码保留，官方 snapshot 另外保存 Registry 版本。
 
-插件从 Colab 本地 SSD 执行。后台每 10 秒检查内容，Manager 队列空闲且同一内容持续稳定至少 30 秒才开始归档；Git 锁存在、文件改变、Manager 忙都会延迟。归档之后再检查一次整个集合，避免提交半写入状态。上传使用直接 rclone copyto，不依赖 FUSE 延迟回写；每次写入后读回验证。顺序是对象 → 不可变历史 → pending → 本地提交标记。
+插件从 Colab 本地 SSD 执行。后台每 10 秒检查内容，Manager 队列空闲且同一内容持续稳定至少 30 秒才开始归档；Git 锁存在、文件改变、Manager 忙都会延迟。归档之后再检查一次整个集合，避免提交半写入状态。归档通过 Drive API 上传，写入后读回验证。顺序是对象 → 不可变历史 → pending → 本地提交标记。
 
 运行中安装/更新的代码可能尚未加载，因此候选对象会及时保存，但不会立即覆盖 head。下一次 ComfyUI 启动完成节点导入后，检查本次启动日志的导入失败标记及依赖错误；只有启动时的源码集合与稳定集合一致，才将 pending 提升为 head。VPS 的 watchdog 和 `/api/gpu/native/plugins` 从现有认证通道拉取已验证 head，整份清单在一次现有 settings 事务中更新，并保留最近 20 次清单历史。
 
@@ -83,7 +83,7 @@ GET /api/gpu/native/plugins
 
 第三方节点和 install.py 可执行任意代码，应只安装信任的插件。节点与 ComfyUI 同权限，无法保证抵御恶意插件读取运行时凭据；这个方案不声称提供隔离。
 
-复用现有 Studio 会话/Bearer 鉴权、写操作 Origin 检查、内部 Cloudflare Access Service Auth；ComfyUI 与 rclone RC 仍只监听 loopback。部署必须继续保护整个内部 Tunnel 域名，不能绕过 Studio 直连 Manager。
+复用现有 Studio 会话/Bearer 鉴权、写操作 Origin 检查、内部 Cloudflare Access Service Auth；ComfyUI 与 Drive 同步服务 仍只监听 loopback。部署必须继续保护整个内部 Tunnel 域名，不能绕过 Studio 直连 Manager。
 
 归档验证 SHA256、源码 checksum、路径和成员类型，拒绝路径穿越、链接和特殊文件。源文件排除 `.env*`、私钥、Token/credential 目录、环境、缓存、模型和输出目录，并扫描常见 Token/私钥格式；Git 当前提交内容也扫描。发现可能凭据时停止备份并指明文件，不发送该对象。自定义配置中的未知格式秘密无法可靠自动识别，不能把任意配置文件当安全资源；敏感配置应保存在源码之外，不应手工放入插件目录。插件源文件单文件上限 64 MiB，模型应放到已有模型库。
 
