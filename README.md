@@ -271,6 +271,7 @@ CI 通过 GitHub Actions 手动触发（`workflow_dispatch`），执行前后端
 | **LoRA 炼丹工作台** | [LoRA 炼丹工作台指南](docs/LORA_TRAINING.md) · [LoRA 炼丹工作台技术设计](docs/specs/LORA_TRAINING_STUDIO.md) · [分阶段实施与验收追踪](docs/specs/LORA_TRAINING_STUDIO_PROGRESS.md) |
 | **提示词、反推与 LLM** | [内置 LLM 提示词助手设计](docs/specs/BUILTIN_LLM_PROMPT_ASSISTANT.md) · [图片提示词反推设计](docs/specs/IMAGE_PROMPT_REVERSE.md) · [图片反推体验增强](docs/specs/IMAGE_REVERSE_UX_ENHANCEMENT.md) |
 | **算力、账本与容灾** | [权威 CU 账本与两道熔断](docs/CU_ACCOUNTING_AND_FUSES.md) · [Google Drive 存储治理设计](docs/specs/GOOGLE_DRIVE_STORAGE_GOVERNANCE.md) · [主动保活与 L0–L3 自动恢复](docs/specs/GPU_AUTO_RECOVERY.md) · [Colab 运行时执行协议](docs/RUNTIME_PROTOCOL.md) |
+| **控制面性能** | [控制面内存优化设计（草案）](docs/specs/CONTROL_PLANE_MEMORY_OPTIMIZATION.md) |
 | **API 与 Agent** | [Studio HTTP API 调用文档](docs/API调用文档.md) · [Agent CLI 指南 (`ccs`)](docs/AGENT_CLI.md) · [Agent MCP 指南 (`ccs-mcp`)](docs/AGENT_MCP.md) · [独立客户端包 (`colab-studio-client`)](packages/studio-client/README.md) |
 | **安全、发布与归档** | [安全说明](SECURITY.md) · [GitHub 维护与发布说明](docs/GITHUB_RELEASE.md) · [v1 过时文档与历史发布归档索引](docs/archive/README.md) |
 
