@@ -436,7 +436,7 @@ export function ModelDetailDrawer({
 
           {isRemoteOnly && (
             <p className="muted small">
-              当前为仅外链虚拟模型，不占用 Google Drive 空间；原生 ComfyUI 本地 SSD 模式下会按需从外部链接直下（若使用 Drive 挂载模式，请先点击上方「缓存到 Drive」）。
+              当前为仅外链虚拟模型，不占用 Google Drive 空间；原生 ComfyUI 会在本地 SSD 按需从外部链接直下，也可点击上方「缓存到 Drive」预先入库。
             </p>
           )}
 

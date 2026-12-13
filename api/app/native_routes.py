@@ -169,7 +169,6 @@ def _parse_telemetry(
     disk_used = _int_or_none(state_payload.get("disk_used_bytes")) if isinstance(state_payload, dict) else None
     if disk_used is None and disk_total is not None and disk_free is not None:
         disk_used = max(0, disk_total - disk_free)
-    vfs_cache = _int_or_none(state_payload.get("vfs_cache_bytes")) if isinstance(state_payload, dict) else None
     drive_sync = state_payload.get("drive_sync") if isinstance(state_payload, dict) and isinstance(state_payload.get("drive_sync"), dict) else None
     state_busy = state_payload.get("busy") if isinstance(state_payload, dict) else None
     busy_reason = state_payload.get("busy_reason") if isinstance(state_payload, dict) else None
@@ -199,7 +198,6 @@ def _parse_telemetry(
         "disk_total_bytes": disk_total,
         "disk_used_bytes": disk_used,
         "disk_min_free_gb": int(settings.native_comfy_local_min_free_gb),
-        "vfs_cache_bytes": vfs_cache,
         "drive_sync": drive_sync,
         "model_storage_mode": storage_cfg.get("model_storage_mode"),
         "cache_gb": storage_cfg.get("cache_gb"),
@@ -953,7 +951,7 @@ async def status(request: Request, user=Depends(current_user)):
                                 tunnel_error = "ComfyUI 运行时租约校验失败"
                         disk = {
                             k: state[k]
-                            for k in ("disk_free_bytes", "disk_total_bytes", "disk_used_bytes", "vfs_cache_bytes")
+                            for k in ("disk_free_bytes", "disk_total_bytes", "disk_used_bytes")
                             if type(state.get(k)) is int
                         }
                         if "disk_used_bytes" not in disk and "disk_total_bytes" in disk and "disk_free_bytes" in disk:

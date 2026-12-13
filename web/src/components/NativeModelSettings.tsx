@@ -1,7 +1,7 @@
-import styles from '../gpu.module.css';
+import { useEffect } from 'react';
 
 export type ModelStorage = {
-  model_storage_mode: 'drive_mount' | 'local';
+  model_storage_mode: 'local';
   cache_gb: number;
   cache_max_age_minutes: number;
 };
@@ -10,24 +10,18 @@ export function NativeModelSettings({ value, onChange }: {
   value: ModelStorage;
   onChange: (value: ModelStorage) => void;
 }) {
-  return <>
-    <label className="field">模型存储模式
-      <select value={value.model_storage_mode}
-        onChange={e => onChange({ ...value, model_storage_mode: e.target.value as ModelStorage['model_storage_mode'] })}>
-        <option value="local">本地模式（按需完整下载）</option>
-        <option value="drive_mount">Drive 挂载模式</option>
-      </select>
-    </label>
-    {value.model_storage_mode === 'drive_mount' && <div className={styles.nativeFieldPair}>
-      <label className="field">挂载缓存容量（GB）
-        <input type="number" min={1} max={2147483647} required value={value.cache_gb || ''}
-          onChange={e => onChange({ ...value, cache_gb: Number(e.target.value) })} />
-      </label>
-      <label className="field">挂载缓存未访问时的保留时间（分钟）
-        <input type="number" min={1} max={153722867} required value={value.cache_max_age_minutes || ''}
-          onChange={e => onChange({ ...value, cache_max_age_minutes: Number(e.target.value) })} />
-        <span className="muted small">rclone 根据上次访问时间回收 VFS 缓存。实例空闲回收和会话上限另行设置。</span>
-      </label>
-    </div>}
-  </>;
+  useEffect(() => {
+    if (value.model_storage_mode !== 'local') {
+      onChange({ ...value, model_storage_mode: 'local' });
+    }
+  }, [value, onChange]);
+
+  return (
+    <div className="field">
+      <span>模型存储与 Drive 同步</span>
+      <p className="muted small">
+        本地 SSD 模式（按需 6 路并发下载 + 自动 LRU 空间清理）；工作流、参考图、生成作品与自定义节点通过 Google Drive API v3 自动增量持久化。
+      </p>
+    </div>
+  );
 }

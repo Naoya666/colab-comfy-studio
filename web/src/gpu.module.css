@@ -826,6 +826,62 @@
   line-height: 1.45;
   color: var(--muted);
 }
+.driveSyncCard,
+.driveSyncCardCompact {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  min-width: 0;
+}
+.driveSyncCardCompact {
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  background: var(--card);
+}
+.driveSyncCard[data-tone="warn"],
+.driveSyncCardCompact[data-tone="warn"] {
+  border-color: var(--warning-line);
+  background: var(--warning-bg);
+}
+.driveSyncCard[data-tone="danger"],
+.driveSyncCardCompact[data-tone="danger"] {
+  border-color: var(--danger-line);
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+}
+.driveSyncHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.driveSyncMetrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 8px;
+}
+.driveSyncMetric {
+  display: grid;
+  gap: 3px;
+  align-content: start;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card);
+  min-width: 0;
+}
+.driveSyncNotice {
+  margin: 0;
+  font-size: 0.74rem;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.driveSyncNotice[data-tone="warn"] { color: var(--warning); }
+.driveSyncNotice[data-tone="danger"] { color: var(--danger); }
 .activityStatusRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .activityStatusText { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
 .activityGpuTag {

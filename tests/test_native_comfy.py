@@ -58,13 +58,14 @@ def proxy(monkeypatch):
     monkeypatch.setattr(settings, "studio_api_token", "api-test-token")
     monkeypatch.setattr(settings, "session_secret", "test-session-secret")
     monkeypatch.setattr(native, "backend", lambda: ("https://internal.example.test", {"CF-Access-Client-Id": "service-id", "CF-Access-Client-Secret": "internal-secret"}))
+    monkeypatch.setattr(native, "model_channel", lambda lease_id: "trusted-runtime-channel")
     app = FastAPI()
     app.state.repo = Repo()
     app.add_middleware(NativeHostMiddleware, studio_app=app)
     return app
 
 
-@pytest.mark.parametrize("path", ["/", "/assets/app.js", "/extensions/example/main.js", "/object_info", "/system_stats", "/history", "/history/123", "/view?filename=video.mp4&type=output", "/queue", "/api/userdata/workflows%2Ftest.json", "/unknown-extension/route"])
+@pytest.mark.parametrize("path", ["/", "/assets/app.js", "/extensions/example/main.js", "/system_stats", "/history", "/history/123", "/view?filename=video.mp4&type=output", "/queue", "/api/userdata/workflows%2Ftest.json", "/unknown-extension/route"])
 def test_complete_http_proxy_keeps_raw_paths_and_streamed_bytes(proxy, monkeypatch, path):
     seen = []
 
@@ -87,7 +88,7 @@ def test_complete_http_proxy_keeps_raw_paths_and_streamed_bytes(proxy, monkeypat
     assert seen[0].url.raw_path == path.encode()
 
 
-@pytest.mark.parametrize("path,method", [("/prompt", "POST"), ("/interrupt", "POST"), ("/upload/image", "POST"), ("/upload/mask", "POST"), ("/api/userdata/workflows%2Ftest.json", "PUT"), ("/extension/route", "DELETE")])
+@pytest.mark.parametrize("path,method", [("/interrupt", "POST"), ("/upload/image", "POST"), ("/upload/mask", "POST"), ("/api/userdata/workflows%2Ftest.json", "PUT"), ("/extension/route", "DELETE")])
 def test_upload_and_arbitrary_methods(proxy, monkeypatch, path, method):
     content = b"binary\x00payload" * 200000
 
@@ -142,7 +143,14 @@ def test_browser_login_cookie_writes_and_csrf(proxy, monkeypatch):
     now = int(time.time())
     ticket = sign_session({"uid": "owner", "aud": settings.native_comfy_url, "purpose": "native-handoff", "iat": now, "exp": now + 60})
     original = httpx.AsyncClient
-    monkeypatch.setattr(native_proxy.httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(lambda req: httpx.Response(200, stream=BytesStream(b'{"ok":true}'), headers={"Content-Type": "application/json"})), **kwargs))
+    def _mock_handler(req):
+        if req.url.path == "/studio_native/models/prepare":
+            return httpx.Response(202, json={"id": "prep-1"})
+        if req.url.path == "/studio_native/models/prepare/prep-1":
+            return httpx.Response(200, json={"state": "ready", "models": []})
+        return httpx.Response(200, stream=BytesStream(b'{"ok":true}'), headers={"Content-Type": "application/json"})
+
+    monkeypatch.setattr(native_proxy.httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(_mock_handler), **kwargs))
     with TestClient(proxy, base_url=settings.native_comfy_url) as c:
         assert c.get("/prompt").status_code == 401
         r = c.post("/_studio/session", data={"ticket": ticket}, headers={"Origin": settings.site_url}, follow_redirects=False)
@@ -280,8 +288,9 @@ def test_native_admission_idempotent_across_restart_and_gpu_switch(proxy, monkey
     assert job["execution_policy"]["retain_idle_minutes"] == timeouts.get("retain_idle_minutes", settings.native_comfy_idle_minutes)
     assert job["max_runtime_minutes"] == job["execution_policy"]["max_runtime_minutes"] == timeouts.get("max_runtime_minutes", settings.native_comfy_max_runtime_minutes)
     assert native.model_storage(job["execution_policy"]) == native.model_storage(body)
+    assert native.admit(repo, "owner", {**body, "model_storage_mode": "drive_mount"}, "legacy-drive-mount")["id"] == job["id"]
     with pytest.raises(APIError, match="停止实例"):
-        native.admit(repo, "owner", {**body, "model_storage_mode": "local"}, "change-model-storage")
+        native.admit(repo, "owner", {**body, "cache_gb": 99}, "change-model-storage")
     assert job["estimated_units"] is None
     assert job["unit_rate"] == pytest.approx(1.15 / 60)
     assert 0 <= job["native_session_deadline_epoch"] - time.time() <= job["max_runtime_minutes"] * 60
@@ -907,7 +916,7 @@ def test_http_pool_reuses_connections_closes_and_never_replays_cookies(proxy, mo
 
     monkeypatch.setattr(native_proxy.httpx, 'AsyncClient', make_client)
     with TestClient(proxy, base_url=settings.native_comfy_url) as c:
-        for path in ['/assets/first.js', '/assets/second.js', '/api/object_info']:
+        for path in ['/assets/first.js', '/assets/second.js', '/api/queue']:
             r = c.get(path, headers={'Authorization': 'Bearer api-test-token'})
             assert r.content == b'ok'
             assert 'set-cookie' not in r.headers

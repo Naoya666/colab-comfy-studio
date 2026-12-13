@@ -210,7 +210,7 @@ def test_probe_queries_5573_with_bearer_and_skips_rclone_rc(tmp_path, monkeypatc
     from urllib.request import Request
 
     probe_src = native_runtime.EXTENSION[
-        native_runtime.EXTENSION.index("def open_writes():") : native_runtime.EXTENSION.index("def index_status(")
+        native_runtime.EXTENSION.index("def open_writes():") : native_runtime.EXTENSION.index('@PromptServer.instance.routes.get("/studio_native/state")')
     ]
     patched_src = probe_src.replace('Path("/content/ai-studio/native")', f"Path({str(tmp_path)!r})")
     (tmp_path / "sync-token").write_text("secret-sync-token-xyz\n", encoding="utf-8")

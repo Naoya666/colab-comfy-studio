@@ -1,7 +1,7 @@
 const stages: Array<[string, string]> = [
   ['queued', '排队等待'], ['queue', '排队等待'], ['prep_cache', '准备共享缓存'],
   ['allocate', '分配算力'],
-  ['native_system', '安装系统依赖'], ['native_drive', '挂载 Drive 目录'],
+  ['native_system', '安装系统依赖'], ['native_drive', '准备 Drive 同步工作区'],
   ['native_models', '准备源码与模型目录'], ['native_plugins_restore', '恢复节点归档'],
   ['native_env_cache', '恢复环境缓存'], ['native_python', '安装基础依赖'],
   ['native_plugins_deps', '安装节点依赖'], ['native_environment', '准备原生环境'],
@@ -30,7 +30,7 @@ const stages: Array<[string, string]> = [
   ['upload', '保存产物'], ['cleanup', '释放算力'], ['delete', '释放算力'],
   ['prep_env', '准备运行环境'], ['prep_weights', '准备模型权重'],
   ['restart_checking', '检查会话空闲状态'],
-  ['restart_syncing', '同步模型索引'],
+  ['restart_syncing', '确认云端同步状态'],
   ['restart_rebooting', '重启 ComfyUI'],
   ['restart_recovering', '等待服务恢复'],
 ];

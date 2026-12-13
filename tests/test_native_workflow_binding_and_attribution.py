@@ -559,7 +559,13 @@ def test_proxy_captures_canvas_api_without_overwriting_and_attributes_external_t
     assert k_resp.status_code == 201
     tavern_auth = {"Authorization": f"Bearer {k_resp.json()['data']['token']}"}
 
+    monkeypatch.setattr(native, "model_channel", lambda lease_id: "trusted-runtime-channel")
+
     async def upstream(req):
+        if req.url.path == "/studio_native/models/prepare":
+            return httpx.Response(202, json={"id": "prep-1"})
+        if req.url.path == "/studio_native/models/prepare/prep-1":
+            return httpx.Response(200, json={"state": "ready", "models": []})
         if req.url.path in ("/prompt", "/api/prompt"):
             body = json.loads(await req.aread())
             pid = "pid-canvas-run" if "extra_data" in body else "pid-tavern-run"

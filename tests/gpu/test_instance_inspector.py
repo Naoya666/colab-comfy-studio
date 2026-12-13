@@ -101,6 +101,14 @@ def test_inspector_fetches_live_native_telemetry_and_degrades_gracefully(monkeyp
         "instance_id": "inst-native",
         "owner_id": "owner",
         "native_ready": True,
+        "native_drive_sync": {
+            "ok": True,
+            "uploads_queued": 1,
+            "uploads_in_progress": 0,
+            "errored_files": 0,
+            "completed_count": 7,
+            "last_sync_at": 1700000123.0,
+        },
     }
     monkeypatch.setattr("app.gpu.native.active_lease", lambda repo, owner: lease)
     monkeypatch.setattr("app.gpu.native.restart_active", lambda _lease: False)
@@ -128,6 +136,8 @@ def test_inspector_fetches_live_native_telemetry_and_degrades_gracefully(monkeyp
     assert rt["native_ready"] is True
     assert rt["can_restart_native"] is True
     assert rt["native_storage_mode"] == "local"
+    assert rt["native_drive_sync"]["completed_count"] == 7
+    assert rt["native_drive_sync"]["uploads_queued"] == 1
     assert rt["telemetry"]["gpu_name"] == "NVIDIA A100-SXM4-40GB"
     assert rt["telemetry"]["queue_running"] == 1
     assert "connection_token" not in rt["telemetry"]

@@ -51,8 +51,8 @@ def policy(store, owner):
         "allowed_origins": [],
         "auto_free_on_workflow_switch": False,
         **native.timeout_options()["defaults"],
-        **native.model_storage_defaults(),
         **saved,
+        **native.model_storage(saved),
     }
 
 

@@ -380,7 +380,7 @@ export function NativeSetupWizard({
             <section className={styles.stack} aria-label={STEPS[0].title}>
               <h3>第一步：确认服务器开关与 Google 账号</h3>
               <p className="muted small">
-                原生 ComfyUI 会在你的 Google Colab GPU 上启动官方界面，并通过 Google Drive 持久化工作流、插件归档与环境缓存（即使选择本地模型模式也会挂载 Drive）。
+                原生 ComfyUI 会在你的 Google Colab GPU 上启动官方界面，并通过 Google Drive API v3 自动增量持久化工作流、参考图、生成作品、插件归档与环境缓存。
               </p>
 
               <div className={styles.wizardCheckList}>

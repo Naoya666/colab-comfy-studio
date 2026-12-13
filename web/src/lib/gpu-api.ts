@@ -1295,9 +1295,10 @@ export interface InstanceRuntimeSummary {
   native_restarting: boolean;
   native_draining: boolean;
   can_restart_native: boolean;
-  native_storage_mode?: 'local' | 'drive_mount' | string | null;
+  native_storage_mode?: 'local' | string | null;
   native_cache_gb?: number | null;
   native_cache_max_age_minutes?: number | null;
+  native_drive_sync?: NativeDriveSyncStatus | null;
   creation_runtime?: Record<string, unknown> | null;
   telemetry?: NativeTelemetry | null;
 }
@@ -1419,6 +1420,32 @@ export const getGoogleClientConfig = (accountId?: string) => apiFetch<GoogleClie
 export const saveGoogleClientConfig = (body: {account_id?: string; client_id?: string; client_secret?: string; client_json?: Record<string, unknown>; confirmed: true}) => apiFetch<GoogleClientConfig>('/api/gpu/auth/google/config', post(body));
 export const getReferenceAssets = () => apiFetch<GalleryAsset[]>('/api/assets');
 
+export interface NativeDriveSyncInputHydrate {
+  boot_completed?: boolean;
+  hydrated_count?: number;
+  hydrated_bytes?: number;
+  pending_backfill?: number;
+  paused_reason?: string | null;
+  max_bytes?: number;
+}
+
+export interface NativeDriveSyncStatus {
+  ok?: boolean;
+  draining?: boolean;
+  drained?: boolean;
+  open_writes?: number;
+  uploads_queued?: number;
+  uploads_in_progress?: number;
+  errored_files?: number;
+  completed_count?: number;
+  conflict_copies?: number;
+  last_sync_at?: number | null;
+  last_scan_at?: number | null;
+  last_error?: string | null;
+  input_hydrate?: NativeDriveSyncInputHydrate | null;
+  recent_uploads?: Array<Record<string, unknown>>;
+}
+
 export interface NativeTelemetry {
   sampled_at: number;
   instance_id?: string | null;
@@ -1441,8 +1468,8 @@ export interface NativeTelemetry {
   disk_total_bytes?: number | null;
   disk_used_bytes?: number | null;
   disk_min_free_gb?: number | null;
-  vfs_cache_bytes?: number | null;
-  model_storage_mode?: 'local' | 'drive_mount' | string | null;
+  drive_sync?: NativeDriveSyncStatus | null;
+  model_storage_mode?: 'local' | string | null;
   cache_gb?: number | null;
   comfyui_version?: string | null;
   pytorch_version?: string | null;

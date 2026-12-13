@@ -1,6 +1,6 @@
 # 原生 ComfyUI 去 FUSE / 去 rclone：Google Drive API v3 持久化改造设计与实施计划
 
-> **状态**：实施中（Phase 0 / Phase 1 / Phase 2 / Phase 2.5 / Phase 3 / Phase 4 已完成，待进入 Phase 5；最后更新：2026-12-12）  
+> **状态**：实施中（Phase 0 / Phase 1 / Phase 2 / Phase 2.5 / Phase 3 / Phase 4 / Phase 5 已完成，待进入 Phase 6；最后更新：2026-12-12）  
 > **实施分支**：`feat/native-drive-api-sync`（基于 `main` `153ea04` / `v0.5.3`）  
 > **关联故障记录**：`/home/dev/workspace/infra/issues/bero-colab-l4-reclaim-20261212.md`
 
@@ -381,8 +381,8 @@ CREATE INDEX idx_upload_jobs_relpath ON upload_jobs(relpath, state);
 | **Phase 2** | `node_persistence.py` 插件与 `env-cache` 去 rclone | ✅ 已完成（`6273748`） | 1 天 | 替换 `Remote` 实现、`mcp.py` 下发新模块与 `drive-auth.json`；插件与 `env-cache` 回归单测全绿，零 `rclone` 调用 |
 | **Phase 2.5** | **真实 L4 无挂载最小启动验证（新增）** | ✅ 已通过（`7763fdb`） | **0.5 天** | 独立 Canary Studio 双账号真实 NVIDIA L4 无 `fuse3`、无 `rclone` 持续存活 > 30 分钟未被回收，验证记录见下文 |
 | **Phase 3** | 本地工作目录与 SQLite 持久化同步守护 `native_drive_sync.py` | ✅ 已完成（`086735e`） | 2 天 | SQLite WAL 队列、崩溃幂等恢复、SQLite 快照上传、防半写、`input/` 双阈值磁盘保护、`5573` Bearer 鉴权、`native_models.py` 对接 + 完整单测 |
-| **Phase 4** | 全链路停机排空、探针、Watchdog、清理与精确归因 | ✅ 已完成 | 2 天 | `instance_routes.py` / `native.py` / `scheduler.py` / `scheduler_watchdog.py` 统一接入 `ensure_native_drained()`；`runtime_worker.py` 与 `native_runtime.py` 彻底去 `5572`/`rclone`/`fuse3`；`native_outputs.py` 补 `appProperties` 与 `by_file_id` 双轨归因；后端全量 pytest 通过 |
-| **Phase 5** | `drive_mount` 收敛、前端同步状态与 CLI/文档更新 | 待开始 | 1 天 | 旧 `drive_mount` 平滑迁移至 `local`；前端展示待同步数/失败数/最近同步时间；CLI 兼容；更新 `NATIVE_COMFYUI.md` 与 `RUNTIME_PROTOCOL.md` |
+| **Phase 4** | 全链路停机排空、探针、Watchdog、清理与精确归因 | ✅ 已完成（`12c7d83`） | 2 天 | `instance_routes.py` / `native.py` / `scheduler.py` / `scheduler_watchdog.py` 统一接入 `ensure_native_drained()`；`runtime_worker.py` 与 `native_runtime.py` 彻底去 `5572`/`rclone`/`fuse3`；`native_outputs.py` 补 `appProperties` 与 `by_file_id` 双轨归因；后端全量 pytest 通过 |
+| **Phase 5** | `drive_mount` 收敛、前端同步状态与 CLI/文档更新 | ✅ 已完成 | 1 天 | 旧 `drive_mount` 平滑迁移至 `local`；前端展示待同步数/失败数/最近同步时间；CLI 兼容；更新 `NATIVE_COMFYUI.md` 与 `RUNTIME_PROTOCOL.md` |
 | **Phase 6** | 独立 Canary Studio 真实 L4 生产前全量验收 | 待开始 | 1 天 | 见下方 7 项端到端验收清单全部通过后，再合入 `main` 部署生产 |
 
 ### Phase 2.5 真实 L4 无挂载验收记录（2026-12-12）

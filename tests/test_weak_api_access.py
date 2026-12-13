@@ -33,6 +33,7 @@ def test_native_weak_modes_allow_ws_and_upload_while_blocking_manager(monkeypatc
     monkeypatch.setattr(settings, "native_comfy_url", "")
     monkeypatch.setattr(settings, "studio_api_token", "admin-test")
     monkeypatch.setattr(native, "backend", lambda: ("https://internal.example.test", {"CF-Access-Client-Id": "id", "CF-Access-Client-Secret": "sec"}))
+    monkeypatch.setattr(native, "model_channel", lambda lease_id: "trusted-runtime-channel")
 
     store = Store(f"sqlite:///{tmp_path / 'native.db'}")
     monkeypatch.setattr(app.state, "store", store, raising=False)
@@ -50,6 +51,10 @@ def test_native_weak_modes_allow_ws_and_upload_while_blocking_manager(monkeypatc
     async def upstream(req: httpx.Request):
         assert req.headers["origin"] == "https://internal.example.test"
         body = await req.aread()
+        if req.url.path == "/studio_native/models/prepare":
+            return httpx.Response(202, json={"id": "prep-1"})
+        if req.url.path == "/studio_native/models/prepare/prep-1":
+            return httpx.Response(200, json={"state": "ready", "models": []})
         upstream_calls.append((req.method, req.url.raw_path.decode("ascii"), body))
         if req.url.path in {"/prompt", "/api/prompt"}:
             parsed = json.loads(body)

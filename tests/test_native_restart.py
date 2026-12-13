@@ -31,14 +31,10 @@ class Runtime:
         self.drop = False
         self.busy_reason = None
         self.running = False
-        self.missing = []
-        self.fail_index = False
         client = httpx.Client
         monkeypatch.setattr(restart.httpx, "Client", lambda **kwargs: client(
             transport=httpx.MockTransport(self.handle), **kwargs
         ))
-        monkeypatch.setattr(restart, "_sync_models",
-                            lambda *args: [{"category": "diffusion_models", "alias": "model.safetensors"}])
 
     def handle(self, request):
         if request.url.path == "/queue":
@@ -48,8 +44,7 @@ class Runtime:
                                             "busy": bool(self.busy_reason), "busy_reason": self.busy_reason})
         if request.url.path == "/system_stats":
             return httpx.Response(200, json={"system": {}})
-        if request.url.path == "/studio_native/index":
-            return httpx.Response(503) if self.fail_index else httpx.Response(200, json={"missing": self.missing})
+        assert request.url.path != "/studio_native/index", "/studio_native/index has been retired"
         assert request.url.path == "/v2/manager/reboot" and request.method == "POST"
         assert request.headers["x-studio-restart-boot"] == "old-boot"
         assert request.headers["x-studio-restart-lease"] == "lease"
@@ -103,16 +98,17 @@ def test_busy_revokes_fence(session, monkeypatch, reason, message):
     native.begin_write(repo, lease)
 
 
-@pytest.mark.parametrize("failure", ["index", "timeout", "reclaimed", "stopped", "missing"])
+@pytest.mark.parametrize("failure", ["sync_busy", "timeout", "reclaimed", "stopped"])
 def test_failure_keeps_stage_and_never_resends(session, monkeypatch, failure):
     repo, lease = session
     runtime = Runtime(monkeypatch)
-    runtime.fail_index = failure == "index"
-    if failure in {"timeout", "missing"}:
+    if failure == "timeout":
         monkeypatch.setattr(restart, "RECOVERY_SECONDS", 1)
     restart.submit(repo, "owner", "instance", "key")
+    if failure == "sync_busy":
+        runtime.busy_reason = "drive"
     restart.tick(repo)
-    if failure != "index":
+    if failure != "sync_busy":
         if failure == "reclaimed":
             repo.update("leases", "lease", {"state": "deleted"}, "owner")
         elif failure == "stopped":
@@ -120,14 +116,11 @@ def test_failure_keeps_stage_and_never_resends(session, monkeypatch, failure):
         else:
             fresh = repo.get("leases", "lease", "owner")
             repo.update("leases", "lease", {"native_restart": {**fresh["native_restart"], "recover_until": 0}}, "owner")
-            if failure == "missing":
-                runtime.boot = "new"
-                runtime.missing = ["model.safetensors"]
         restart.tick(repo)
     state = restart.public_restart(repo.get("leases", "lease", "owner"))
     assert state["phase"] == "failed" and state["error"]
-    assert state["failed_phase"] == ("syncing" if failure == "index" else "recovering")
-    assert runtime.calls == (0 if failure == "index" else 1)
+    assert state["failed_phase"] == ("syncing" if failure == "sync_busy" else "recovering")
+    assert runtime.calls == (0 if failure == "sync_busy" else 1)
 
 
 def test_auth_and_expired_instance(session, monkeypatch):
@@ -173,7 +166,6 @@ def test_restart_uses_fresh_state_check_and_handles_423_rejection(session, monke
     monkeypatch.setattr(restart.httpx, "Client", lambda **kwargs: client_cls(
         transport=httpx.MockTransport(handler), **kwargs
     ))
-    monkeypatch.setattr(restart, "_sync_models", lambda *args: [])
 
     restart.submit(repo, "owner", "instance", "fresh-key")
     assert state_queries == ["1"]
@@ -206,41 +198,13 @@ def test_crashed_worker_does_not_resend_manager_request(session, monkeypatch):
     assert phase(repo) == "succeeded" and runtime.calls == 1
 
 
-def test_drive_shortcut_target_verified_before_reuse():
-    from types import SimpleNamespace
+def test_drive_index_endpoint_and_helper_retired():
+    from app.gpu import native_runtime
 
-    from app.gpu.native_runtime import _index_models
-
-    class Cache:
-        folder_id = "models"
-        _q = staticmethod(lambda value: value)
-
-        def __init__(self):
-            self.created = []
-            self.items = []
-
-        def _folder(self, name, parent, create):
-            assert create
-            return parent + "/" + name
-
-        def _json(self, method, url, body=None):
-            if method == "GET":
-                return {"files": self.items}
-            self.created.append(body)
-            self.items.append(body)
-            return {"id": "shortcut"}
-
-    cache = Cache()
-    worker = SimpleNamespace(DriveCache=lambda *_: cache, DRIVE_API="https://drive.test")
-    secret = {"access_token": "token", "models_folder_id": "models",
-              "models": [{"filename": "x.safetensors", "category": "vae", "file_id": "id"}]}
-    expected = [{"category": "vae", "alias": "id-x.safetensors"}]
-    assert _index_models(secret, worker) == expected
-    assert _index_models(secret, worker) == expected and len(cache.created) == 1
-    cache.items[0]["shortcutDetails"]["targetId"] = "different"
-    with pytest.raises(ValueError, match="目标冲突"):
-        _index_models(secret, worker)
-    assert len(cache.created) == 1
+    assert not hasattr(native_runtime, "_index_models")
+    assert "/studio_native/index" not in native_runtime.EXTENSION
+    assert not hasattr(restart, "_sync_models")
+    assert not hasattr(restart, "_check_models")
 
 
 def test_restart_records_phase_timings_and_live_in_progress_elapsed(session, monkeypatch):

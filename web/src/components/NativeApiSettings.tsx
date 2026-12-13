@@ -516,7 +516,7 @@ export function NativeApiSettings({ accounts, balances, sshEligibility }: {
               {invalidAccountBinding && <p className="status error" role="alert">默认算力账号不可用。请选择健康账号，或<button type="button" className="button secondary" onClick={() => changePolicy({ account_id: null, account_selection_strategy: DEFAULT_GPU_ACCOUNT_STRATEGY })}>跟随自动账号池</button></p>}
               {!effectiveAccountId && countDistinctDriveAccounts(configuredAccounts) > 1 && (
                 <p className="status" role="status">
-                  提示：自动选择账号会在可用账号间调度；建议在「设置 → Google 账号」将小号存储盘绑定到主号，以确保 API 自动开机挂载一致的工作区与插件。
+                  提示：自动选择账号会在可用账号间调度；建议在「设置 → Google 账号」将小号存储盘绑定到主号，以确保 API 自动开机同步一致的工作区与插件。
                 </p>
               )}
               <WorkflowGpuSelection manifest={null} accountId={effectiveAccountId} value={policy.gpu}

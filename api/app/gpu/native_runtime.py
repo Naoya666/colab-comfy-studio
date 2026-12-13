@@ -19,7 +19,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 ROOT = Path("/content/ai-studio/native")
@@ -216,31 +215,6 @@ def probe(check_plugins=True):
     except Exception:
         return {"busy": True, "busy_reason": "unknown"}
 
-
-def index_status(models, refresh):
-    from folder_paths import get_filename_list
-
-    available = {}
-    missing = []
-    for model in models:
-        category, alias = model["category"], model["alias"]
-        rel_dir = CATEGORY_DIRECTORIES.get(category, category)
-        loader = {"unet": "diffusion_models", "clip": "text_encoders"}.get(category, category)
-        if loader not in available:
-            names = set()
-            for candidate_loader in ((loader, "seedvr2") if loader == "SEEDVR2" else (loader,)):
-                try:
-                    names.update(get_filename_list(candidate_loader))
-                except KeyError:
-                    pass
-            if not names and (loader == "SEEDVR2" or category in CATEGORY_DIRECTORIES):
-                local_dir = ROOT / "ComfyUI" / "models" / rel_dir
-                if local_dir.is_dir():
-                    names.update(p.name for p in local_dir.iterdir() if p.is_file())
-            available[loader] = names
-        if alias not in available[loader]:
-            missing.append(alias)
-    return missing
 
 @PromptServer.instance.routes.get("/studio_native/state")
 async def state(request):
@@ -448,23 +422,6 @@ async def sync_completions(request):
         return web.json_response({"error": "sync_daemon_unreachable"}, status=503)
     items = res.get("completions") if isinstance(res, dict) and isinstance(res.get("completions"), list) else []
     return web.json_response({"completions": items, "lease_id": LEASE_ID})
-
-
-@PromptServer.instance.routes.post("/studio_native/index")
-async def index(request):
-    body = await request.json()
-    if not LEASE_ID or body.get("lease_id") != LEASE_ID or body.get("boot_id") != BOOT_ID:
-        return web.json_response({"error": "会话或进程已切换"}, status=409)
-    models = body.get("models", [])
-    for model in models:
-        if any(not value or Path(value).name != value or value in {".", ".."}
-               for value in (model["category"], model["alias"])):
-            return web.json_response({"error": "模型索引路径无效"}, status=422)
-    try:
-        missing = await asyncio.to_thread(index_status, models, body.get("refresh") is True)
-    except Exception:
-        return web.json_response({"error": "无法读取 Drive 挂载或刷新模型目录"}, status=503)
-    return web.json_response({"missing": missing})
 
 
 @web.middleware
@@ -1266,57 +1223,6 @@ def prepare_paths(comfy, mount, *, local=False):
     return data
 
 
-def _index_models(secret, worker):
-    cache = worker.DriveCache(secret["access_token"], secret["models_folder_id"])
-    if not secret.get("models"):
-        return []
-    index = cache._folder("native-index", cache.folder_id, True)
-    aliases = []
-    shortcut_mime = "application/vnd.google-apps.shortcut"
-    # Group models by category so we list each category folder once instead of 1 API call per model.
-    by_category: dict[str, list[dict]] = {}
-    for model in secret.get("models", []):
-        category, name = model.get("category"), model.get("filename")
-        if category not in CATEGORIES or not name or Path(name).name != name:
-            continue
-        by_category.setdefault(category, []).append(model)
-    for category, cat_models in by_category.items():
-        parent = index
-        for segment in CATEGORY_DIRECTORIES.get(category, category).split("/"):
-            parent = cache._folder(segment, parent, True)
-        existing_by_name: dict[str, list[dict]] = {}
-        query = f"'{cache._q(parent)}' in parents and trashed = false"
-        params = {"q": query, "pageSize": "1000", "fields": "nextPageToken,files(name,mimeType,shortcutDetails(targetId))"}
-        while True:
-            page = cache._json("GET", worker.DRIVE_API + "/files?" + urlencode(params))
-            for item in page.get("files") or []:
-                if isinstance(item, dict) and item.get("name"):
-                    existing_by_name.setdefault(item["name"], []).append(item)
-            if not page.get("nextPageToken"):
-                break
-            params["pageToken"] = page["nextPageToken"]
-        for model in cat_models:
-            alias = model["file_id"] + "-" + model["filename"]
-            matches = existing_by_name.get(alias, [])
-            if any(
-                item.get("mimeType") != shortcut_mime
-                or (item.get("shortcutDetails") or {}).get("targetId") != model["file_id"]
-                for item in matches
-            ):
-                raise ValueError(f"Drive 模型快捷方式目标冲突：{alias}")
-            if not matches:
-                cache._json("POST", worker.DRIVE_API + "/files", {
-                    "name": alias, "mimeType": shortcut_mime, "parents": [parent],
-                    "shortcutDetails": {"targetId": model["file_id"]}})
-                existing_by_name.setdefault(alias, []).append(
-                    {"name": alias, "mimeType": shortcut_mime, "shortcutDetails": {"targetId": model["file_id"]}}
-                )
-            item = {"category": category, "alias": alias}
-            if item not in aliases:
-                aliases.append(item)
-    return aliases
-
-
 def verify_manager(worker, log_path, log_offset=0):
     """Require this process's startup log and a live Manager API, not just Comfy health."""
     try:
@@ -1681,7 +1587,9 @@ def run(root, payload, stages):
                     "sys.path.insert(0, '/content/ai-studio/native')\n"
                     "from node_persistence import prestartup\n"
                     "prestartup(Path('/content/ai-studio/native'))\n")
-                probe = EXTENSION[EXTENSION.index("def open_writes():"):EXTENSION.index("def index_status(")]
+                probe = EXTENSION[
+                    EXTENSION.index("def open_writes():") : EXTENSION.index('@PromptServer.instance.routes.get("/studio_native/state")')
+                ]
                 (ROOT / "probe.py").write_text("import os, json\nfrom pathlib import Path\nfrom urllib.request import Request, urlopen\n" + probe)
                 stages.start("comfy_start")
                 args = [str(venv_python), "main.py", "--listen", "127.0.0.1", "--port", "8188", "--enable-manager",

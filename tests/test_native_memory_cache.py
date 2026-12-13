@@ -69,7 +69,7 @@ def native_server(monkeypatch):
             "native_comfy": True,
             "instance_id": "inst-native-mem",
             "account_id": "acc-1",
-            "native_model_storage": {"model_storage_mode": "drive_mount", "cache_gb": 20, "cache_max_age_minutes": 60},
+            "native_model_storage": {"model_storage_mode": "local", "cache_gb": 20, "cache_max_age_minutes": 60},
         },
         record_id="lease-native-mem",
     )
@@ -218,7 +218,13 @@ def test_api_auto_free_on_workflow_switch(native_server, monkeypatch):
     queue_state = {"running": [], "pending": []}
     prompt_seq = {"n": 0}
 
+    monkeypatch.setattr(native, "model_channel", lambda lease_id: "trusted-runtime-channel")
+
     async def upstream(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/studio_native/models/prepare":
+            return httpx.Response(202, json={"id": "prep-1"})
+        if req.url.path == "/studio_native/models/prepare/prep-1":
+            return httpx.Response(200, json={"state": "ready", "models": []})
         calls.append((req.method, req.url.path))
         if req.url.path == "/queue":
             return httpx.Response(

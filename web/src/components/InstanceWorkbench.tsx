@@ -43,6 +43,7 @@ import {
   formatVmElapsed,
 } from '../lib/instance-display';
 import { useSmartPoll } from '../lib/smart-poll';
+import { DriveSyncStatusCard } from './DriveSyncStatusCard';
 import type { GpuInstance } from './AccountDirectory';
 import { ConfirmDialog } from './Feedback';
 import styles from './v020.module.css';
@@ -366,7 +367,6 @@ export function InstanceWorkbench({
       rt?.is_native_live
       && rt.native_ready
       && !rt.native_restarting
-      && rt.native_storage_mode === 'local'
       && !nativeStorage
       && !storageLoading
       && !storageError
@@ -397,7 +397,7 @@ export function InstanceWorkbench({
   const handleManualRefresh = () => {
     if (!id) return;
     void loadData(id, requestGeneration.current, false, true);
-    if (tab === 'cache' && inspector?.runtime?.is_native_live && inspector.runtime.native_storage_mode === 'local') {
+    if (tab === 'cache' && inspector?.runtime?.is_native_live) {
       void loadNativeStorage();
     }
     onRefresh?.();
@@ -803,15 +803,6 @@ export function InstanceWorkbench({
                   pct={diskPct}
                   sub={telemetry.disk_free_bytes != null ? `剩余 ${formatBytes(telemetry.disk_free_bytes)}` : undefined}
                 />
-                {telemetry.model_storage_mode === 'drive_mount' && (
-                  <MeterCard
-                    label="Drive VFS 缓存"
-                    used={formatBytes(telemetry.vfs_cache_bytes)}
-                    total={telemetry.cache_gb ? `${telemetry.cache_gb} GiB 上限` : '—'}
-                    pct={telemetry.cache_gb ? percentOf(telemetry.vfs_cache_bytes, telemetry.cache_gb * (1024 ** 3)) : null}
-                    sub={`存储模式：Google Drive 挂载`}
-                  />
-                )}
               </div>
             ) : (
               <div className={styles.detailGrid}>
@@ -822,6 +813,9 @@ export function InstanceWorkbench({
                   <div className={styles.metaCell}><span>最近错误码</span><b>{liveInstance.last_error_code}</b></div>
                 )}
               </div>
+            )}
+            {(telemetry?.drive_sync ?? runtime?.native_drive_sync) && (
+              <DriveSyncStatusCard sync={(telemetry?.drive_sync ?? runtime?.native_drive_sync)!} compact />
             )}
           </div>
 
@@ -1141,7 +1135,7 @@ export function InstanceWorkbench({
       {/* TAB 4: Cache & Environment */}
       {tab === 'cache' && (
         <div className={styles.stack}>
-          {runtime?.is_native_live && runtime.native_storage_mode === 'local' && (
+          {runtime?.is_native_live && (
             <div className={styles.workbenchPanel}>
               <div className={styles.cardTop}>
                 <div>
@@ -1235,18 +1229,6 @@ export function InstanceWorkbench({
               ) : !storageLoading && !storageError ? (
                 <p className={styles.muted}>点击「重新扫描」读取容器本地模型占用。</p>
               ) : null}
-            </div>
-          )}
-
-          {runtime?.is_native_live && runtime.native_storage_mode === 'drive_mount' && (
-            <div className={styles.workbenchPanel}>
-              <h3>Google Drive 挂载缓存配置</h3>
-              <div className={styles.detailGrid}>
-                <div className={styles.metaCell}><span>存储模式</span><b>Google Drive 挂载 (drive_mount)</b></div>
-                <div className={styles.metaCell}><span>VFS 缓存上限</span><b>{runtime.native_cache_gb ? `${runtime.native_cache_gb} GiB` : '默认'}</b></div>
-                <div className={styles.metaCell}><span>缓存保留时长</span><b>{runtime.native_cache_max_age_minutes ? `${runtime.native_cache_max_age_minutes} 分钟` : '默认'}</b></div>
-                <div className={styles.metaCell}><span>实时 VFS 占用</span><b>{formatBytes(telemetry?.vfs_cache_bytes)}</b></div>
-              </div>
             </div>
           )}
 

@@ -322,6 +322,9 @@ def _load_inspector_snapshot(
         "native_storage_mode": native_storage.get("model_storage_mode"),
         "native_cache_gb": native_storage.get("cache_gb"),
         "native_cache_max_age_minutes": native_storage.get("cache_max_age_minutes"),
+        "native_drive_sync": _safe_public(native_lease.get("native_drive_sync"))
+        if isinstance(native_lease, dict) and isinstance(native_lease.get("native_drive_sync"), dict)
+        else None,
         "creation_runtime": _safe_public(pub_instance.get("creation_runtime"))
         if isinstance(pub_instance.get("creation_runtime"), dict)
         else None,

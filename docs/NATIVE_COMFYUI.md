@@ -29,21 +29,19 @@ v2 将整个 Colab GPU Studio 统一架构于 **原生 ComfyUI** 之上：Colab 
 
 ## 2. 模型存储模式与下载加速
 
-在「原生 ComfyUI」启动页与「API 设置」自动开机配置中均可选择模型存储模式，**默认均为本地模式**：
+原生 ComfyUI 已彻底去除 `rclone` / FUSE 挂载，全链路统一为 **本地 SSD 模式（`local`）+ Google Drive API v3 增量同步**（历史配置或入参中的 `drive_mount` 会自动平滑归一化为 `local`）：
 
-| 模式 | 运行方式与特点 |
-| --- | --- |
-| **本地模式（`local`，默认）** | 权重下载并校验至 **Colab 实例本地 SSD**（`/content/ai-studio/native/ComfyUI/models`，**不占用 VPS 磁盘**）。默认启用 **6 路并发 HTTP Range 206 分段下载（`range6`）**，下载完成后原子发布并自动刷新 ComfyUI 文件列表；支持自动 LRU 空间清理（`NATIVE_COMFY_LOCAL_AUTO_CLEANUP=true`，`NATIVE_COMFY_LOCAL_MIN_FREE_GB=20`）。工作流、设置、输入输出与自定义节点持久化仍使用 Drive。 |
-| **Drive 挂载模式（`drive_mount`）** | 模型通过 rclone FUSE 按需缓存读取（缓存上限 `NATIVE_COMFY_CACHE_GB`，默认 20 GB；保留时长 `NATIVE_COMFY_CACHE_MAX_AGE_MINUTES`，默认 60 分钟），模型库就绪文件通过 `models/native-index/` 快捷方式直接可见。 |
+- **本地 SSD 模型权重（`local`）**：权重下载并校验至 **Colab 实例本地 SSD**（`/content/ai-studio/native/ComfyUI/models`，**不占用 VPS 磁盘**）。默认启用 **6 路并发 HTTP Range 206 分段下载（`range6`）**，下载完成后原子发布并自动刷新 ComfyUI 文件列表；支持下载前自动 LRU 空间清理（`NATIVE_COMFY_LOCAL_AUTO_CLEANUP=true`，`NATIVE_COMFY_LOCAL_MIN_FREE_GB=20`）。
+- **纯 Python Drive API v3 工作区持久化**：工作流（`user/`、`warmup/`）、参考图（`input/`）、作品输出（`output/`）、自定义节点归档（`plugins/`）与环境缓存（`env-cache/`）均在 Colab 本地 SSD 高速读写，并由独立同步守护进程 `native_drive_sync.py` 通过 Google Drive REST API v3（Resumable 断点续传 + SQLite WAL 持久化队列 + OAuth 自动续期）增量同步至 Drive，无需安装 `fuse3` 或 `rclone`。
 
 ### 下载源优先级与模型预热
 
 - 在 **「设置 → 算力与调度」** 可随时热切换 **云盘优先（`drive_first`）** 或 **外链优先（`external_first`）**，运行中的原生会话会实时热同步该策略；
-- 本地模式下，启动实例后可在「原生 ComfyUI」页或「创作」页触发 **模型预热**（`POST /api/gpu/native/model-preparation`）：
+- 启动实例后可在「原生 ComfyUI」页或「创作」页触发 **模型预热**（`POST /api/gpu/native/model-preparation`）：
   - 支持传入 `workflow_ref`（直接读取 Drive 工作流）或内联工作流 JSON 及显式 `dependencies`；
   - 同实例并发请求自动去重合并下载，预热期间暂停空闲回收计时；
   - 内置 11 套预设工作流自带完整公开 HF 源元数据，也可结合统一模型库（[MODEL_LIBRARY.md](MODEL_LIBRARY.md)）预先免 GPU 入库至 Drive；
-- 新模型入库后，可点击 **「重启原生 ComfyUI」**（`POST /api/gpu/native/restart`），在**不释放当前 GPU 实例**的前提下刷新模型索引并重载 ComfyUI 进程。
+- 需要重载插件或刷新运行时状态时，可点击 **「重启原生 ComfyUI」**（`POST /api/gpu/native/restart`），在确认队列与 Drive 同步空闲后，**不释放当前 GPU 实例**且保留本地模型缓存的前提下重载 ComfyUI 进程。
 
 ---
 
@@ -55,16 +53,17 @@ v2 将整个 Colab GPU Studio 统一架构于 **原生 ComfyUI** 之上：Colab 
 AI-Studio/<owner>/
   models/
     by-sha256/<前两位>/<SHA-256>    # 统一模型库内容寻址权重
-    native-index/<类别>/            # 模型库 ready 文件的 Drive 快捷方式
     library-uploads/                # 浏览器分块直传原文件
-  native-comfy/
+  <NATIVE_DRIVE_SUBDIR>/            # 生产默认 native-comfy；Canary 隔离可设为 native-comfy-canary
     user/                           # 原生工作流（default/workflows/）、前端与 Manager 配置
     warmup/                         # 可选自定义预热工作流目录
-    input/                          # 参考图与上传素材
-    output/                         # 原生图片/视频产出（统一在「作品」页增量同步管理）
+    input/                          # 参考图与上传素材（开机优先恢复 + 磁盘保护后台补齐）
+    output/                         # 原生图片/视频产出（只增不删、0s 即传、供画廊 Changes API 索引）
     plugins/                        # 自定义节点不可变归档对象、head/pending 清单与最近 20 版历史
     env-cache/                      # 增量 Python site-packages 环境缓存（加速冷启动）
 ```
+
+- **本地 SSD 工作区与同步守护**：Colab VM 本地使用 `/content/ai-studio/native/workspace/<subdir>/{user,input,output,warmup}` 作为 ComfyUI 读写目录。开机前先将 `user/`、`warmup/` 与预算内的最新 `input/` 恢复至本地 SSD，运行期由 `native_drive_sync.py`（SQLite WAL 队列 + 预生成 `fileId` 幂等续传 + SQLite 数据库只读快照上传 + `127.0.0.1:5573` Bearer 鉴权控制面）实时同步回 Drive；Studio 界面实时展示待同步数、同步失败数与最近同步成功时间。
 
 - **内置 ComfyUI-Manager**：Colab 初始化阶段在同 Python 环境下安装 `manager_requirements.txt` 并以 `--enable-manager` 启动；通过启动日志与 `/v2/manager/queue/status` 双重校验后才宣告就绪。
 - **自定义节点持久化**：第三方插件在 Colab 本地 SSD 执行，后台稳定 30 秒后自动归档校验写入 `native-comfy/plugins/`，新实例按归档高速恢复并锁定 `torch/triton/nvidia-*` 约束；支持按 64 位 `generation` 精确回滚。详见 [CUSTOM_NODES_PERSISTENCE.md](CUSTOM_NODES_PERSISTENCE.md)。
@@ -77,7 +76,7 @@ AI-Studio/<owner>/
 
 - **资产 → 工作流（可视化管理）**：支持在线/离线导入 ComfyUI 工作流 JSON、带元数据 PNG 图片、URL 抓取与一键导入 11 套内置预设；支持架构分类、分页封面选择（来自原生作品库）、节点图预览、模型依赖检查、API 绑定与 SillyTavern 模板导出；VPS SQLite 持久化工作流索引与按 `modifiedTime` 增量解析缓存，配合前端 SWR 实现切页秒开。
 - **创作（快捷表单直连原生）**：从 Drive 原生工作流自动解析可调表单（正负提示词、分辨率/比例、多阶段采样器、Shift/CLIP Skip、参考图 `LoadImage`、LoRA 强度、一键生图前高清放大开关、JSON 提示词检测与自定义钉选节点输入），直连在线原生 ComfyUI 提交出图，结果直接落盘 Drive `native-comfy/output`，不额外占用 VPS 空间。
-- **产出归因与原生作品库**：通过快捷创作提交、代理工作流指纹匹配及后台流式 PNG 元数据回填，自动记录每张作品的来源工作流与入口（`quick-create` / `canvas` / `relay`），支持自动设置工作流默认封面、多选来源筛选与增量 Drive 同步。
+- **产出归因与原生作品库**：`output/` 作品写完即刻以只增不删方式直传 Drive，并附带紧凑 `appProperties`（`st_l` / `st_rh` / `st_p` / `st_u`）；结合快捷创作提交、代理工作流指纹匹配、实时 `by_file_id` 落库与画廊 Changes API 元数据补偿，自动记录每张作品的来源工作流与入口（`quick-create` / `canvas` / `relay`），支持自动设置工作流默认封面、多选来源筛选与增量 Drive 同步。
 
 ---
 
@@ -97,19 +96,19 @@ AI-Studio/<owner>/
 - **传统方式（Nginx 中继注入 Bearer Key）**：如仅开放强鉴权，可参考 [sillytavern-comfy.nginx.conf.example](deploy/sillytavern-comfy.nginx.conf.example) 在本机中继注入 `Authorization: Bearer <Key>`。
 - **安全隔离**：弱鉴权与免鉴权模式放开标准 ComfyUI 完整推理链路（`/prompt`、`/history`、`/view`、`/upload/image`、`/object_info`、`/system_stats`、`/queue`、`/interrupt`、`/ws`），同时**硬性封禁** `/manager/*`、`/v2/manager/*`、`/customnode/*` 等节点管理与高危接口。
 - **按需自动开机**：在「API 设置」开启自动启动并保存目标账号、GPU 规格、存储模式与超时参数后，有效 `POST /prompt` 可自动拉起实例；网关最多等待 25 秒，超时返回 `503 NATIVE_STARTING` 提示后台仍在初始化。
-- **显存与节点缓存管理**：
-  - 原生页面实时显示 VRAM / RAM / VFS / 磁盘余量，点击 **「释放显存与节点缓存」**（`POST /api/gpu/native/free-memory`）执行 ComfyUI `/free` 卸载驻留模型，不重启进程、不删磁盘权重；
+- **显存、磁盘与 Drive 同步监控**：
+  - 原生页面与运行监控实时显示 VRAM / RAM / 磁盘余量及 **Drive 同步状态**（待同步数、同步失败数、最近同步成功时间），点击 **「释放显存与节点缓存」**（`POST /api/gpu/native/free-memory`）执行 ComfyUI `/free` 卸载驻留模型，不重启进程、不删磁盘权重；
   - 开启 `auto_free_on_workflow_switch` 后，外部 API 切换不同工作流或模型且队列空闲时自动先执行 `/free`，防止跨架构切换 OOM。
 
 ---
 
 ## 6. 会话生命周期、保活与自动恢复
 
-- **灵活超时控制**：启动时可自定义任意正整数分钟的「空闲回收时间」（默认 `NATIVE_COMFY_IDLE_MINUTES=120`）与「会话上限时间」（默认 `NATIVE_COMFY_MAX_RUNTIME_MINUTES=720`）。回收判定综合检查 `/queue`、ComfyUI-Manager 安装队列、模型预热活动、rclone 写入队列与持久目录写句柄，不会粗暴中断未完成的视频推理或 Drive 同步。
-- **CU 熔断联动**：触及今日总上限（温和熔断）时会话进入排空模式等待既有队列与同步完成后平滑释放；触及账号余额底线（强制熔断）时立即停止并释放止损。
+- **灵活超时控制与统一停机排空**：启动时可自定义任意正整数分钟的「空闲回收时间」（默认 `NATIVE_COMFY_IDLE_MINUTES=120`）与「会话上限时间」（默认 `NATIVE_COMFY_MAX_RUNTIME_MINUTES=720`）。回收判定综合检查 `/queue`、ComfyUI-Manager 安装队列、模型预热活动、Drive API 同步守护队列（`127.0.0.1:5573`）与持久目录写句柄；所有正常停止、闲置到期、CU 软熔断与域转移路径统一经 `ensure_native_drained()` 先止新写并保持通道在线完成 `/studio_native/sync/drain` 确认 0 待传 0 错误后才关闭 SSH 并释放 GPU，排空失败则 Fail-Closed 转入 `quarantined` 保护隔离。
+- **CU 熔断联动**：触及今日总上限（温和熔断）时会话进入排空模式等待既有队列与同步完成后平滑释放；触及账号余额底线（强制熔断）时执行有界快速排空后优先止损释放。
 - **L0–L3 保活与恢复**：
   - **L0（默认开启）**：看门狗周期发送轻量 Colab TFE `keep-alive` 与内核保活，零额外算力成本；
-  - **L1 / L2（默认开启）**：Colab 同机守护进程自动恢复异常退出的隧道、rclone 挂载或 ComfyUI 进程；
+  - **L1 / L2（默认开启）**：Colab 同机守护进程自动恢复异常退出的隧道、Drive 同步守护（`native_drive_sync.py`）或 ComfyUI 进程；
   - **L3（按需开启 `GPU_AUTO_RECOVERY_ENABLED=1`）**：当长驻原生实例被 Colab 意外回收时，在严格遵守原账号、原规格与 CU 熔断边界的前提下自动跨机重建继任实例并回拉所需模型。详见 [GPU_AUTO_RECOVERY.md](specs/GPU_AUTO_RECOVERY.md)。
 
 ---
@@ -131,7 +130,9 @@ AI-Studio/<owner>/
 | `NATIVE_COMFY_DOWNLOAD_SEGMENT_MB` | `32` | `range6` 分段大小 MiB（`4..128`） |
 | `NATIVE_COMFY_DOWNLOAD_MIN_PARALLEL_MB` | `32` | 启用并发分段下载的最小文件体积 MiB（`1..1024`） |
 | `NATIVE_COMFY_LOCAL_AUTO_CLEANUP` | `true` | 本地模式下载前自动 LRU 清理旧权重腾出 SSD 空间 |
-| `NATIVE_COMFY_LOCAL_MIN_FREE_GB` | `20` | 本地模式自动清理保留的最小剩余空间（GB） |
-| `NATIVE_COMFY_CACHE_GB` / `NATIVE_COMFY_CACHE_MAX_AGE_MINUTES` | `20` / `60` | Drive 挂载模式下的 rclone VFS 缓存上限与过期时长 |
+| `NATIVE_COMFY_LOCAL_MIN_FREE_GB` | `20` | 本地模式自动清理与 `input/` 后台补齐保留的最小剩余空间（GB） |
+| `NATIVE_DRIVE_SUBDIR` | `native-comfy` | Drive 原生工作区子目录名（独立 Canary 验收可设为 `native-comfy-canary`，`models/` 保持只读） |
+| `NATIVE_INPUT_HYDRATE_BOOT_MB` / `NATIVE_INPUT_HYDRATE_MAX_MB` | `512` / `2048` | 开机优先恢复 `input/` 的字节预算与后台补齐总容量硬上限（MiB） |
+| `NATIVE_COMFY_CACHE_GB` / `NATIVE_COMFY_CACHE_MAX_AGE_MINUTES` | `20` / `60` | 兼容保留字段（`drive_mount` 模式已下线并自动归一化为 `local`） |
 | `NATIVE_COMFY_MAX_UPLOAD_MB` | `2048` | 透传给 ComfyUI `--max-upload-size` |
 | `NATIVE_FAST_SCAN` / `NATIVE_PARALLEL_RESTORE` / `NATIVE_USE_UV` / `NATIVE_FAST_CONTROL_PLANE` / `NATIVE_ENV_CACHE` / `NATIVE_BATCH_PLUGIN_PIP` / `NATIVE_PARALLEL_BOOTSTRAP` | `1` | 原生冷启动加速开关组，任意单项置 `0` 可独立回退 |

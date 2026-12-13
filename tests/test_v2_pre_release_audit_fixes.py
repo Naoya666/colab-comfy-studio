@@ -263,7 +263,8 @@ def test_p1_9_approved_mode_accepts_tavern_fixed_prompt_template_and_minimax_tem
 def test_p1_10_extension_maps_ultralytics_directories():
     assert '"ultralytics_bbox": "ultralytics/bbox"' in native_runtime.EXTENSION
     assert '"ultralytics_segm": "ultralytics/segm"' in native_runtime.EXTENSION
-    assert "rel_dir = CATEGORY_DIRECTORIES.get(category, category)" in native_runtime.EXTENSION
+    assert native_runtime.CATEGORY_DIRECTORIES["ultralytics_bbox"] == "ultralytics/bbox"
+    assert native_runtime.CATEGORY_DIRECTORIES["ultralytics_segm"] == "ultralytics/segm"
 
 
 def test_p1_11_and_p1_12_prefs_drive_id_and_eviction_safety(tmp_path: Path):

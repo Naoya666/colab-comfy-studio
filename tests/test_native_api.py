@@ -35,6 +35,7 @@ def server(monkeypatch):
     monkeypatch.setattr(settings, "native_comfy_url", "https://comfy.example.test")
     monkeypatch.setattr(settings, "site_url", "https://studio.example.test")
     monkeypatch.setattr(native, "backend", lambda: ("https://internal.example.test", {}))
+    monkeypatch.setattr(native, "model_channel", lambda lease_id: "trusted-runtime-channel")
     app = FastAPI()
     app.include_router(router)
     app.add_middleware(NativeHostMiddleware, studio_app=app)
@@ -73,6 +74,10 @@ def test_native_key_isolation_and_template(server, monkeypatch):
 
     async def upstream(req):
         assert "Authorization" not in req.headers
+        if req.url.path == "/studio_native/models/prepare":
+            return httpx.Response(202, json={"id": "prep-1"})
+        if req.url.path == "/studio_native/models/prepare/prep-1":
+            return httpx.Response(200, json={"state": "ready", "models": []})
         used.append(req.url.path)
         if req.url.path == "/prompt":
             assert json.loads(await req.aread()) == {"prompt": RENDERED}
@@ -163,6 +168,10 @@ def test_workflow_is_submitted_once_when_cold_start_becomes_ready(server, monkey
         return {"id": "started", "state": "completed"}
 
     async def upstream(req):
+        if req.url.path == "/studio_native/models/prepare":
+            return httpx.Response(202, json={"id": "prep-1"})
+        if req.url.path == "/studio_native/models/prepare/prep-1":
+            return httpx.Response(200, json={"state": "ready", "models": []})
         calls.append(req.url.path)
         assert json.loads(await req.aread()) == {"prompt": RENDERED}
         return httpx.Response(200, json={"prompt_id": "cold-start-prompt"})
@@ -387,8 +396,8 @@ def test_drive_workflows_routes_and_ref_preparation_control_plane(server, monkey
     assert not repo.get("leases", lease["id"], "owner").get("native_writes")
 
 
-def test_native_api_settings_defaults_to_local_and_allows_drive_mount_override(server):
-    client, _, _ = server
+def test_native_api_settings_defaults_to_local_and_normalizes_legacy_drive_mount(server):
+    client, repo, _ = server
     initial = client.get("/api/gpu/native/api-settings", headers=ADMIN)
     assert initial.status_code == 200
     assert initial.json()["data"]["policy"]["model_storage_mode"] == "local"
@@ -398,10 +407,17 @@ def test_native_api_settings_defaults_to_local_and_allows_drive_mount_override(s
     assert keep_default.status_code == 200
     assert keep_default.json()["data"]["model_storage_mode"] == "local"
 
-    # Explicitly switching to drive_mount persists across reads.
+    # Legacy drive_mount input is smoothly migrated to local.
     switched = client.put("/api/gpu/native/api-settings", headers=ADMIN, json={"model_storage_mode": "drive_mount"})
     assert switched.status_code == 200
-    assert switched.json()["data"]["model_storage_mode"] == "drive_mount"
+    assert switched.json()["data"]["model_storage_mode"] == "local"
     reloaded = client.get("/api/gpu/native/api-settings", headers=ADMIN)
     assert reloaded.status_code == 200
-    assert reloaded.json()["data"]["policy"]["model_storage_mode"] == "drive_mount"
+    assert reloaded.json()["data"]["policy"]["model_storage_mode"] == "local"
+
+    # Legacy drive_mount persisted directly in DB also reads back normalized as local.
+    record = repo.store.get("settings", "native-api:owner", "owner")
+    repo.store.update("settings", "native-api:owner", {"policy": {**record["policy"], "model_storage_mode": "drive_mount"}}, "owner")
+    migrated = client.get("/api/gpu/native/api-settings", headers=ADMIN)
+    assert migrated.status_code == 200
+    assert migrated.json()["data"]["policy"]["model_storage_mode"] == "local"

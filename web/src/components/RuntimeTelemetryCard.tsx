@@ -16,6 +16,7 @@ import {
 import type { GpuInstance } from './AccountDirectory';
 import { useSmartPoll } from '../lib/smart-poll';
 import { formatDateTime } from '../lib/ui-helpers';
+import { DriveSyncStatusCard } from './DriveSyncStatusCard';
 import { Card } from './ui';
 import styles from '../gpu.module.css';
 
@@ -147,27 +148,16 @@ export function RuntimeTelemetryCard({
     usedBytes: telemetry?.disk_used_bytes,
     minFreeGb: telemetry?.disk_min_free_gb,
   });
-  const isDriveMount = telemetry?.model_storage_mode === 'drive_mount';
-  const diskVfsText = isDriveMount
-    ? (telemetry?.vfs_cache_bytes != null
-      ? `VFS 缓存 ${formatGiB(telemetry.vfs_cache_bytes)} / ${telemetry.cache_gb || 20} GiB`
-      : `VFS 上限 ${telemetry?.cache_gb || 20} GiB`)
-    : null;
   const diskSubText = (() => {
     const freeLabel = diskMetric.freeBytes != null ? `剩余 ${formatDiskFreeGiB(diskMetric.freeBytes)}` : null;
     if (diskMetric.hasCapacity) {
-      if (isDriveMount) {
-        return [freeLabel, diskVfsText].filter(Boolean).join(' · ');
-      }
       if (diskMetric.tone === 'danger') return `${freeLabel} · 低于 5 GiB 保护线`;
       if (diskMetric.tone === 'warn') return `${freeLabel} · 低于 ${diskMetric.minFreeGb} GiB 保留水位`;
       return freeLabel || undefined;
     }
-    if (isDriveMount) return diskVfsText || undefined;
     if (diskMetric.tone === 'danger') return '低于 5 GiB 保护线，请及时清理';
     if (diskMetric.tone === 'warn') return `剩余不足 ${diskMetric.minFreeGb} GiB`;
-    if (telemetry?.model_storage_mode === 'local') return '本地模型模式（按需下载至 SSD）';
-    return undefined;
+    return '本地模型模式（按需下载至 SSD）';
   })();
 
   const queueRunning = telemetry?.queue_running ?? 0;
@@ -288,6 +278,9 @@ export function RuntimeTelemetryCard({
               sub={diskSubText}
             />
           </div>
+          {telemetry.drive_sync && (
+            <DriveSyncStatusCard sync={telemetry.drive_sync} compact />
+          )}
         </div>
       ) : (
         <div className={styles.telemetryStandby} role="status">

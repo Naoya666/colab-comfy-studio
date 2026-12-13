@@ -9,10 +9,8 @@ import httpx
 
 from app.common import APIError
 
-from . import native, runtime_worker
-from .drive import DriveStorage
+from . import native
 from .hashing import digest
-from .native_runtime import _index_models
 
 RECOVERY_SECONDS = 2100
 WAIT_HINT = "请等当前操作完成后重试"
@@ -261,63 +259,16 @@ def submit(repo, owner, instance_id, key):
     return operation["id"]
 
 
-def _sync_models(repo, lease):
-    if native.lease_storage(repo, lease)["model_storage_mode"] == "local":
-        return []
-    owner = lease["owner_id"]
-    job = repo.get("jobs", lease.get("native_bootstrap_job_id") or lease["owner_job_id"], owner)
-    if not job:
-        raise APIError("NATIVE_INDEX_FAILED", "找不到原生实例的 Drive 账号配置", 409)
-    drive = DriveStorage(job, repo)
-    try:
-        models = native.ready_models(repo, owner, drive.account_id)
-        cache = drive.model_cache()
-        return _index_models({"access_token": cache["access_token"],
-                              "models_folder_id": cache["folder_id"], "models": models}, runtime_worker)
-    finally:
-        drive.close()
-
-
-def _check_models(client, url, headers, lease, boot_id, models, *, refresh=False):
-    if not models:
-        return []
-    response = client.post(url + "/studio_native/index", headers=headers, timeout=48,
-                           json={"lease_id": lease["id"], "boot_id": boot_id,
-                                 "models": models, "refresh": refresh})
-    response.raise_for_status()
-    missing = response.json().get("missing")
-    if not isinstance(missing, list):
-        raise ValueError("Invalid model index response")
-    return missing
-
-
 def _sync_and_reboot(repo, lease, operation, client, url, headers):
     if time.time() - operation["created_at"] >= RECOVERY_SECONDS:
-        return _fail(repo, lease, operation, "同步模型索引超时")
-    try:
-        aliases = _sync_models(repo, lease)
-        missing = _check_models(client, url, headers, lease, operation["boot_id"], aliases, refresh=True)
-        if missing:
-            return _fail(repo, lease, operation, "Drive 挂载中找不到模型快捷方式：" + str(missing[0]))
-    except ValueError as exc:
-        error = str(exc) if str(exc).startswith("Drive 模型快捷方式目标冲突：") else "无法验证 Drive 模型索引"
-        return _fail(repo, lease, operation, error)
-    except Exception as exc:
-        if isinstance(exc, APIError):
-            message = exc.message
-        elif isinstance(getattr(exc, "status_code", getattr(exc, "code", None)), int):
-            message = f"Drive 模型索引同步失败（HTTP {getattr(exc, 'status_code', getattr(exc, 'code', 0))}）"
-        else:
-            message = "无法同步 Drive 模型快捷方式或刷新运行时挂载"
-        return _fail(repo, lease, operation, message)
-
+        return _fail(repo, lease, operation, "确认同步状态超时")
     state = _idle(client, url, headers, lease, fresh=True)
     if state["boot_id"] != operation["boot_id"]:
         return _fail(repo, lease, operation, "同步期间 ComfyUI 进程已切换，请重新检查会话")
     # Persist the send boundary first. A dying worker may leave the outcome
     # unknown, but another worker must never issue this operation again.
     operation = _save(repo, lease, operation, validate=True, phase="rebooting",
-                      models=aliases, recover_until=time.time() + RECOVERY_SECONDS)
+                      recover_until=time.time() + RECOVERY_SECONDS)
     if not operation:
         return None
     try:
@@ -349,12 +300,8 @@ def _recover(repo, lease, operation, client, url, headers):
         response = client.get(url + "/system_stats", headers=headers)
         healthy = response.is_success and isinstance(response.json().get("system"), dict)
         if healthy and state["boot_id"] != operation["boot_id"]:
-            missing = _check_models(client, url, headers, lease, state["boot_id"], operation["models"])
-            if not missing:
-                return _save(repo, lease, operation, validate=True, check_jobs=not review, phase="succeeded",
-                             retry_blocked=False, failed_phase=None, error=None)
-            if time.time() >= operation["recover_until"]:
-                return _fail(repo, lease, operation, "加载器列表中找不到模型：" + str(missing[0]))
+            return _save(repo, lease, operation, validate=True, check_jobs=not review, phase="succeeded",
+                         retry_blocked=False, failed_phase=None, error=None)
     except APIError as exc:
         if exc.code == "NATIVE_INSTANCE_GONE":
             raise

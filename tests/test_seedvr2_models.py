@@ -148,46 +148,7 @@ def test_native_runtime_seedvr2_paths_and_index(tmp_path):
     assert (comfy / "models" / "SEEDVR2").is_dir()
     assert "SEEDVR2" in {p.name for p in (comfy / "models").iterdir()}
     assert "seedvr2" not in {p.name for p in (comfy / "models").iterdir()}
-
-    # Verify Drive shortcut indexing supports SEEDVR2
-    created_folders = []
-    created_shortcuts = []
-
-    class _FakeCache:
-        def __init__(self, _token, folder_id):
-            self.folder_id = folder_id
-
-        def _folder(self, name, parent, _create=False):
-            created_folders.append((parent, name))
-            return f"{parent}/{name}"
-
-        def _q(self, val):
-            return val
-
-        def _json(self, method, _url, body=None):
-            if method == "GET":
-                return {"files": []}
-            created_shortcuts.append(body)
-            return {}
-
-    fake_worker = SimpleNamespace(DriveCache=_FakeCache, DRIVE_API="https://www.googleapis.com/drive/v3")
-    aliases = native_runtime._index_models(
-        {
-            "access_token": "tok",
-            "models_folder_id": "root-models",
-            "models": [
-                {"category": "SEEDVR2", "filename": "seedvr2_ema_3b_fp8_e4m3fn.safetensors", "file_id": "fid1"},
-                {"category": "SEEDVR2", "filename": "ema_vae_fp16.safetensors", "file_id": "fid2"},
-            ],
-        },
-        fake_worker,
-    )
-    assert ("root-models/native-index", "SEEDVR2") in created_folders
-    assert aliases == [
-        {"category": "SEEDVR2", "alias": "fid1-seedvr2_ema_3b_fp8_e4m3fn.safetensors"},
-        {"category": "SEEDVR2", "alias": "fid2-ema_vae_fp16.safetensors"},
-    ]
-    assert len(created_shortcuts) == 2
+    assert not hasattr(native_runtime, "_index_models")
 
 
 def test_seedvr2_format_and_security_validation(tmp_path):

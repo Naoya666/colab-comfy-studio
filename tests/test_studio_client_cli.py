@@ -502,3 +502,27 @@ def test_native_restart_wait_durable_and_manager_plugin_task():
         assert uninst_res["action"] == "uninstall"
         assert state["mgr_payloads"][1]["kind"] == "uninstall"
         assert state["mgr_payloads"][1]["params"]["node_name"] == "comfyui-impact-pack"
+
+
+def test_cli_native_start_storage_defaults_to_local_and_maps_legacy_drive_mount(capsys):
+    import httpx
+
+    payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/gpu/native/start" and request.method == "POST":
+            payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(202, json={"error": None, "data": {"job_id": "job-1", "state": "queued"}})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND", "message": "not found"}})
+
+    with httpx.Client(base_url="http://studio.local", transport=httpx.MockTransport(handler)) as http:
+        studio = StudioClient("http://studio.local", "tok", client=http)
+
+        assert cli.main(["native", "start", "--gpu", "L4"], client=studio) == 0
+        capsys.readouterr()
+        assert payloads[-1]["model_storage_mode"] == "local"
+
+        assert cli.main(["native", "start", "--gpu", "L4", "--storage", "drive_mount"], client=studio) == 0
+        captured = capsys.readouterr()
+        assert payloads[-1]["model_storage_mode"] == "local"
+        assert "deprecated" in captured.err.lower() and "local" in captured.err.lower()

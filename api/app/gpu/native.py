@@ -86,12 +86,23 @@ def model_storage_defaults():
 
 
 def model_storage(values=None, *, validate=False):
-    defaults = {"model_storage_mode": "drive_mount", "cache_gb": settings.native_comfy_cache_gb,
-                "cache_max_age_minutes": settings.native_comfy_cache_max_age_minutes}
-    result = {field: (values or {}).get(field, value) for field, value in defaults.items()}
-    if validate:
-        if result["model_storage_mode"] not in ("drive_mount", "local"):
+    defaults = {
+        "model_storage_mode": "local",
+        "cache_gb": settings.native_comfy_cache_gb,
+        "cache_max_age_minutes": settings.native_comfy_cache_max_age_minutes,
+    }
+    raw = values or {}
+    result = {field: raw.get(field, value) for field, value in defaults.items()}
+    mode = result["model_storage_mode"]
+    if mode == "drive_mount":
+        log.info("native_model_storage_migrated legacy=drive_mount normalized=local")
+        result["model_storage_mode"] = "local"
+    elif mode != "local":
+        if validate:
             raise APIError("NATIVE_INPUT", "模型存储模式无效", 422)
+        log.info("native_model_storage_normalized raw=%r normalized=local", mode)
+        result["model_storage_mode"] = "local"
+    if validate:
         for field, limit in (("cache_gb", 2**31 - 1), ("cache_max_age_minutes", 153722867)):
             if type(result[field]) is not int or not 1 <= result[field] <= limit:
                 raise APIError("NATIVE_INPUT", f"{field} 必须为正整数，且不超过 {limit}", 422)
@@ -1107,7 +1118,7 @@ def runtime_secrets(repo, job):
                 "access_token": cache["access_token"],
                 "access_token_expires_at": cred.get("expires_at") or 0,
                 "connection_mode": mode, **cf_secrets, **storage, **extra, "max_upload_mb": settings.native_comfy_max_upload_mb,
-                "models": [] if local else ready_models(repo, job["owner_id"], drive.account_id)}
+                "models": []}
     finally:
         drive.close()
 

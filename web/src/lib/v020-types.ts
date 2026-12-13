@@ -219,7 +219,7 @@ export interface TransferInstanceRequest {
     retain_idle_minutes?: number;
   };
   native_options?: {
-    model_storage_mode?: 'local' | 'drive_mount';
+    model_storage_mode?: 'local';
     cache_gb?: number;
     cache_max_age_minutes?: number;
     retain_idle_minutes?: number;

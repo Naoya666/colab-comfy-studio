@@ -347,7 +347,9 @@ async def test_download_dedup_stays_responsive_and_fences_idle_probe(local, tmp_
         assert await asyncio.to_thread(entered.wait, 2)
         assert models.status(first_id)["state"] == models.status(second_id)["state"] == "preparing"
         assert not (tmp_path / "models/checkpoints" / PATH).exists()
-        probe = EXTENSION[EXTENSION.index("def open_writes():"):EXTENSION.index("def index_status(")]
+        probe = EXTENSION[
+            EXTENSION.index("def open_writes():") : EXTENSION.index('@PromptServer.instance.routes.get("/studio_native/state")')
+        ]
         namespace = {"Path": Path, "Request": lambda url, **kw: url,
                      "urlopen": lambda _, **kw: io.BytesIO(b'{"is_processing":false}'), "json": json, "os": os}
         exec(probe.replace("/content/ai-studio/native", str(tmp_path)), namespace)
@@ -400,11 +402,16 @@ async def test_range_resume_requires_same_external_identity(local, monkeypatch, 
     assert (tmp_path / "models/checkpoints" / PATH).read_bytes() == DATA
 
 
-def test_native_old_model_storage_defaults_validate_independently(monkeypatch):
+def test_native_old_model_storage_defaults_validate_independently(monkeypatch, caplog):
     monkeypatch.setattr(settings, "native_comfy_cache_gb", 23)
     assert native.model_storage({"max_runtime_minutes": 8}) == {
-        "model_storage_mode": "drive_mount", "cache_gb": 23, "cache_max_age_minutes": 60,
+        "model_storage_mode": "local", "cache_gb": 23, "cache_max_age_minutes": 60,
     }
+    with caplog.at_level("INFO", logger="studio.native"):
+        assert native.model_storage({"model_storage_mode": "drive_mount"}, validate=True) == {
+            "model_storage_mode": "local", "cache_gb": 23, "cache_max_age_minutes": 60,
+        }
+    assert any("drive_mount" in rec.message and "local" in rec.message for rec in caplog.records)
     for payload in ({"cache_gb": True}, {"cache_max_age_minutes": 0}, {"model_storage_mode": "remote"}):
         with pytest.raises(Exception, match="无效|正整数"):
             native.model_storage(payload, validate=True)

@@ -1213,7 +1213,8 @@ def create_mcp_server(
         @mcp.tool(
             name="native_start",
             description=(
-                "Start a Native ComfyUI Colab GPU session. Confirm GPU spec and CU budget with user first. "
+                "Start a Native ComfyUI Colab GPU session (always uses local SSD model storage + Drive API v3 sync; "
+                "legacy storage='drive_mount' is mapped to 'local'). Confirm GPU spec and CU budget with user first. "
                 "Defaults to 180s wait (capped at 300s); returns timed_out=True + status when still booting."
             ),
             annotations=_MUTATE_CLOUD,
@@ -1241,7 +1242,7 @@ def create_mcp_server(
                     if gpu:
                         payload["spec"] = gpu_spec(gpu)
                     if storage:
-                        payload["model_storage_mode"] = storage
+                        payload["model_storage_mode"] = "local" if storage == "drive_mount" else storage
                     if account_id:
                         payload["account_id"] = account_id
                     if account_selection_strategy:

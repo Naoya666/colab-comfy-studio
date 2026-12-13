@@ -22,6 +22,7 @@ import {
   getNativeTelemetry,
   type AllocationRetryState,
   type GpuUsage,
+  type NativeDriveSyncStatus,
   type NativeTelemetry,
   type RecoveryPlan,
 } from '../lib/gpu-api';
@@ -34,6 +35,7 @@ import { formatRateSourceTag } from '../lib/rate-format';
 import { normalizeGpuSpecKey } from '../lib/gpu-spec-order';
 import { WorkflowGpuSelection } from '../components/WorkflowGpuSelection';
 import { NativeModelSettings, type ModelStorage } from '../components/NativeModelSettings';
+import { DriveSyncStatusCard } from '../components/DriveSyncStatusCard';
 import { NativeModelPreparation } from '../components/NativeModelPreparation';
 import { NativeLocalStorageDialog } from '../components/NativeLocalStorageDialog';
 import {
@@ -86,13 +88,26 @@ type NativePrefs = {
   runtimeMinutes?: string;
 };
 
-function isValidStorage(value: unknown): value is ModelStorage {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+function normalizeStoredStorage(value: unknown): ModelStorage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const item = value as Record<string, unknown>;
-  return (item.model_storage_mode === 'local' || item.model_storage_mode === 'drive_mount')
-    && typeof item.cache_gb === 'number' && Number.isInteger(item.cache_gb) && item.cache_gb >= 1 && item.cache_gb <= 2147483647
-    && typeof item.cache_max_age_minutes === 'number' && Number.isInteger(item.cache_max_age_minutes)
-    && item.cache_max_age_minutes >= 1 && item.cache_max_age_minutes <= 153722867;
+  if (item.model_storage_mode !== 'local' && item.model_storage_mode !== 'drive_mount') return undefined;
+  if (typeof item.cache_gb !== 'number' || !Number.isInteger(item.cache_gb) || item.cache_gb < 1 || item.cache_gb > 2147483647) {
+    return undefined;
+  }
+  if (
+    typeof item.cache_max_age_minutes !== 'number'
+    || !Number.isInteger(item.cache_max_age_minutes)
+    || item.cache_max_age_minutes < 1
+    || item.cache_max_age_minutes > 153722867
+  ) {
+    return undefined;
+  }
+  return {
+    model_storage_mode: 'local',
+    cache_gb: item.cache_gb,
+    cache_max_age_minutes: item.cache_max_age_minutes,
+  };
 }
 
 function isPositiveIntText(value: unknown): value is string {
@@ -114,7 +129,7 @@ function loadNativePrefs(): NativePrefs {
       account: typeof parsed.account === 'string' ? parsed.account : undefined,
       accountStrategy: normalizeAccountStrategy(parsed.accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY),
       spec,
-      storage: isValidStorage(parsed.storage) ? parsed.storage : undefined,
+      storage: normalizeStoredStorage(parsed.storage),
       idleMinutes: isPositiveIntText(parsed.idleMinutes) ? parsed.idleMinutes : undefined,
       runtimeMinutes: isPositiveIntText(parsed.runtimeMinutes) ? parsed.runtimeMinutes : undefined,
     };
@@ -164,7 +179,8 @@ type NativeStatus = {
   model_storage?: ModelStorage;
   model_storage_known?: boolean;
   local_storage_policy?: { auto_cleanup_enabled: boolean; min_free_gb: number };
-  disk?: { disk_free_bytes?: number; disk_total_bytes?: number; disk_used_bytes?: number; vfs_cache_bytes?: number };
+  disk?: { disk_free_bytes?: number; disk_total_bytes?: number; disk_used_bytes?: number };
+  drive_sync?: NativeDriveSyncStatus | null;
   recovery?: RecoveryPlan | null;
   allocation_retry?: AllocationRetryState | null;
   auto_select_account?: boolean;
@@ -191,7 +207,7 @@ type NativeStatus = {
 };
 const restartMessages: Record<RestartPhase, string> = {
   checking: '检查生成、安装和 Drive 同步状态',
-  syncing: '同步模型索引',
+  syncing: '确认云端同步状态',
   rebooting: '重启 ComfyUI',
   recovering: '等待服务恢复',
   succeeded: 'ComfyUI 已重启，模型列表已刷新',
@@ -410,7 +426,8 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
     next.account = account || AUTO_ACCOUNT_PREF;
     next.accountStrategy = accountStrategy;
     if (spec) next.spec = spec;
-    if (isValidStorage(storage)) next.storage = storage;
+    const normalizedStorage = normalizeStoredStorage(storage);
+    if (normalizedStorage) next.storage = normalizedStorage;
     if (isPositiveIntText(idleMinutes)) next.idleMinutes = idleMinutes;
     if (isPositiveIntText(runtimeMinutes)) next.runtimeMinutes = runtimeMinutes;
     saveNativePrefs(next);
@@ -513,10 +530,10 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
   }, [standbyInstance, eligibleAccounts]);
 
   useEffect(() => {
-    if (!status?.ready || status?.model_storage?.model_storage_mode === 'drive_mount') {
+    if (!status?.ready) {
       setLocalStorageOpen(false);
     }
-  }, [status?.ready, status?.instance_id, status?.model_storage?.model_storage_mode]);
+  }, [status?.ready, status?.instance_id]);
 
   const standbyRemainingSec = standbyInstance?.idle_deadline_at != null
     ? Math.max(0, Math.ceil(standbyInstance.idle_deadline_at - recoveryClockSec))
@@ -658,7 +675,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
   const diskTotalBytes = telemetry?.disk_total_bytes ?? status?.disk?.disk_total_bytes ?? null;
   const diskUsedBytes = telemetry?.disk_used_bytes ?? status?.disk?.disk_used_bytes ?? null;
   const diskMinFreeGb = status?.local_storage_policy?.min_free_gb ?? telemetry?.disk_min_free_gb ?? null;
-  const vfsCacheBytes = telemetry?.vfs_cache_bytes ?? status?.disk?.vfs_cache_bytes ?? null;
+  const driveSync = telemetry?.drive_sync ?? status?.drive_sync ?? null;
   const diskMetric = computeDiskMetric({
     freeBytes: diskFreeBytes,
     totalBytes: diskTotalBytes,
@@ -666,25 +683,13 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
     minFreeGb: diskMinFreeGb,
   });
   const diskTone = diskFreeTone(diskMetric.freeBytes, diskMetric.minFreeGb);
-  const isDriveMount = effective?.model_storage_mode === 'drive_mount';
-  const diskVfsNote = isDriveMount
-    ? (status?.model_storage_known === false
-      ? '旧会话未记录 VFS 参数'
-      : vfsCacheBytes !== null
-        ? `VFS 缓存 ${formatGiB(vfsCacheBytes)} / ${effective?.cache_gb} GiB`
-        : `VFS 上限 ${effective?.cache_gb} GB · 保留 ${effective?.cache_max_age_minutes} 分钟`)
-    : null;
   const diskSubText = (() => {
     const freeLabel = diskMetric.freeBytes !== null ? `剩余 ${formatDiskFreeGiB(diskMetric.freeBytes)}` : null;
     if (diskMetric.hasCapacity) {
-      if (isDriveMount) {
-        return [freeLabel, diskVfsNote].filter(Boolean).join(' · ');
-      }
       if (diskTone === 'danger') return `${freeLabel} · 低于 5 GiB 保护线`;
       if (diskTone === 'warn') return `${freeLabel} · 低于 ${diskMetric.minFreeGb} GiB 保留水位`;
       return freeLabel || '本地 SSD 可用空间';
     }
-    if (isDriveMount) return diskVfsNote || 'Drive 挂载模式';
     if (diskTone === 'danger') return '低于 5 GiB 保护线，请清理或减少模型';
     if (diskTone === 'warn') return `剩余不足 ${diskMetric.minFreeGb} GiB，下载大模型前请留意`;
     return '本地 SSD 可用空间';
@@ -897,9 +902,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
               {instance?.gpu_reported || status?.gpu_reported || scheduledSession?.gpu_label || '型号待确认'}
             </strong>
             <span className={styles.nativeOverviewSub}>
-              {effective
-                ? (isDriveMount ? 'Drive 挂载模式' : '本地模型模式')
-                : '与 Studio 共用 GPU'}
+              {effective ? '本地模型模式 · Drive API 同步' : '与 Studio 共用 GPU'}
             </span>
           </div>
 
@@ -1025,12 +1028,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
       <div className={styles.nativeControls}>
         {desktop && <h2>{showSessionPanel ? '当前会话' : '会话配置'}</h2>}
         {effective && !showResourceCard && <div className="status">
-          <p>{status?.ready || sessionDegraded ? '当前模型存储' : '本次启动配置'} · {isDriveMount ? 'Drive 挂载模式' : '本地模式'}</p>
-          {isDriveMount && status?.model_storage_known === false &&
-            <p>旧会话未记录实际 VFS 参数。重新启动后可查看。</p>}
-          {isDriveMount && status?.model_storage_known !== false &&
-            <p>VFS 缓存 {effective.cache_gb} GB · 未访问后保留 {effective.cache_max_age_minutes} 分钟
-              {vfsCacheBytes !== null && ` · 已占用 ${(vfsCacheBytes / 1024 ** 3).toFixed(2)} GiB`}</p>}
+          <p>{status?.ready || sessionDegraded ? '当前模型存储' : '本次启动配置'} · 本地 SSD 模式（Drive API 增量同步）</p>
           {diskMetric.hasCapacity ? (
             <p>
               本地磁盘已用 {formatGiB(diskMetric.usedBytes)} / {formatGiB(diskMetric.totalBytes)}
@@ -1039,8 +1037,10 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
           ) : diskMetric.freeBytes !== null ? (
             <p>本地磁盘剩余 {formatDiskFreeGiB(diskMetric.freeBytes)}</p>
           ) : null}
-          <p className="muted small">修改模型存储模式和缓存参数需停止当前实例后重新启动。</p>
         </div>}
+        {!showResourceCard && driveSync && (
+          <DriveSyncStatusCard sync={driveSync} />
+        )}
         {showResourceCard && (
           <div className={styles.nativeMemoryCard} aria-label="实例资源实时占用">
             <div className={styles.nativeMemoryHead}>
@@ -1138,15 +1138,16 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
                 </span>
               </div>
             </div>
+            {driveSync && (
+              <DriveSyncStatusCard sync={driveSync} compact />
+            )}
             {effective && (
               <p className={styles.nativeResourceFoot}>
-                当前存储：{isDriveMount
-                  ? `Drive 挂载模式${status?.model_storage_known === false ? '（旧会话未记录 VFS 参数）' : `（VFS ${effective.cache_gb} GB · 保留 ${effective.cache_max_age_minutes} 分钟）`}`
-                  : `本地模式${status?.local_storage_policy
-                    ? (status.local_storage_policy.auto_cleanup_enabled
-                      ? `（下载前自动 LRU 清理 · 保留 ${status.local_storage_policy.min_free_gb} GiB）`
-                      : '（自动清理已关闭）')
-                    : ''}`} · 修改存储模式和缓存参数需停止当前实例后重新启动。
+                当前存储：本地 SSD 模式{status?.local_storage_policy
+                  ? (status.local_storage_policy.auto_cleanup_enabled
+                    ? `（下载前自动 LRU 清理 · 保留 ${status.local_storage_policy.min_free_gb} GiB）`
+                    : '（自动清理已关闭）')
+                  : ''} · 工作流、参考图与作品经 Google Drive API v3 自动同步。
               </p>
             )}
           </div>
@@ -1209,18 +1210,16 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
               {freeingMemory ? <Loader2 size={15} className={styles.spin} aria-hidden /> : <Trash2 size={15} aria-hidden />}
               {freeingMemory ? '正在释放缓存…' : '释放显存与节点缓存'}
             </button>
-            {!isDriveMount && (
-              <button
-                type="button"
-                className="button secondary"
-                disabled={!status?.ready || restartInProgress}
-                title="查看并手动清理 Colab 本地 SSD 上的模型缓存、下载残留、ComfyUI temp 与 HuggingFace 缓存"
-                onClick={() => setLocalStorageOpen(true)}
-              >
-                <HardDrive size={15} aria-hidden />
-                管理本地磁盘
-              </button>
-            )}
+            <button
+              type="button"
+              className="button secondary"
+              disabled={!status?.ready || restartInProgress}
+              title="查看并手动清理 Colab 本地 SSD 上的模型缓存、下载残留、ComfyUI temp 与 HuggingFace 缓存"
+              onClick={() => setLocalStorageOpen(true)}
+            >
+              <HardDrive size={15} aria-hidden />
+              管理本地磁盘
+            </button>
             <button className="button secondary" disabled={!status?.can_restart || restartInProgress}
               onClick={() => restartDialog.current?.showModal()}>{restartInProgress ? '正在重启…' : '重启原生 ComfyUI'}</button>
           </div>
@@ -1270,9 +1269,9 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
               </ul>
             </details>
           )}
-          {status?.ready && effective?.model_storage_mode === 'local' && <NativeModelPreparation />}
+          {status?.ready && <NativeModelPreparation />}
           <NativeLocalStorageDialog
-            open={localStorageOpen && Boolean(status?.ready && !isDriveMount)}
+            open={localStorageOpen && Boolean(status?.ready)}
             onClose={() => setLocalStorageOpen(false)}
             onCleaned={() => {
               void pollMemory(undefined, true);
@@ -1317,7 +1316,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
           )}
           {autoAccountMixedDrives && (
             <p className="status" role="status">
-              提示：当前多个可用账号的 Google Drive 存储盘未统一。切换到不同账号时将挂载该账号各自的 Drive 工作区；建议在「设置 → Google 账号」将小号存储盘绑定到主号，实现工作流与插件完全互通。
+              提示：当前多个可用账号的 Google Drive 存储盘未统一。切换到不同账号时将同步至该账号各自的 Drive 工作区；建议在「设置 → Google 账号」将小号存储盘绑定到主号，实现工作流与插件完全互通。
             </p>
           )}
           <WorkflowGpuSelection manifest={null} accountId={effectiveAccount || null} value={spec} onChange={value => { setSpec(value); key.current = crypto.randomUUID(); }}
@@ -1351,9 +1350,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
         </>}
         <dialog className="nativeRestartDialog" ref={restartDialog} aria-labelledby="native-restart-title" aria-describedby="native-restart-description">
           <h2 id="native-restart-title">重启原生 ComfyUI</h2>
-          <p id="native-restart-description">{effective?.model_storage_mode === 'local'
-            ? '将重启当前 GPU 实例上的 ComfyUI，本地模型文件继续保留。页面会短暂断开，请先保存工作流。'
-            : '将重启当前 GPU 实例上的 ComfyUI，并同步已就绪的模型。页面会短暂断开，请先保存工作流。'}</p>
+          <p id="native-restart-description">将重启当前 GPU 实例上的 ComfyUI，本地模型文件与 Drive 同步队列继续保留。页面会短暂断开，请先保存工作流。</p>
           <div className="actions">
             <button type="button" className="button secondary" autoFocus onClick={() => restartDialog.current?.close()}>取消</button>
             <button type="button" className="button" onClick={() => void restartNative()}>重启</button>

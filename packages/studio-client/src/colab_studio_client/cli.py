@@ -759,7 +759,11 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
         if getattr(args, "instance_id", None):
             payload["instance_id"] = args.instance_id
         if args.storage:
-            payload["model_storage_mode"] = args.storage
+            if args.storage == "drive_mount":
+                _stderr("[native-start] --storage drive_mount is deprecated and mapped to local")
+                payload["model_storage_mode"] = "local"
+            else:
+                payload["model_storage_mode"] = args.storage
         if args.idle_minutes is not None:
             payload["retain_idle_minutes"] = args.idle_minutes
         if args.max_minutes is not None:
@@ -1861,7 +1865,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Multi-account allocation strategy",
     )
     p_ns.add_argument("--instance-id", help="Optional standby instance ID to reuse")
-    p_ns.add_argument("--storage", choices=["local", "drive_mount"])
+    p_ns.add_argument(
+        "--storage",
+        choices=["local", "drive_mount"],
+        default="local",
+        help="Model storage mode (defaults to local; legacy drive_mount is automatically mapped to local)",
+    )
     p_ns.add_argument("--idle-minutes", type=int)
     p_ns.add_argument("--max-minutes", type=int)
     p_ns.add_argument("--max-attempts", type=int, help="Server-side max GPU allocation attempts (1-60)")
