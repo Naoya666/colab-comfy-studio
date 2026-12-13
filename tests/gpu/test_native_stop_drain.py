@@ -787,3 +787,13 @@ def test_dual_track_attribution_app_properties_prevents_same_filename_cross_cont
         assert "fid-X" not in resolved
     finally:
         store.engine.dispose()
+
+
+def test_native_relay_allows_sync_drain_and_sync_completions():
+    from app.gpu import native_relay
+
+    assert native_relay.POST_PATHS.fullmatch("studio_native/sync/drain") is not None
+    assert native_relay.GET_PATHS.fullmatch("studio_native/sync/completions") is not None
+    # Legacy index endpoint is retired and must not be forwarded
+    assert native_relay.POST_PATHS.fullmatch("studio_native/index") is None
+

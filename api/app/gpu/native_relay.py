@@ -36,11 +36,13 @@ NONCE_LIMIT = 32768
 SIGNED_HEADERS = ("x-studio-internal-ts", "x-studio-internal-nonce", "x-studio-internal-auth")
 FORWARDED_HEADERS = {"accept", "content-type", "x-studio-model-channel", "x-studio-restart-id", "x-studio-restart-lease", "x-studio-restart-boot"}
 GET_PATHS = re.compile(
-    r"(?:system_stats|queue|studio_native/(?:state|plugin-telemetry|models/(?:inventory|prepare/[^/]+))"
+    r"(?:system_stats|queue|studio_native/(?:state|plugin-telemetry|sync/completions|models/(?:inventory|prepare/[^/]+))"
     r"|object_info(?:/[^/]+)?|models/[^/]+|(?:v2/)?manager/queue/status"
     r"|api/(?:schema|prefs))"
 )
-POST_PATHS = re.compile(r"(?:studio_native/(?:index|models/(?:catalog|prepare|restore))|(?:v2/)?manager/reboot|free)")
+POST_PATHS = re.compile(
+    r"(?:studio_native/(?:sync/drain|models/(?:catalog|prepare|restore))|(?:v2/)?manager/reboot|free)"
+)
 
 
 def signature(key, method, raw_path, query, body, ts, nonce):
@@ -177,7 +179,10 @@ def create_relay(manager, key):
         entry.active_streams += 1
         try:
             client = request.app.state.client
-            upstream = client.build_request(request.method, target, content=body, headers=headers)
+            extensions = None
+            if subpath == "studio_native/sync/drain":
+                extensions = {"timeout": httpx.Timeout(195.0, connect=10.0).as_dict()}
+            upstream = client.build_request(request.method, target, content=body, headers=headers, extensions=extensions)
             upstream.headers.pop("cookie", None)
             response = await client.send(upstream)
         except httpx.HTTPError:
