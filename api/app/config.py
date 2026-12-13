@@ -80,10 +80,21 @@ class Settings(BaseSettings):
     gpu_auto_recovery_max_vps_outage_minutes: int = Field(default=18, ge=5, le=60)
     gpu_active_keepalive: bool = True
     gpu_in_vm_self_heal: bool = True
+    prompt_library_backend: str = "sqlite"
+    prompt_library_sqlite_path: str = ""
+    prompt_library_sqlite_immutable: bool = False
     prompt_library_proxy_url: str = ""
     danbooru_proxy_url: str = ""
     posewear_proxy_url: str = ""
     prompt_image_cache_mb: int = Field(default=256, ge=16, le=4096)
+
+    @field_validator("prompt_library_backend")
+    @classmethod
+    def validate_prompt_library_backend(cls, value: str) -> str:
+        normalized = (value or "sqlite").strip().lower()
+        if normalized not in {"sqlite", "memory"}:
+            raise ValueError("PROMPT_LIBRARY_BACKEND must be 'sqlite' or 'memory'")
+        return normalized
     native_preview_cache_mb: int = Field(default=512, ge=32, le=16384)
     llm_allow_private_endpoints: bool = False
     llm_allowed_private_hosts: str = ""

@@ -36,7 +36,6 @@ from .prompt_library import (
     list_favorites,
     list_wildcard_cards,
     list_wildcard_types,
-    lookup_tag_zh,
     lookup_zh_batch,
     posewear_draw_payload,
     posewear_list_payload,
@@ -374,14 +373,17 @@ async def api_danbooru_autocomplete(
 
     items = []
     if isinstance(data, list):
-        for row in data[:lim]:
+        raw_rows = [row for row in data[:lim] if str(row.get("value") or "").strip()]
+        zh_by_val = await run_in_threadpool(
+            lookup_zh_batch,
+            [str(row.get("value") or "").strip() for row in raw_rows],
+        )
+        for row in raw_rows:
             val = str(row.get("value") or "").strip()
-            if not val:
-                continue
             items.append({
                 "value": val,
                 "label": str(row.get("label") or val.replace("_", " ")),
-                "zh": lookup_tag_zh(val),
+                "zh": zh_by_val.get(val, ""),
                 "count": int(row.get("post_count") or 0),
             })
     return ok({"items": items}, request)
@@ -420,7 +422,7 @@ async def api_danbooru_search(
                 post = r.json()
         except Exception as exc:
             raise APIError("DANBOORU_UPSTREAM_ERROR", f"拉取 Danbooru 帖子 #{post_id} 失败: {exc}", 502) from exc
-        formatted = format_danbooru_post(post) if isinstance(post, dict) else None
+        formatted = await run_in_threadpool(format_danbooru_post, post) if isinstance(post, dict) else None
         if not formatted:
             return ok(
                 {
@@ -494,7 +496,7 @@ async def api_danbooru_search(
         for row in rows:
             if safe_only and str(row.get("rating") or "") != "g":
                 continue
-            item = format_danbooru_post(row)
+            item = await run_in_threadpool(format_danbooru_post, row)
             if item:
                 posts.append(item)
             if len(posts) > lim:

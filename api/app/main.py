@@ -134,6 +134,9 @@ async def lifespan(app):
         if outputs_client is not None:
             await outputs_client.aclose()
             app.state._native_outputs_http_client = None
+        from .prompt_library import close_prompt_index_pool
+
+        close_prompt_index_pool()
 
 
 app = FastAPI(title="Colab GPU Studio", version=__version__, lifespan=lifespan)

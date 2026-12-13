@@ -5,17 +5,25 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import logging
 import os
 import random
 import re
 import shutil
+import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote as url_quote
 from urllib.parse import urlsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -23,10 +31,19 @@ from sqlalchemy.exc import IntegrityError
 from .common import APIError
 from .config import settings
 from .db import SettingRow, utcnow
+from .prompt_index_builder import (
+    PROMPT_INDEX_FORMAT_VERSION,
+    REQUIRED_TABLES,
+    build_prompt_index,
+    compute_source_fingerprint,
+)
+
+logger = logging.getLogger(__name__)
 
 PROMPT_DATA_DIR = Path(__file__).resolve().parent / "prompt_data"
 DANBOORU_CSV_PATH = PROMPT_DATA_DIR / "danbooru_tags_full_zh.csv"
 BUILTIN_ZH_PATH = PROMPT_DATA_DIR / "builtin_prompt_zh.json"
+DEFAULT_PROMPT_INDEX_PATH = PROMPT_DATA_DIR / "prompt_index.sqlite"
 POSEWEAR_DIR = PROMPT_DATA_DIR / "posewear"
 
 DANBOORU_BASE = "https://danbooru.donmai.us"
@@ -78,6 +95,18 @@ _SUGGEST_LIMIT = 20
 _SUGGEST_LAYER_CAP = 40
 _SUGGEST_SCAN_MAX_ROWS = 150_000
 _SUGGEST_SCAN_MAX_MS = 100.0
+_PROMPT_INDEX_POOL_MAX_CONNS = 2
+_PROMPT_INDEX_CACHE_SIZE_KIB = 2048
+_PROMPT_TRANSLATE_BATCH_SIZE = 400
+_PROMPT_INDEX_ACQUIRE_TIMEOUT_SECONDS = 30.0
+_PROMPT_INDEX_SCAN_BATCH_SIZE = 15_000
+
+
+class PromptIndexUnavailableError(APIError):
+    """Recognizable service error raised when the SQLite prompt index is missing or corrupt."""
+
+    def __init__(self, message: str = "提示词索引不可用，请检查词库索引配置或稍后重试"):
+        super().__init__("PROMPT_INDEX_UNAVAILABLE", message, status=503, retryable=True)
 
 _TAGS_LOCK = threading.Lock()
 _TAGS_CACHE: dict[str, Any] | None = None
@@ -306,14 +335,13 @@ def get_zh_map() -> dict[str, str]:
         return _ZH_MAP
 
 
-def lookup_tag_zh(tag_raw: str) -> str:
-    zh_map = get_zh_map()
-    if not zh_map:
-        return ""
+def _translation_candidates(tag_raw: str) -> tuple[str, ...]:
     raw = str(tag_raw or "").strip().lower()
     if not raw:
-        return ""
+        return ()
     stripped = re.sub(r"^(?:artist:|by\s+|@)", "", raw).strip()
+    ordered: list[str] = []
+    seen: set[str] = set()
     for candidate in (
         raw,
         raw.replace(" ", "_"),
@@ -322,22 +350,350 @@ def lookup_tag_zh(tag_raw: str) -> str:
         stripped.replace(" ", "_"),
         stripped.replace("_", " "),
     ):
-        if candidate and candidate in zh_map:
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            ordered.append(candidate)
+    return tuple(ordered)
+
+
+def _prefix_upper_bound(prefix: str) -> str | None:
+    if not prefix:
+        return None
+    last = ord(prefix[-1])
+    if last >= 0x10FFFF:
+        return None
+    return prefix[:-1] + chr(last + 1)
+
+
+def _prompt_library_backend() -> str:
+    backend = str(settings.prompt_library_backend or "sqlite").strip().lower()
+    if backend in {"sqlite", "memory"}:
+        return backend
+    logger.error("Prompt library backend configuration invalid: backend_len=%d", len(backend))
+    raise PromptIndexUnavailableError("提示词库后端配置无效")
+
+
+def _file_stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _sqlite_ro_uri(path: Path, *, immutable: bool) -> str:
+    encoded = url_quote(str(path.resolve()), safe="/:")
+    return f"file:{encoded}?mode=ro" + ("&immutable=1" if immutable else "")
+
+
+class _PromptIndexPool:
+    """Bounded read-only SQLite connection pool for the static prompt dictionary."""
+
+    def __init__(
+        self,
+        *,
+        max_connections: int = _PROMPT_INDEX_POOL_MAX_CONNS,
+        cache_size_kib: int = _PROMPT_INDEX_CACHE_SIZE_KIB,
+    ) -> None:
+        self._max_connections = max(1, int(max_connections))
+        self._cache_size_kib = max(256, int(cache_size_kib))
+        self._lock = threading.Lock()
+        self._build_lock = threading.Lock()
+        self._slots = threading.Semaphore(self._max_connections)
+        self._idle: list[sqlite3.Connection] = []
+        self._generation = 0
+        self._active_key: tuple[str, bool, int, int, int] | None = None
+        self._validated_gen = -1
+        self._fp_cache: tuple[tuple[int, int, int] | None, tuple[int, int, int] | None, str] | None = None
+
+    def _source_fingerprint(self) -> str:
+        csv_sig = _file_stat_sig(DANBOORU_CSV_PATH)
+        builtin_sig = _file_stat_sig(BUILTIN_ZH_PATH)
+        cached = self._fp_cache
+        if cached is not None and cached[0] == csv_sig and cached[1] == builtin_sig:
+            return cached[2]
+        fp = compute_source_fingerprint(DANBOORU_CSV_PATH, BUILTIN_ZH_PATH)["source_fingerprint"]
+        self._fp_cache = (csv_sig, builtin_sig, fp)
+        return fp
+
+    def _ensure_dev_prompt_index(self) -> Path:
+        fp = self._source_fingerprint()
+        cache_dir = Path(settings.data_dir) / "prompt_index_cache"
+        target = cache_dir / f"prompt_index-{fp[:16]}.sqlite"
+        if target.is_file():
+            return target
+        with self._build_lock:
+            if target.is_file():
+                return target
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = cache_dir / f"prompt_index-{fp[:16]}.lock"
+            try:
+                with lock_path.open("a+b") as lock_fh:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        if not target.is_file():
+                            build_prompt_index(
+                                DANBOORU_CSV_PATH,
+                                BUILTIN_ZH_PATH,
+                                target,
+                                verify_full_mapping=False,
+                                verify_queries=False,
+                                require_sources=False,
+                            )
+                    finally:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception as exc:
+                logger.error(
+                    "Prompt library dev SQLite index build failed: err=%s",
+                    type(exc).__name__,
+                )
+                raise PromptIndexUnavailableError() from exc
+            return target
+
+    def _resolve_target(self) -> tuple[Path, bool, tuple[str, bool, int, int, int]]:
+        explicit = str(settings.prompt_library_sqlite_path or "").strip()
+        if explicit:
+            path = Path(explicit)
+            immutable = bool(settings.prompt_library_sqlite_immutable)
+            sig = _file_stat_sig(path)
+            if sig is None or not path.is_file():
+                logger.error("Prompt library SQLite index unavailable: reason=missing_explicit_file")
+                raise PromptIndexUnavailableError()
+            key = (str(path.resolve()), immutable, *( (0, 0, 0) if immutable else sig ))
+            return path, immutable, key
+
+        if DEFAULT_PROMPT_INDEX_PATH.is_file():
+            path = DEFAULT_PROMPT_INDEX_PATH
+            immutable = bool(settings.prompt_library_sqlite_immutable)
+            sig = _file_stat_sig(path)
+            if sig is None:
+                logger.error("Prompt library SQLite index unavailable: reason=stat_failed")
+                raise PromptIndexUnavailableError()
+            key = (str(path.resolve()), immutable, *( (0, 0, 0) if immutable else sig ))
+            return path, immutable, key
+
+        if str(settings.environment or "").strip().lower() == "production":
+            logger.error("Prompt library SQLite index unavailable: reason=missing_prebuilt_index")
+            raise PromptIndexUnavailableError()
+
+        path = self._ensure_dev_prompt_index()
+        sig = _file_stat_sig(path)
+        if sig is None or not path.is_file():
+            logger.error("Prompt library SQLite index unavailable: reason=missing_dev_cache")
+            raise PromptIndexUnavailableError()
+        key = (str(path.resolve()), False, *sig)
+        return path, False, key
+
+    def _open_connection(self, path: Path, immutable: bool, *, validate: bool) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(
+                _sqlite_ro_uri(path, immutable=immutable),
+                uri=True,
+                check_same_thread=False,
+                timeout=5.0,
+            )
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute(f"PRAGMA cache_size = -{self._cache_size_kib}")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA mmap_size = 0")
+            if validate:
+                tables = {
+                    row[0]
+                    for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if not REQUIRED_TABLES.issubset(tables):
+                    raise RuntimeError("schema_mismatch")
+                meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+                if meta.get("format_version") != PROMPT_INDEX_FORMAT_VERSION:
+                    raise RuntimeError("format_version_mismatch")
+                for count_key in ("tags_count", "aliases_count", "translations_count"):
+                    int(meta[count_key])
+                # Lightweight B-tree root probes for all data tables (avoids full-file page-cache warmup).
+                conn.execute("SELECT ordinal FROM translations LIMIT 1").fetchone()
+                conn.execute("SELECT rank FROM tags LIMIT 1").fetchone()
+                conn.execute("SELECT rank FROM aliases LIMIT 1").fetchone()
+            return conn
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            logger.error(
+                "Prompt library SQLite index open/validate failed: err=%s",
+                type(exc).__name__,
+            )
+            raise PromptIndexUnavailableError() from exc
+
+    @contextmanager
+    def connection(self):
+        path, immutable, key = self._resolve_target()
+        if not self._slots.acquire(timeout=_PROMPT_INDEX_ACQUIRE_TIMEOUT_SECONDS):
+            logger.error("Prompt library SQLite pool acquire timeout")
+            raise PromptIndexUnavailableError("提示词查询繁忙，请稍后重试")
+
+        conn: sqlite3.Connection | None = None
+        gen = -1
+        broken = False
+        try:
+            with self._lock:
+                if self._active_key != key:
+                    self._drain_idle_locked()
+                    self._generation += 1
+                    self._active_key = key
+                gen = self._generation
+                if self._idle:
+                    conn = self._idle.pop()
+                need_validate = self._validated_gen != gen
+
+            if conn is None:
+                conn = self._open_connection(path, immutable, validate=need_validate)
+                if need_validate:
+                    with self._lock:
+                        if self._generation == gen:
+                            self._validated_gen = gen
+
+            try:
+                yield conn
+            except sqlite3.Error as exc:
+                broken = True
+                logger.error("Prompt library SQLite query failed: err=%s", type(exc).__name__)
+                raise PromptIndexUnavailableError() from exc
+        finally:
+            if conn is not None:
+                with self._lock:
+                    if broken or self._generation != gen or len(self._idle) >= self._max_connections:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    else:
+                        self._idle.append(conn)
+            self._slots.release()
+
+    def _drain_idle_locked(self) -> None:
+        while self._idle:
+            c = self._idle.pop()
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._active_key = None
+            self._validated_gen = -1
+            self._fp_cache = None
+            self._drain_idle_locked()
+
+
+_PROMPT_INDEX_POOL = _PromptIndexPool()
+
+
+def close_prompt_index_pool() -> None:
+    """Close and release all pooled read-only SQLite prompt index connections."""
+    _PROMPT_INDEX_POOL.close()
+
+
+def _lookup_tag_zh_memory(tag_raw: str) -> str:
+    zh_map = get_zh_map()
+    if not zh_map:
+        return ""
+    for candidate in _translation_candidates(tag_raw):
+        if candidate in zh_map:
             return zh_map[candidate]
     return ""
 
 
-def lookup_zh_batch(tags: list[str]) -> dict[str, str]:
+def _lookup_zh_batch_memory(tags: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw in tags[:400]:
         s = str(raw or "").strip()
         if not s or s in out:
             continue
-        out[s] = lookup_tag_zh(s)
+        out[s] = _lookup_tag_zh_memory(s)
     return out
 
 
-def suggest_tags(
+def _fetch_translations_map(conn: sqlite3.Connection, keys: list[str]) -> dict[str, str]:
+    if not keys:
+        return {}
+    found: dict[str, str] = {}
+    for start in range(0, len(keys), _PROMPT_TRANSLATE_BATCH_SIZE):
+        chunk = keys[start : start + _PROMPT_TRANSLATE_BATCH_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        for key, zh in conn.execute(
+            f"SELECT key, zh FROM translations WHERE key IN ({placeholders})",
+            chunk,
+        ).fetchall():
+            found[key] = zh
+    return found
+
+
+def _lookup_tag_zh_sqlite(tag_raw: str) -> str:
+    candidates = _translation_candidates(tag_raw)
+    if not candidates:
+        return ""
+    with _PROMPT_INDEX_POOL.connection() as conn:
+        found = _fetch_translations_map(conn, list(candidates))
+    for candidate in candidates:
+        if candidate in found:
+            return found[candidate]
+    return ""
+
+
+def _lookup_zh_batch_sqlite(tags: list[str]) -> dict[str, str]:
+    ordered_inputs: list[tuple[str, tuple[str, ...]]] = []
+    seen_inputs: set[str] = set()
+    unique_keys: list[str] = []
+    seen_keys: set[str] = set()
+
+    for raw in tags[:400]:
+        s = str(raw or "").strip()
+        if not s or s in seen_inputs:
+            continue
+        seen_inputs.add(s)
+        candidates = _translation_candidates(s)
+        ordered_inputs.append((s, candidates))
+        for candidate in candidates:
+            if candidate not in seen_keys:
+                seen_keys.add(candidate)
+                unique_keys.append(candidate)
+
+    if not ordered_inputs:
+        return {}
+
+    with _PROMPT_INDEX_POOL.connection() as conn:
+        found = _fetch_translations_map(conn, unique_keys)
+
+    out: dict[str, str] = {}
+    for s, candidates in ordered_inputs:
+        matched = ""
+        for candidate in candidates:
+            if candidate in found:
+                matched = found[candidate]
+                break
+        out[s] = matched
+    return out
+
+
+def lookup_tag_zh(tag_raw: str) -> str:
+    if _prompt_library_backend() == "memory":
+        return _lookup_tag_zh_memory(tag_raw)
+    return _lookup_tag_zh_sqlite(tag_raw)
+
+
+def lookup_zh_batch(tags: list[str]) -> dict[str, str]:
+    if _prompt_library_backend() == "memory":
+        return _lookup_zh_batch_memory(tags)
+    return _lookup_zh_batch_sqlite(tags)
+
+
+def _suggest_tags_memory(
     keyword: str,
     *,
     limit: int = _SUGGEST_LIMIT,
@@ -418,7 +774,240 @@ def suggest_tags(
     ]
 
 
-def search_zh_to_en(query: str, limit: int = 10) -> list[dict[str, Any]]:
+def _suggest_tags_sqlite(
+    keyword: str,
+    *,
+    limit: int = _SUGGEST_LIMIT,
+    artists_only: bool = False,
+) -> list[dict[str, Any]]:
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return []
+    limit = max(1, min(50, int(limit or _SUGGEST_LIMIT)))
+    kw_tag = kw.replace(" ", "_")
+    kw_zh = kw
+    cap = _SUGGEST_LAYER_CAP
+    max_rows = _SUGGEST_SCAN_MAX_ROWS
+    deadline = time.monotonic() + _SUGGEST_SCAN_MAX_MS / 1000.0
+
+    hi = _prefix_upper_bound(kw_tag)
+    all_ranks_prefix = len(kw_tag) >= 2
+    rank_clause_t = "" if all_ranks_prefix else " AND rank < ?"
+    rank_clause_a = "" if all_ranks_prefix else " AND a.rank < ?"
+    cat_clause_t = " AND category = 1" if artists_only else ""
+    cat_clause_a = " AND t.category = 1" if artists_only else ""
+
+    with _PROMPT_INDEX_POOL.connection() as conn:
+        # Phase 1: indexed prefix matches on tags + aliases (merged by rank ascending).
+        if hi is not None:
+            t_params: list[Any] = [kw_tag, hi] + ([] if all_ranks_prefix else [max_rows])
+            t_rows = conn.execute(
+                f"SELECT rank, tag, category, count, zh FROM tags "
+                f"WHERE normalized >= ? AND normalized < ?{cat_clause_t}{rank_clause_t} "
+                f"ORDER BY rank ASC LIMIT ?",
+                (*t_params, cap),
+            ).fetchall()
+            a_params: list[Any] = [kw_tag, hi] + ([] if all_ranks_prefix else [max_rows])
+            a_cur = conn.execute(
+                f"SELECT a.rank, a.normalized, t.tag, t.category, t.count, t.zh "
+                f"FROM aliases a JOIN tags t ON t.rank = a.rank "
+                f"WHERE a.normalized >= ? AND a.normalized < ?{cat_clause_a}{rank_clause_a} "
+                f"ORDER BY a.rank ASC, a.position ASC",
+                a_params,
+            )
+        else:
+            t_params = [kw_tag, len(kw_tag), kw_tag] + ([] if all_ranks_prefix else [max_rows])
+            t_rows = conn.execute(
+                f"SELECT rank, tag, category, count, zh FROM tags "
+                f"WHERE normalized >= ? AND substr(normalized, 1, ?) = ?{cat_clause_t}{rank_clause_t} "
+                f"ORDER BY rank ASC LIMIT ?",
+                (*t_params, cap),
+            ).fetchall()
+            a_params = [kw_tag, len(kw_tag), kw_tag] + ([] if all_ranks_prefix else [max_rows])
+            a_cur = conn.execute(
+                f"SELECT a.rank, a.normalized, t.tag, t.category, t.count, t.zh "
+                f"FROM aliases a JOIN tags t ON t.rank = a.rank "
+                f"WHERE a.normalized >= ? AND substr(a.normalized, 1, ?) = ?{cat_clause_a}{rank_clause_a} "
+                f"ORDER BY a.rank ASC, a.position ASC",
+                a_params,
+            )
+
+        tag_hits = {row[0]: (row[1], row[2], row[3], "", row[4]) for row in t_rows}
+        alias_hits: dict[int, tuple[str, int, int, str, str]] = {}
+        try:
+            while len(alias_hits) < cap:
+                chunk = a_cur.fetchmany(64)
+                if not chunk:
+                    break
+                for rank, a_norm, tag, cat, count, zh in chunk:
+                    if rank not in alias_hits:
+                        alias_hits[rank] = (tag, cat, count, a_norm, zh)
+                        if len(alias_hits) >= cap:
+                            break
+        finally:
+            a_cur.close()
+
+        t_exact: list[tuple[str, int, int, str, str]] = []
+        used: set[int] = set()
+        for rank in sorted(set(tag_hits) | set(alias_hits))[:cap]:
+            t_exact.append(tag_hits[rank] if rank in tag_hits else alias_hits[rank])
+            used.add(rank)
+
+        t_contains: list[tuple[str, int, int, str, str]] = []
+        t_alias_sub: list[tuple[str, int, int, str, str]] = []
+        t_zh: list[tuple[str, int, int, str, str]] = []
+
+        if len(t_exact) < limit:
+            need_contains = min(cap, limit - len(t_exact))
+            # If t_exact hit cap (only possible when limit > 40), exclude remaining alias-prefix ranks
+            # so they are not misclassified into substring layers.
+            alias_prefix_ranks: set[int] = set()
+            if len(t_exact) >= cap and time.monotonic() <= deadline:
+                if hi is not None:
+                    extra_a = conn.execute(
+                        "SELECT DISTINCT rank FROM aliases WHERE rank < ? AND normalized >= ? AND normalized < ?",
+                        (max_rows, kw_tag, hi),
+                    ).fetchall()
+                else:
+                    extra_a = conn.execute(
+                        "SELECT DISTINCT rank FROM aliases WHERE rank < ? AND normalized >= ? AND substr(normalized, 1, ?) = ?",
+                        (max_rows, kw_tag, len(kw_tag), kw_tag),
+                    ).fetchall()
+                alias_prefix_ranks = {row[0] for row in extra_a}
+
+            # Phase 2a: scan tags in rank batches for tag substring & zh substring hits.
+            batch_bounds: list[tuple[int, int]] = []
+            if max_rows > 0:
+                first_end = min(max_rows, 2000)
+                batch_bounds.append((0, first_end))
+                if first_end < max_rows:
+                    second_end = min(max_rows, _PROMPT_INDEX_SCAN_BATCH_SIZE)
+                    if second_end > first_end:
+                        batch_bounds.append((first_end, second_end))
+                    for lo_r in range(second_end, max_rows, _PROMPT_INDEX_SCAN_BATCH_SIZE):
+                        batch_bounds.append((lo_r, min(max_rows, lo_r + _PROMPT_INDEX_SCAN_BATCH_SIZE)))
+
+            for lo_r, hi_r in batch_bounds:
+                if time.monotonic() > deadline:
+                    break
+                want_contains = len(t_contains) < need_contains
+                want_zh = len(t_zh) < cap
+                if not want_contains and not want_zh:
+                    break
+                conds: list[str] = []
+                params: list[Any] = [lo_r, hi_r]
+                if want_contains:
+                    conds.append("instr(normalized, ?) > 0")
+                    params.append(kw_tag)
+                if want_zh:
+                    conds.append("(zh_lower != '' AND instr(zh_lower, ?) > 0)")
+                    params.append(kw_zh)
+                where_match = " OR ".join(conds)
+                cur = conn.execute(
+                    f"SELECT rank, tag, normalized, category, count, zh FROM tags "
+                    f"WHERE rank >= ? AND rank < ?{cat_clause_t} AND ({where_match}) ORDER BY rank ASC",
+                    params,
+                )
+                stopped = False
+                try:
+                    while True:
+                        chunk = cur.fetchmany(64)
+                        if not chunk:
+                            break
+                        for rank, tag, tag_l, cat, count, zh in chunk:
+                            if rank in used or rank in alias_prefix_ranks or tag_l.startswith(kw_tag):
+                                continue
+                            if kw_tag in tag_l:
+                                if len(t_contains) < cap:
+                                    t_contains.append((tag, cat, count, "", zh))
+                                if len(t_contains) >= need_contains:
+                                    stopped = True
+                                    break
+                            elif want_zh and zh and kw_zh in zh.lower():
+                                # Alias substring takes priority over zh substring; probe only matching rows by PK.
+                                has_alias_match = conn.execute(
+                                    "SELECT 1 FROM aliases WHERE rank = ? AND instr(normalized, ?) > 0 LIMIT 1",
+                                    (rank, kw_tag),
+                                ).fetchone()
+                                if has_alias_match is not None:
+                                    continue
+                                if len(t_zh) < cap:
+                                    t_zh.append((tag, cat, count, "", zh))
+                        if stopped:
+                            break
+                finally:
+                    cur.close()
+                if stopped:
+                    break
+
+            # Phase 2b: lazily scan aliases (~29k rows total) only if exact + contains did not fill limit.
+            if len(t_exact) + len(t_contains) < limit and time.monotonic() <= deadline:
+                need_alias = min(cap, limit - len(t_exact) - len(t_contains))
+                if artists_only:
+                    a_sub_rows = conn.execute(
+                        "SELECT a.rank, a.normalized FROM aliases a JOIN tags t ON t.rank = a.rank "
+                        "WHERE a.rank < ? AND t.category = 1 AND instr(a.normalized, ?) > 0 "
+                        "ORDER BY a.rank ASC, a.position ASC",
+                        (max_rows, kw_tag),
+                    ).fetchall()
+                else:
+                    a_sub_rows = conn.execute(
+                        "SELECT rank, normalized FROM aliases "
+                        "WHERE rank < ? AND instr(normalized, ?) > 0 "
+                        "ORDER BY rank ASC, position ASC",
+                        (max_rows, kw_tag),
+                    ).fetchall()
+
+                alias_sub_map: dict[int, str] = {}
+                local_prefix_ranks = set(alias_prefix_ranks)
+                for r, a_norm in a_sub_rows:
+                    if r in used or r in local_prefix_ranks:
+                        continue
+                    if a_norm.startswith(kw_tag):
+                        local_prefix_ranks.add(r)
+                        alias_sub_map.pop(r, None)
+                    elif r not in alias_sub_map:
+                        alias_sub_map[r] = a_norm
+
+                cand_ranks = sorted(alias_sub_map)
+                for start in range(0, len(cand_ranks), _PROMPT_TRANSLATE_BATCH_SIZE):
+                    if len(t_alias_sub) >= need_alias or time.monotonic() > deadline:
+                        break
+                    sub = cand_ranks[start : start + _PROMPT_TRANSLATE_BATCH_SIZE]
+                    placeholders = ",".join("?" for _ in sub)
+                    tag_rows = conn.execute(
+                        f"SELECT rank, tag, normalized, category, count, zh FROM tags "
+                        f"WHERE rank IN ({placeholders}) ORDER BY rank ASC",
+                        sub,
+                    ).fetchall()
+                    for rank, tag, tag_l, cat, count, zh in tag_rows:
+                        if artists_only and cat != 1:
+                            continue
+                        if tag_l.startswith(kw_tag) or kw_tag in tag_l:
+                            continue
+                        t_alias_sub.append((tag, cat, count, alias_sub_map[rank], zh))
+                        if len(t_alias_sub) >= need_alias:
+                            break
+
+    merged = (t_exact + t_contains + t_alias_sub + t_zh)[:limit]
+    return [
+        {"tag": t, "display": t.replace("_", " "), "category": c, "count": n, "alias": a, "zh": z}
+        for t, c, n, a, z in merged
+    ]
+
+
+def suggest_tags(
+    keyword: str,
+    *,
+    limit: int = _SUGGEST_LIMIT,
+    artists_only: bool = False,
+) -> list[dict[str, Any]]:
+    if _prompt_library_backend() == "memory":
+        return _suggest_tags_memory(keyword, limit=limit, artists_only=artists_only)
+    return _suggest_tags_sqlite(keyword, limit=limit, artists_only=artists_only)
+
+
+def _search_zh_to_en_memory(query: str, limit: int = 10) -> list[dict[str, Any]]:
     global _ZH_REVERSE_CACHE
     q = (query or "").strip().lower()
     if not q:
@@ -452,6 +1041,55 @@ def search_zh_to_en(query: str, limit: int = 10) -> list[dict[str, Any]]:
             break
     merged = (exact + prefix + contains)[:limit]
     return [{"value": raw, "label": raw.replace("_", " "), "zh": vs, "count": 0} for raw, vs in merged]
+
+
+def _search_zh_to_en_sqlite(query: str, limit: int = 10) -> list[dict[str, Any]]:
+    q = (query or "").strip().lower()
+    if not q:
+        return []
+    stop_threshold = limit * 3
+    exact: list[tuple[str, str]] = []
+    prefix: list[tuple[str, str]] = []
+    contains: list[tuple[str, str]] = []
+    slash_q = f"/{q}"
+    dun_q = f"、{q}"
+    comma_q = f",{q}"
+
+    with _PROMPT_INDEX_POOL.connection() as conn:
+        cur = conn.execute(
+            "SELECT key, zh, zh_lower FROM translations "
+            "WHERE in_reverse = 1 AND instr(zh_lower, ?) > 0 ORDER BY ordinal ASC",
+            (q,),
+        )
+        try:
+            while True:
+                chunk = cur.fetchmany(64)
+                if not chunk:
+                    break
+                for k, v, vl in chunk:
+                    raw = str(k).strip().lower().replace(" ", "_")
+                    vs = str(v).strip()
+                    if vl == q:
+                        exact.append((raw, vs))
+                    elif vl.startswith(q) or (slash_q in vl) or (dun_q in vl) or (comma_q in vl):
+                        prefix.append((raw, vs))
+                    else:
+                        contains.append((raw, vs))
+                    if len(exact) + len(prefix) >= stop_threshold:
+                        break
+                if len(exact) + len(prefix) >= stop_threshold:
+                    break
+        finally:
+            cur.close()
+
+    merged = (exact + prefix + contains)[:limit]
+    return [{"value": raw, "label": raw.replace("_", " "), "zh": vs, "count": 0} for raw, vs in merged]
+
+
+def search_zh_to_en(query: str, limit: int = 10) -> list[dict[str, Any]]:
+    if _prompt_library_backend() == "memory":
+        return _search_zh_to_en_memory(query, limit=limit)
+    return _search_zh_to_en_sqlite(query, limit=limit)
 
 
 def format_danbooru_post(post: dict[str, Any]) -> dict[str, Any] | None:
@@ -798,7 +1436,15 @@ def add_favorite(owner_id: str, text: str, category: str = "默认", zh: str = "
     with _FAV_LOCK:
         old = list_favorites(owner_id)
         prev = next((x for x in old if x["text"] == clean_text), None)
-        final_zh = clean_zh or (prev or {}).get("zh", "") or lookup_tag_zh(clean_text)
+        if clean_zh:
+            final_zh = clean_zh
+        elif (prev or {}).get("zh", ""):
+            final_zh = str((prev or {}).get("zh", ""))
+        else:
+            try:
+                final_zh = lookup_tag_zh(clean_text)
+            except PromptIndexUnavailableError:
+                final_zh = ""
         items = [x for x in old if x["text"] != clean_text]
         entry: dict[str, str] = {"text": clean_text, "category": clean_cat}
         if final_zh:
