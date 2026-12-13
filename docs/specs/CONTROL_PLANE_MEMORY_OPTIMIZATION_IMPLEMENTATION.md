@@ -1,0 +1,281 @@
+# Studio 控制面内存优化 — 分批实施计划与验收追踪
+
+> **对应设计文档**：[CONTROL_PLANE_MEMORY_OPTIMIZATION.md](./CONTROL_PLANE_MEMORY_OPTIMIZATION.md)
+>
+> **实施分支与基线**：`feat/native-drive-api-sync`（运行代码基线 `48cbfa2`，设计稿提交 `8762aaf`）
+>
+> **核心目标**：常用功能预热后，控制面全项目稳态工作集（`api` + `worker` + `model-worker` + `watchdog` + `studio-comfy` Nginx）中位数 **≤ 650 MiB**，争取 **≤ 500 MiB**；10× 历史扩容下日常轮询解码完整历史任务数为 **0**。
+>
+> **最后更新**：2026-12-13（计划定稿，尚未开始编码）
+
+---
+
+## 1. 分批策略与总体进度
+
+本改造横跨性能基线、静态词库、后端仓储/接口、后台巡检与账务、Web 状态管理及进程/分配器调优，直接涉及十余个核心文件（>17,000 行代码）及多个 Web 页面。为保证**单因素归因测量**、**最小化业务回归风险**与**按模块独立回滚**，拆分为 **Batch 0 ~ Batch 4** 共 5 个批次推进：
+
+```mermaid
+flowchart LR
+    B0["Batch 0\n基线数据与测量脚本"]
+    B1["Batch 1\n静态提示词库 SQLite 化"]
+    B2["Batch 2\n后端增量接口与高频查询下推"]
+    B3["Batch 3\nWeb 概览轮询与历史分页"]
+    B4["Batch 4\n进程级与分配器单因素 A/B"]
+    ACC["最终 6h 长稳验收\n与结论归档"]
+
+    B0 --> B1
+    B0 --> B2
+    B1 --> B4
+    B2 --> B3
+    B3 --> B4
+    B4 --> ACC
+```
+
+> **顺序说明**：Batch 1（词库）与 Batch 2（后端查询）代码边界完全独立、无前后依赖。推荐优先落地 Batch 1，原因：① 单项收益大（预热可省约 160+ MiB）；② 唯一路由调用方仅为 `api/app/prompt_library_routes.py`，不触碰业务库、Drive 同步或前端状态；③ 自带 `sqlite` / `memory` 切换开关，回滚成本最低。若需严格按设计文档 §7 顺序推进，也可将 Batch 1 调整至 Batch 3 之后执行。
+
+| 批次 | 对应设计章节 | 范围摘要 | 实施状态 | 离线自动化验收 | 隔离环境内存验收 | 更新日期 |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
+| **Batch 0** | §6.1 / §7.1 | 合成数据生成器（1× / 10×）+ 容器工作集/延迟采样脚本 + 基线固化 | 待开始 | — | 待执行 | — |
+| **Batch 1** | §4 | 提示词只读 SQLite 构建器、Dockerfile 构建阶段、`prompt_library.py` 三路径迁移与后端开关 | 待开始 | 待执行 | 待执行 | — |
+| **Batch 2** | §3.1 后端、§3.2、§3.3 | 新增 4 个概览/历史游标分页接口（保留旧接口）；原生状态、账号聚合、重启巡检、CU 对账/用量查询下推 | 待开始 | 待执行 | 待执行 | — |
+| **Batch 3** | §3.1 前端、§3.3 | `gpu-api.ts`、`App.tsx` 与下游页面切换概览轮询 + 历史游标分页 + 详情独立刷新 + 旧后端降级 | 待开始 | 待执行 | 待执行 | — |
+| **Batch 4** | §5 | 逐项单因素实验：`MALLOC_ARENA_MAX=2`、`worker.py` 按角色延迟导入、`compileall` / Watchdog 瘦身、启动迁移优化 | 待开始 | 待执行 | 待执行 | — |
+
+---
+
+## 2. 全局工程红线（所有批次必须遵守）
+
+1. **禁止破坏向后兼容**：保留 `/api/gpu/jobs`、`/api/jobs`、`/api/gpu/instances`、`/api/gpu/usage` 原默认响应、过滤参数与权限，确保 CLI、MCP 及旧版 Web 无感继续运行。
+2. **禁止削弱 Drive 同步与停机保护**：
+   - Worker / Watchdog 候选查询可先投影 ID，执行释放前必须按 `owner_id` 重读最新完整租约；
+   - 沿用 `api/app/gpu/native.py` 中 `ensure_native_drained()` 返回值语义（仅 `allow` 可关闭 SSH/释放，`wait` 延后重试，`quarantined` 保持隔离）；
+   - 保留 `api/app/gpu/native_relay.py` 对 `POST /studio_native/sync/drain` 的 195 秒超时与 `GET /studio_native/sync/completions` 能力，以及 `api/app/gpu/runtime_worker.py` 的 `busy_reason=drive` 排空等待；
+   - 摘要缺字段严禁解释为同步已完成，严禁用分页结果或前端缓存决定是否允许释放。
+3. **严格租户隔离与双库兼容**：
+   - 所有新增 SQL 查询先按会话解析出的 `owner_id` 过滤，严禁从游标或客户端参数信任身份；
+   - JSON 标量提取与游标排序同时适配 SQLite 与 PostgreSQL 方言，显式覆盖 `SQL NULL`、缺失 JSON 键及旧数据格式。
+4. **状态集合按业务域原样保留**：例如 CU 对账将 `expired` 视作终态，前端活跃实例判定包含 `releasing`、`cleanup_pending`、`quarantined`、`unknown`，页面任务另有 `failed_final`、`cancelled_local` 等。迁移时逐项对照原判定，不做“大一统简化”。
+5. **脱敏与测试纪律**：
+   - 测量脚本、查询日志、错误日志禁止输出提示词正文、凭据或完整请求体；
+   - 普通单元测试不得写死与宿主机强相关的 RSS 绝对阈值，性能/内存测量单独运行。
+6. **紧急熔断线**：任意批次灰度或验证中如出现跨用户数据泄露、CU 账务偏差、重启恢复遗漏、Drive 排空保护失效或 OOM，**立即停止并回滚该批次**。
+
+---
+
+## 3. 分批详细实施清单
+
+---
+
+### Batch 0：可重复基线与测量工具（§6.1 / §7.1）
+
+#### 目标与提交粒度
+- **目标**：建立不依赖生产库的隔离基准环境，固化 `48cbfa2` 基线数据，为后续每批次提供同负载前后对照依据。
+- **建议提交**：1 个独立 commit（仅新增脚本与文档模板，不改动运行代码）。
+
+#### 交付文件清单
+- `scripts/memory_bench_seed.py`（新增）：生成两组确定性 SQLite 合成库（固定随机种子）：
+  - **1× 数据集**（贴近 §2.1 线上规模）：约 437 条已结束任务（总 JSON ~7.35 MiB，其中 snapshot ~4.11 MiB）、1,465 条已删除实例、1,465 条已删除租约、15,044 条事件、7,401 条算力流水 + 少量活跃任务/实例及多用户数据（含同时间戳边界记录与非首页待同步实例）。
+  - **10× 数据集**：历史记录数扩大至 10 倍，活跃记录数保持不变。
+- `scripts/memory_bench_run.py`（新增）：在隔离容器组（与 `docker-compose.example.yml` 相同镜像依赖、Python 3.12、CPU/内存上限，mock 计算与存储后端）驱动固定负载并采集指标：
+  - 四个阶段：① 冷启动 10 min；② 日常使用 30 min（登录后依次访问监控页、原生页、历史第 2 页、任务/实例详情、翻译与补全，取最后 15 min 为稳态窗口）；③ 并发与峰值（6 客户端轮询/翻译/搜索 + 大图/模型分块传输/取消 + 空闲回落 15 min）；④ 6 小时稳态长跑（Batch 0 基线可跑 1 次完整 + 3 次冷启动/日常窗口，最终验收跑满 6 小时）。
+  - 每 5 秒采样各容器 cgroup v2 `memory.current - inactive_file`、`memory.stat`（`anon`/`file`/`kernel`）、`memory.peak`、`memory.events`、`smaps_rollup`（`PSS`/`Anonymous`）、CPU、线程数、重启次数，以及 API 路由 P50/P95 延迟、响应字节数、解码行数和后台 tick 时长。
+  - 输出结构化 JSON 摘要与 Markdown 对照表（严禁记录提示词或凭据）。
+
+#### 验收与退出门禁
+- [ ] `scripts/memory_bench_seed.py` 可重复生成 1× 与 10× SQLite 库，数据规模与分布符合 §2.1；
+- [ ] 在基线代码上连续运行 3 次“冷启动 + 日常使用”窗口，工作集中位数波动可控且可复现；
+- [ ] 将基线实测结果回填至本文档第 4 节「基线与各批次实测对照表」。
+
+#### 回滚方案
+- 纯开发/压测脚本，不影响生产镜像与运行服务，无需运行时回滚。
+
+---
+
+### Batch 1：静态提示词索引移出 Python 堆（§4）
+
+#### 目标与提交粒度
+- **目标**：消除首次调用翻译、自动补全或中文反查时在 Python 堆常驻 ~163–210 MiB 词库对象的问题；三条查询路径一次性迁移，避免打开补全后重新触发全量字典构建。
+- **建议提交**（2 个 commit 或 1 个独立 PR）：
+  1. 词库 SQLite 构建脚本 + 只读查询引擎 + `PROMPT_LIBRARY_BACKEND` 开关 + 单测；
+  2. `Dockerfile` 独立构建阶段集成 + 完整性校验与镜像构建门禁。
+
+#### 涉及文件与关键改动点
+| 文件 | 改动内容 |
+| :--- | :--- |
+| `scripts/build_prompt_index.py`（新增） | 从 `api/app/prompt_data/danbooru_tags_full_zh.csv` 与 `api/app/prompt_data/builtin_prompt_zh.json` 生成只读 SQLite 索引文件，包含：<br>• `meta(key, value)`：格式版本、输入文件 SHA-256、行数；<br>• `translations(key, zh, ordinal)`：保留原映射及遍历顺序；<br>• `tags(rank, tag, normalized, category, count, zh)`：按热度降序、原文件顺序确定稳定排名；<br>• `aliases(rank, position, normalized)`：保留别名顺序。<br>建立翻译键、规范化标签和别名索引；构建结束自动执行 `PRAGMA integrity_check`、全量 308,043 条映射逐项核对与代表性查询校验，失败返回非零退出码。 |
+| `api/app/config.py`、`.env.example` | 新增配置：`PROMPT_LIBRARY_BACKEND`（`sqlite` / `memory`，默认 `sqlite`）、`PROMPT_LIBRARY_SQLITE_PATH`（默认指向镜像内置只读索引，开发环境可按输入指纹在独立缓存目录通过文件锁 + 临时文件 + 原子替换重建）。 |
+| `api/app/prompt_library.py` | 保留原 `memory` 实现作为显式回滚后端；新增 `sqlite` 只读连接池（初始预算：最多 2 条连接，每条约 2 MiB `cache_size`，单连接同一时刻仅服务单调用，用完归还，应用关闭时显式释放；仅镜像内置不可变文件启用 `immutable=1`）。迁移三条查询路径：<br>• `lookup_tag_zh()` / `lookup_zh_batch()`：保留前 400 项限制、候选展开顺序（大小写/空格/下划线/艺术家前缀）、去重分批（每批 ≤ 400 键）、别名冲突优先级、内置回退与未命中空字符串；<br>• `suggest_tags()`：前缀索引命中（标签 + 别名按原 `rank` 合并去重），不足时按 `rank` 分批扫描标签/别名/中文子串；保留 `artists_only`、单字符、分类、别名字段、`_`/`%` 字面量转义、15 万行 / 100 ms 预算及每层 40 条上限；<br>• `search_zh_to_en()`：按原映射顺序分批取候选，依次应用精确、前缀、包含规则，保留分隔符、规范化去重与提前停止。<br>保留 CSV 等源文件供角色抽取等其他逻辑使用。索引缺失或损坏时记录脱敏错误并抛出可识别的服务错误，**禁止在并发请求中自动回退重建大字典**。 |
+| `api/app/prompt_library_routes.py` | 核对路由错误映射（索引异常时仅词库接口返回明确服务错误，不影响其他 API），确认 `main.py` lifespan 关闭钩子释放词库连接池。 |
+| `Dockerfile` | 新增独立构建阶段运行 `scripts/build_prompt_index.py` 生成只读索引并复制到运行镜像；缺失或校验失败直接令镜像构建失败。 |
+| `tests/test_prompt_library.py` | 扩展覆盖：中英文、别名、艺术家过滤、`_`/`%` 等特殊字符、400 项边界、索引损坏报错、并发首查（多线同时触发不重复建库/不死锁）、以及 `sqlite` 与 `memory` 后端固定样本顺序/结果逐项一致性对比。 |
+
+#### 自动化验证命令
+```bash
+uv run ruff check api scripts tests
+uv run pytest -q tests/test_prompt_library.py
+```
+
+#### 内存与性能验收门禁（Batch 1 Exit Criteria）
+- [ ] `Dockerfile` 构建阶段全量 308,043 映射比对与完整性校验通过；
+- [ ] `sqlite` 与 `memory` 后端在精确翻译、自动补全固定样本、中文反查上输出完全一致；
+- [ ] 隔离环境实测：首次翻译 + 补全 + 反查全部预热后，API 匿名内存较预热前增量 **≤ 30 MiB**；
+- [ ] 补全慢路径（无命中/短关键词）遵守 100 ms 预算，常用词库接口 P95 延迟增幅 **≤ 10%**（若延迟不达标再评估额外子串索引）。
+
+#### 回滚方案
+- 环境变量设置 `PROMPT_LIBRARY_BACKEND=memory` 并重建 `api` 容器，或回退上一版镜像；无需改动业务数据库。
+
+---
+
+### Batch 2：后端增量只读接口与高频查询下推（§3.1 后端、§3.2、§3.3）
+
+#### 目标与提交粒度
+- **目标**：在不破坏任何现有接口的前提下，为前端提供轻量的概览与历史游标分页接口，同时消除后端高频率全表 ORM 解码（原生状态、账号列表、重启巡检、CU 对账与用量汇总）。
+- **建议拆分为 3 个递进 commit**（便于单独对比验证与定位）：
+  - **Commit 2a**：`Repository` 新增聚合、游标分页与字段投影查询方法 + SQLite/PostgreSQL 方言测试；
+  - **Commit 2b**：新增 4 个独立 GET 路由（`/api/gpu/overview`、`/api/gpu/overview/usage`、`/api/gpu/history/jobs`、`/api/gpu/history/instances`），保留原路由；
+  - **Commit 2c**：优化 5 处后端高频读取（`_load_status_snapshot`、`AccountService.list`、`native_restart.tick`、`ccu.reconcile_anomalies`、`ccu.usage_summary`），其中巡检与 CU 对账额外跑新旧候选集/账务输出一致性比对测试。
+
+#### 涉及文件与关键改动点
+| 文件 | 改动内容 |
+| :--- | :--- |
+| `api/app/gpu/repository.py` | 保留原 `list()` / `get()` 等方法行为；新增：<br>• **概览聚合与摘要查询**：SQL 聚合活跃任务数（含总活跃数与排除系统任务后的活跃数）、活跃实例数、原生就绪标记；按 `updated_at DESC, id DESC` 取最近变化摘要（最多各 20 条）；<br>• **游标分页查询**：默认 20 条、最大 100 条、`limit + 1` 判定 `next_cursor`；先过滤 `owner_id`、清理标记与筛选条件，再按 `created_at DESC, id DESC` 游标分页；游标包含版本号、完整精度时间、ID 与筛选摘要，校验失败抛出 400；<br>• **白名单字段投影**：仅选择列表所需标量（ID、状态、标题、任务类型、实例关联、进度、时间、系统任务标志、必要轻量状态字段），按 SQLite/PostgreSQL 方言提取必要 JSON 标量，**严禁透传完整 `data`、`snapshot`、凭据或请求体**；<br>• **针对性定向查询**：按 owner + `snapshot.native_comfy` 取最新任务、按 `native_restart.created_at` 取最近重启记录、按账号聚合实例总数/活跃数、重启巡检候选 ID/轻量行、对账终态任务与租约轻量投影。<br>• 检查所有新 SQL 在 1× / 10× 库的 `EXPLAIN QUERY PLAN`，仅在确认扫描瓶颈时评估最小必要索引。 |
+| `api/app/presenters.py` | 新增摘要 presenter，沿用既有公开字段转换与脱敏规则，明确区分摘要结构与详情结构。 |
+| `api/app/main.py`、`api/app/instance_routes.py` | 注册 4 个独立 GET 路径（沿用现有鉴权与 `ok(data, request)` 封装，独立前缀避免命中 `/jobs/{job_id}` 等动态路由）：<br>• `GET /api/gpu/overview`<br>• `GET /api/gpu/overview/usage`<br>• `GET /api/gpu/history/jobs`（支持状态、系统任务筛选与游标）<br>• `GET /api/gpu/history/instances`（支持状态筛选与游标）<br>原 `/api/gpu/jobs`、`/api/jobs`、`/api/gpu/instances`、`/api/gpu/usage` 完全保持兼容。 |
+| `api/app/native_routes.py` | 优化 `_load_status_snapshot()`：改为 SQL 定向取最新原生任务，无活跃租约时按 `native_restart.created_at` 取最近重启记录；保留已结束任务、历史重启结果、待命实例与关联事件展示。 |
+| `api/app/gpu/accounts.py` | 优化 `AccountService.list()`：用 SQL 按账号聚合实例总数（含历史）和活跃数（按原活跃状态集合），消除为计数加载全部实例。 |
+| `api/app/gpu/native_restart.py` | 优化 `tick()`：SQL 筛选重启阶段为 `checking/syncing/rebooting/recovering` 或 `retry_blocked` 为真的候选，分批处理；保留加锁、锁内重读及状态复核，禁止仅按租约删除标记过滤。 |
+| `api/app/gpu/ccu.py` | • 优化 `reconcile_anomalies()`：SQL 过滤对账终态任务（保留 `expired` 等对账终态定义），租约仅投影匹配标识与必要元数据，二次核验重读最新记录；保留历史归属匹配、未绑定任务、异常告警与熔断逻辑。<br>• 优化 `usage_summary()`：先记录流水/日汇总/会话行数与体积，为 `/api/gpu/overview/usage` 提供轻量摘要（逐账号余额及采样时间、今日扣费、熔断状态），原 `/api/gpu/usage` 保留完整账本，核对时区、跨日与逐账号一致性。 |
+| `tests/gpu/test_history_cleanup_and_crud.py`、`tests/gpu/test_repository_schema.py` 等 | 扩展多用户隔离、同时间戳翻页、翻页期间新增/清理、空页、非法游标（400）、筛选变更游标校验（400）、活跃数超过页长、系统任务、旧客户端兼容、SQLite/PG 方言差异测试；**断言热路径未调用全量 `Repository.list()`**；补充巡检与 CU 对账新旧结果一致性对照测试；补充非首页待上传实例的 Drive 停机排空测试。 |
+
+#### 自动化验证命令
+```bash
+uv run ruff check api packages/studio-client/src tests
+uv run pytest -q \
+  tests/gpu/test_history_cleanup_and_crud.py \
+  tests/gpu/test_repository_schema.py \
+  tests/test_native_restart.py \
+  tests/gpu/test_ccu_reconciliation.py \
+  tests/gpu/test_watchdog_orphan_instances.py \
+  tests/gpu/test_native_stop_drain.py \
+  tests/test_model_library_streaming.py
+```
+
+#### 验收门禁（Batch 2 Exit Criteria）
+- [ ] 新接口全量单测与权限/游标边界测试全绿，热路径断言 `Repository.list` 全量读取调用次数为 0；
+- [ ] 原接口及 CLI/MCP 契约回归全绿；
+- [ ] `native_restart.tick`、`ccu.reconcile_anomalies` 与 `ccu.usage_summary` 在 1× 合成库上与旧实现输出结果 100% 一致；
+- [ ] Drive 同步停机排空测试通过（包含实例位于历史第 2 页且有待上传文件时的手动停止、Watchdog 清理与域转移）；
+- [ ] 已检查所有新查询的 `EXPLAIN QUERY PLAN` 并在 PR/提交说明中记录扫描成本。
+
+#### 回滚方案
+- 本批次尚未切换 Web 前端：撤回新路由即可安全回退；Commit 2c 的后端查询下推各自独立，可按文件粒度单独 revert，不影响数据库结构。
+
+---
+
+### Batch 3：Web 切换概览轮询与历史游标分页（§3.1 前端、§3.3）
+
+#### 目标与提交粒度
+- **目标**：消除前端常规轮询对全量历史列表的依赖，确保 10× 历史数据下日常刷新仅读取少量实时摘要；保证任务详情、历史翻页、深链、操作后刷新与 Drive 同步展示行为无退化。
+- **建议拆分为 2 个 commit**：
+  - **Commit 3a**：`web/src/lib/gpu-api.ts` 拆分摘要类型（`GpuJobSummary` / `GpuInstanceSummary` / `GpuOverview` / `GpuUsageOverview`）与详情类型，封装新接口及旧后端 404/405 一次性会话级降级逻辑；
+  - **Commit 3b**：改造 `web/src/App.tsx` 及下游消费组件，补齐前端契约与单测。
+
+#### 涉及文件与关键改动点
+| 文件 | 改动内容 |
+| :--- | :--- |
+| `web/src/lib/gpu-api.ts` | 分开定义摘要类型与详情类型；新增 `getGpuOverview()`、`getGpuUsageOverview()`、`listGpuHistoryJobs(params)`、`listGpuHistoryInstances(params)`；**兼容策略**：仅当旧后端明确返回路由缺失（404）时在当前会话降级回原接口，鉴权（401/403）、超时与 5xx 保持正常报错，严禁触发全量重试。 |
+| `web/src/App.tsx` | • 将周期轮询从全量 `listJobs` / `listInstances` / `getUsage` 切至 `/api/gpu/overview` 与 `/api/gpu/overview/usage`（首版沿用现有活跃/空闲轮询节奏）；<br>• `activeJobsCount`、`hasActiveJobs`、`hasActiveInstances`、原生就绪态、轮询提速/降频均严格以服务端聚合计数与标记为准，**禁止从 20 条摘要长度推断总数、活跃状态或允许操作**；<br>• 活跃记录数超过 20 条时通过分页接口按活跃状态继续拉取；保留恢复计划独立查询；<br>• 任务/实例详情按 ID 直接调用详情接口（目标不在当前页或深链直达时直接拉详情）；已打开的非终态详情独立轮询直至终态或关闭；<br>• 清理、取消、重试、切换账号后重取首屏并更新计数；丢弃过期竞态响应（request seq / AbortController）。 |
+| `web/src/pages/JobsPage.tsx`（含 `TasksPanel`） | 接入 `/api/gpu/history/jobs` 游标分页（加载下一页、按 ID 去重、切换状态/系统任务筛选时重置游标）；保留系统任务开关、历史清理、任务保留、详情抽屉与画廊跳转。 |
+| `web/src/pages/ComputePage.tsx` | 实例中心接入 `/api/gpu/history/instances` 游标分页；算力账本明细页按需拉取完整 `/api/gpu/usage`，日常顶部概览仅消费 `/api/gpu/overview/usage`。 |
+| `web/src/components/GpuStatusPopover.tsx`、`web/src/pages/NativeComfyPage.tsx`、`web/src/pages/NativeCreatePage.tsx`、`web/src/pages/TrainStudioPage.tsx`、`web/src/pages/SettingsPage.tsx` | 逐项核对下游对 `jobs`、`instances`、`usage` props 的读取字段：<br>• `NativeComfyPage` 保持优先读取遥测 `drive_sync`、缺失时回退状态接口的逻辑；实例检查保留 `native_drive_sync`；<br>• 需要完整活跃集合的操作显式按活跃状态查询，不直接依赖 20 条摘要；<br>• 确认摘要类型在 TypeScript 编译下零隐式读取未投影详情字段。 |
+| `web/tests/` | 更新 `gpu-api.contract.test.mjs`、`gpu-status-popover.test.mjs`、`instance-history.test.mjs`、`native-session-state.test.mjs` 等，新增游标分页、切换筛选重置、过期响应丢弃、深链直达详情、终态停止刷新、旧后端 404 降级单测。 |
+
+#### 自动化验证命令
+```bash
+npm --prefix web run typecheck
+npm --prefix web run test:contract
+(cd web && node --test tests/*.test.mjs)
+npm --prefix web run build
+```
+
+#### 内存与性能验收门禁（Batch 3 Exit Criteria）
+- [ ] Web `typecheck`、`test:contract`、`node --test` 与 `vite build` 全部通过；
+- [ ] 隔离环境复测（1× 与 10× 数据集）：
+  - 10× 数据集下日常轮询解码完整历史任务数为 **0**，摘要条数受上限约束；
+  - 10× 相对 1× 的稳态工作集中位数增长 **≤ 10%**；
+  - 常用接口 P95 延迟增幅 **≤ 10%**；
+- [ ] 端到端手动/自动化冒烟验证：登录、监控页翻页、筛选切换、深链打开非首页任务/实例详情、终态自动停刷、清理历史、切换账号、Drive 同步状态展示均正常。
+
+#### 回滚方案
+- 优先仅回退 Web 前端构建产物（因 Batch 2 完整保留了旧接口）；若问题出在接口契约，先切回旧 Web，再撤回 Batch 2 对应路由。
+
+---
+
+### Batch 4：进程级优化与分配器单因素 A/B（§5）
+
+> **前置门禁**：必须在 Batch 1 ~ Batch 3 全部完成并完成隔离环境复测后实施；每项子变更单独提交、单独测量增量收益，避免多变量混淆。若 Batch 1 ~ Batch 3 后已稳定达到 ≤ 500 MiB，可按投入产出比选择性裁剪 P1 项。
+
+#### 子任务拆分（每次仅变更 1 个因素）
+
+| 子批次 | 优先级 | 涉及文件 | 具体改动与约束 | 退出/保留条件 |
+| :--- | :---: | :--- | :--- | :--- |
+| **4a：分配器 A/B** | P0 实验 | `docker-compose.example.yml`（仅实验分支/部署配置，仅限 `api` 服务） | 在 `api` 容器启动前设置 `MALLOC_ARENA_MAX=2`，与默认值做独立 A/B（包含 6 并发客户端、CPU 与 P95 延迟对比）。 | 稳态匿名内存有明确净下降且并发 CPU / P95 延迟未劣化才保留；收益消失或锁竞争加重则移除。 |
+| **4b：Worker 按角色延迟加载** | P1 | `api/app/worker.py` | 移除模块顶层 `from .gpu.scheduler import Scheduler`；`model-worker` 模式下不再导入和构造 `Scheduler` 及主 Worker 线程池。保留独立传输锁、活动任务恢复、取消、优雅退出与临时目录清理。 | 空队列启动测试断言 `app.gpu.scheduler` 未在 `sys.modules` 中；`test_model_library_streaming.py` 全绿；记录 `model-worker` RSS 实测降幅。 |
+| **4c：Watchdog 依赖收窄 + `compileall`** | P1 | `Dockerfile`、`api/app/worker.py`、`api/app/gpu/scheduler_watchdog.py` | 1) 镜像构建阶段对 `/app/api` 执行 `python -m compileall -q /app/api`（对比启动耗时与镜像体积）；<br>2) 梳理并延迟加载 Watchdog 巡检路径中不需要的重依赖，保持独立进程与主 Worker 卡死时独立清理/排空能力。 | `test_watchdog_orphan_instances.py` 与 `test_native_stop_drain.py` 全绿；记录 4 进程合计导入期内存降幅与镜像体积增量。 |
+| **4d：启动检查与旧数据修复分批化** | P1 | `api/app/gpu/repository.py`、`api/app/gpu/legacy_migration.py` | 将启动期全表扫描改为分批读取；明确区分**一次性历史回填**（如 `_backfill_instance_pool`、一次性迁移步骤）与**持续性身份一致性校验**；仅对一次性步骤在锁内、事务成功后记录版本标记，失败可安全重试。 | `test_legacy_upgrade_matrix.py` 全绿；补充 4 进程并发启动初始化、迁移中断后重试测试；冷启动峰值与启动耗时下降。 |
+| **P2（暂缓）** | P2 | — | 合并 `model-worker` 与主 `worker`。 | 仅当 Batch 1 ~ Batch 4 全部完成后仍无法达标（> 650 MiB）时才单独发起设计评审。 |
+
+#### 自动化验证命令
+```bash
+uv run ruff check api packages/studio-client/src tests
+uv run pytest -q \
+  tests/test_model_library_streaming.py \
+  tests/gpu/test_watchdog_orphan_instances.py \
+  tests/gpu/test_legacy_upgrade_matrix.py \
+  tests/gpu/test_native_stop_drain.py
+```
+
+#### 回滚方案
+- **4a**：移除 `api` 的 `MALLOC_ARENA_MAX` 环境变量并重建 `api` 容器；
+- **4b / 4c / 4d**：在无活跃模型传输或调度任务的窗口发布与回退上一版镜像，保留旧版可读取的数据格式与迁移版本表兼容。
+
+---
+
+## 4. 验收指标与实测记录表（随批次执行回填）
+
+### 4.1 最终验收门槛（来自设计稿 §6.2）
+
+| 维度 | 通过条件 | 实测结论 |
+| :--- | :--- | :--- |
+| **稳态工作集** | 日常使用稳态窗口全项目中位数 **≤ 650 MiB**（目标 ≤ 500 MiB） | 待测 |
+| **词库预热增量** | 首次翻译 + 补全 + 反查全部预热后，API 匿名内存增量 **≤ 30 MiB**；精确映射逐项一致，补全固定样本顺序一致 | 待测 |
+| **10× 历史扩容** | 日常轮询解码完整历史任务数为 **0**，摘要条数受上限约束，稳态工作集中位数增长 **≤ 10%** | 待测 |
+| **延迟与稳定性** | 常用接口 P95 延迟较基线增幅 **≤ 10%**；零新增超时、OOM、异常重启或漏处理任务；单独记录大文件峰值 | 待测 |
+| **6 小时稳态长跑** | 剔除首次预热，末小时空闲工作集中位数较首个完整小时增长 **≤ 10%**；若持续增长则以 `tracemalloc` 与匿名映射定位 | 待测 |
+
+### 4.2 各批次前后对照记录表
+
+> 统一口径：每批从全新容器启动，1× 数据集跑 3 次取中位数；单位均为 MiB（延迟为 ms）。`memory.peak` 按容器单列，不相加。
+
+| 批次 / 版本 | `api` 稳态 (peak) | `worker` 稳态 (peak) | `model-worker` 稳态 (peak) | `watchdog` 稳态 (peak) | `nginx` 稳态 | **全项目稳态中位数** | 词库预热 Δanon | 10× 扩容 Δ工作集 | 核心接口 P95 | 备注 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **线上参考（2026-12-13）** | 372.9 (468.4) | 198.4 (232.1) | 119.0 (119.3) | 135.0 (135.8) | 2.8 | **~828** | ~163（实验） | — | — | 非受控采样，仅作参考 |
+| **Batch 0（隔离基线）** | — | — | — | — | — | — | — | — | — | 待执行 |
+| **Batch 1（+词库 SQLite）** | — | — | — | — | — | — | — | — | — | 待执行 |
+| **Batch 2（+后端查询）** | — | — | — | — | — | — | — | — | — | 待执行 |
+| **Batch 3（+Web 分页）** | — | — | — | — | — | — | — | — | — | 待执行 |
+| **Batch 4a（+ARENA=2）** | — | — | — | — | — | — | — | — | — | 待执行 |
+| **Batch 4b~4d（+进程 P1）** | — | — | — | — | — | — | — | — | — | 待执行 |
+
+---
+
+## 5. 主要风险与应急处置
+
+| 风险场景 | 预防措施 | 监控信号 | 立即处置 |
+| :--- | :--- | :--- | :--- |
+| 词库子串模糊搜索在 SQLite 下延迟超标 | 前缀走索引 + 按 `rank` 分批扫描 + 100 ms 预算；Batch 1 单独压测无命中慢路径 | 补全接口 P95 增幅 > 10% 或频繁触发预算截断 | 评估补充子串索引；线上先切 `PROMPT_LIBRARY_BACKEND=memory` |
+| 前端误用 20 条摘要推断全局状态导致按钮误禁用或轮询失准 | 服务端聚合字段与摘要列表类型隔离；TS 类型禁止把摘要当全量数组 | 超过 20 个活跃任务/实例时计数或状态条异常 | 回退 Web 构建产物（保留旧接口） |
+| 游标分页漏数据或同时间戳翻页重复/越界 | `(created_at DESC, id DESC)` 复合游标 + 筛选摘要校验 + 列表按 ID 去重 | 分页单测失败或 400 误报 | 回退前端切换，修复游标编解码后再发布 |
+| 巡检/CU 对账 SQL 下推遗漏边缘状态或 `NULL` | 保留业务域原状态集合；Commit 2c 强制做新旧实现全量候选集与账务输出 diff | 候选 ID 集合不一致或账务汇总偏差 | 单独 revert Commit 2c 对应模块 |
+| Drive 停机排空误判（非首页待同步实例被误释放） | 释放前按 `owner_id` 重读完整租约 + `ensure_native_drained()` 唯一权威闸门 | 排空回归测试失败或出现未同步作品丢失 | 立即停止发布并回退至 `48cbfa2` |
+| `MALLOC_ARENA_MAX=2` 引起高并发锁竞争 | Batch 4a 独立并发 A/B 测试，单独对比 CPU 与 P95 | 6 并发压测下 P95 退化或 CPU 上升 | 直接移除环境变量并重建 `api` |
