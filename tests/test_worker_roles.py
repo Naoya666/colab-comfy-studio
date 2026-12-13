@@ -144,6 +144,45 @@ def test_watchdog_independently_recovers_stuck_job_and_orphan_lease_when_main_wo
     assert len(deleted_handles) == 1
 
 
+def test_watchdog_lease_lookup_avoids_full_lease_scan(tmp_path, monkeypatch):
+    """Unbound queued jobs must look up leases by owner_job_id in SQL rather than decoding all leases."""
+    from app.gpu.compute import GpuConfig
+    from app.gpu.scheduler_watchdog import WatchdogScheduler
+
+    store = Store(f"sqlite:///{tmp_path / 'lease-lookup.db'}")
+    repo = Repository(store)
+    repo.create("jobs", "owner-1", {"state": "queued", "provider": "mock"}, record_id="job-queued-1")
+    repo.create(
+        "leases",
+        "owner-1",
+        {"state": "deleted", "owner_job_id": "job-old", "provider": "mock"},
+        record_id="lease-old-1",
+    )
+
+    orig_list = repo.list
+
+    def guarded_list(kind, *args, **kwargs):
+        if kind == "leases":
+            raise AssertionError("watchdog hot path must not call repo.list('leases')")
+        return orig_list(kind, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "list", guarded_list)
+    watchdog = WatchdogScheduler(repo, config=GpuConfig())
+    result = watchdog.watchdog()
+    assert result["acquired"] is True
+    assert watchdog._lease({"id": "job-queued-1", "owner_id": "owner-1"}) is None
+    # Matching lease is still found via SQL JSON filter
+    repo.create(
+        "leases",
+        "owner-1",
+        {"state": "active", "owner_job_id": "job-queued-1", "attempt_id": "att-1", "provider": "mock"},
+        record_id="lease-match-1",
+    )
+    found = watchdog._lease({"id": "job-queued-1", "owner_id": "owner-1", "attempt_id": "att-1"})
+    assert found is not None and found["id"] == "lease-match-1"
+    store.engine.dispose()
+
+
 def test_model_worker_preserves_scratch_cleanup_and_stop_flag(tmp_path, monkeypatch):
     """Ensure model-worker retains scratch dir cleanup and stopping hook without Scheduler."""
     scratch_root = tmp_path / "model-scratch"

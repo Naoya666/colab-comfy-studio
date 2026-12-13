@@ -131,12 +131,20 @@ class SchedulerCoreMixin:
                 return lease
             return lease if lease and lease.get("owner_job_id") == job["id"] else None
         attempt_id = job.get("attempt_id")
+        exclude_deleted = bool(job.get("attempt_retry_keys") or attempt_id)
+        if hasattr(self.store, "find_lease_for_job"):
+            return self.store.find_lease_for_job(
+                job.get("owner_id"),
+                job["id"],
+                exclude_deleted=exclude_deleted,
+                attempt_id=attempt_id,
+            )
         return next(
             (
                 x
                 for x in self._leases_for(job.get("owner_id"))
                 if x.get("owner_job_id") == job["id"]
-                and not ((job.get("attempt_retry_keys") or attempt_id) and x.get("state") == "deleted")
+                and not (exclude_deleted and x.get("state") == "deleted")
                 and (not attempt_id or x.get("attempt_id") == attempt_id)
             ),
             None,

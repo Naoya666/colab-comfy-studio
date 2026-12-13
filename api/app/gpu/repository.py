@@ -618,6 +618,32 @@ class Repository:
                 stmt = stmt.where(GpuLeaseRow.owner_id == owner_id)
             return [self._row(row) for row in session.scalars(stmt).all()]
 
+    def find_lease_for_job(
+        self,
+        owner_id: str | None,
+        job_id: str,
+        *,
+        exclude_deleted: bool = False,
+        attempt_id: str | None = None,
+    ) -> dict | None:
+        """Look up the newest lease owned by ``job_id`` via SQL JSON filter without decoding all leases."""
+        owner_job_expr = self._json_text(GpuLeaseRow, "owner_job_id")
+        with self.store.db_lock(), self.store.Session() as session:
+            stmt = (
+                select(GpuLeaseRow)
+                .where(owner_job_expr == job_id)
+                .order_by(GpuLeaseRow.created_at.desc())
+            )
+            if owner_id is not None:
+                stmt = stmt.where(GpuLeaseRow.owner_id == owner_id)
+            if exclude_deleted:
+                stmt = stmt.where(or_(GpuLeaseRow.state.is_(None), GpuLeaseRow.state != "deleted"))
+            if attempt_id:
+                attempt_expr = self._json_text(GpuLeaseRow, "attempt_id")
+                stmt = stmt.where(attempt_expr == attempt_id)
+            row = session.scalars(stmt.limit(1)).first()
+            return self._row(row) if row is not None else None
+
     def get_by_idempotency_key(self, kind: str, owner_id: str, key: str) -> dict | None:
         model = self._model(kind)
         with self.store.db_lock(), self.store.Session() as session:
