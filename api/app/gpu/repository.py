@@ -2,12 +2,33 @@
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
+import json
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
+from datetime import datetime, timezone
+from typing import Any
 
-from sqlalchemy import Index, String, UniqueConstraint, func, inspect, literal_column, or_, select, text
+from sqlalchemy import (
+    Float,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    and_,
+    case,
+    cast,
+    func,
+    inspect,
+    literal_column,
+    not_,
+    or_,
+    select,
+    text,
+)
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -211,10 +232,15 @@ def _initialize_schema(store: Store) -> None:
                 for index_ddl in (
                     "CREATE INDEX IF NOT EXISTS ix_assets_owner_created ON assets (owner_id, created_at)",
                     "CREATE INDEX IF NOT EXISTS ix_gpu_jobs_owner_state_created ON gpu_jobs (owner_id, state, created_at)",
+                    "CREATE INDEX IF NOT EXISTS ix_gpu_jobs_owner_created_id ON gpu_jobs (owner_id, created_at DESC, id DESC)",
+                    "CREATE INDEX IF NOT EXISTS ix_gpu_jobs_owner_updated_id ON gpu_jobs (owner_id, updated_at DESC, id DESC)",
                     "CREATE INDEX IF NOT EXISTS ix_gpu_jobs_state_created ON gpu_jobs (state, created_at)",
                     "CREATE INDEX IF NOT EXISTS ix_gpu_jobs_owner_instance ON gpu_jobs (owner_id, instance_id)",
                     "CREATE INDEX IF NOT EXISTS ix_gpu_leases_owner_state ON gpu_leases (owner_id, state)",
                     "CREATE INDEX IF NOT EXISTS ix_gpu_instances_owner_state ON gpu_instances (owner_id, state)",
+                    "CREATE INDEX IF NOT EXISTS ix_gpu_instances_owner_created_id ON gpu_instances (owner_id, created_at DESC, id DESC)",
+                    "CREATE INDEX IF NOT EXISTS ix_gpu_instances_owner_updated_id ON gpu_instances (owner_id, updated_at DESC, id DESC)",
+                    "CREATE INDEX IF NOT EXISTS ix_gpu_instances_owner_account_state ON gpu_instances (owner_id, account_id, state)",
                     "CREATE INDEX IF NOT EXISTS ix_gpu_events_owner_created ON gpu_events (owner_id, created_at)",
                 ):
                     connection.execute(text(index_ddl))
@@ -255,6 +281,166 @@ def _initialize_schema(store: Store) -> None:
 def retarget_handle(handle, job_id):
     """Return the runtime handle re-owned by job_id (providers check handle ownership against the lease owner)."""
     return {**handle, 'job_id': job_id, 'owner_job_id': job_id}
+
+
+CURSOR_VERSION = 1
+DEFAULT_HISTORY_LIMIT = 20
+MAX_HISTORY_LIMIT = 100
+MAX_OVERVIEW_RECENT_LIMIT = 20
+
+UI_TERMINAL_JOB_STATES = frozenset(
+    {
+        "completed",
+        "succeeded",
+        "failed",
+        "failed_final",
+        "cancelled",
+        "cancelled_local",
+        "blocked",
+    }
+)
+OVERVIEW_ACTIVE_INSTANCE_STATES = frozenset(
+    {
+        "requested",
+        "allocating",
+        "preparing",
+        "ready",
+        "busy",
+        "retained_idle",
+        "transferring",
+        "releasing",
+        "quarantined",
+        "cleanup_pending",
+        "unknown",
+    }
+)
+NATIVE_READY_INSTANCE_STATES = frozenset({"ready", "busy", "retained_idle"})
+
+
+class InvalidCursorError(ValueError):
+    """Raised when a history pagination cursor is malformed, unsupported, or filter-mismatched."""
+
+
+def cursor_filter_digest(filters: Mapping[str, Any]) -> str:
+    canonical = json.dumps(filters, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def encode_cursor(created_at: datetime, record_id: str, filter_digest: str) -> str:
+    payload = {
+        "v": CURSOR_VERSION,
+        "c": _utc_datetime(created_at).isoformat(),
+        "id": str(record_id),
+        "f": str(filter_digest),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_cursor(cursor: str, expected_filter_digest: str) -> tuple[datetime, str]:
+    if not isinstance(cursor, str) or not cursor or len(cursor) > 512 or any(ch.isspace() for ch in cursor):
+        raise InvalidCursorError("无效的分页游标")
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        payload = json.loads(decoded.decode("utf-8"))
+    except Exception as exc:
+        raise InvalidCursorError("无效的分页游标格式") from exc
+    if not isinstance(payload, dict):
+        raise InvalidCursorError("无效的分页游标结构")
+    version = payload.get("v")
+    if type(version) is not int or version != CURSOR_VERSION:
+        raise InvalidCursorError("不支持的分页游标版本")
+    if payload.get("f") != expected_filter_digest:
+        raise InvalidCursorError("分页游标与当前筛选条件不匹配")
+    record_id = payload.get("id")
+    if not isinstance(record_id, str) or not record_id or len(record_id) > 128:
+        raise InvalidCursorError("无效的分页游标标识")
+    raw_ts = payload.get("c")
+    if not isinstance(raw_ts, str) or not raw_ts or len(raw_ts) > 64:
+        raise InvalidCursorError("无效的分页游标时间")
+    try:
+        parsed_dt = datetime.fromisoformat(raw_ts)
+    except ValueError as exc:
+        raise InvalidCursorError("无效的分页游标时间格式") from exc
+    if parsed_dt.tzinfo is None:
+        raise InvalidCursorError("分页游标时间缺少时区信息")
+    return parsed_dt.astimezone(timezone.utc), record_id
+
+
+def _decode_bool_scalar(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lower = value.strip().lower()
+        if lower in {"true", "1"}:
+            return True
+        if lower in {"false", "0"}:
+            return False
+    return None
+
+
+def _decode_json_container(value: Any) -> dict[str, Any] | list[Any] | None:
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return None
+        if isinstance(parsed, (dict, list)):
+            return parsed
+    return None
+
+
+def _decode_number(value: Any) -> int | float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return int(value)
+        except ValueError:
+            try:
+                return float(value)
+            except ValueError:
+                return None
+    return None
+
+
+def _normalize_state_filter(state: str | None) -> tuple[str, tuple[str, ...]]:
+    """Parse state filter query parameter into (mode, canonical_states).
+
+    Modes:
+      - "all": no state filter
+      - "active": business-domain active predicate
+      - "terminal": business-domain terminal predicate
+      - "exact": lowercase exact state match list
+    """
+    if state is None:
+        return "all", ()
+    cleaned = str(state).strip().lower()
+    if not cleaned or cleaned == "all":
+        return "all", ()
+    if cleaned == "active":
+        return "active", ()
+    if cleaned == "terminal":
+        return "terminal", ()
+    parts = sorted({part.strip().lower() for part in cleaned.split(",") if part.strip()})
+    if not parts:
+        return "all", ()
+    return "exact", tuple(parts)
 
 
 class Repository:
@@ -1543,3 +1729,1136 @@ class Repository:
         if progress is not None:
             data["progress"] = progress
         return self.create("events", owner_id, data, project_id=job.get("project_id"))
+
+    # ---- Dialect-safe JSON query helpers -------------------------------------------
+    def _is_sqlite(self) -> bool:
+        return self.store.engine.dialect.name == "sqlite"
+
+    def _json_path(self, model, *keys: str):
+        if self._is_sqlite():
+            return func.json_extract(model.data, "$." + ".".join(keys))
+        expr = model.data
+        for key in keys:
+            expr = expr[key]
+        return expr
+
+    def _json_text(self, model, *keys: str):
+        if self._is_sqlite():
+            return func.json_extract(model.data, "$." + ".".join(keys))
+        expr = model.data
+        for key in keys:
+            expr = expr[key]
+        return expr.as_string()
+
+    def _json_is_true(self, model, *keys: str, strict_bool: bool = False):
+        if self._is_sqlite():
+            path = "$." + ".".join(keys)
+            if strict_bool:
+                return func.json_type(model.data, path) == "true"
+            return func.json_extract(model.data, path) == 1
+        expr = model.data
+        for key in keys:
+            expr = expr[key]
+        if strict_bool:
+            return cast(expr, Text) == "true"
+        return expr.as_string().in_(("true", "1"))
+
+    def _json_is_not_true(self, model, *keys: str, strict_bool: bool = False):
+        if self._is_sqlite():
+            path = "$." + ".".join(keys)
+            if strict_bool:
+                jtype = func.json_type(model.data, path)
+                return or_(jtype.is_(None), jtype != "true")
+            jval = func.json_extract(model.data, path)
+            return or_(jval.is_(None), jval != 1)
+        expr = model.data
+        for key in keys:
+            expr = expr[key]
+        if strict_bool:
+            return or_(expr.as_string().is_(None), cast(expr, Text) != "true")
+        as_str = expr.as_string()
+        return or_(as_str.is_(None), as_str.notin_(("true", "1")))
+
+    def _json_is_null(self, model, *keys: str):
+        return self._json_text(model, *keys).is_(None)
+
+    def _json_is_not_null(self, model, *keys: str):
+        return self._json_text(model, *keys).is_not(None)
+
+    def _json_nonempty_object(self, model, *keys: str):
+        if self._is_sqlite():
+            path = "$." + ".".join(keys)
+            return and_(
+                func.json_type(model.data, path) == "object",
+                func.json_extract(model.data, path) != "{}",
+            )
+        expr = model.data
+        for key in keys:
+            expr = expr[key]
+        return and_(
+            func.json_typeof(expr) == "object",
+            func.length(func.trim(cast(expr, Text))) > 2,
+        )
+
+    def _system_job_predicate(self):
+        wf_key = self._json_text(GpuJobRow, "workflow_key")
+        return or_(
+            self._json_is_true(GpuJobRow, "snapshot", "native_comfy", strict_bool=True),
+            self._json_is_true(GpuJobRow, "snapshot", "system_smoke", strict_bool=True),
+            wf_key.like("system/%"),
+        )
+
+    def _non_system_job_predicate(self):
+        wf_key = self._json_text(GpuJobRow, "workflow_key")
+        return and_(
+            self._json_is_not_true(GpuJobRow, "snapshot", "native_comfy", strict_bool=True),
+            self._json_is_not_true(GpuJobRow, "snapshot", "system_smoke", strict_bool=True),
+            or_(wf_key.is_(None), not_(wf_key.like("system/%"))),
+        )
+
+    def _job_active_predicate(self):
+        terminal = tuple(UI_TERMINAL_JOB_STATES)
+        return or_(
+            GpuJobRow.state.is_(None),
+            and_(
+                GpuJobRow.state.notin_(terminal),
+                func.lower(GpuJobRow.state).notin_(terminal),
+            ),
+        )
+
+    def _job_visible_predicate(self):
+        return or_(
+            self._json_is_null(GpuJobRow, "history_cleared_at"),
+            self._job_active_predicate(),
+        )
+
+    def _instance_visible_predicate(self):
+        return or_(
+            GpuInstanceRow.state.is_(None),
+            GpuInstanceRow.state != "deleted",
+            self._json_is_null(GpuInstanceRow, "history_cleared_at"),
+        )
+
+    def _instance_active_predicate(self):
+        return and_(
+            GpuInstanceRow.state.is_not(None),
+            func.lower(GpuInstanceRow.state).in_(tuple(OVERVIEW_ACTIVE_INSTANCE_STATES)),
+            self._json_is_not_true(GpuInstanceRow, "runtime_deleted", strict_bool=False),
+        )
+
+    def _instance_native_pool_predicate(self):
+        pool_expr = self._json_text(GpuInstanceRow, "instance_pool")
+        var_direct = self._json_text(GpuInstanceRow, "runtime_spec_requested", "variant")
+        var_nested = self._json_text(GpuInstanceRow, "runtime_spec_requested", "key", "variant")
+        not_cpu = and_(
+            or_(var_direct.is_(None), var_direct.notin_(("CPU", "VARIANT_CPU"))),
+            or_(var_nested.is_(None), var_nested.notin_(("CPU", "VARIANT_CPU"))),
+        )
+        return or_(
+            self._json_is_true(GpuInstanceRow, "native_comfy", strict_bool=True),
+            pool_expr == "native",
+            and_(
+                or_(pool_expr.is_(None), pool_expr.notin_(("training", "cpu_transfer", "ephemeral"))),
+                not_cpu,
+            ),
+        )
+
+    def _instance_native_ready_predicate(self):
+        return and_(
+            GpuInstanceRow.state.is_not(None),
+            func.lower(GpuInstanceRow.state).in_(tuple(NATIVE_READY_INSTANCE_STATES)),
+            self._json_is_not_true(GpuInstanceRow, "runtime_deleted", strict_bool=False),
+            self._instance_native_pool_predicate(),
+        )
+
+    # ---- Whitelisted summary projections -------------------------------------------
+    def _job_summary_columns(self):
+        return (
+            GpuJobRow.id.label("id"),
+            GpuJobRow.project_id.label("project_id"),
+            GpuJobRow.account_id.label("account_id"),
+            GpuJobRow.instance_id.label("instance_id"),
+            GpuJobRow.state.label("state"),
+            GpuJobRow.created_at.label("created_at"),
+            GpuJobRow.updated_at.label("updated_at"),
+            self._json_text(GpuJobRow, "account_id").label("data_account_id"),
+            self._json_text(GpuJobRow, "instance_id").label("data_instance_id"),
+            self._json_text(GpuJobRow, "workflow_key").label("workflow_key"),
+            self._json_text(GpuJobRow, "workflow_version").label("workflow_version"),
+            self._json_text(GpuJobRow, "model_id").label("model_id"),
+            self._json_text(GpuJobRow, "job_kind").label("job_kind"),
+            self._json_text(GpuJobRow, "provider").label("provider"),
+            self._json_text(GpuJobRow, "progress").label("progress"),
+            self._json_text(GpuJobRow, "stage").label("stage"),
+            self._json_text(GpuJobRow, "stage_progress").label("stage_progress"),
+            self._json_text(GpuJobRow, "stage_detail").label("stage_detail"),
+            self._json_text(GpuJobRow, "batch_id").label("batch_id"),
+            self._json_text(GpuJobRow, "queue_order").label("queue_order"),
+            self._json_text(GpuJobRow, "prep").label("prep"),
+            self._json_text(GpuJobRow, "lora_train").label("lora_train"),
+            self._json_text(GpuJobRow, "fizgig_native").label("fizgig_native"),
+            self._json_text(GpuJobRow, "train_run_id").label("train_run_id"),
+            self._json_text(GpuJobRow, "fizgig_session_id").label("fizgig_session_id"),
+            self._json_text(GpuJobRow, "cancel_requested").label("cancel_requested"),
+            self._json_text(GpuJobRow, "started_at").label("started_at"),
+            self._json_text(GpuJobRow, "completed_at").label("completed_at"),
+            self._json_text(GpuJobRow, "execution_seconds").label("execution_seconds"),
+            self._json_text(GpuJobRow, "error_code").label("error_code"),
+            self._json_text(GpuJobRow, "error_message").label("error_message"),
+            self._json_text(GpuJobRow, "account_alias_snapshot").label("account_alias_snapshot"),
+            self._json_text(GpuJobRow, "instance_label").label("instance_label"),
+            self._json_text(GpuJobRow, "instance_state").label("instance_state"),
+            self._json_text(GpuJobRow, "instance_deleted_reason").label("instance_deleted_reason"),
+            self._json_text(GpuJobRow, "instance_pool").label("instance_pool"),
+            self._json_text(GpuJobRow, "gpu_reported").label("gpu_reported"),
+            self._json_text(GpuJobRow, "retained_until").label("retained_until"),
+            self._json_path(GpuJobRow, "output_asset_ids").label("output_asset_ids"),
+            self._json_text(GpuJobRow, "workflow_smoke").label("workflow_smoke"),
+            self._json_text(GpuJobRow, "snapshot", "workflow_smoke").label("snap_workflow_smoke"),
+            self._json_text(GpuJobRow, "snapshot", "native_comfy").label("snap_native_comfy"),
+            self._json_text(GpuJobRow, "snapshot", "system_smoke").label("snap_system_smoke"),
+            self._json_text(GpuJobRow, "snapshot", "lora_train").label("snap_lora_train"),
+            self._json_text(GpuJobRow, "snapshot", "fizgig_native").label("snap_fizgig_native"),
+            self._json_text(GpuJobRow, "snapshot", "train_run_id").label("snap_train_run_id"),
+            self._json_text(GpuJobRow, "snapshot", "fizgig_session_id").label("snap_fizgig_session_id"),
+            self._json_text(GpuJobRow, "snapshot", "run_name").label("snap_run_name"),
+            self._json_text(GpuJobRow, "snapshot", "arch").label("snap_arch"),
+            self._json_path(GpuJobRow, "snapshot", "arch_list").label("snap_arch_list"),
+            self._json_text(GpuJobRow, "snapshot", "dataset_id").label("snap_dataset_id"),
+            self._json_text(GpuJobRow, "snapshot", "resume_from_epoch").label("snap_resume_from_epoch"),
+            self._json_path(GpuJobRow, "requested_spec").label("requested_spec"),
+            self._json_path(GpuJobRow, "execution_policy", "requested_spec").label("policy_requested_spec"),
+            self._json_path(GpuJobRow, "snapshot", "manifest", "compute_spec").label("snap_compute_spec"),
+            self._json_path(GpuJobRow, "allocation_retry").label("allocation_retry"),
+            self._json_text(GpuJobRow, "reverse_request", "model_key").label("rev_model_key"),
+            self._json_text(GpuJobRow, "reverse_request", "model_label").label("rev_model_label"),
+            self._json_text(GpuJobRow, "reverse_request", "tag_model_label").label("rev_tag_model_label"),
+            self._json_text(GpuJobRow, "reverse_request", "output_style").label("rev_output_style"),
+            self._json_text(GpuJobRow, "reverse_request", "target_mode").label("rev_target_mode"),
+            self._json_path(GpuJobRow, "reverse_request", "effective_spec").label("rev_effective_spec"),
+            self._json_text(GpuJobRow, "reverse_request", "borrowed_native").label("rev_borrowed_native"),
+            self._json_text(GpuJobRow, "reverse_request", "hf_space_custom").label("rev_hf_space_custom"),
+            self._json_text(GpuJobRow, "reverse_request", "source_summary", "has_thumbnail").label("rev_has_thumbnail"),
+            self._json_text(GpuJobRow, "caption_request", "dataset_name").label("cap_dataset_name"),
+            self._json_text(GpuJobRow, "caption_request", "engine").label("cap_engine"),
+            self._json_text(GpuJobRow, "caption_request", "engine_label").label("cap_engine_label"),
+            self._json_path(GpuJobRow, "caption_request", "effective_spec").label("cap_effective_spec"),
+            self._json_text(GpuJobRow, "caption_request", "borrowed_native").label("cap_borrowed_native"),
+            self._json_text(GpuJobRow, "caption_summary", "total_count").label("cap_total_count"),
+            self._json_text(GpuJobRow, "caption_summary", "acked_seq").label("cap_acked_seq"),
+        )
+
+    @staticmethod
+    def _job_summary_row(row_map: Mapping[str, Any]) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "id": row_map["id"],
+            "project_id": row_map["project_id"],
+            "account_id": row_map["account_id"] if row_map["account_id"] is not None else row_map["data_account_id"],
+            "instance_id": row_map["instance_id"] if row_map["instance_id"] is not None else row_map["data_instance_id"],
+            "state": row_map["state"],
+            "created_at": utc_isoformat(row_map["created_at"]),
+            "updated_at": utc_isoformat(row_map["updated_at"]),
+        }
+        for key in (
+            "workflow_key",
+            "workflow_version",
+            "model_id",
+            "job_kind",
+            "provider",
+            "stage",
+            "stage_detail",
+            "batch_id",
+            "train_run_id",
+            "fizgig_session_id",
+            "started_at",
+            "completed_at",
+            "error_code",
+            "error_message",
+            "account_alias_snapshot",
+            "instance_label",
+            "instance_state",
+            "instance_deleted_reason",
+            "instance_pool",
+            "gpu_reported",
+            "retained_until",
+        ):
+            val = row_map[key]
+            if val is not None:
+                result[key] = val
+        for num_key in ("progress", "stage_progress", "queue_order", "execution_seconds"):
+            num = _decode_number(row_map[num_key])
+            if num is not None:
+                result[num_key] = num
+        for bool_key in ("prep", "lora_train", "fizgig_native", "cancel_requested"):
+            bval = _decode_bool_scalar(row_map[bool_key])
+            if bval is not None:
+                result[bool_key] = bval
+        out_assets = _decode_json_container(row_map["output_asset_ids"])
+        result["output_asset_ids"] = list(out_assets) if isinstance(out_assets, list) else []
+
+        wf_key = str(row_map["workflow_key"] or "")
+        snap_native = _decode_bool_scalar(row_map["snap_native_comfy"]) is True
+        snap_smoke = _decode_bool_scalar(row_map["snap_system_smoke"]) is True
+        result["system"] = bool(snap_native or snap_smoke or wf_key.startswith("system/"))
+        result["workflow_smoke"] = bool(
+            _decode_bool_scalar(row_map["workflow_smoke"]) is True
+            or _decode_bool_scalar(row_map["snap_workflow_smoke"]) is True
+        )
+
+        # Requested compute spec (only variant/accelerator/shape)
+        requested = (
+            _decode_json_container(row_map["requested_spec"])
+            or _decode_json_container(row_map["policy_requested_spec"])
+            or _decode_json_container(row_map["snap_compute_spec"])
+        )
+        if isinstance(requested, dict):
+            spec_inner = requested.get("key", requested)
+            if isinstance(spec_inner, dict):
+                spec_clean = {k: spec_inner[k] for k in ("variant", "accelerator", "shape") if k in spec_inner}
+                if spec_clean:
+                    result["runtime_spec_requested"] = spec_clean
+
+        retry_raw = _decode_json_container(row_map["allocation_retry"])
+        if isinstance(retry_raw, dict):
+            result["allocation_retry"] = retry_raw
+
+        if (
+            row_map["job_kind"] in {"lora_train", "fizgig_native"}
+            or _decode_bool_scalar(row_map["snap_lora_train"])
+            or _decode_bool_scalar(row_map["snap_fizgig_native"])
+        ):
+            arch_list = _decode_json_container(row_map["snap_arch_list"])
+            result["train_summary"] = {
+                "train_run_id": row_map["train_run_id"] or row_map["snap_train_run_id"],
+                "fizgig_session_id": row_map["fizgig_session_id"] or row_map["snap_fizgig_session_id"],
+                "run_name": row_map["snap_run_name"],
+                "arch": row_map["snap_arch"],
+                "arch_list": arch_list if isinstance(arch_list, list) else None,
+                "dataset_id": row_map["snap_dataset_id"],
+                "resume_from_epoch": _decode_number(row_map["snap_resume_from_epoch"]),
+            }
+
+        if any(
+            row_map[k] is not None
+            for k in (
+                "rev_model_key",
+                "rev_model_label",
+                "rev_output_style",
+                "rev_target_mode",
+            )
+        ):
+            rev_summary: dict[str, Any] = {}
+            for src, dst in (
+                ("rev_model_key", "model_key"),
+                ("rev_model_label", "model_label"),
+                ("rev_tag_model_label", "tag_model_label"),
+                ("rev_output_style", "output_style"),
+                ("rev_target_mode", "target_mode"),
+            ):
+                if row_map[src] is not None:
+                    rev_summary[dst] = row_map[src]
+            eff_spec = _decode_json_container(row_map["rev_effective_spec"])
+            if isinstance(eff_spec, dict):
+                rev_summary["effective_spec"] = {
+                    k: eff_spec[k] for k in ("variant", "accelerator", "shape") if k in eff_spec
+                }
+            elif isinstance(row_map["rev_effective_spec"], str):
+                rev_summary["effective_spec"] = row_map["rev_effective_spec"]
+            for src, dst in (
+                ("rev_borrowed_native", "borrowed_native"),
+                ("rev_hf_space_custom", "hf_space_custom"),
+            ):
+                bval = _decode_bool_scalar(row_map[src])
+                if bval is not None:
+                    rev_summary[dst] = bval
+            has_thumb = _decode_bool_scalar(row_map["rev_has_thumbnail"])
+            if has_thumb is not None:
+                rev_summary["source_summary"] = {"has_thumbnail": has_thumb}
+            result["reverse_request"] = rev_summary
+
+        if any(row_map[k] is not None for k in ("cap_dataset_name", "cap_engine", "cap_engine_label")):
+            cap_req: dict[str, Any] = {}
+            for src, dst in (
+                ("cap_dataset_name", "dataset_name"),
+                ("cap_engine", "engine"),
+                ("cap_engine_label", "engine_label"),
+            ):
+                if row_map[src] is not None:
+                    cap_req[dst] = row_map[src]
+            eff_spec = _decode_json_container(row_map["cap_effective_spec"])
+            if isinstance(eff_spec, dict):
+                cap_req["effective_spec"] = {
+                    k: eff_spec[k] for k in ("variant", "accelerator", "shape") if k in eff_spec
+                }
+            elif isinstance(row_map["cap_effective_spec"], str):
+                cap_req["effective_spec"] = row_map["cap_effective_spec"]
+            borrowed = _decode_bool_scalar(row_map["cap_borrowed_native"])
+            if borrowed is not None:
+                cap_req["borrowed_native"] = borrowed
+            result["caption_request"] = cap_req
+
+        cap_total = _decode_number(row_map["cap_total_count"])
+        cap_acked = _decode_number(row_map["cap_acked_seq"])
+        if cap_total is not None or cap_acked is not None:
+            result["caption_summary"] = {
+                **({"total_count": int(cap_total)} if cap_total is not None else {}),
+                **({"acked_seq": int(cap_acked)} if cap_acked is not None else {}),
+            }
+
+        return result
+
+    def _instance_summary_columns(self):
+        return (
+            GpuInstanceRow.id.label("id"),
+            GpuInstanceRow.project_id.label("project_id"),
+            GpuInstanceRow.account_id.label("account_id"),
+            GpuInstanceRow.current_job_id.label("current_job_id"),
+            GpuInstanceRow.state.label("state"),
+            GpuInstanceRow.version.label("version"),
+            GpuInstanceRow.created_at.label("created_at"),
+            GpuInstanceRow.updated_at.label("updated_at"),
+            self._json_text(GpuInstanceRow, "account_id").label("data_account_id"),
+            self._json_text(GpuInstanceRow, "current_job_id").label("data_current_job_id"),
+            self._json_text(GpuInstanceRow, "account_alias_snapshot").label("account_alias_snapshot"),
+            self._json_text(GpuInstanceRow, "provider").label("provider"),
+            self._json_text(GpuInstanceRow, "instance_pool").label("instance_pool"),
+            self._json_text(GpuInstanceRow, "native_comfy").label("native_comfy"),
+            self._json_text(GpuInstanceRow, "instance_label").label("instance_label"),
+            self._json_path(GpuInstanceRow, "runtime_spec_requested").label("runtime_spec_requested"),
+            self._json_path(GpuInstanceRow, "runtime_spec_reported").label("runtime_spec_reported"),
+            self._json_text(GpuInstanceRow, "gpu_reported").label("gpu_reported"),
+            self._json_text(GpuInstanceRow, "lease_id").label("lease_id"),
+            self._json_text(GpuInstanceRow, "hard_deadline_at").label("hard_deadline_at"),
+            self._json_text(GpuInstanceRow, "idle_deadline_at").label("idle_deadline_at"),
+            self._json_text(GpuInstanceRow, "retention_mode").label("retention_mode"),
+            self._json_text(GpuInstanceRow, "retain_idle_minutes").label("retain_idle_minutes"),
+            self._json_text(GpuInstanceRow, "manual_stop_requested").label("manual_stop_requested"),
+            self._json_text(GpuInstanceRow, "last_seen_at").label("last_seen_at"),
+            self._json_text(GpuInstanceRow, "runtime_deleted").label("runtime_deleted"),
+            self._json_text(GpuInstanceRow, "allocation_requested_at").label("allocation_requested_at"),
+            self._json_text(GpuInstanceRow, "deletion_confirmed_at").label("deletion_confirmed_at"),
+            self._json_text(GpuInstanceRow, "remote_delete_source").label("remote_delete_source"),
+            self._json_text(GpuInstanceRow, "vm_allocated_at").label("vm_allocated_at"),
+            self._json_text(GpuInstanceRow, "domain_generation").label("domain_generation"),
+            self._json_path(GpuInstanceRow, "transfer_state").label("transfer_state"),
+            self._json_text(GpuInstanceRow, "native_bootstrap_failed").label("native_bootstrap_failed"),
+            self._json_text(GpuInstanceRow, "native_bootstrap_error").label("native_bootstrap_error"),
+            self._json_text(GpuInstanceRow, "quarantine_reason").label("quarantine_reason"),
+            self._json_text(GpuInstanceRow, "model_transfer").label("model_transfer"),
+            self._json_text(GpuInstanceRow, "current_model_task_id").label("current_model_task_id"),
+            self._json_text(GpuInstanceRow, "current_model_filename").label("current_model_filename"),
+            self._json_text(GpuInstanceRow, "recovery_group_id").label("recovery_group_id"),
+            self._json_text(GpuInstanceRow, "recovery_generation").label("recovery_generation"),
+            self._json_text(GpuInstanceRow, "recovery_plan_id").label("recovery_plan_id"),
+            self._json_text(GpuInstanceRow, "recovery_source").label("recovery_source"),
+            self._json_text(GpuInstanceRow, "parent_instance_id").label("parent_instance_id"),
+            self._json_text(GpuInstanceRow, "replaced_by_instance_id").label("replaced_by_instance_id"),
+            self._json_text(GpuInstanceRow, "auth_lost_at").label("auth_lost_at"),
+            self._json_text(GpuInstanceRow, "remote_delete_unconfirmed").label("remote_delete_unconfirmed"),
+            self._json_text(GpuInstanceRow, "auth_loss_acknowledged_at").label("auth_loss_acknowledged_at"),
+            self._json_text(GpuInstanceRow, "active_mode").label("active_mode"),
+            self._json_text(GpuInstanceRow, "training_active").label("training_active"),
+            self._json_path(GpuInstanceRow, "actual_spec").label("actual_spec"),
+            self._json_text(GpuInstanceRow, "soft_deadline_epoch").label("soft_deadline_epoch"),
+            self._json_text(GpuInstanceRow, "fizgig_session_id").label("fizgig_session_id"),
+            self._json_text(GpuInstanceRow, "train_run_id").label("train_run_id"),
+            self._json_text(GpuInstanceRow, "venv_isolated").label("venv_isolated"),
+            self._json_text(GpuInstanceRow, "history_cleared_at").label("history_cleared_at"),
+        )
+
+    @staticmethod
+    def _instance_summary_row(row_map: Mapping[str, Any], owner_id: str) -> dict[str, Any]:
+        from .instances import instance_pool_of
+
+        result: dict[str, Any] = {
+            "id": row_map["id"],
+            "owner_id": owner_id,
+            "project_id": row_map["project_id"],
+            "account_id": row_map["account_id"] if row_map["account_id"] is not None else row_map["data_account_id"],
+            "current_job_id": (
+                row_map["current_job_id"]
+                if row_map["current_job_id"] is not None
+                else row_map["data_current_job_id"]
+            ),
+            "state": row_map["state"],
+            "version": row_map["version"],
+            "created_at": utc_isoformat(row_map["created_at"]),
+            "updated_at": utc_isoformat(row_map["updated_at"]),
+        }
+        for key in (
+            "account_alias_snapshot",
+            "provider",
+            "instance_pool",
+            "instance_label",
+            "gpu_reported",
+            "lease_id",
+            "retention_mode",
+            "remote_delete_source",
+            "native_bootstrap_error",
+            "quarantine_reason",
+            "current_model_task_id",
+            "current_model_filename",
+            "recovery_group_id",
+            "recovery_plan_id",
+            "recovery_source",
+            "parent_instance_id",
+            "replaced_by_instance_id",
+            "active_mode",
+            "fizgig_session_id",
+            "train_run_id",
+        ):
+            val = row_map[key]
+            if val is not None:
+                result[key] = val
+        for num_key in (
+            "hard_deadline_at",
+            "idle_deadline_at",
+            "retain_idle_minutes",
+            "last_seen_at",
+            "allocation_requested_at",
+            "deletion_confirmed_at",
+            "vm_allocated_at",
+            "domain_generation",
+            "recovery_generation",
+            "auth_lost_at",
+            "auth_loss_acknowledged_at",
+            "soft_deadline_epoch",
+            "history_cleared_at",
+        ):
+            num = _decode_number(row_map[num_key])
+            if num is not None:
+                result[num_key] = num
+        for bool_key in (
+            "manual_stop_requested",
+            "runtime_deleted",
+            "native_bootstrap_failed",
+            "model_transfer",
+            "remote_delete_unconfirmed",
+            "training_active",
+            "venv_isolated",
+        ):
+            bval = _decode_bool_scalar(row_map[bool_key])
+            if bval is not None:
+                result[bool_key] = bval
+        for obj_key in ("runtime_spec_requested", "runtime_spec_reported", "transfer_state", "actual_spec"):
+            obj = _decode_json_container(row_map[obj_key])
+            if isinstance(obj, dict):
+                result[obj_key] = obj
+
+        native_comfy_flag = _decode_bool_scalar(row_map["native_comfy"])
+        pool_probe = dict(result)
+        if native_comfy_flag is True:
+            pool_probe["native_comfy"] = True
+        result["instance_pool"] = instance_pool_of(pool_probe)
+        result["venv_isolated"] = bool(result.get("venv_isolated") is True)
+        result.setdefault("domain_generation", int(result.get("domain_generation") or 0))
+        result["native_bootstrap_failed"] = bool(result.get("native_bootstrap_failed"))
+        return result
+
+    def _refresh_live_native_idle_in_session(self, session, owner_id: str, item: dict[str, Any]) -> dict[str, Any]:
+        if (
+            item.get("instance_pool") != "native"
+            or item.get("native_bootstrap_failed")
+            or item.get("runtime_deleted")
+            or item.get("state") in {"deleted", "releasing", "cleanup_pending", "quarantined"}
+        ):
+            return item
+        lease_id = item.get("lease_id")
+        if not lease_id:
+            return item
+        lease_row = session.scalar(
+            select(GpuLeaseRow).where(GpuLeaseRow.id == lease_id, GpuLeaseRow.owner_id == owner_id)
+        )
+        if lease_row is None:
+            return item
+        from . import native
+
+        lease_dict = self._row(lease_row)
+        if lease_dict.get("native_idle_minutes") is None and item.get("retain_idle_minutes") is None:
+            for job_field in ("native_bootstrap_job_id", "owner_job_id"):
+                job_id = lease_dict.get(job_field)
+                if not job_id:
+                    continue
+                policy_idle = session.scalar(
+                    select(self._json_text(GpuJobRow, "execution_policy", "retain_idle_minutes")).where(
+                        GpuJobRow.id == job_id, GpuJobRow.owner_id == owner_id
+                    )
+                )
+                parsed_idle = _decode_number(policy_idle)
+                if parsed_idle is not None:
+                    lease_dict["native_idle_minutes"] = parsed_idle
+                    break
+        live_idle = native.effective_idle_deadline(lease_dict, instance=item)
+        if live_idle is not None:
+            item["idle_deadline_at"] = live_idle
+        return item
+
+    # ---- Overview & cursor-paginated history queries -------------------------------
+    def get_overview_summary(self, owner_id: str, *, recent_limit: int = MAX_OVERVIEW_RECENT_LIMIT) -> dict[str, Any]:
+        capped = max(1, min(int(recent_limit), MAX_OVERVIEW_RECENT_LIMIT))
+        with self.store.db_lock(), self.store.Session() as session:
+            # Split NULL-state and non-NULL-state so SQLite uses the covering
+            # (owner_id, state, created_at) index to skip terminal rows without
+            # loading their large JSON data blobs.
+            terminal_tuple = tuple(UI_TERMINAL_JOB_STATES)
+            active_id_subq = (
+                select(GpuJobRow.id)
+                .where(GpuJobRow.owner_id == owner_id, GpuJobRow.state.is_(None))
+                .union_all(
+                    select(GpuJobRow.id).where(
+                        GpuJobRow.owner_id == owner_id,
+                        GpuJobRow.state.is_not(None),
+                        GpuJobRow.state.notin_(terminal_tuple),
+                        func.lower(GpuJobRow.state).notin_(terminal_tuple),
+                    )
+                )
+            )
+            active_job_ids = [row_id for row_id in session.scalars(active_id_subq).all()]
+            active_jobs_total = len(active_job_ids)
+            if active_job_ids:
+                active_jobs_count = int(
+                    session.scalar(
+                        select(func.count(GpuJobRow.id)).where(
+                            GpuJobRow.owner_id == owner_id,
+                            GpuJobRow.id.in_(active_job_ids),
+                            self._non_system_job_predicate(),
+                        )
+                    )
+                    or 0
+                )
+            else:
+                active_jobs_count = 0
+
+            inst_agg = session.execute(
+                select(
+                    func.count(GpuInstanceRow.id).label("active_instances"),
+                    func.coalesce(
+                        func.sum(case((self._instance_native_ready_predicate(), 1), else_=0)),
+                        0,
+                    ).label("native_ready_count"),
+                ).where(
+                    GpuInstanceRow.owner_id == owner_id,
+                    GpuInstanceRow.state != "deleted",
+                    self._instance_active_predicate(),
+                )
+            ).mappings().one()
+            active_instances_count = int(inst_agg["active_instances"] or 0)
+            native_ready = int(inst_agg["native_ready_count"] or 0) > 0
+
+            job_rows = session.execute(
+                select(*self._job_summary_columns())
+                .where(
+                    GpuJobRow.owner_id == owner_id,
+                    self._job_visible_predicate(),
+                )
+                .order_by(GpuJobRow.updated_at.desc(), GpuJobRow.id.desc())
+                .limit(capped)
+            ).mappings().all()
+            recent_jobs = [self._job_summary_row(row) for row in job_rows]
+
+            inst_rows = session.execute(
+                select(*self._instance_summary_columns())
+                .where(
+                    GpuInstanceRow.owner_id == owner_id,
+                    self._instance_visible_predicate(),
+                )
+                .order_by(GpuInstanceRow.updated_at.desc(), GpuInstanceRow.id.desc())
+                .limit(capped)
+            ).mappings().all()
+            recent_instances = [
+                self._refresh_live_native_idle_in_session(session, owner_id, self._instance_summary_row(row, owner_id))
+                for row in inst_rows
+            ]
+
+            timestamps = [
+                dt
+                for dt in (
+                    *(row["updated_at"] for row in job_rows if row["updated_at"] is not None),
+                    *(row["updated_at"] for row in inst_rows if row["updated_at"] is not None),
+                )
+            ]
+            latest_updated_at = utc_isoformat(max(timestamps)) if timestamps else utc_isoformat(utcnow())
+
+        return {
+            "active_jobs_total": active_jobs_total,
+            "active_jobs_count": active_jobs_count,
+            "has_active_jobs": active_jobs_total > 0,
+            "active_instances_count": active_instances_count,
+            "has_active_instances": active_instances_count > 0,
+            "native_ready": native_ready,
+            "recent_jobs": recent_jobs,
+            "recent_instances": recent_instances,
+            "recent_limit": capped,
+            "updated_at": latest_updated_at,
+        }
+
+    def list_history_jobs_page(
+        self,
+        owner_id: str,
+        *,
+        limit: int = DEFAULT_HISTORY_LIMIT,
+        cursor: str | None = None,
+        state: str | None = None,
+        active_only: bool = False,
+        system: str = "all",
+        include_cleared: bool = False,
+    ) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_HISTORY_LIMIT:
+            raise InvalidCursorError(f"limit 必须在 1 到 {MAX_HISTORY_LIMIT} 之间")
+        system_mode = str(system or "all").strip().lower()
+        if system_mode not in {"all", "exclude", "only"}:
+            raise InvalidCursorError("无效的 system 筛选参数")
+        state_mode, state_values = _normalize_state_filter(state)
+        if active_only:
+            state_mode = "active"
+            state_values = ()
+
+        filter_payload = {
+            "kind": "jobs",
+            "state_mode": state_mode,
+            "states": list(state_values),
+            "system": system_mode,
+            "include_cleared": bool(include_cleared),
+        }
+        f_digest = cursor_filter_digest(filter_payload)
+        cursor_bound = decode_cursor(cursor, f_digest) if cursor is not None and cursor != "" else None
+
+        conditions = [GpuJobRow.owner_id == owner_id]
+        if not include_cleared:
+            conditions.append(self._job_visible_predicate())
+        if state_mode == "active":
+            conditions.append(self._job_active_predicate())
+        elif state_mode == "terminal":
+            conditions.append(
+                and_(
+                    GpuJobRow.state.is_not(None),
+                    func.lower(GpuJobRow.state).in_(tuple(UI_TERMINAL_JOB_STATES)),
+                )
+            )
+        elif state_mode == "exact":
+            conditions.append(
+                and_(
+                    GpuJobRow.state.is_not(None),
+                    func.lower(GpuJobRow.state).in_(state_values),
+                )
+            )
+        if system_mode == "exclude":
+            conditions.append(self._non_system_job_predicate())
+        elif system_mode == "only":
+            conditions.append(self._system_job_predicate())
+        if cursor_bound is not None:
+            cursor_dt, cursor_id = cursor_bound
+            conditions.append(
+                or_(
+                    GpuJobRow.created_at < cursor_dt,
+                    and_(GpuJobRow.created_at == cursor_dt, GpuJobRow.id < cursor_id),
+                )
+            )
+
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.execute(
+                select(*self._job_summary_columns())
+                .where(*conditions)
+                .order_by(GpuJobRow.created_at.desc(), GpuJobRow.id.desc())
+                .limit(limit + 1)
+            ).mappings().all()
+
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        next_cursor = (
+            encode_cursor(page_rows[-1]["created_at"], page_rows[-1]["id"], f_digest)
+            if has_more and page_rows
+            else None
+        )
+        return {
+            "items": [self._job_summary_row(row) for row in page_rows],
+            "next_cursor": next_cursor,
+        }
+
+    def list_history_instances_page(
+        self,
+        owner_id: str,
+        *,
+        limit: int = DEFAULT_HISTORY_LIMIT,
+        cursor: str | None = None,
+        state: str | None = None,
+        active_only: bool = False,
+        include_cleared: bool = False,
+    ) -> dict[str, Any]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_HISTORY_LIMIT:
+            raise InvalidCursorError(f"limit 必须在 1 到 {MAX_HISTORY_LIMIT} 之间")
+        state_mode, state_values = _normalize_state_filter(state)
+        if active_only:
+            state_mode = "active"
+            state_values = ()
+
+        filter_payload = {
+            "kind": "instances",
+            "state_mode": state_mode,
+            "states": list(state_values),
+            "include_cleared": bool(include_cleared),
+        }
+        f_digest = cursor_filter_digest(filter_payload)
+        cursor_bound = decode_cursor(cursor, f_digest) if cursor is not None and cursor != "" else None
+
+        conditions = [GpuInstanceRow.owner_id == owner_id]
+        if not include_cleared:
+            conditions.append(self._instance_visible_predicate())
+        if state_mode == "active":
+            conditions.append(self._instance_active_predicate())
+        elif state_mode == "terminal":
+            conditions.append(
+                or_(
+                    GpuInstanceRow.state.is_(None),
+                    func.lower(GpuInstanceRow.state).notin_(tuple(OVERVIEW_ACTIVE_INSTANCE_STATES)),
+                    self._json_is_true(GpuInstanceRow, "runtime_deleted", strict_bool=False),
+                )
+            )
+        elif state_mode == "exact":
+            conditions.append(
+                and_(
+                    GpuInstanceRow.state.is_not(None),
+                    func.lower(GpuInstanceRow.state).in_(state_values),
+                )
+            )
+        if cursor_bound is not None:
+            cursor_dt, cursor_id = cursor_bound
+            conditions.append(
+                or_(
+                    GpuInstanceRow.created_at < cursor_dt,
+                    and_(GpuInstanceRow.created_at == cursor_dt, GpuInstanceRow.id < cursor_id),
+                )
+            )
+
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.execute(
+                select(*self._instance_summary_columns())
+                .where(*conditions)
+                .order_by(GpuInstanceRow.created_at.desc(), GpuInstanceRow.id.desc())
+                .limit(limit + 1)
+            ).mappings().all()
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
+            items = [
+                self._refresh_live_native_idle_in_session(session, owner_id, self._instance_summary_row(row, owner_id))
+                for row in page_rows
+            ]
+
+        next_cursor = (
+            encode_cursor(page_rows[-1]["created_at"], page_rows[-1]["id"], f_digest)
+            if has_more and page_rows
+            else None
+        )
+        return {
+            "items": items,
+            "next_cursor": next_cursor,
+        }
+
+    # ---- Targeted high-frequency read pushdowns (Batch 2c) -------------------------
+    def get_latest_native_job(self, owner_id: str) -> dict[str, Any] | None:
+        with self.store.db_lock(), self.store.Session() as session:
+            stmt = (
+                select(GpuJobRow)
+                .where(
+                    GpuJobRow.owner_id == owner_id,
+                    self._json_is_true(GpuJobRow, "snapshot", "native_comfy", strict_bool=False),
+                )
+                .order_by(GpuJobRow.created_at.desc(), GpuJobRow.id.desc())
+                .limit(1)
+            )
+            return self._row(session.scalar(stmt))
+
+    def get_latest_native_restart_lease(self, owner_id: str) -> dict[str, Any] | None:
+        restart_created = cast(self._json_text(GpuLeaseRow, "native_restart", "created_at"), Float)
+        with self.store.db_lock(), self.store.Session() as session:
+            stmt = (
+                select(GpuLeaseRow)
+                .where(
+                    GpuLeaseRow.owner_id == owner_id,
+                    self._json_is_not_null(GpuLeaseRow, "native_restart"),
+                    self._json_is_not_null(GpuLeaseRow, "native_restart", "created_at"),
+                )
+                .order_by(restart_created.desc(), GpuLeaseRow.created_at.desc(), GpuLeaseRow.id.desc())
+                .limit(1)
+            )
+            return self._row(session.scalar(stmt))
+
+    def count_instances_by_account(
+        self, owner_id: str, active_states: Collection[str]
+    ) -> dict[str, tuple[int, int]]:
+        active_tuple = tuple(active_states)
+        active_case = (
+            case((GpuInstanceRow.state.in_(active_tuple), 1), else_=0)
+            if active_tuple
+            else literal_column("0")
+        )
+        with self.store.db_lock(), self.store.Session() as session:
+            has_null_account = (
+                session.scalar(
+                    select(GpuInstanceRow.id)
+                    .where(
+                        GpuInstanceRow.owner_id == owner_id,
+                        GpuInstanceRow.account_id.is_(None),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+            if not has_null_account:
+                rows = session.execute(
+                    select(
+                        GpuInstanceRow.account_id.label("account_id"),
+                        func.count(GpuInstanceRow.id).label("total_count"),
+                        func.coalesce(func.sum(active_case), 0).label("active_count"),
+                    )
+                    .where(
+                        GpuInstanceRow.owner_id == owner_id,
+                        GpuInstanceRow.account_id.is_not(None),
+                        GpuInstanceRow.account_id != "",
+                    )
+                    .group_by(GpuInstanceRow.account_id)
+                ).all()
+            else:
+                acct_expr = func.coalesce(GpuInstanceRow.account_id, self._json_text(GpuInstanceRow, "account_id"))
+                rows = session.execute(
+                    select(
+                        acct_expr.label("account_id"),
+                        func.count(GpuInstanceRow.id).label("total_count"),
+                        func.coalesce(func.sum(active_case), 0).label("active_count"),
+                    )
+                    .where(
+                        GpuInstanceRow.owner_id == owner_id,
+                        acct_expr.is_not(None),
+                        acct_expr != "",
+                    )
+                    .group_by(acct_expr)
+                ).all()
+        return {str(acct): (int(total or 0), int(active or 0)) for acct, total, active in rows if acct}
+
+    def list_native_restart_candidate_refs(
+        self, phases: Collection[str], *, batch_size: int = 100
+    ) -> list[dict[str, str | None]]:
+        phase_tuple = tuple(phases)
+        predicates = [self._json_is_true(GpuLeaseRow, "native_restart", "retry_blocked", strict_bool=False)]
+        if phase_tuple:
+            predicates.append(self._json_text(GpuLeaseRow, "native_restart", "phase").in_(phase_tuple))
+        results: list[dict[str, str | None]] = []
+        step = max(1, int(batch_size))
+        offset = 0
+        with self.store.db_lock(), self.store.Session() as session:
+            while True:
+                batch = session.execute(
+                    select(GpuLeaseRow.id, GpuLeaseRow.owner_id)
+                    .where(or_(*predicates))
+                    .order_by(GpuLeaseRow.created_at.desc(), GpuLeaseRow.id.desc())
+                    .limit(step)
+                    .offset(offset)
+                ).all()
+                if not batch:
+                    break
+                results.extend({"id": str(rid), "owner_id": owner} for rid, owner in batch)
+                if len(batch) < step:
+                    break
+                offset += step
+        return results
+
+    def list_ccu_reconciliation_leases(
+        self,
+        owner_id: str,
+        *,
+        active_states: Collection[str],
+        account_ids: Collection[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        acct_expr = func.coalesce(GpuLeaseRow.account_id, self._json_text(GpuLeaseRow, "account_id"))
+        inst_expr = func.coalesce(GpuLeaseRow.instance_id, self._json_text(GpuLeaseRow, "instance_id"))
+        provider_expr = self._json_text(GpuLeaseRow, "provider")
+        conditions = [
+            GpuLeaseRow.owner_id == owner_id,
+            or_(provider_expr.is_(None), provider_expr != "mock"),
+        ]
+        if account_ids is not None:
+            acct_tuple = tuple(str(a) for a in account_ids if a)
+            if not acct_tuple:
+                return []
+            conditions.append(acct_expr.in_(acct_tuple))
+        active_tuple = tuple(active_states)
+        has_any_identifier = or_(
+            self._json_is_not_null(GpuLeaseRow, "tunnel_endpoint"),
+            self._json_is_not_null(GpuLeaseRow, "tunnel_nbh"),
+            self._json_is_not_null(GpuLeaseRow, "tunnel_assign_params", "nbh"),
+            self._json_is_not_null(GpuLeaseRow, "handle", "runtime_name"),
+            self._json_is_not_null(GpuLeaseRow, "handle", "runtime_id"),
+            self._json_is_not_null(GpuLeaseRow, "runtime_id"),
+        )
+        if active_tuple:
+            conditions.append(or_(GpuLeaseRow.state.in_(active_tuple), has_any_identifier))
+        else:
+            conditions.append(has_any_identifier)
+
+        with self.store.db_lock(), self.store.Session() as session:
+            rows = session.execute(
+                select(
+                    GpuLeaseRow.id.label("id"),
+                    GpuLeaseRow.state.label("state"),
+                    acct_expr.label("account_id"),
+                    inst_expr.label("instance_id"),
+                    provider_expr.label("provider"),
+                    self._json_text(GpuLeaseRow, "owner_job_id").label("owner_job_id"),
+                    self._json_text(GpuLeaseRow, "tunnel_endpoint").label("tunnel_endpoint"),
+                    self._json_text(GpuLeaseRow, "tunnel_nbh").label("tunnel_nbh"),
+                    self._json_text(GpuLeaseRow, "tunnel_assign_params", "nbh").label("assign_nbh"),
+                    self._json_nonempty_object(GpuLeaseRow, "tunnel_assign_params").label("has_assign_params"),
+                    self._json_text(GpuLeaseRow, "handle", "runtime_name").label("handle_runtime_name"),
+                    self._json_text(GpuLeaseRow, "handle", "runtime_id").label("handle_runtime_id"),
+                    self._json_text(GpuLeaseRow, "handle", "ready").label("handle_ready"),
+                    self._json_nonempty_object(GpuLeaseRow, "handle").label("has_handle"),
+                    self._json_text(GpuLeaseRow, "runtime_id").label("runtime_id"),
+                    self._json_text(GpuLeaseRow, "allocation_reconciliation").label("allocation_reconciliation"),
+                    self._json_text(GpuLeaseRow, "allocation_confirmed").label("allocation_confirmed"),
+                    self._json_text(GpuLeaseRow, "operation_done").label("operation_done"),
+                )
+                .where(*conditions)
+                .order_by(GpuLeaseRow.created_at.desc())
+            ).mappings().all()
+
+        projected: list[dict[str, Any]] = []
+        for row in rows:
+            item: dict[str, Any] = {
+                "id": row["id"],
+                "state": row["state"],
+                "account_id": row["account_id"],
+                "instance_id": row["instance_id"],
+                "provider": row["provider"],
+                "owner_job_id": row["owner_job_id"],
+                "tunnel_endpoint": row["tunnel_endpoint"],
+                "tunnel_nbh": row["tunnel_nbh"],
+                "runtime_id": row["runtime_id"],
+                "allocation_reconciliation": row["allocation_reconciliation"],
+                "allocation_confirmed": _decode_bool_scalar(row["allocation_confirmed"]),
+                "operation_done": _decode_bool_scalar(row["operation_done"]),
+            }
+            if row["assign_nbh"] or _decode_bool_scalar(row["has_assign_params"]):
+                item["tunnel_assign_params"] = {"nbh": row["assign_nbh"]} if row["assign_nbh"] else {"_present": True}
+            if _decode_bool_scalar(row["has_handle"]):
+                handle_proj: dict[str, Any] = {"_present": True}
+                if row["handle_runtime_name"] is not None:
+                    handle_proj["runtime_name"] = row["handle_runtime_name"]
+                if row["handle_runtime_id"] is not None:
+                    handle_proj["runtime_id"] = row["handle_runtime_id"]
+                h_ready = _decode_bool_scalar(row["handle_ready"])
+                if h_ready is not None:
+                    handle_proj["ready"] = h_ready
+                item["handle"] = handle_proj
+            projected.append(item)
+        return projected
+
+    def list_ccu_active_jobs(
+        self,
+        owner_id: str,
+        *,
+        terminal_states: Collection[str],
+        account_ids: Collection[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        acct_expr = func.coalesce(GpuJobRow.account_id, self._json_text(GpuJobRow, "account_id"))
+        inst_expr = func.coalesce(GpuJobRow.instance_id, self._json_text(GpuJobRow, "instance_id"))
+        provider_expr = self._json_text(GpuJobRow, "provider")
+        term_tuple = tuple(terminal_states)
+        acct_tuple: tuple[str, ...] | None = None
+        if account_ids is not None:
+            acct_tuple = tuple(str(a) for a in account_ids if a)
+            if not acct_tuple:
+                return []
+
+        with self.store.db_lock(), self.store.Session() as session:
+            if term_tuple:
+                candidate_ids = list(
+                    session.scalars(
+                        select(GpuJobRow.id)
+                        .where(GpuJobRow.owner_id == owner_id, GpuJobRow.state.is_(None))
+                        .union_all(
+                            select(GpuJobRow.id).where(
+                                GpuJobRow.owner_id == owner_id,
+                                GpuJobRow.state.is_not(None),
+                                GpuJobRow.state.notin_(term_tuple),
+                            )
+                        )
+                    ).all()
+                )
+                if not candidate_ids:
+                    return []
+                conditions = [
+                    GpuJobRow.owner_id == owner_id,
+                    GpuJobRow.id.in_(candidate_ids),
+                    or_(provider_expr.is_(None), provider_expr != "mock"),
+                ]
+            else:
+                conditions = [
+                    GpuJobRow.owner_id == owner_id,
+                    or_(provider_expr.is_(None), provider_expr != "mock"),
+                ]
+            if acct_tuple is not None:
+                conditions.append(acct_expr.in_(acct_tuple))
+
+            rows = session.execute(
+                select(
+                    GpuJobRow.id.label("id"),
+                    GpuJobRow.state.label("state"),
+                    acct_expr.label("account_id"),
+                    inst_expr.label("instance_id"),
+                    provider_expr.label("provider"),
+                    self._json_text(GpuJobRow, "lease_id").label("lease_id"),
+                )
+                .where(*conditions)
+                .order_by(GpuJobRow.created_at.desc())
+            ).mappings().all()
+
+        return [
+            {
+                "id": row["id"],
+                "state": row["state"],
+                "account_id": row["account_id"],
+                "instance_id": row["instance_id"],
+                "provider": row["provider"],
+                "lease_id": row["lease_id"],
+            }
+            for row in rows
+        ]
+
+    def list_sync_session_candidates(
+        self, owner_id: str, open_instance_ids: Collection[str]
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """Targeted load for ccu.sync_sessions: active or open-segment Colab instances and their leases."""
+        open_tuple = tuple(str(i) for i in open_instance_ids if i)
+        inst_provider = self._json_text(GpuInstanceRow, "provider")
+        inst_scope = (
+            or_(GpuInstanceRow.state.is_(None), GpuInstanceRow.state != "deleted", GpuInstanceRow.id.in_(open_tuple))
+            if open_tuple
+            else or_(GpuInstanceRow.state.is_(None), GpuInstanceRow.state != "deleted")
+        )
+        with self.store.db_lock(), self.store.Session() as session:
+            inst_rows = session.scalars(
+                select(GpuInstanceRow)
+                .where(
+                    GpuInstanceRow.owner_id == owner_id,
+                    inst_provider == "colab",
+                    inst_scope,
+                )
+                .order_by(GpuInstanceRow.created_at.desc())
+            ).all()
+            instances = {row.id: self._row(row) for row in inst_rows}
+            if not instances:
+                return {}, []
+            lease_ids = tuple(
+                {str(item["lease_id"]) for item in instances.values() if isinstance(item.get("lease_id"), str) and item["lease_id"]}
+            )
+            if not lease_ids:
+                return instances, []
+            lease_rows = session.scalars(
+                select(GpuLeaseRow)
+                .where(
+                    GpuLeaseRow.owner_id == owner_id,
+                    GpuLeaseRow.id.in_(lease_ids),
+                )
+                .order_by(GpuLeaseRow.created_at.desc())
+            ).all()
+            return instances, [self._row(row) for row in lease_rows]
