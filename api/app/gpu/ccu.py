@@ -1779,6 +1779,26 @@ def _shift_iso_date(day_str: str, delta_days: int) -> str | None:
         return None
 
 
+def _ledger_json_scalar(session, field: str):
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        return func.json_extract(GpuCcuLedgerRow.data, f"$.{field}")
+    return GpuCcuLedgerRow.data[field].as_string()
+
+
+def _parse_ledger_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+    return None
+
+
 def _ledger_effective_day(row: GpuCcuLedgerRow) -> str:
     sampled = (row.data or {}).get("sampled_at")
     if isinstance(sampled, (int, float)) and not isinstance(sampled, bool):
@@ -1786,23 +1806,45 @@ def _ledger_effective_day(row: GpuCcuLedgerRow) -> str:
     return row.local_date
 
 
-def daily_spend(session, owner, target_date):
+def _ledger_effective_day_values(row_local_date: str, sampled_raw: Any) -> str:
+    sampled = _parse_ledger_float(sampled_raw)
+    if sampled is not None:
+        return local_date(sampled)
+    return row_local_date
+
+
+def daily_spend_breakdown(session, owner, target_date) -> tuple[float, dict[str, float]]:
+    """Compute today's total and per-account ledger debits using projected scalars over a +/-1 day window."""
     ledger = GpuCcuLedgerRow
     prev_day = _shift_iso_date(target_date, -1)
     next_day = _shift_iso_date(target_date, 1)
     day_window = tuple(d for d in (prev_day, target_date, next_day) if d)
-    rows = session.scalars(
-        select(ledger).where(
+    rows = session.execute(
+        select(
+            ledger.account_id,
+            ledger.local_date,
+            _ledger_json_scalar(session, "sampled_at"),
+            _ledger_json_scalar(session, "delta_spent"),
+        ).where(
             ledger.owner_id == owner,
             ledger.local_date.in_(day_window) if day_window else ledger.local_date == target_date,
             ledger.state.in_(("spend", "adjustment")),
         )
-    )
+    ).all()
     spent = 0.0
-    for row in rows:
-        if _ledger_effective_day(row) == target_date:
-            spent += float((row.data or {}).get("delta_spent") or 0.0)
-    return round(spent, 6)
+    by_account: dict[str, float] = {}
+    for account_id, row_local_date, sampled_raw, delta_raw in rows:
+        if _ledger_effective_day_values(row_local_date, sampled_raw) == target_date:
+            units = _parse_ledger_float(delta_raw) or 0.0
+            spent += units
+            if account_id:
+                by_account[account_id] = by_account.get(account_id, 0.0) + units
+    return round(spent, 6), {acct: round(total, 6) for acct, total in by_account.items()}
+
+
+def daily_spend(session, owner, target_date):
+    spent, _ = daily_spend_breakdown(session, owner, target_date)
+    return spent
 
 
 def sessions_page(
@@ -2566,5 +2608,75 @@ def usage_summary(repo, owner):
                 row["units_actual"] - (row.get("units_estimate", row.get("units")) or 0) for row in legacy_measured
             ), 6) if legacy_measured else None,
         },
+        "ccu": {**summarize(ccu_values), "snapshots": ccu_values, "anomalies": anomalies},
+    }
+
+
+def usage_overview(repo, owner, *, now: float | None = None):
+    """Lightweight usage overview for periodic polling (/api/gpu/overview/usage).
+
+    Returns per-account balances & sampling timestamps, today's CU debits,
+    guard/fuse status, active runtime count, and anomalies without loading
+    full historical ledger, daily history, or session lists.
+    """
+    from .cu_guard import CuGuardService
+
+    moment = time.time() if now is None else float(now)
+    date_str = local_date(moment)
+    values = snapshots(repo, owner)
+    guard_service = CuGuardService(repo, lambda: moment)
+    with repo.store.db_lock(), repo.store.Session() as session:
+        anomalies = setting(session, f"cu-anomalies:{owner}").get("items", [])
+        today_ledger_cu, today_by_account = daily_spend_breakdown(session, owner, date_str)
+        guard = guard_service.state_in(session, owner, today=today_ledger_cu)
+        active_count = int(
+            session.scalar(
+                select(func.count())
+                .select_from(GpuLeaseRow)
+                .where(GpuLeaseRow.owner_id == owner, GpuLeaseRow.state != "deleted")
+            )
+            or 0
+        )
+    below = {row["account_id"] for row in guard["hard_tripped_accounts"]}
+    ccu_values = {
+        key: value
+        for key, value in values.items()
+        if value.get("colab_connected")
+        or value.get("colab_auth_state") in UNHEALTHY
+        or value.get("sampled_at") is not None
+    }
+    recent_native_workflow = None
+    try:
+        from . import native_output_attribution
+
+        recent_native_workflow = native_output_attribution.get_recent_native_workflow(repo, owner)
+    except Exception:
+        recent_native_workflow = None
+    return {
+        "timezone": settings.studio_timezone,
+        "local_date": date_str,
+        "today_actual_cu": guard["today_actual_cu"],
+        "active_runtimes": active_count,
+        "daily_limit": guard["daily_limit_cu"],
+        "recent_native_workflow": recent_native_workflow,
+        "guard": guard,
+        "accounts": [
+            {
+                "account_id": key,
+                "alias": value.get("alias"),
+                "balance": value.get("balance"),
+                "rate_hourly": value.get("rate_hourly"),
+                "assignments": value.get("assignments"),
+                "sampled_at": value.get("sampled_at"),
+                "error": value.get("error"),
+                "below_floor": key in below,
+                "colab_connected": bool(value.get("colab_connected")),
+                "colab_auth_state": value.get("colab_auth_state"),
+                "colab_auth_subreason": value.get("colab_auth_subreason"),
+                "balance_stale": value.get("balance_stale"),
+                "today_actual_cu": round(today_by_account.get(key, 0.0), 6),
+            }
+            for key, value in values.items()
+        ],
         "ccu": {**summarize(ccu_values), "snapshots": ccu_values, "anomalies": anomalies},
     }

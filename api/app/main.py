@@ -34,7 +34,7 @@ from .drive_storage_routes import router as drive_storage_router
 from .gpu.compute import GpuConfig, MockColabProvider
 from .gpu.google import GoogleAuthStateError, GoogleError
 from .gpu.rates import dynamic_rate_map, resolve_rate_info
-from .gpu.repository import Repository
+from .gpu.repository import DEFAULT_HISTORY_LIMIT, InvalidCursorError, Repository
 from .gpu.scheduler import Scheduler
 from .history_routes import router as history_router
 from .imgbed_routes import router as imgbed_router
@@ -50,7 +50,7 @@ from .native_routes import router as native_router
 from .oauth_config_routes import router as oauth_config_router
 from .oidc import auth_config_payload
 from .oidc import router as oidc_router
-from .presenters import public_asset, public_job
+from .presenters import public_asset, public_job, public_job_summary, public_overview
 from .prompt_library_routes import router as prompt_library_router
 from .recovery_routes import router as recovery_router
 from .reverse_routes import hf_settings_router as reverse_hf_settings_router
@@ -72,6 +72,12 @@ def usage(st, owner):
     from .gpu.ccu import usage_summary
 
     return usage_summary(Repository(st), owner)
+
+
+def usage_overview(st, owner):
+    from .gpu.ccu import usage_overview as ccu_usage_overview
+
+    return ccu_usage_overview(Repository(st), owner)
 
 
 @asynccontextmanager
@@ -472,6 +478,61 @@ _TERMINAL_JOB_STATES = {
     "blocked",
 }
 _FAILED_JOB_STATES = {"failed", "failed_final", "cancelled", "cancelled_local", "blocked"}
+
+
+@router.get("/overview")
+def gpu_overview(
+    request: Request,
+    recent_limit: int = DEFAULT_HISTORY_LIMIT,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    if recent_limit < 1 or recent_limit > DEFAULT_HISTORY_LIMIT:
+        raise APIError("INVALID_PARAMETER", f"recent_limit 必须在 1 到 {DEFAULT_HISTORY_LIMIT} 之间", 400)
+    data = Repository(st).get_overview_summary(user["id"], recent_limit=recent_limit)
+    return ok(public_overview(data), request)
+
+
+@router.get("/overview/usage")
+def gpu_overview_usage(
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    return ok(usage_overview(st, user["id"]), request)
+
+
+@router.get("/history/jobs")
+def history_jobs(
+    request: Request,
+    limit: int = DEFAULT_HISTORY_LIMIT,
+    cursor: str | None = None,
+    state: str | None = None,
+    active_only: bool = False,
+    system: str = "all",
+    include_cleared: bool = False,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    try:
+        page = Repository(st).list_history_jobs_page(
+            user["id"],
+            limit=limit,
+            cursor=cursor,
+            state=state,
+            active_only=active_only,
+            system=system,
+            include_cleared=include_cleared,
+        )
+    except InvalidCursorError as exc:
+        raise APIError("INVALID_CURSOR", str(exc), 400) from exc
+    return ok(
+        {
+            "items": [public_job_summary(item) for item in page["items"]],
+            "next_cursor": page["next_cursor"],
+        },
+        request,
+    )
 
 
 @router.get("/jobs")

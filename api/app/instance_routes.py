@@ -10,8 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .common import APIError, current_user, ok
 from .gpu.instances import AllocationError, InstanceConflict, InstanceServiceError
+from .gpu.repository import DEFAULT_HISTORY_LIMIT, InvalidCursorError
 from .job_history import safe_log
-from .presenters import public_job
+from .presenters import public_instance_summary, public_job
 
 router = APIRouter(prefix="/api/gpu")
 
@@ -132,6 +133,36 @@ def _related(request: Request, instance_id: str, owner: str):
 
 def _public_job_item(job: dict):
     return _safe_public(public_job(job))
+
+
+@router.get("/history/instances")
+def history_instances(
+    request: Request,
+    limit: int = DEFAULT_HISTORY_LIMIT,
+    cursor: str | None = None,
+    state: str | None = None,
+    active_only: bool = False,
+    include_cleared: bool = False,
+    user=Depends(current_user),
+):
+    try:
+        page = _repo(request).list_history_instances_page(
+            user["id"],
+            limit=limit,
+            cursor=cursor,
+            state=state,
+            active_only=active_only,
+            include_cleared=include_cleared,
+        )
+    except InvalidCursorError as exc:
+        raise APIError("INVALID_CURSOR", str(exc), 400) from exc
+    return ok(
+        {
+            "items": [_safe_public(public_instance_summary(item)) for item in page["items"]],
+            "next_cursor": page["next_cursor"],
+        },
+        request,
+    )
 
 
 @router.get("/instances")
