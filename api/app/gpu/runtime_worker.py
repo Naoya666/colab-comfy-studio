@@ -4406,7 +4406,7 @@ def _local_native_sync_check(native_root: Path) -> tuple[bool, str | None]:
         state = _http_json("http://127.0.0.1:8188/studio_native/state?fresh=1", timeout=8)
         if not isinstance(state, dict):
             return False, "native_state_malformed"
-        if state.get("busy") is not False:
+        if state.get("busy") is not False and state.get("busy_reason") != "drive":
             return False, f"native_state_busy:{state.get('busy_reason') or 'unknown'}"
         plugins = state.get("plugins")
         if isinstance(plugins, dict):

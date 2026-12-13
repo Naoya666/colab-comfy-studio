@@ -797,3 +797,26 @@ def test_native_relay_allows_sync_drain_and_sync_completions():
     # Legacy index endpoint is retired and must not be forwarded
     assert native_relay.POST_PATHS.fullmatch("studio_native/index") is None
 
+
+def test_local_native_sync_check_waits_for_drive_drain_when_busy_reason_is_drive(tmp_path, monkeypatch):
+    """When /studio_native/state reports busy_reason='drive', teardown must flush 5573 instead of aborting early."""
+    native_root = tmp_path / "native"
+    native_root.mkdir()
+    monkeypatch.setattr(runtime_worker, "_native_open_writes", lambda _w: False)
+
+    def fake_http_json(url: str, timeout: float = 5):
+        if url.endswith("/queue"):
+            return {"queue_running": [], "queue_pending": []}
+        if "/studio_native/state" in url:
+            return {"busy": True, "busy_reason": "drive", "plugins": {"durable": True, "backup_failed": False}}
+        raise AssertionError(url)
+
+    waited = []
+    monkeypatch.setattr(runtime_worker, "_http_json", fake_http_json)
+    monkeypatch.setattr(runtime_worker, "_wait_drive_sync_drained", lambda nroot, timeout=15.0: waited.append(timeout) or None)
+
+    ok, reason = runtime_worker._local_native_sync_check(native_root)
+    assert ok is True and reason is None
+    assert len(waited) == 1
+
+
