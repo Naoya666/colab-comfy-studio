@@ -1,7 +1,7 @@
 # 原生 ComfyUI 去 FUSE / 去 rclone：Google Drive API v3 持久化改造设计与实施计划
 
-> **状态**：实施中（Phase 0 / Phase 1 / Phase 2 / Phase 2.5 / Phase 3 / Phase 4 / Phase 5 已完成，待进入 Phase 6；最后更新：2026-12-12）  
-> **实施分支**：`feat/native-drive-api-sync`（基于 `main` `153ea04` / `v0.5.3`）  
+> **状态**：已完成（Phase 0 ~ Phase 6 全部验收通过并发布生产；最后更新：2026-12-13）  
+> **实施分支**：`feat/native-drive-api-sync`（已合并至 `main` `48cbfa2` 并部署生产 `v0.5.3-48cbfa2`）  
 > **关联故障记录**：`/home/dev/workspace/infra/issues/bero-colab-l4-reclaim-20261212.md`
 
 ---
@@ -382,8 +382,8 @@ CREATE INDEX idx_upload_jobs_relpath ON upload_jobs(relpath, state);
 | **Phase 2.5** | **真实 L4 无挂载最小启动验证（新增）** | ✅ 已通过（`7763fdb`） | **0.5 天** | 独立 Canary Studio 双账号真实 NVIDIA L4 无 `fuse3`、无 `rclone` 持续存活 > 30 分钟未被回收，验证记录见下文 |
 | **Phase 3** | 本地工作目录与 SQLite 持久化同步守护 `native_drive_sync.py` | ✅ 已完成（`086735e`） | 2 天 | SQLite WAL 队列、崩溃幂等恢复、SQLite 快照上传、防半写、`input/` 双阈值磁盘保护、`5573` Bearer 鉴权、`native_models.py` 对接 + 完整单测 |
 | **Phase 4** | 全链路停机排空、探针、Watchdog、清理与精确归因 | ✅ 已完成（`12c7d83`） | 2 天 | `instance_routes.py` / `native.py` / `scheduler.py` / `scheduler_watchdog.py` 统一接入 `ensure_native_drained()`；`runtime_worker.py` 与 `native_runtime.py` 彻底去 `5572`/`rclone`/`fuse3`；`native_outputs.py` 补 `appProperties` 与 `by_file_id` 双轨归因；后端全量 pytest 通过 |
-| **Phase 5** | `drive_mount` 收敛、前端同步状态与 CLI/文档更新 | ✅ 已完成 | 1 天 | 旧 `drive_mount` 平滑迁移至 `local`；前端展示待同步数/失败数/最近同步时间；CLI 兼容；更新 `NATIVE_COMFYUI.md` 与 `RUNTIME_PROTOCOL.md` |
-| **Phase 6** | 独立 Canary Studio 真实 L4 生产前全量验收 | 待开始 | 1 天 | 见下方 7 项端到端验收清单全部通过后，再合入 `main` 部署生产 |
+| **Phase 5** | `drive_mount` 收敛、前端同步状态与 CLI/文档更新 | ✅ 已完成（`57c0730`） | 1 天 | 旧 `drive_mount` 平滑迁移至 `local`；前端展示待同步数/失败数/最近同步时间；CLI 兼容；更新 `NATIVE_COMFYUI.md` 与 `RUNTIME_PROTOCOL.md` |
+| **Phase 6** | 独立 Canary Studio 真实 L4 生产前全量验收与生产切换 | ✅ 已通过（`48cbfa2`） | 1 天 | 7 项端到端验收全部通过、5 项真机边界问题已修复并补测、零污染复核通过，已合并 `main` 并完成生产首启出图复核 |
 
 ### Phase 2.5 真实 L4 无挂载验收记录（2026-12-12）
 
@@ -411,17 +411,40 @@ CREATE INDEX idx_upload_jobs_relpath ON upload_jobs(relpath, state);
 - [x] **Canary 彻底清理与生产健康**：已拆除 `colab-gpu-studio-canary` 容器/网络、删除 `/opt/colab-gpu-studio-canary` 及临时镜像 `colab-gpu-studio:canary-p25`；生产 Studio（`v0.5.2-f36b853`，`127.0.0.1:8788`）健康检查 `200` 未受影响。
 - **验收结论**：彻底去除 `fuse3` 与 `rclone mount` 后，真实 Colab L4 原生 ComfyUI 在双账号下均恢复 > 30 分钟长时稳定运行，且纯 Drive API v3 插件备份/恢复与 `env-cache` 命中端到端跑通，正式具备进入 **Phase 3** 的全部前提。
 
-### Phase 6 独立 Canary 端到端验收清单
+### Phase 6 独立 Canary 端到端验收与生产切换记录（2026-12-13）
 
-使用独立部署的 Canary Studio（独立 DB、独立缓存、`NATIVE_DRIVE_SUBDIR=native-comfy-canary`，生产 `models/` 只读），在真实 Colab L4 上逐项验证（每轮结束后确认释放测试 GPU）：
+使用独立部署的 Canary Studio（`colab-gpu-studio-canary`，监听 `127.0.0.1:18788`，独立网段 `10.231.99.0/24`，热备份脱敏 SQLite，不接入 `ai-net`/`sillytavern`/`studio-comfy`，`NATIVE_DRIVE_SUBDIR=native-comfy-canary`，`is_models_readonly() == True`），在真实 Colab NVIDIA L4 上逐项完成 7 项验收：
 
-1. **长时稳定运行**：双账号真实 L4 启动原生 ComfyUI，确认 VM 无 `fuse3`/`rclone` 进程，稳定运行 ≥ 30 分钟不被回收。
-2. **出图与防覆盖 + 精确归因**：连续生成 PNG 图片与大视频，验证 0s 触发上传、Drive `native-comfy-canary/output/` 立即入库、MD5 校验一致、画廊 `appProperties` 归因准确；重开新 VM 再次生成 `ComfyUI_00001_.png`，核对历史同名旧图未被覆盖或移入回收站且两张图各自归因不串台。
-3. **工作流与输入素材**：画布保存/修改工作流、Studio 导入预热工作流、上传参考图；正常停机后重开新 VM，核对 `user/`、`warmup/`、`input/` 完整恢复且生产 `native-comfy/` 零变动。
-4. **插件与 `env-cache`**：安装自定义节点、验证后台归档与 `env-cache` 上传、重开新 VM 命中缓存恢复。
-5. **全链路停机排空演练**：在作品正在上传时分别触发「实例中心手动停止」与「域转移」，验证 SSH 未被提前关闭、系统等待排空完成后再释放 GPU，无数据丢失；模拟同步失败时验证 Fail-Closed 转入 `quarantined`。
-6. **崩溃与异常恢复演练**：在上传中途强杀 `native_drive_sync.py`，验证 `watchdog.py` 拉起新进程后按 SQLite `pregen_file_id` + `308`/`Range` 续传且**不产生重复文件**；模拟 VM 强行回收，验证已标持久化作品完整、画廊无损坏文件且漏掉的归因可由 `appProperties` 补偿。
-7. **生产切换**：7 项全部通过后，合并 `feat/native-drive-api-sync` 到 `main`，按默认 `NATIVE_DRIVE_SUBDIR=native-comfy` 发布并复核生产首启出图。
+#### 1. 真机验收发现并即刻闭环的 5 项边界修复（均已补齐单测，全量 `ruff` + `1594 passed`）
+1. **`upsert_by_file_id` 快速覆写 `pregen_id` 兼容**（`833f087`）：新建可变文件（如画布工作流）在首次上传落地 `pregen_file_id` 后、重试前被本地迅速覆写（v1→v2）时，改为原地 `PATCH` 更新已落地的 `pregen_file_id`，避免反复触发 `DriveChecksumError`。
+2. **同路径后续成功自动覆盖历史 `failed` 记录**（`833f087`）：`SyncQueueStore.mark_job_completed()` 将同 `relpath` 的历史 `failed` 行标为 `superseded`，防止已被新上传覆盖的旧失败持续污染 `errored_files` 与停机排空判定。
+3. **`input_hydrate` 状态跨 `hydrate`/`serve` 子进程持久化**（`833f087`）：新增 `sync_meta` 表持久化开机预热统计，使 `serve` 守护与状态卡片准确展示 `boot_completed=true` 及实际恢复计数。
+4. **`watchdog.py` 拉起同步守护的 `sync_args` 规范化**（`bd80b23`、`ba595a4`）：`native_drive_sync.py` 写 `sync-state.json` 及 `native_runtime.py` 写 `state.json`/`watchdog.py` 均保留/补齐 `sys.executable` 前缀，彻底修复 `native_drive_sync.py` 被强杀后 `execve` 报 `PermissionError` 无法自愈的问题。
+5. **容器间内部 SSH 中继路径放行与长超时 + 域转移等待排空**（`4142375`、`48cbfa2`）：`native_relay.py` 白名单补充 `POST studio_native/sync/drain`（含 195s 长读取超时）与 `GET studio_native/sync/completions`，修复多容器下 `worker`/`watchdog` 调用排空返回 404 的问题；`runtime_worker._local_native_sync_check()` 在 `busy_reason == "drive"` 时先等待 `_wait_drive_sync_drained()` 完成而非提前中止。
+
+#### 2. 七项端到端验收结果
+
+- [x] **1. 长时稳定运行**：
+  - 账号 1（`26153643`，`gpu-l4-s-ass1a1-20enobf9yxqez`，`NVIDIA L4 23034 MiB`）：79s 就绪，持续稳定运行 **30m 51s**（27/27 次 60s 采样全绿，`colab_count=1` 零回收）；实机核验 `fuse3=false`、`which rclone=null`、`fuse_mounts=[]`、`sync-token`/`drive-auth.json` 权限 `0600`、`sync-token` 未泄露至 ComfyUI 环境变量、`5573` 无鉴权返回 `401`、SQLite `WAL`。
+  - 账号 2（`2a67d49a`，`gpu-l4-s-ase1b1-9012hmaagpu0`，`NVIDIA L4 23034 MiB`）：修复镜像启动，持续稳定运行 **30m 23s**（29/29 次 60s 采样全绿，`colab_count=1` 零回收），实机零 `fuse3` / 零 `rclone`。
+- [x] **2. 出图与防覆盖 + 精确归因**：
+  - 账号 1 生成 `ComfyUI_00001_.png`（红，`1JsXf2I-6pZ0Q9AZEwMFWF_AFw5Zle_zk`，MD5 `d8f4a42635c7d21a9faa73946d98b4e2`）、`p6_vid_00001_.mp4`（`1u-LeX4ONIvI0jhuG9s57_CXn1DiI4TLx`）与 96.5 MiB 大视频（`1fP-Bc0p9J0TE0FT10iIhpX3TdCRZY-8s`），0s 入队直传，MD5 与 `appProperties`（`st_l`/`st_rh`/`st_u`）均完整。
+  - 账号 2 重开新 VM 再次生成同名 `ComfyUI_00001_.png`（蓝，`12sgnBa9RClnqSDQnaOVmxp9lMLRuEyhg`，MD5 `179d426226e934846247b11aa33477b0`），核对旧红图未被覆盖且 `trashed=false`；画廊同时展示两张同名图，分别精确归因至 `warmup:p6_png_red.json` 与 `warmup:p6_png_blue.json`，零串台。
+- [x] **3. 工作流与输入素材**：
+  - 画布保存并修改 `p6_canvas_wf.json`（v1→v2）、快速覆写 `p6_rapid_edit.json`（v1→2.5s→v2 原地 PATCH 单文件无错误）、导入预热工作流、上传参考图 `p6_ref_input.png`（MD5 `1078490b5f7d68b500da05afabb15c92`）；重开账号 2 VM 后 `user/`、`warmup/`、`input/` 全部字节一致恢复、`output/` 开机不拉历史字节、`input_hydrate.boot_completed=true`。
+- [x] **4. 插件与 `env-cache`**：
+  - 账号 1 安装自定义节点 `p6_canary_node`（含 `requirements.txt: tabulate==0.9.0`），后台经纯 Drive API v3 归档至 `native-comfy-canary/plugins/`（`durable=true`）；账号 2 启动自动恢复并安装依赖、上传新 `env-cache`（`deps2846543bce82ed2d`）且 `/object_info/P6CanaryNode` 返回 `200`；账号 1 第二轮启动 7.6s 直接命中 `env-cache` 跳过依赖安装。
+- [x] **5. 全链路停机排空演练**：
+  - **手动停止**：账号 2 在 64 MiB 文件（`p6_stop_drain_64m.mp4`）上传中途触发正常停止，SSH 未提前关闭，经 `native_relay` 完成 `/studio_native/sync/drain` 并记录 `native_sync_drained_at` 后再释放 GPU（`colab_count=0`），Drive 文件 MD5 `a7b28f7864012500da874013aeb1080b` 零丢数。
+  - **域转移**：32 MiB 上传中途经 `ensure_native_drained()` 与 `runtime_worker.run_teardown()` 完成排空并清理 `/content/ai-studio/native`，MD5 `438fb3de6cf9e908a134689eed4389ea` 完整落地。
+  - **同步失败 Fail-Closed**：账号 1 实测正常停止遇到排空异常转入 `quarantined`（GPU 保持存活不误删），二次确认 `force_stop` 后安全释放；修复 `native_relay` 后在 `worker` 容器内注入 `state='failed'` 实测 `_drain_remote()` 准确经中继返回 `('errored', 'errored_files')`。
+- [x] **6. 崩溃与异常恢复演练**：
+  - **上传中途强杀续传**：账号 2 在 32 MiB 视频上传至 `8,388,608` 字节时直接 `SIGKILL` 同步守护（`pid 1508`），无任何人工介入，`watchdog.py` 自动拉起新进程（`pid 2215`，`sync_restarts=1`），经 `308`/`Range` 续传至 `33,554,432` 字节完成，Drive 仅存在单一文件 `102-orNMlTP1O3lmj0747UVvVyEVn2BOI`（MD5 `2e528ce46b6c0ae2a1e0232643d2a31d`、零重复）。
+  - **强行回收与 `appProperties` 补偿**：在所有 VM 均已终止且清空 `by_file_id` 条目后，刷新画廊成功通过 Drive 文件的 `appProperties`（`st_l` + `st_rh`）自动补偿回填 `12sgnBa9RClnqSDQnaOVmxp9lMLRuEyhg` 归因至 `warmup:p6_png_blue.json`（`bound_via=app_properties_lease`）。
+- [x] **7. 零污染核验与生产切换**：
+  - 前后对比确认生产 `AI-Studio/owner/native-comfy/`（全部 8 个子目录）与 `models/` 100% 零变动；彻底拆除 Canary 容器、网络、目录与临时镜像；`feat/native-drive-api-sync` 合并至 `main`（`48cbfa2`）并推送远端。
+  - `bero` 生产先完成 SQLite 热备（`backups/studio.db.pre-48cbfa2`）与 `docker-compose.yml` 备份，升级发布 `colab-gpu-studio:v0.5.3-48cbfa2`（全部 5 个服务健康，`NATIVE_DRIVE_SUBDIR=native-comfy`）。
+  - **生产首启与出图复核**：账号 1 真实 L4 生产首启 222.3s 就绪（无 `fuse3`/无 `rclone`，成功拉回生产 `user/` 367 文件、`warmup/` 11 文件、`input/` 7 文件及 35 个生产自定义节点与 `env-cache`，`drive_sync.ok=true`）；实测生成 `prod_p6_smoke_00001_.png` 立即入库并出现在生产画廊（`1ATmEosuU3VF8nMh1NC-znWx8PM72XRv2`，MD5 `ac88c7dead9f862249ee9ee62cdfb87b` 一致），随后清理测试图并正常排空停机释放（`native_sync_drained_at` 已记录，双账号 Colab 分配归零）。
 
 ---
 
