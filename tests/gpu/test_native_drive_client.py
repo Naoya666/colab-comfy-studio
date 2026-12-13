@@ -1012,3 +1012,36 @@ def test_redirect_handler_blocks_non_google_and_strips_auth_cross_subdomain():
     assert all(k.lower() != "authorization" for k in redir_req.headers)
     assert all(k.lower() != "authorization" for k in redir_req.unredirected_hdrs)
 
+
+def test_upsert_by_file_id_patches_landed_pregen_id_when_local_file_edited_before_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """If pregen_id already landed v1 on Drive and local mutable file changed to v2 before retry, PATCH in-place."""
+    mock_drive = MockDriveV3()
+    mock_drive.install_urllib(monkeypatch)
+    ids = mock_drive.seed_native_layout("owner-1")
+    client = _make_client(mock_drive, ids["owner"])
+
+    pregen_id = client.generate_ids(1)[0]
+    wf = tmp_path / "rapid_edit.json"
+    v1_bytes = b'{"rev": 1}'
+    wf.write_bytes(v1_bytes)
+    # Simulate attempt 1 already created pregen_id with v1 bytes on Drive
+    mock_drive.put_file("rapid_edit.json", ids["workflows"], v1_bytes, file_id=pregen_id, mime="application/json")
+
+    # User rapidly edits local file to v2 (different size & MD5) before attempt 2 retries with same pregen_id
+    v2_bytes = b'{"rev": 2, "extra": "modified_before_retry"}'
+    wf.write_bytes(v2_bytes)
+
+    res = client.upsert_by_file_id(
+        "user/default/workflows/rapid_edit.json",
+        wf,
+        pregen_id=pregen_id,
+    )
+    assert res["id"] == pregen_id
+    assert res["_action"] == "updated"
+    assert res["_conflict"] is False
+    assert mock_drive.get_bytes(pregen_id) == v2_bytes
+    assert len(mock_drive.children(ids["workflows"])) == 1
+
+

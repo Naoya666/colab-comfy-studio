@@ -1763,16 +1763,35 @@ class NativeDriveClient:
         # Case 2: crash recovery if pregen_id was already created before
         if pregen_id:
             validated_pregen = validate_file_id(pregen_id, label="pregen_id")
-            landed = self._check_pregen_already_landed(
-                validated_pregen,
-                expected_md5=local_md5,
-                expected_size=local_size,
-                relpath=norm,
-            )
-            if landed is not None:
-                out = dict(landed)
+            existing_pregen = self.get_file_metadata(validated_pregen)
+            if existing_pregen is not None:
+                if existing_pregen.get("trashed") is True:
+                    raise DriveConflictError(f"Pre-generated file ID {validated_pregen} already exists in trash")
+                if _matches_local(existing_pregen):
+                    out = dict(existing_pregen)
+                    out["_conflict"] = False
+                    out["_action"] = "created"
+                    return out
+                # Mutable file was edited locally after this job's pregen_id already landed on Drive:
+                # PATCH the pregen_id file in-place to the current local content instead of raising
+                # DriveChecksumError forever on retries.
+                updated = self._patch_resumable_file(
+                    str(existing_pregen["id"]),
+                    norm,
+                    src,
+                    local_md5=local_md5,
+                    local_size=local_size,
+                    mime_type=mime,
+                    app_props=validated_props,
+                    session_uri=None,
+                    offset=0,
+                    chunk_size=chunk_size,
+                    on_session_created=on_session_created,
+                    on_chunk_confirmed=on_chunk_confirmed,
+                )
+                out = dict(updated)
                 out["_conflict"] = False
-                out["_action"] = "created"
+                out["_action"] = "updated"
                 return out
 
         # Case 3: lookup existing non-trashed file(s) at relpath to prevent duplicate copies

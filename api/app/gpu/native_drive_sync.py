@@ -632,6 +632,12 @@ CREATE TABLE IF NOT EXISTS input_backfill_queue (
     sort_order INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -1040,6 +1046,15 @@ class SyncQueueStore:
                 """,
                 (drive_file_id, now, job_id),
             )
+            # Clear any older failed attempts for the same relpath now that a newer upload succeeded.
+            self._conn.execute(
+                """
+                UPDATE upload_jobs
+                SET state = 'superseded', last_error = NULL, updated_at = ?
+                WHERE relpath = ? AND state = 'failed' AND job_id != ?
+                """,
+                (now, relpath, job_id),
+            )
             if update_baseline and drive_file_id:
                 target_rel = normalize_relpath(baseline_relpath or relpath)
                 self._conn.execute(
@@ -1204,10 +1219,39 @@ class SyncQueueStore:
     def get_last_error(self) -> str | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT last_error FROM upload_jobs WHERE last_error IS NOT NULL AND state != 'completed' "
+                "SELECT last_error FROM upload_jobs WHERE last_error IS NOT NULL AND state NOT IN ('completed', 'superseded') "
                 "ORDER BY updated_at DESC LIMIT 1"
             ).fetchone()
             return str(row["last_error"]) if row is not None and row["last_error"] else None
+
+    def set_meta(self, key: str, value: Any) -> None:
+        now = float(self._clock())
+        raw = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO sync_meta (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (str(key), raw, now),
+            )
+            self._conn.commit()
+
+    def get_meta(self, key: str) -> Any:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM sync_meta WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+            if row is None or not row["value_json"]:
+                return None
+            try:
+                return json.loads(str(row["value_json"]))
+            except ValueError:
+                return None
 
     def get_completions(self, *, since_seq: int = 0, limit: int = 100) -> list[dict[str, Any]]:
         lim = max(1, min(int(limit), 1000))
@@ -1576,6 +1620,12 @@ class NativeDriveSyncDaemon:
             "max_bytes": self.input_hydrate_max_bytes,
             "min_free_bytes": self.min_free_bytes,
         }
+        saved_hydrate = self.store.get_meta("input_hydrate")
+        if isinstance(saved_hydrate, dict):
+            self._input_hydrate.update(saved_hydrate)
+            self._input_hydrate["max_bytes"] = self.input_hydrate_max_bytes
+            self._input_hydrate["min_free_bytes"] = self.min_free_bytes
+            self._input_hydrate["pending_backfill"] = self.store.count_pending_backfill()
 
         self._http_server: _SyncHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
@@ -1804,6 +1854,8 @@ class NativeDriveSyncDaemon:
                     "min_free_bytes": self.min_free_bytes,
                 }
             )
+            hydrate_snapshot = dict(self._input_hydrate)
+        self.store.set_meta("input_hydrate", hydrate_snapshot)
 
         summary.update(
             {
@@ -1880,6 +1932,8 @@ class NativeDriveSyncDaemon:
             self._input_hydrate["hydrated_count"] = int(self._input_hydrate.get("hydrated_count") or 0) + 1
             self._input_hydrate["hydrated_bytes"] = current_bytes + int(res["size"])
             self._input_hydrate["pending_backfill"] = self.store.count_pending_backfill()
+            hydrate_snapshot = dict(self._input_hydrate)
+        self.store.set_meta("input_hydrate", hydrate_snapshot)
         self._publish_status_file()
         return True
 

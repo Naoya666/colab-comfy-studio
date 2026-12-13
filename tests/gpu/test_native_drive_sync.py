@@ -1319,3 +1319,66 @@ def test_delete_rejects_symlink_inside_warmup_and_cli_subcommands_work(
     finally:
         daemon.stop()
 
+
+def test_superseded_failed_job_clears_errored_count_and_hydrate_meta_persists(tmp_path: Path):
+    """Completing a newer job for the same relpath supersedes stale failed rows, and hydrate status persists across processes."""
+    mock_drive = MockDriveV3(enforce_auth=True)
+    ids = mock_drive.seed_native_layout("owner-1")
+    mock_drive.put_file("seed_ref.png", ids["input"], b"\x89PNG-ref-data", mime="image/png")
+
+    root = tmp_path / "root"
+    daemon1 = NativeDriveSyncDaemon(root, _make_client(mock_drive, ids["owner"]), port=0, file_settle_sec=0.02)
+    try:
+        summary = daemon1.hydrate(concurrency=1)
+        assert summary["input_hydrated_count"] == 1
+    finally:
+        daemon1.stop()
+
+    # Fresh daemon (simulating `hydrate` -> `serve` subprocess handoff) inherits boot_completed=True
+    daemon2 = NativeDriveSyncDaemon(root, _make_client(mock_drive, ids["owner"]), port=0, file_settle_sec=0.02)
+    try:
+        st = daemon2.get_status()
+        assert st["input_hydrate"]["boot_completed"] is True
+        assert st["input_hydrate"]["hydrated_count"] == 1
+
+        # Simulate a stale failed job followed by a succeeding job for the same relpath
+        ws = daemon2.ensure_local_workspace()
+        wf = ws / "user" / "default" / "workflows" / "edit.json"
+        wf.parent.mkdir(parents=True, exist_ok=True)
+        wf.write_bytes(b'{"v": 1}')
+        st1 = wf.stat()
+        old_id, _, _ = daemon2.store.enqueue_job(
+            relpath="user/default/workflows/edit.json",
+            category="user",
+            op="upsert",
+            local_mtime_ns=st1.st_mtime_ns,
+            local_size=st1.st_size,
+            local_md5=hashlib.md5(b'{"v": 1}').hexdigest(),
+        )
+        daemon2.store.mark_job_retry_or_failed(
+            old_id, error_msg="stale transient mismatch", next_retry_at=0.0, permanent=True
+        )
+        assert daemon2.get_status()["errored_files"] == 1
+        assert daemon2.get_status()["ok"] is False
+
+        wf.write_bytes(b'{"v": 2}')
+        st2 = wf.stat()
+        new_id, _, _ = daemon2.store.enqueue_job(
+            relpath="user/default/workflows/edit.json",
+            category="user",
+            op="upsert",
+            local_mtime_ns=st2.st_mtime_ns,
+            local_size=st2.st_size,
+            local_md5=hashlib.md5(b'{"v": 2}').hexdigest(),
+        )
+        assert daemon2.process_one_job() is True
+        assert daemon2.store.get_job(new_id)["state"] == "completed"
+        assert daemon2.store.get_job(old_id)["state"] == "superseded"
+        st_after = daemon2.get_status()
+        assert st_after["errored_files"] == 0
+        assert st_after["last_error"] is None
+        assert st_after["ok"] is True
+    finally:
+        daemon2.stop()
+
+
