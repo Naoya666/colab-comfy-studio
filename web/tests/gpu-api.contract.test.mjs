@@ -71,6 +71,8 @@ test('exports the v2 account, instance, and native output client functions', () 
     'startColabCliAuth', 'completeColabCliAuth', 'importColabCliCredentials', 'getAccountRuntimes',
     'listGpuInstances', 'getGpuInstance', 'getInstanceJobs', 'getInstanceEvents',
     'setInstanceRetention', 'stopInstance', 'getNativeOutputs', 'restartNativeComfy',
+    'getGpuOverview', 'getGpuUsageOverview', 'listGpuHistoryJobs', 'listGpuHistoryInstances',
+    'listAllActiveGpuJobs', 'listAllActiveGpuInstances', 'resetLegacyOverviewFallback',
   ]) assert.equal(typeof api[name], 'function', `${name} should be exported`);
 });
 
@@ -378,4 +380,189 @@ test('logoutSession requires a server confirmation even with HTTP 200', async ()
     globalThis.fetch = async () => response;
     await assert.rejects(() => api.logoutSession(), { code: 'LOGOUT_UNCONFIRMED' });
   }
+});
+
+test('overview and cursor-paginated history clients match backend routes and query params', async () => {
+  api.resetLegacyOverviewFallback();
+
+  requests = [];
+  await api.getGpuOverview();
+  assert.equal(lastRequest().url, '/api/gpu/overview');
+
+  requests = [];
+  await api.getGpuOverview(10);
+  assert.equal(lastRequest().url, '/api/gpu/overview?recent_limit=10');
+
+  requests = [];
+  await api.getGpuUsageOverview();
+  assert.equal(lastRequest().url, '/api/gpu/overview/usage');
+
+  requests = [];
+  await api.listGpuHistoryJobs({ limit: 20, cursor: 'v1:abc', state: 'completed,succeeded', system: 'exclude' });
+  assert.equal(
+    lastRequest().url,
+    '/api/gpu/history/jobs?limit=20&cursor=v1%3Aabc&state=completed%2Csucceeded&system=exclude',
+  );
+
+  requests = [];
+  await api.listGpuHistoryJobs({ limit: 100, active_only: true, system: 'all' });
+  assert.equal(lastRequest().url, '/api/gpu/history/jobs?limit=100&active_only=true');
+
+  requests = [];
+  await api.listGpuHistoryInstances({ limit: 20, cursor: 'v1:xyz', state: 'retained_idle' });
+  assert.equal(lastRequest().url, '/api/gpu/history/instances?limit=20&cursor=v1%3Axyz&state=retained_idle');
+
+  requests = [];
+  await api.listGpuHistoryInstances({ limit: 50, active_only: true });
+  assert.equal(lastRequest().url, '/api/gpu/history/instances?limit=50&active_only=true');
+});
+
+test('overview and history routes fall back once per session only on HTTP 404/405', async () => {
+  api.resetLegacyOverviewFallback();
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    requests.push({ url: u, init });
+    if (u.startsWith('/api/gpu/overview/usage')) {
+      return Response.json({ error: { message: 'Not Found' } }, { status: 404 });
+    }
+    if (u.startsWith('/api/gpu/overview')) {
+      return Response.json({ error: { message: 'Not Found' } }, { status: 404 });
+    }
+    if (u.startsWith('/api/gpu/history/jobs')) {
+      return Response.json({ error: { message: 'Method Not Allowed' } }, { status: 405 });
+    }
+    if (u.startsWith('/api/gpu/history/instances')) {
+      return Response.json({ error: { message: 'Not Found' } }, { status: 404 });
+    }
+    if (u === '/api/gpu/jobs') {
+      return Response.json({
+        data: [
+          { id: 'j1', state: 'running', workflow_key: 'wf/a', created_at: '2026-12-13T03:00:00Z', updated_at: '2026-12-13T03:01:00Z' },
+          { id: 'j2', state: 'running', workflow_key: 'system/native-comfy', system: true, created_at: '2026-12-13T02:00:00Z', updated_at: '2026-12-13T02:01:00Z' },
+          { id: 'j3', state: 'completed', workflow_key: 'wf/b', created_at: '2026-12-13T01:00:00Z', updated_at: '2026-12-13T01:01:00Z' },
+        ],
+      });
+    }
+    if (u === '/api/gpu/instances') {
+      return Response.json({
+        data: [
+          { id: 'i1', instance_id: 'i1', state: 'ready', instance_pool: 'native', runtime_deleted: false, created_at: '2026-12-13T03:00:00Z', updated_at: '2026-12-13T03:02:00Z' },
+          { id: 'i2', instance_id: 'i2', state: 'deleted', instance_pool: 'native', runtime_deleted: true, created_at: '2026-12-13T01:00:00Z', updated_at: '2026-12-13T01:02:00Z' },
+        ],
+      });
+    }
+    if (u === '/api/gpu/usage') {
+      return Response.json({ data: { today_actual_cu: 1.5, active_runtimes: 1, accounts: [] } });
+    }
+    return Response.json({ data: {} });
+  };
+
+  const ov1 = await api.getGpuOverview();
+  assert.equal(ov1.active_jobs_total, 2);
+  assert.equal(ov1.active_jobs_count, 1);
+  assert.equal(ov1.has_active_jobs, true);
+  assert.equal(ov1.active_instances_count, 1);
+  assert.equal(ov1.has_active_instances, true);
+  assert.equal(ov1.native_ready, true);
+  assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/overview', '/api/gpu/jobs', '/api/gpu/instances']);
+
+  // Second call must skip /api/gpu/overview in the same session.
+  requests = [];
+  const ov2 = await api.getGpuOverview();
+  assert.equal(ov2.active_jobs_count, 1);
+  assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/jobs', '/api/gpu/instances']);
+
+  // Usage overview falls back once and latches.
+  requests = [];
+  const u1 = await api.getGpuUsageOverview();
+  assert.equal(u1.today_actual_cu, 1.5);
+  assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/overview/usage', '/api/gpu/usage']);
+  requests = [];
+  await api.getGpuUsageOverview();
+  assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/usage']);
+
+  // History jobs falls back and supports cursor slicing + system filter.
+  requests = [];
+  const page1 = await api.listGpuHistoryJobs({ limit: 1, system: 'exclude' });
+  assert.equal(page1.items.length, 1);
+  assert.equal(page1.items[0].id, 'j1');
+  assert.equal(page1.next_cursor, 'legacy:1');
+  requests = [];
+  const page2 = await api.listGpuHistoryJobs({ limit: 1, system: 'exclude', cursor: page1.next_cursor });
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0].id, 'j3');
+  assert.equal(page2.next_cursor, null);
+  assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/jobs']);
+
+  // History instances falls back and supports cursor slicing.
+  requests = [];
+  const ip1 = await api.listGpuHistoryInstances({ limit: 1 });
+  assert.equal(ip1.items.length, 1);
+  assert.equal(ip1.items[0].id, 'i1');
+  assert.equal(ip1.next_cursor, 'legacy:1');
+
+  // logout() clears session fallback latch.
+  api.logout();
+  assert.deepEqual(api.getLegacyOverviewFallbackState(), {
+    overview: false,
+    usageOverview: false,
+    historyJobs: false,
+    historyInstances: false,
+  });
+});
+
+test('overview and history routes never fall back on 401, 403, 400, 5xx, or timeout', async () => {
+  for (const status of [400, 401, 403, 500, 503]) {
+    api.resetLegacyOverviewFallback();
+    requests = [];
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url: String(url), init });
+      return Response.json({ error: { code: `ERR_${status}`, message: `http ${status}` } }, { status });
+    };
+    await assert.rejects(() => api.getGpuOverview(), (err) => err?.status === status);
+    assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/overview']);
+    assert.equal(api.getLegacyOverviewFallbackState().overview, false);
+
+    requests = [];
+    await assert.rejects(() => api.getGpuUsageOverview(), (err) => err?.status === status);
+    assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/overview/usage']);
+    assert.equal(api.getLegacyOverviewFallbackState().usageOverview, false);
+
+    requests = [];
+    await assert.rejects(() => api.listGpuHistoryJobs({ limit: 20 }), (err) => err?.status === status);
+    assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/history/jobs?limit=20']);
+    assert.equal(api.getLegacyOverviewFallbackState().historyJobs, false);
+
+    requests = [];
+    await assert.rejects(() => api.listGpuHistoryInstances({ limit: 20 }), (err) => err?.status === status);
+    assert.deepEqual(requests.map((r) => r.url), ['/api/gpu/history/instances?limit=20']);
+    assert.equal(api.getLegacyOverviewFallbackState().historyInstances, false);
+  }
+});
+
+test('listAllActiveGpuJobs and listAllActiveGpuInstances paginate across cursors and deduplicate by id', async () => {
+  api.resetLegacyOverviewFallback();
+  requests = [];
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    requests.push({ url: u, init });
+    if (u === '/api/gpu/history/jobs?limit=100&active_only=true') {
+      return Response.json({ data: { items: [{ id: 'j1', state: 'running' }, { id: 'j2', state: 'queued' }], next_cursor: 'c2' } });
+    }
+    if (u === '/api/gpu/history/jobs?limit=100&cursor=c2&active_only=true') {
+      return Response.json({ data: { items: [{ id: 'j2', state: 'queued' }, { id: 'j3', state: 'running' }], next_cursor: null } });
+    }
+    if (u === '/api/gpu/history/instances?limit=100&active_only=true') {
+      return Response.json({ data: { items: [{ id: 'i1', state: 'ready' }], next_cursor: 'ic2' } });
+    }
+    if (u === '/api/gpu/history/instances?limit=100&cursor=ic2&active_only=true') {
+      return Response.json({ data: { items: [{ id: 'i1', state: 'ready' }, { id: 'i2', state: 'busy' }], next_cursor: null } });
+    }
+    return Response.json({ data: {} });
+  };
+
+  const jobs = await api.listAllActiveGpuJobs();
+  assert.deepEqual(jobs.map((j) => j.id), ['j1', 'j2', 'j3']);
+  const insts = await api.listAllActiveGpuInstances();
+  assert.deepEqual(insts.map((i) => i.id), ['i1', 'i2']);
 });

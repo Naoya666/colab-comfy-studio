@@ -456,17 +456,207 @@ export const REVERSE_STYLE_LABELS: Record<ReverseStyle, string> = {
   english_detailed: '详细英文', english_concise: '简洁英文', danbooru_tags: 'Danbooru 标签',
   chinese_detailed: '详细中文', workflow_json: '工作流 JSON',
 };
-export function formatReverseModelLabel(request?: ReverseRequestInfo | null): string {
+export function formatReverseModelLabel(request?: ReverseRequestInfo | GpuJobSummaryReverseRequest | null): string {
   if (!request) return '图片反推';
-  if (request.tag_model_key && request.tag_model_key !== request.model_key && request.tag_model_label) {
-    return `${request.model_label} + ${request.tag_model_label}`;
+  const modelLabel = request.model_label || '图片反推';
+  if (
+    'tag_model_key' in request
+    && request.tag_model_key
+    && request.tag_model_key !== request.model_key
+    && request.tag_model_label
+  ) {
+    return `${modelLabel} + ${request.tag_model_label}`;
   }
-  return request.model_label;
+  if (!('tag_model_key' in request) && request.tag_model_label && request.tag_model_label !== modelLabel) {
+    return `${modelLabel} + ${request.tag_model_label}`;
+  }
+  return modelLabel;
 }
-export function formatReverseStyleLabel(request?: ReverseRequestInfo | null): string {
-  if (!request) return '';
+export function formatReverseStyleLabel(request?: ReverseRequestInfo | GpuJobSummaryReverseRequest | null): string {
+  if (!request || !request.output_style) return '';
   const base = REVERSE_STYLE_LABELS[request.output_style] || request.output_style;
-  return request.tag_model_key ? `${base} + Danbooru 标签` : base;
+  const hasTagModel = ('tag_model_key' in request && Boolean(request.tag_model_key)) || Boolean(request.tag_model_label);
+  return hasTagModel ? `${base} + Danbooru 标签` : base;
+}
+
+export interface GpuJobSummaryReverseRequest {
+  model_key?: string;
+  model_label?: string;
+  tag_model_label?: string | null;
+  output_style?: ReverseStyle;
+  target_mode?: ReverseRequestInfo['target_mode'];
+  effective_spec?: GpuSpecKey;
+  borrowed_native?: boolean;
+  hf_space_custom?: boolean;
+  source_summary?: {
+    has_thumbnail?: boolean;
+  };
+}
+
+export interface GpuJobSummaryCaptionRequest {
+  dataset_name?: string;
+  engine?: string;
+  engine_label?: string;
+  effective_spec?: { variant?: string; accelerator?: string; shape?: string };
+  borrowed_native?: boolean;
+}
+
+export interface GpuJobSummaryCaptionSummary {
+  total_count?: number;
+  acked_seq?: number;
+}
+
+export interface GpuJobSummaryTrainSummary {
+  train_run_id?: string | null;
+  fizgig_session_id?: string | null;
+  run_name?: string | null;
+  arch?: string | null;
+  arch_list?: string[] | null;
+  dataset_id?: string | null;
+  resume_from_epoch?: number | null;
+}
+
+/** Allowlisted lightweight job summary returned by /api/gpu/overview and /api/gpu/history/jobs. */
+export interface GpuJobSummary {
+  id: string;
+  job_id?: string;
+  project_id?: string | null;
+  account_id?: string | null;
+  instance_id?: string | null;
+  state?: string;
+  created_at?: string;
+  updated_at?: string;
+  workflow_key?: string;
+  workflow_version?: string | number;
+  model_id?: string;
+  job_kind?: string;
+  provider?: ReverseProvider;
+  mock?: boolean;
+  system?: boolean;
+  workflow_smoke?: boolean;
+  progress?: number;
+  stage?: string | null;
+  stage_progress?: number | null;
+  stage_detail?: string | null;
+  batch_id?: string;
+  queue_order?: number | null;
+  prep?: boolean;
+  lora_train?: boolean;
+  fizgig_native?: boolean;
+  train_run_id?: string | null;
+  fizgig_session_id?: string | null;
+  cancel_requested?: boolean;
+  started_at?: string | null;
+  completed_at?: string | null;
+  execution_seconds?: number | null;
+  error_code?: string | null;
+  error_message?: string;
+  account_alias_snapshot?: string | null;
+  instance_label?: string | null;
+  instance_state?: string | null;
+  instance_deleted_reason?: string | null;
+  instance_pool?: string | null;
+  gpu_reported?: string | null;
+  retained_until?: string | null;
+  output_asset_ids?: string[];
+  runtime_spec_requested?: { accelerator?: string; variant?: string; shape?: string } | null;
+  allocation_retry?: AllocationRetryState | null;
+  train_summary?: GpuJobSummaryTrainSummary | null;
+  reverse_request?: GpuJobSummaryReverseRequest | null;
+  caption_request?: GpuJobSummaryCaptionRequest | null;
+  caption_summary?: GpuJobSummaryCaptionSummary | null;
+}
+
+/** Allowlisted lightweight instance summary returned by /api/gpu/overview and /api/gpu/history/instances. */
+export interface GpuInstanceSummary {
+  id?: string;
+  instance_id?: string;
+  project_id?: string | null;
+  state?: string;
+  version?: number;
+  account_id?: string | null;
+  account_alias_snapshot?: string | null;
+  provider?: Provider | string;
+  instance_pool?: GpuInstancePool;
+  instance_label?: string | null;
+  runtime_spec_requested?: { accelerator?: string; variant?: string; shape?: string; [key: string]: unknown } | null;
+  runtime_spec_reported?: string | Record<string, unknown> | null;
+  gpu_reported?: string | null;
+  current_job_id?: string | null;
+  lease_id?: string | null;
+  hard_deadline_at?: string | number | null;
+  idle_deadline_at?: string | number | null;
+  retention_mode?: RetentionMode | string | null;
+  retain_idle_minutes?: number | null;
+  manual_stop_requested?: boolean;
+  created_at?: string;
+  updated_at?: string;
+  last_seen_at?: string | null;
+  runtime_deleted?: boolean;
+  allocation_requested_at?: string | number | null;
+  deletion_confirmed_at?: string | number | null;
+  remote_delete_source?: string | null;
+  recovery_group_id?: string | null;
+  recovery_generation?: number | null;
+  parent_instance_id?: string | null;
+  replaced_by_instance_id?: string | null;
+  recovery_plan_id?: string | null;
+  recovery_source?: string | null;
+  venv_isolated?: boolean;
+  vm_allocated_at?: number | null;
+  domain_generation?: number;
+  transfer_state?: InstanceTransferState | null;
+  native_bootstrap_failed?: boolean;
+  native_bootstrap_error?: string | null;
+  quarantine_reason?: string | null;
+  model_transfer?: boolean;
+  current_model_task_id?: string | null;
+  current_model_filename?: string | null;
+  auth_lost_at?: string | number | null;
+  remote_delete_unconfirmed?: boolean;
+  auth_loss_acknowledged_at?: string | number | null;
+  active_mode?: 'idle' | 'headless' | 'native_webui' | string | null;
+  training_active?: boolean;
+  actual_spec?: { variant?: string; accelerator?: string; shape?: string } | null;
+  soft_deadline_epoch?: number | null;
+  fizgig_session_id?: string | null;
+  train_run_id?: string | null;
+  history_cleared_at?: string | null;
+}
+
+export interface GpuOverview {
+  active_jobs_total: number;
+  active_jobs_count: number;
+  has_active_jobs: boolean;
+  active_instances_count: number;
+  has_active_instances: boolean;
+  native_ready: boolean;
+  recent_jobs: GpuJobSummary[];
+  recent_instances: GpuInstanceSummary[];
+  recent_limit: number;
+  updated_at: string | null;
+}
+
+export interface CursorPage<T> {
+  items: T[];
+  next_cursor: string | null;
+}
+
+export interface HistoryJobsParams {
+  limit?: number;
+  cursor?: string | null;
+  state?: string | null;
+  active_only?: boolean;
+  system?: 'all' | 'exclude' | 'only';
+  include_cleared?: boolean;
+}
+
+export interface HistoryInstancesParams {
+  limit?: number;
+  cursor?: string | null;
+  state?: string | null;
+  active_only?: boolean;
+  include_cleared?: boolean;
 }
 
 export interface GpuJob {
@@ -617,12 +807,14 @@ export interface CcuSnapshot {
   sampled_at?: number | null;
   error?: string | null;
 }
-export interface CuAccount extends CcuSnapshot {
+export interface CuAccountOverview extends CcuSnapshot {
   account_id: string;
   today_actual_cu: number;
-  history_actual_cu: number;
   below_floor: boolean;
   colab_connected?: boolean;
+}
+export interface CuAccount extends CuAccountOverview {
+  history_actual_cu: number;
 }
 export interface CuGuard {
   daily_limit_cu: number | null;
@@ -742,27 +934,32 @@ export interface RecentNativeWorkflow {
   api_key_name?: string | null;
   recorded_at?: number | null;
 }
-export interface GpuUsage {
+export interface GpuUsageOverview {
   local_date?: string;
   timezone?: string;
   today_actual_cu?: number;
-  history_actual_cu?: number;
   active_runtimes?: number;
+  daily_limit?: number | null;
   recent_native_workflow?: RecentNativeWorkflow | null;
   guard?: CuGuard;
+  accounts?: CuAccountOverview[];
+  ccu?: {
+    usable_balance?: number | null;
+    stale_balance?: number | null;
+    total_balance?: number | null;
+    sampled_at?: number | null;
+    snapshots?: Record<string, CcuSnapshot>;
+    anomalies?: CcuAnomaly[];
+  };
+}
+export interface GpuUsage extends GpuUsageOverview {
+  history_actual_cu?: number;
   accounts?: CuAccount[];
   daily_history?: CuDailyEntry[];
   active_sessions?: CuSession[];
   recent_sessions?: CuSession[];
   recent_sessions_count?: number;
   recent_sessions_actual_cu?: number;
-  ccu?: {
-    usable_balance?: number | null;
-    stale_balance?: number | null;
-    total_balance?: number | null;
-    sampled_at?: number | null;
-    anomalies?: CcuAnomaly[];
-  };
 }
 export interface GpuSettings { provider_default?: Provider; real_enabled?: boolean; google?: { colab?: { connected?: boolean; configured?: boolean; scopes?: string[] }; drive?: { connected?: boolean; configured?: boolean; scopes?: string[] } }; budget?: Record<string, unknown>; storage?: string; [key: string]: unknown; }
 export interface ComputeSpec {
@@ -835,7 +1032,11 @@ export class ApiError extends Error {
 function isRecord(value: unknown): value is Record<string, unknown> { return Boolean(value && typeof value === 'object' && !Array.isArray(value)); }
 export function sessionToken(): string { try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } }
 export function isLoggedIn(): boolean { return Boolean(sessionToken()); }
-export function logout(): void { try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* storage can be unavailable in private mode */ } if (typeof window !== 'undefined') window.dispatchEvent(new Event('gpu-auth-expired')); }
+export function logout(): void {
+  resetLegacyOverviewFallback();
+  try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* storage can be unavailable in private mode */ }
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('gpu-auth-expired'));
+}
 
 export async function logoutSession(timeoutMs = 8000): Promise<void> {
   const headers = new Headers();
@@ -1018,9 +1219,424 @@ export async function login(password: string): Promise<string> {
   sessionStorage.setItem(TOKEN_KEY, result.access_token);
   return result.access_token;
 }
+const LEGACY_TERMINAL_JOB_STATES = new Set([
+  'completed', 'succeeded', 'failed', 'failed_final', 'cancelled', 'cancelled_local', 'blocked',
+]);
+const LEGACY_ACTIVE_INSTANCE_STATES = new Set([
+  'requested', 'allocating', 'preparing', 'ready', 'busy', 'retained_idle',
+  'transferring', 'releasing', 'quarantined', 'cleanup_pending', 'unknown',
+]);
+const LEGACY_NATIVE_READY_STATES = new Set(['ready', 'busy', 'retained_idle']);
+
+const legacyRouteFallback = {
+  overview: false,
+  usageOverview: false,
+  historyJobs: false,
+  historyInstances: false,
+};
+
+export function resetLegacyOverviewFallback(): void {
+  legacyRouteFallback.overview = false;
+  legacyRouteFallback.usageOverview = false;
+  legacyRouteFallback.historyJobs = false;
+  legacyRouteFallback.historyInstances = false;
+}
+
+export function getLegacyOverviewFallbackState(): Readonly<typeof legacyRouteFallback> {
+  return { ...legacyRouteFallback };
+}
+
+function isRouteMissingError(cause: unknown): boolean {
+  return cause instanceof ApiError && (cause.status === 404 || cause.status === 405);
+}
+
+function isLegacySystemJob(job: Pick<GpuJobSummary, 'system' | 'workflow_key'>): boolean {
+  if (job.system === true) return true;
+  return String(job.workflow_key || '').startsWith('system/');
+}
+
+function isLegacyActiveJob(job: Pick<GpuJobSummary, 'state'>): boolean {
+  const state = String(job.state || '').toLowerCase();
+  return !state || !LEGACY_TERMINAL_JOB_STATES.has(state);
+}
+
+function isLegacyActiveInstance(instance: Pick<GpuInstanceSummary, 'state' | 'runtime_deleted'>): boolean {
+  if (instance.runtime_deleted) return false;
+  return LEGACY_ACTIVE_INSTANCE_STATES.has(String(instance.state || '').toLowerCase());
+}
+
+function isLegacyNativeReady(instance: Pick<GpuInstanceSummary, 'state' | 'runtime_deleted' | 'instance_pool'>): boolean {
+  if (instance.runtime_deleted) return false;
+  if (!LEGACY_NATIVE_READY_STATES.has(String(instance.state || '').toLowerCase())) return false;
+  return String(instance.instance_pool || '').toLowerCase() === 'native';
+}
+
+function summaryTimestampMs(value?: string | number | null): number {
+  if (value == null || value === '') return 0;
+  if (typeof value === 'number') return Number.isFinite(value) ? (value < 1e12 ? value * 1000 : value) : 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function summaryInstanceId(instance: Pick<GpuInstanceSummary, 'id' | 'instance_id'>): string {
+  return String(instance.id || instance.instance_id || '');
+}
+
+function projectLegacyJobSummary(job: GpuJob): GpuJobSummary {
+  const rev = job.reverse_request;
+  const cap = job.caption_request;
+  const capSum = job.caption_summary;
+  const train = job.train_summary;
+  return {
+    id: job.id,
+    job_id: job.job_id || job.id,
+    project_id: job.project_id ?? null,
+    account_id: job.account_id ?? null,
+    instance_id: job.instance_id ?? null,
+    state: job.state,
+    created_at: job.created_at,
+    updated_at: job.updated_at,
+    workflow_key: job.workflow_key,
+    workflow_version: job.workflow_version,
+    model_id: job.model_id,
+    job_kind: job.job_kind,
+    provider: job.provider,
+    mock: job.provider === 'mock',
+    system: isLegacySystemJob(job),
+    workflow_smoke: job.workflow_smoke === true,
+    progress: job.progress,
+    stage: job.stage ?? null,
+    stage_progress: job.stage_progress ?? null,
+    stage_detail: job.stage_detail ?? null,
+    batch_id: job.batch_id,
+    queue_order: typeof job.queue_order === 'number' ? job.queue_order : null,
+    prep: job.prep === true ? true : undefined,
+    lora_train: job.lora_train,
+    fizgig_native: job.fizgig_native,
+    train_run_id: job.train_run_id ?? null,
+    fizgig_session_id: job.fizgig_session_id ?? null,
+    cancel_requested: job.cancel_requested === true ? true : undefined,
+    started_at: typeof job.started_at === 'string' ? job.started_at : null,
+    completed_at: typeof job.completed_at === 'string' ? job.completed_at : null,
+    execution_seconds: job.execution_seconds ?? null,
+    error_code: job.error_code ?? null,
+    error_message: job.error_message || job.error,
+    account_alias_snapshot: job.account_alias_snapshot ?? null,
+    instance_label: job.instance_label ?? null,
+    instance_state: job.instance_state ?? null,
+    instance_deleted_reason: job.instance_deleted_reason ?? null,
+    instance_pool: typeof job.instance_pool === 'string' ? job.instance_pool : null,
+    gpu_reported: job.gpu_reported ?? null,
+    retained_until: job.retained_until ?? null,
+    output_asset_ids: Array.isArray(job.output_asset_ids) ? job.output_asset_ids : [],
+    runtime_spec_requested: job.runtime_spec_requested ?? null,
+    allocation_retry: job.allocation_retry ?? null,
+    train_summary: train ? {
+      train_run_id: train.train_run_id ?? null,
+      fizgig_session_id: train.fizgig_session_id ?? null,
+      run_name: train.run_name ?? null,
+      arch: train.arch ?? null,
+      arch_list: train.arch_list ?? null,
+      dataset_id: train.dataset_id ?? null,
+      resume_from_epoch: train.resume_from_epoch ?? null,
+    } : undefined,
+    reverse_request: rev ? {
+      model_key: rev.model_key,
+      model_label: rev.model_label,
+      tag_model_label: rev.tag_model_label ?? null,
+      output_style: rev.output_style,
+      target_mode: rev.target_mode,
+      effective_spec: rev.effective_spec,
+      borrowed_native: rev.borrowed_native,
+      hf_space_custom: rev.hf_space_custom,
+      source_summary: rev.source_summary?.has_thumbnail !== undefined
+        ? { has_thumbnail: Boolean(rev.source_summary.has_thumbnail) }
+        : undefined,
+    } : undefined,
+    caption_request: cap ? {
+      dataset_name: cap.dataset_name,
+      engine: cap.engine,
+      engine_label: cap.engine_label,
+      effective_spec: cap.effective_spec,
+      borrowed_native: cap.borrowed_native,
+    } : undefined,
+    caption_summary: capSum ? {
+      total_count: capSum.total_count,
+      acked_seq: capSum.acked_seq,
+    } : undefined,
+  };
+}
+
+function projectLegacyInstanceSummary(instance: GpuInstance & { id?: string; instance_label?: string | null; updated_at?: string; lease_id?: string | null; remote_delete_source?: string | null; model_transfer?: boolean; current_model_task_id?: string | null; current_model_filename?: string | null; auth_lost_at?: string | number | null; remote_delete_unconfirmed?: boolean; auth_loss_acknowledged_at?: string | number | null; active_mode?: string | null; training_active?: boolean; actual_spec?: { variant?: string; accelerator?: string; shape?: string } | null; soft_deadline_epoch?: number | null; fizgig_session_id?: string | null; train_run_id?: string | null; history_cleared_at?: string | null; project_id?: string | null; allocation_requested_at?: string | number | null; deletion_confirmed_at?: string | number | null }): GpuInstanceSummary {
+  const id = instance.id || instance.instance_id;
+  return {
+    id,
+    instance_id: id,
+    project_id: instance.project_id ?? null,
+    state: instance.state,
+    version: instance.version,
+    account_id: instance.account_id ?? null,
+    account_alias_snapshot: instance.account_alias_snapshot ?? null,
+    provider: instance.provider,
+    instance_pool: instance.instance_pool,
+    instance_label: instance.instance_label ?? instance.label ?? null,
+    runtime_spec_requested: instance.runtime_spec_requested ?? null,
+    runtime_spec_reported: instance.runtime_spec_reported ?? null,
+    gpu_reported: instance.gpu_reported ?? null,
+    current_job_id: instance.current_job_id ?? null,
+    lease_id: instance.lease_id ?? null,
+    hard_deadline_at: instance.hard_deadline_at ?? null,
+    idle_deadline_at: instance.idle_deadline_at ?? instance.retained_until ?? null,
+    retention_mode: instance.retention_mode ?? instance.retention ?? null,
+    retain_idle_minutes: instance.retain_idle_minutes ?? null,
+    manual_stop_requested: instance.manual_stop_requested,
+    created_at: instance.created_at,
+    updated_at: instance.updated_at ?? instance.last_seen_at ?? instance.created_at,
+    last_seen_at: instance.last_seen_at ?? null,
+    runtime_deleted: instance.runtime_deleted,
+    allocation_requested_at: instance.allocation_requested_at ?? null,
+    deletion_confirmed_at: instance.deletion_confirmed_at ?? null,
+    remote_delete_source: instance.remote_delete_source ?? null,
+    recovery_group_id: instance.recovery_group_id ?? null,
+    recovery_generation: instance.recovery_generation ?? null,
+    parent_instance_id: instance.parent_instance_id ?? null,
+    replaced_by_instance_id: instance.replaced_by_instance_id ?? null,
+    recovery_plan_id: instance.recovery_plan_id ?? null,
+    recovery_source: instance.recovery_source ?? null,
+    venv_isolated: Boolean(instance.venv_isolated),
+    vm_allocated_at: instance.vm_allocated_at ?? null,
+    domain_generation: typeof instance.domain_generation === 'number' ? instance.domain_generation : 0,
+    transfer_state: instance.transfer_state ?? null,
+    native_bootstrap_failed: Boolean(instance.native_bootstrap_failed),
+    native_bootstrap_error: instance.native_bootstrap_error ?? null,
+    quarantine_reason: instance.quarantine_reason ?? null,
+    model_transfer: instance.model_transfer,
+    current_model_task_id: instance.current_model_task_id ?? null,
+    current_model_filename: instance.current_model_filename ?? null,
+    auth_lost_at: instance.auth_lost_at ?? null,
+    remote_delete_unconfirmed: instance.remote_delete_unconfirmed,
+    auth_loss_acknowledged_at: instance.auth_loss_acknowledged_at ?? null,
+    active_mode: instance.active_mode ?? null,
+    training_active: instance.training_active,
+    actual_spec: instance.actual_spec ?? null,
+    soft_deadline_epoch: instance.soft_deadline_epoch ?? null,
+    fizgig_session_id: instance.fizgig_session_id ?? null,
+    train_run_id: instance.train_run_id ?? null,
+    history_cleared_at: instance.history_cleared_at ?? null,
+  };
+}
+
+function parseLegacyCursorOffset(cursor?: string | null): number {
+  if (!cursor) return 0;
+  if (!cursor.startsWith('legacy:')) {
+    throw new ApiError('无效的历史分页游标', 400, 'INVALID_CURSOR');
+  }
+  const offset = Number.parseInt(cursor.slice('legacy:'.length), 10);
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new ApiError('无效的历史分页游标', 400, 'INVALID_CURSOR');
+  }
+  return offset;
+}
+
+function sliceLegacyCursorPage<T>(items: T[], limit: number, cursor?: string | null): CursorPage<T> {
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit || 20)));
+  const offset = parseLegacyCursorOffset(cursor);
+  const pageItems = items.slice(offset, offset + safeLimit);
+  const nextOffset = offset + pageItems.length;
+  return {
+    items: pageItems,
+    next_cursor: nextOffset < items.length ? `legacy:${nextOffset}` : null,
+  };
+}
+
+function parseStateFilterList(state?: string | null): { mode: 'all' | 'active' | 'terminal' | 'exact'; states: Set<string> } {
+  const cleaned = String(state || '').trim().toLowerCase();
+  if (!cleaned || cleaned === 'all') return { mode: 'all', states: new Set() };
+  if (cleaned === 'active') return { mode: 'active', states: new Set() };
+  if (cleaned === 'terminal') return { mode: 'terminal', states: new Set() };
+  const parts = cleaned.split(',').map((item) => item.trim()).filter(Boolean);
+  return parts.length ? { mode: 'exact', states: new Set(parts) } : { mode: 'all', states: new Set() };
+}
+
+function buildLegacyOverview(jobs: GpuJob[], instances: GpuInstance[], recentLimit: number): GpuOverview {
+  const capped = Math.max(1, Math.min(20, Math.floor(recentLimit || 20)));
+  const jobSummaries = jobs.map(projectLegacyJobSummary);
+  const instSummaries = instances.map((item) => projectLegacyInstanceSummary(item));
+  const activeJobs = jobSummaries.filter(isLegacyActiveJob);
+  const activeNonSystemJobs = activeJobs.filter((job) => !isLegacySystemJob(job));
+  const activeInstances = instSummaries.filter(isLegacyActiveInstance);
+  const nativeReady = instSummaries.some(isLegacyNativeReady);
+
+  const recentJobs = [...jobSummaries]
+    .sort((a, b) => (summaryTimestampMs(b.updated_at || b.created_at) - summaryTimestampMs(a.updated_at || a.created_at)) || b.id.localeCompare(a.id))
+    .slice(0, capped);
+  const recentInstances = [...instSummaries]
+    .sort((a, b) => (summaryTimestampMs(b.updated_at || b.created_at) - summaryTimestampMs(a.updated_at || a.created_at)) || summaryInstanceId(b).localeCompare(summaryInstanceId(a)))
+    .slice(0, capped);
+
+  const latestTs = Math.max(
+    0,
+    ...recentJobs.map((j) => summaryTimestampMs(j.updated_at || j.created_at)),
+    ...recentInstances.map((i) => summaryTimestampMs(i.updated_at || i.created_at)),
+  );
+  return {
+    active_jobs_total: activeJobs.length,
+    active_jobs_count: activeNonSystemJobs.length,
+    has_active_jobs: activeJobs.length > 0,
+    active_instances_count: activeInstances.length,
+    has_active_instances: activeInstances.length > 0,
+    native_ready: nativeReady,
+    recent_jobs: recentJobs,
+    recent_instances: recentInstances,
+    recent_limit: capped,
+    updated_at: latestTs > 0 ? new Date(latestTs).toISOString() : new Date().toISOString(),
+  };
+}
+
+export async function getGpuOverview(recentLimit = 20, signal?: AbortSignal): Promise<GpuOverview> {
+  const loadLegacy = async () => {
+    const [jobs, instances] = await Promise.all([getGpuJobs(signal), listGpuInstances({}, signal)]);
+    return buildLegacyOverview(jobs, instances, recentLimit);
+  };
+  if (legacyRouteFallback.overview) return loadLegacy();
+  const query = recentLimit !== 20 ? `?recent_limit=${encodeURIComponent(String(recentLimit))}` : '';
+  try {
+    return await apiFetch<GpuOverview>(`/api/gpu/overview${query}`, { cache: 'no-store', signal });
+  } catch (cause) {
+    if (isRouteMissingError(cause)) {
+      legacyRouteFallback.overview = true;
+      return loadLegacy();
+    }
+    throw cause;
+  }
+}
+
+export async function getGpuUsageOverview(signal?: AbortSignal): Promise<GpuUsageOverview> {
+  if (legacyRouteFallback.usageOverview) return getGpuUsage(signal);
+  try {
+    return await apiFetch<GpuUsageOverview>('/api/gpu/overview/usage', { cache: 'no-store', signal });
+  } catch (cause) {
+    if (isRouteMissingError(cause)) {
+      legacyRouteFallback.usageOverview = true;
+      return getGpuUsage(signal);
+    }
+    throw cause;
+  }
+}
+
+export async function listGpuHistoryJobs(
+  params: HistoryJobsParams = {},
+  signal?: AbortSignal,
+): Promise<CursorPage<GpuJobSummary>> {
+  const limit = params.limit ?? 20;
+  const loadLegacy = async () => {
+    const all = (await getGpuJobs(signal)).map(projectLegacyJobSummary);
+    const parsedState = params.active_only ? { mode: 'active' as const, states: new Set<string>() } : parseStateFilterList(params.state);
+    const systemMode = params.system || 'all';
+    const filtered = all.filter((job) => {
+      if (systemMode === 'exclude' && isLegacySystemJob(job)) return false;
+      if (systemMode === 'only' && !isLegacySystemJob(job)) return false;
+      if (parsedState.mode === 'active') return isLegacyActiveJob(job);
+      if (parsedState.mode === 'terminal') return !isLegacyActiveJob(job);
+      if (parsedState.mode === 'exact') return parsedState.states.has(String(job.state || '').toLowerCase());
+      return true;
+    }).sort((a, b) => (summaryTimestampMs(b.created_at) - summaryTimestampMs(a.created_at)) || b.id.localeCompare(a.id));
+    return sliceLegacyCursorPage(filtered, limit, params.cursor);
+  };
+  if (legacyRouteFallback.historyJobs) return loadLegacy();
+  const query = new URLSearchParams();
+  if (params.limit != null) query.set('limit', String(params.limit));
+  if (params.cursor) query.set('cursor', params.cursor);
+  if (params.state) query.set('state', params.state);
+  if (params.active_only) query.set('active_only', 'true');
+  if (params.system && params.system !== 'all') query.set('system', params.system);
+  if (params.include_cleared) query.set('include_cleared', 'true');
+  const suffix = query.toString() ? `?${query.toString()}` : '';
+  try {
+    return await apiFetch<CursorPage<GpuJobSummary>>(`/api/gpu/history/jobs${suffix}`, { cache: 'no-store', signal });
+  } catch (cause) {
+    if (isRouteMissingError(cause)) {
+      legacyRouteFallback.historyJobs = true;
+      return loadLegacy();
+    }
+    throw cause;
+  }
+}
+
+export async function listGpuHistoryInstances(
+  params: HistoryInstancesParams = {},
+  signal?: AbortSignal,
+): Promise<CursorPage<GpuInstanceSummary>> {
+  const limit = params.limit ?? 20;
+  const loadLegacy = async () => {
+    const all = (await listGpuInstances({}, signal)).map((item) => projectLegacyInstanceSummary(item));
+    const parsedState = params.active_only ? { mode: 'active' as const, states: new Set<string>() } : parseStateFilterList(params.state);
+    const filtered = all.filter((inst) => {
+      if (parsedState.mode === 'active') return isLegacyActiveInstance(inst);
+      if (parsedState.mode === 'terminal') return !isLegacyActiveInstance(inst);
+      if (parsedState.mode === 'exact') return parsedState.states.has(String(inst.state || '').toLowerCase());
+      return true;
+    }).sort((a, b) => (summaryTimestampMs(b.created_at) - summaryTimestampMs(a.created_at)) || summaryInstanceId(b).localeCompare(summaryInstanceId(a)));
+    return sliceLegacyCursorPage(filtered, limit, params.cursor);
+  };
+  if (legacyRouteFallback.historyInstances) return loadLegacy();
+  const query = new URLSearchParams();
+  if (params.limit != null) query.set('limit', String(params.limit));
+  if (params.cursor) query.set('cursor', params.cursor);
+  if (params.state) query.set('state', params.state);
+  if (params.active_only) query.set('active_only', 'true');
+  if (params.include_cleared) query.set('include_cleared', 'true');
+  const suffix = query.toString() ? `?${query.toString()}` : '';
+  try {
+    return await apiFetch<CursorPage<GpuInstanceSummary>>(`/api/gpu/history/instances${suffix}`, { cache: 'no-store', signal });
+  } catch (cause) {
+    if (isRouteMissingError(cause)) {
+      legacyRouteFallback.historyInstances = true;
+      return loadLegacy();
+    }
+    throw cause;
+  }
+}
+
+export async function listAllActiveGpuJobs(signal?: AbortSignal, maxPages = 10): Promise<GpuJobSummary[]> {
+  const collected: GpuJobSummary[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    const page = await listGpuHistoryJobs({ limit: 100, cursor, active_only: true, system: 'all' }, signal);
+    for (const item of page.items) {
+      if (!item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      collected.push(item);
+    }
+    if (!page.next_cursor) break;
+    cursor = page.next_cursor;
+  }
+  return collected;
+}
+
+export async function listAllActiveGpuInstances(signal?: AbortSignal, maxPages = 10): Promise<GpuInstanceSummary[]> {
+  const collected: GpuInstanceSummary[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
+    const page = await listGpuHistoryInstances({ limit: 100, cursor, active_only: true }, signal);
+    for (const item of page.items) {
+      const id = summaryInstanceId(item);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      collected.push(item);
+    }
+    if (!page.next_cursor) break;
+    cursor = page.next_cursor;
+  }
+  return collected;
+}
+
 export const getGpuJobs = (signal?: AbortSignal) =>
   apiFetch<GpuJob[]>('/api/gpu/jobs', { signal });
-export const getGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`);
+export const getGpuJob = (id: string, signal?: AbortSignal) =>
+  apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal });
 export const cancelGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/cancel`, post({}));
 export const getReverseCatalog = (
   provider: ReverseProvider,
@@ -1247,8 +1863,8 @@ export const listGpuInstances = (filters: GpuInstanceFilters = {}, signal?: Abor
   const suffix = query.toString() ? `?${query.toString()}` : '';
   return apiFetch<GpuInstance[]>(`/api/gpu/instances${suffix}`, { signal });
 };
-export const getGpuInstance = (instanceId: string) =>
-  apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(instanceId)}`);
+export const getGpuInstance = (instanceId: string, signal?: AbortSignal) =>
+  apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(instanceId)}`, { cache: 'no-store', signal });
 export const clearGpuInstanceHistory = () =>
   apiFetch<{ cleared: number }>('/api/gpu/instances/history/clear', { method: 'POST' });
 export const getInstanceJobs = (instanceId: string) =>
