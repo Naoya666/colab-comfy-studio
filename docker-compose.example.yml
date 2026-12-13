@@ -3,7 +3,7 @@ x-studio: &studio
   image: ${STUDIO_IMAGE:-ghcr.io/naoya666/colab-comfy-studio:v0.5.3}
   build: .
   env_file: .env
-  environment:
+  environment: &studio-env
     DATABASE_URL: sqlite:////data/studio.db
     DATA_DIR: /data
   volumes:
@@ -17,6 +17,9 @@ x-studio: &studio
 services:
   api:
     <<: *studio
+    environment:
+      <<: *studio-env
+      MALLOC_ARENA_MAX: "2"
     mem_limit: 1024m
     ports: ["${BIND_IP:-127.0.0.1}:${BIND_PORT:-8788}:8788"]
     healthcheck:
