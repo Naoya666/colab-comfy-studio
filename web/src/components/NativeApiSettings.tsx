@@ -1,6 +1,6 @@
 import { nativeAccountReason, type NativeAccountEligibility } from '../lib/native-setup';
 import { useRef, useState, type FormEvent } from 'react';
-import { apiFetch, apiMessage, type CuAccount } from '../lib/gpu-api';
+import { apiFetch, apiMessage, type CuAccountOverview } from '../lib/gpu-api';
 import {
   exportNativeWorkflowTavern,
   getNativeWorkspaceOverview,
@@ -86,7 +86,7 @@ function parseOriginsInput(text: string): string[] {
 }
 
 export function NativeApiSettings({ accounts, balances, sshEligibility }: {
-  accounts: GpuAccount[]; balances?: CuAccount[]; sshEligibility?: NativeAccountEligibility;
+  accounts: GpuAccount[]; balances?: CuAccountOverview[]; sshEligibility?: NativeAccountEligibility;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [data, setData] = useState<ApiSettings>();

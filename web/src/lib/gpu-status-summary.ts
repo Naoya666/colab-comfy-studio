@@ -1,7 +1,14 @@
-import type { GpuInstance } from '../components/AccountDirectory';
 import { formatAllocationRetryHeadline, formatRetrySpec } from './allocation-retry-copy';
 import { domainBadgeLabel, formatVmElapsed, instanceIdOfCard, isCpuInstance } from './instance-display';
-import type { GpuJob, GpuSettings, GpuUsage, GpuWorkflow, RecentNativeWorkflow, RecoveryPlan } from './gpu-api';
+import type {
+  GpuInstanceSummary,
+  GpuJobSummary,
+  GpuSettings,
+  GpuUsageOverview,
+  GpuWorkflow,
+  RecentNativeWorkflow,
+  RecoveryPlan,
+} from './gpu-api';
 import { jobStageLabel, jobStateLabel } from './job-stage-rows';
 import { isSystemJob } from './project-label';
 import { cuNumber, formatDateTime, progressPercent, readableState, terminalStates } from './ui-helpers';
@@ -132,9 +139,9 @@ export interface GpuStatusSummary {
 
 export interface GpuStatusInput {
   settings: GpuSettings | null;
-  instances: GpuInstance[];
-  jobs: GpuJob[];
-  usage: GpuUsage | null;
+  instances: GpuInstanceSummary[];
+  jobs: GpuJobSummary[];
+  usage: GpuUsageOverview | null;
   workflows: GpuWorkflow[];
   recoveryPlans?: RecoveryPlan[];
   nowSec?: number;
@@ -202,13 +209,13 @@ function formatVmElapsedCompact(vmAllocatedAt: number | null | undefined, nowSec
   return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
 }
 
-function isNativeJob(job: GpuJob): boolean {
+function isNativeJob(job: GpuJobSummary): boolean {
   const wf = String(job.workflow_key || '').toLowerCase();
   const pid = String(job.project_id || '').toLowerCase();
   return wf === 'system/native-comfy' || wf.startsWith('system/native') || pid.startsWith('native-comfy-');
 }
 
-function isSmokeJob(job: GpuJob): boolean {
+function isSmokeJob(job: GpuJobSummary): boolean {
   return Boolean(
     job.workflow_smoke === true
       || job.workflow_key === 'system/cuda-smoke'
@@ -216,45 +223,45 @@ function isSmokeJob(job: GpuJob): boolean {
   );
 }
 
-function isReverseJob(job: GpuJob): boolean {
+function isReverseJob(job: GpuJobSummary): boolean {
   return job.job_kind === 'image_reverse';
 }
 
-function isCaptionJob(job: GpuJob): boolean {
+function isCaptionJob(job: GpuJobSummary): boolean {
   return job.job_kind === 'dataset_caption';
 }
 
-function isLoraTrainJob(job: GpuJob): boolean {
+function isLoraTrainJob(job: GpuJobSummary): boolean {
   return job.job_kind === 'lora_train' || job.lora_train === true || job.workflow_key === 'tool/lora-train';
 }
 
-function isFizgigNativeJob(job: GpuJob): boolean {
+function isFizgigNativeJob(job: GpuJobSummary): boolean {
   return job.job_kind === 'fizgig_native' || job.fizgig_native === true || job.workflow_key === 'tool/fizgig-native';
 }
 
-function isTrainingInstance(instance: GpuInstance): boolean {
+function isTrainingInstance(instance: GpuInstanceSummary): boolean {
   return String(instance.instance_pool || '').toLowerCase() === 'training';
 }
 
-function isNativeInstance(instance: GpuInstance): boolean {
-  return String(instance.instance_pool || '').toLowerCase() === 'native' || instance.native_comfy === true;
+function isNativeInstance(instance: GpuInstanceSummary): boolean {
+  return String(instance.instance_pool || '').toLowerCase() === 'native';
 }
 
-function isModelTransferCpuInstance(instance: GpuInstance): boolean {
+function isModelTransferCpuInstance(instance: GpuInstanceSummary): boolean {
   return instance.model_transfer === true || isCpuInstance(instance);
 }
 
-function isTransferringInstance(instance: GpuInstance): boolean {
+function isTransferringInstance(instance: GpuInstanceSummary): boolean {
   const state = String(instance.state || '').toLowerCase();
   if (state === 'transferring') return true;
   return Boolean(instance.transfer_state && !instance.transfer_state.completed_at && !instance.transfer_state.error_code);
 }
 
-function jobTimestamp(job: GpuJob): number {
+function jobTimestamp(job: GpuJobSummary): number {
   return toEpochSeconds(job.created_at) ?? toEpochSeconds(job.updated_at) ?? 0;
 }
 
-function jobGpuFullName(job: GpuJob, instancesById: Map<string, GpuInstance>): string {
+function jobGpuFullName(job: GpuJobSummary, instancesById: Map<string, GpuInstanceSummary>): string {
   if (job.gpu_reported) return job.gpu_reported;
   const inst = job.instance_id ? instancesById.get(job.instance_id) : undefined;
   if (inst?.gpu_reported) return inst.gpu_reported;
@@ -266,7 +273,7 @@ function jobGpuFullName(job: GpuJob, instancesById: Map<string, GpuInstance>): s
   return '';
 }
 
-function instanceGpuFullName(instance: GpuInstance): string {
+function instanceGpuFullName(instance: GpuInstanceSummary): string {
   if (isModelTransferCpuInstance(instance)) return 'Colab CPU';
   if (instance.gpu_reported) return instance.gpu_reported;
   const req = instance.runtime_spec_requested;
@@ -274,7 +281,7 @@ function instanceGpuFullName(instance: GpuInstance): string {
   return 'Colab GPU';
 }
 
-function resolveWorkflowLabel(job: GpuJob | undefined, workflows: GpuWorkflow[]): string {
+function resolveWorkflowLabel(job: GpuJobSummary | undefined, workflows: GpuWorkflow[]): string {
   if (!job) return '';
   if (isNativeJob(job)) return '原生 ComfyUI';
   if (job.workflow_key === 'system/cuda-smoke') return 'GPU 可行性冒烟检查';
@@ -353,7 +360,7 @@ export function formatRecentNativeWorkflowRow(recent?: RecentNativeWorkflow | nu
   };
 }
 
-function jobDomainLabel(job: GpuJob): string {
+function jobDomainLabel(job: GpuJobSummary): string {
   if (isNativeJob(job)) return '原生 ComfyUI';
   if (isLoraTrainJob(job)) return '轻炼丹';
   if (isFizgigNativeJob(job)) return '原生 Fizgig';
@@ -395,11 +402,11 @@ interface BatchSnapshot {
   active: number;
   done: number;
   failed: number;
-  jobs: GpuJob[];
-  leadJob: GpuJob;
+  jobs: GpuJobSummary[];
+  leadJob: GpuJobSummary;
 }
 
-function buildBatchSnapshot(leadJob: GpuJob, allJobs: GpuJob[]): BatchSnapshot {
+function buildBatchSnapshot(leadJob: GpuJobSummary, allJobs: GpuJobSummary[]): BatchSnapshot {
   const grouped = leadJob.batch_id
     ? allJobs.filter((item) => item.batch_id === leadJob.batch_id && !isSystemJob(item) && !item.prep)
     : [leadJob];
@@ -424,7 +431,7 @@ function buildBatchSnapshot(leadJob: GpuJob, allJobs: GpuJob[]): BatchSnapshot {
   };
 }
 
-function formatColabGpuRow(colabInstances: GpuInstance[], usage: GpuUsage | null, nowSec: number, offline: boolean): GpuStatusRow {
+function formatColabGpuRow(colabInstances: GpuInstanceSummary[], usage: GpuUsageOverview | null, nowSec: number, offline: boolean): GpuStatusRow {
   if (offline) {
     return { key: 'gpu', label: '运行环境', value: '离线演示（0 消耗）', tone: 'muted' };
   }
@@ -441,7 +448,7 @@ function formatColabGpuRow(colabInstances: GpuInstance[], usage: GpuUsage | null
   if (gpuInstances.length === 0 && cpuInstances.length === 1) {
     const inst = cpuInstances[0];
     const state = String(inst.state || '').toLowerCase();
-    const compact = formatCountdownCompact(inst.idle_deadline_at || inst.retained_until, nowSec);
+    const compact = formatCountdownCompact(inst.idle_deadline_at, nowSec);
     if (state === 'retained_idle') {
       return {
         key: 'gpu',
@@ -477,7 +484,7 @@ function formatColabGpuRow(colabInstances: GpuInstance[], usage: GpuUsage | null
     const gpuShort = shortGpuName(instanceGpuFullName(inst));
     const pool = domainBadgeLabel(inst);
     if (state === 'retained_idle') {
-      const compact = formatCountdownCompact(inst.idle_deadline_at || inst.retained_until, nowSec);
+      const compact = formatCountdownCompact(inst.idle_deadline_at, nowSec);
       return {
         key: 'gpu',
         label: 'Colab 显卡',
@@ -584,7 +591,7 @@ function formatRecentBatchRow(snapshot: BatchSnapshot | null, isActive: boolean)
   };
 }
 
-function formatCuRow(usage: GpuUsage | null, offline: boolean): GpuStatusRow | null {
+function formatCuRow(usage: GpuUsageOverview | null, offline: boolean): GpuStatusRow | null {
   if (offline || !usage) return null;
   const today = usage.today_actual_cu != null ? `${cuNumber(usage.today_actual_cu)} CU` : null;
   const balance = usage.ccu?.total_balance != null ? `余 ${cuNumber(usage.ccu.total_balance)} CU` : null;
@@ -608,10 +615,10 @@ function formatCuRow(usage: GpuUsage | null, offline: boolean): GpuStatusRow | n
   };
 }
 
-function buildOnlineInstanceItems(colabInstances: GpuInstance[], nowSec: number): GpuOnlineInstanceItem[] {
+function buildOnlineInstanceItems(colabInstances: GpuInstanceSummary[], nowSec: number): GpuOnlineInstanceItem[] {
   if (colabInstances.length < 2) return [];
   return colabInstances.map((inst) => {
-    const deadline = inst.idle_deadline_at || inst.retained_until;
+    const deadline = inst.idle_deadline_at;
     const countdown = deadline
       ? (formatCountdownCompact(deadline, nowSec) || undefined)
       : undefined;
@@ -628,8 +635,8 @@ function buildOnlineInstanceItems(colabInstances: GpuInstance[], nowSec: number)
   });
 }
 
-function retentionProgressPercent(inst: GpuInstance, nowSec: number): number | null {
-  const deadline = toEpochSeconds(inst.idle_deadline_at || inst.retained_until);
+function retentionProgressPercent(inst: GpuInstanceSummary, nowSec: number): number | null {
+  const deadline = toEpochSeconds(inst.idle_deadline_at);
   const retainMins = inst.retain_idle_minutes;
   if (deadline == null || !retainMins || retainMins <= 0) return null;
   const totalSec = retainMins * 60;
@@ -646,9 +653,9 @@ function deadlineUrgencyTone(deadline: string | number | null | undefined, nowSe
   return 'default';
 }
 
-function buildInstanceTimingRows(inst: GpuInstance, nowSec: number): GpuStatusRow[] {
+function buildInstanceTimingRows(inst: GpuInstanceSummary, nowSec: number): GpuStatusRow[] {
   const rows: GpuStatusRow[] = [];
-  const idleDeadline = inst.idle_deadline_at || inst.retained_until;
+  const idleDeadline = inst.idle_deadline_at;
   const idleLong = formatCountdownLong(idleDeadline, nowSec);
   if (idleLong) {
     const isRetained = String(inst.state || '').toLowerCase() === 'retained_idle';
@@ -684,8 +691,8 @@ function buildInstanceTimingRows(inst: GpuInstance, nowSec: number): GpuStatusRo
 }
 
 function buildRetryTrack(
-  job: GpuJob,
-  sortedJobs: GpuJob[],
+  job: GpuJobSummary,
+  sortedJobs: GpuJobSummary[],
   workflows: GpuWorkflow[],
   nowSec: number,
 ): GpuStatusTrack {
@@ -884,10 +891,10 @@ function buildRecoveryPlanTrack(plan: RecoveryPlan, nowSec: number): GpuStatusTr
 }
 
 function buildPendingJobTrack(
-  job: GpuJob,
-  sortedJobs: GpuJob[],
+  job: GpuJobSummary,
+  sortedJobs: GpuJobSummary[],
   workflows: GpuWorkflow[],
-  instancesById: Map<string, GpuInstance>,
+  instancesById: Map<string, GpuInstanceSummary>,
   nowSec: number,
 ): GpuStatusTrack {
   if (job.allocation_retry?.active) {
@@ -978,12 +985,12 @@ function buildPendingJobTrack(
 }
 
 function buildInstanceTrack(
-  inst: GpuInstance,
-  boundJob: GpuJob | undefined,
+  inst: GpuInstanceSummary,
+  boundJob: GpuJobSummary | undefined,
   restoringPlan: RecoveryPlan | undefined,
-  sortedJobs: GpuJob[],
+  sortedJobs: GpuJobSummary[],
   workflows: GpuWorkflow[],
-  instancesById: Map<string, GpuInstance>,
+  instancesById: Map<string, GpuInstanceSummary>,
   nowSec: number,
   recentNativeWorkflowRow: GpuStatusRow | null,
 ): GpuStatusTrack {
@@ -995,7 +1002,7 @@ function buildInstanceTrack(
   const gpuFull = instanceGpuFullName(inst);
   const specShort = isCpu ? 'CPU' : shortGpuName(gpuFull);
   const account = inst.account_alias_snapshot || boundJob?.account_alias_snapshot || undefined;
-  const idleDeadline = inst.idle_deadline_at || inst.retained_until;
+  const idleDeadline = inst.idle_deadline_at;
   const idleCompact = formatCountdownCompact(idleDeadline, nowSec);
   const idleLong = formatCountdownLong(idleDeadline, nowSec);
   const vmCompact = formatVmElapsedCompact(inst.vm_allocated_at, nowSec);
@@ -1437,17 +1444,12 @@ function buildInstanceTrack(
     const detailBanner = restoreSummary
       ? `${gpuFull} 正在自动恢复环境（${restoreSummary}），恢复期间仍消耗 Colab CU。`
       : `${gpuFull} 正在热保留待机${idleLong ? `（约 ${idleLong} 后自动释放）` : ''}，期间仍会消耗 Colab CU，可直接复用出图。`;
-    const runtime = inst.creation_runtime as { workflow_key?: string; workflow_version?: string | number } | null | undefined;
     const rows: GpuStatusRow[] = [
       { key: 'env', label: '运行环境', value: account ? `${gpuFull} · ${account}` : gpuFull, tone: restoreSummary ? 'accent' : 'warning' },
       ...timingRows,
     ];
     if (restoreSummary) {
       rows.push({ key: 'model_restore', label: '模型恢复', value: restoreSummary, tone: 'accent' });
-    }
-    if (runtime?.workflow_key) {
-      const wfText = `${runtime.workflow_key}${runtime.workflow_version != null ? ` v${runtime.workflow_version}` : ''}`;
-      rows.push({ key: 'resident_wf', label: '常驻工作流', value: wfText, title: wfText });
     }
     const retPct = retentionProgressPercent(inst, nowSec);
     const barPercent = restoreSummary ? restorePct : retPct;
@@ -1553,12 +1555,12 @@ function buildInstanceTrack(
 }
 
 function buildRuntimeTracks(
-  colabInstances: GpuInstance[],
-  activeJobs: GpuJob[],
-  sortedJobs: GpuJob[],
+  colabInstances: GpuInstanceSummary[],
+  activeJobs: GpuJobSummary[],
+  sortedJobs: GpuJobSummary[],
   activeRecoveryPlans: RecoveryPlan[],
   workflows: GpuWorkflow[],
-  instancesById: Map<string, GpuInstance>,
+  instancesById: Map<string, GpuInstanceSummary>,
   nowSec: number,
   offline: boolean,
   recentNativeWorkflowRow: GpuStatusRow | null,
@@ -1572,7 +1574,7 @@ function buildRuntimeTracks(
   const runningStates = new Set(['running', 'uploading', 'loading', 'preparing', 'allocating']);
 
   // Index active recovery plans that are restoring models on a live, non-anomaly successor instance
-  const colabInstancesById = new Map<string, GpuInstance>();
+  const colabInstancesById = new Map<string, GpuInstanceSummary>();
   for (const inst of colabInstances) {
     const id = instanceIdOfCard(inst);
     if (id) colabInstancesById.set(id, inst);
@@ -1713,7 +1715,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
   const offline = settings?.offline_mode === true;
   const footerNote = '状态自动同步，切换页面不影响后台任务运行。';
 
-  const instancesById = new Map<string, GpuInstance>();
+  const instancesById = new Map<string, GpuInstanceSummary>();
   for (const inst of instances) {
     const id = instanceIdOfCard(inst);
     if (id) instancesById.set(id, inst);
@@ -1761,7 +1763,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
   const buildRows = (
     batchSnapshot: BatchSnapshot | null,
     batchActive: boolean,
-    activeWorkflowJob: GpuJob | undefined,
+    activeWorkflowJob: GpuJobSummary | undefined,
     extraRow?: GpuStatusRow | null,
   ): GpuStatusRow[] => {
     const list: GpuStatusRow[] = [gpuRow];
@@ -2137,7 +2139,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
     if (nativeOnline) {
       const gpuFull = instanceGpuFullName(nativeOnline);
       const gpuShort = shortGpuName(gpuFull);
-      const countdownLong = formatCountdownLong(nativeOnline.idle_deadline_at || nativeOnline.retained_until, nowSec);
+      const countdownLong = formatCountdownLong(nativeOnline.idle_deadline_at, nowSec);
       const isFailedStandby = Boolean(nativeOnline.native_bootstrap_failed && String(nativeOnline.state || '').toLowerCase() === 'retained_idle');
       const pillLabel = gpuInstances.length > 1 && cpuInstances.length === 0
         ? `${gpuInstances.length} 台 GPU 在线`
@@ -2172,15 +2174,15 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
         primaryAction: { kind: 'native', label: '打开原生 ComfyUI' },
         secondaryAction: { kind: 'compute', label: '运行监控' },
         footerNote,
-        needsCountdownTick: anyTrackNeedsTick || Boolean(nativeOnline.idle_deadline_at || nativeOnline.retained_until || nativeOnline.hard_deadline_at || nativeOnline.vm_allocated_at),
+        needsCountdownTick: anyTrackNeedsTick || Boolean(nativeOnline.idle_deadline_at || nativeOnline.hard_deadline_at || nativeOnline.vm_allocated_at),
       };
     }
 
     if (retainedGpu) {
       const gpuFull = instanceGpuFullName(retainedGpu);
       const gpuShort = shortGpuName(gpuFull);
-      const countdownLong = formatCountdownLong(retainedGpu.idle_deadline_at || retainedGpu.retained_until, nowSec);
-      const countdownShort = formatCountdownCompact(retainedGpu.idle_deadline_at || retainedGpu.retained_until, nowSec);
+      const countdownLong = formatCountdownLong(retainedGpu.idle_deadline_at, nowSec);
+      const countdownShort = formatCountdownCompact(retainedGpu.idle_deadline_at, nowSec);
       const allGpusRetained = gpuInstances.every((i) => String(i.state || '').toLowerCase() === 'retained_idle');
       const pillLabel = cpuInstances.length > 0
         ? `${gpuShort} 保留 · +${colabInstances.length - 1} ${gpuInstances.length === 1 ? 'CPU' : '在线'}`
@@ -2212,7 +2214,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
           ? { kind: 'jobs', label: '查看任务记录' }
           : { kind: 'gallery', label: '查看作品' },
         footerNote,
-        needsCountdownTick: anyTrackNeedsTick || Boolean(retainedGpu.idle_deadline_at || retainedGpu.retained_until || retainedGpu.hard_deadline_at || retainedGpu.vm_allocated_at),
+        needsCountdownTick: anyTrackNeedsTick || Boolean(retainedGpu.idle_deadline_at || retainedGpu.hard_deadline_at || retainedGpu.vm_allocated_at),
       };
     }
 
@@ -2225,7 +2227,7 @@ export function buildGpuStatusSummary(input: GpuStatusInput): GpuStatusSummary {
       const isRetained = state === 'retained_idle';
       const isReleasing = state === 'releasing';
       const isActiveTransfer = ['busy', 'allocating', 'requested', 'preparing'].includes(state);
-      const compact = formatCountdownCompact(leadCpu.idle_deadline_at || leadCpu.retained_until, nowSec);
+      const compact = formatCountdownCompact(leadCpu.idle_deadline_at, nowSec);
       const pillLabel = cpuInstances.length > 1
         ? `${cpuInstances.length} 台 CPU 在线`
         : isReleasing

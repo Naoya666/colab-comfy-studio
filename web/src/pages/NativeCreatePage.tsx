@@ -32,14 +32,15 @@ import {
   apiMessage,
   fetchNativeOutputBytes,
   getNativeOutputs,
-  type CuAccount,
+  type CuAccountOverview,
   type GalleryAsset,
+  type GpuInstanceSummary,
   type GpuJob,
   type GpuWorkflow,
   type NativeOutputAsset,
   type Provider,
 } from '../lib/gpu-api';
-import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
+import type { GpuAccount } from '../components/AccountDirectory';
 import {
   ImageReverseModal,
   type ReverseApplyMode,
@@ -263,8 +264,8 @@ export interface NativeCreatePageProps {
   realEnabled: boolean;
   provider: Provider;
   accounts: GpuAccount[];
-  balances?: CuAccount[];
-  instances: GpuInstance[];
+  balances?: CuAccountOverview[];
+  instances: GpuInstanceSummary[];
   initialWorkflow?: SelectedWorkflowRef | null;
   onConsumeInitialWorkflow?: () => void;
   mossLayoutLaunch?: MossLayoutLaunchRequest | null;

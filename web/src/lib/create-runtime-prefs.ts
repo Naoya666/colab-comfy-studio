@@ -1,10 +1,9 @@
-import type { Provider } from './gpu-api';
+import type { GpuInstanceSummary, Provider } from './gpu-api';
 import {
   DEFAULT_GPU_ACCOUNT_STRATEGY,
   normalizeAccountStrategy,
   type AccountSelectionStrategy,
 } from './account-selection';
-import type { GpuInstance } from '../components/AccountDirectory';
 
 const CREATE_RUNTIME_PREFS_KEY = 'studio-create-runtime-prefs';
 
@@ -31,7 +30,7 @@ export function uniqueBy<T>(items: T[], keyOf: (item: T) => string): T[] {
   });
 }
 
-export function instanceIdOf(instance: Pick<GpuInstance, 'id' | 'instance_id'>): string {
+export function instanceIdOf(instance: Pick<GpuInstanceSummary, 'id' | 'instance_id'>): string {
   return instance.id || instance.instance_id || '';
 }
 

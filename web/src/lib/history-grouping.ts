@@ -1,4 +1,4 @@
-import type { GalleryAsset, GpuJob } from './gpu-api';
+import type { GalleryAsset, GpuJobSummary } from './gpu-api';
 import { terminalStates } from './ui-helpers';
 
 const DONE_STATES = new Set(['completed', 'succeeded']);
@@ -10,7 +10,7 @@ export interface JobBatchEntry {
   kind: 'batch';
   key: string;
   batchId: string;
-  jobs: GpuJob[];
+  jobs: GpuJobSummary[];
   latestCreatedAt: string;
   activeCount: number;
   doneCount: number;
@@ -23,7 +23,7 @@ export interface JobBatchEntry {
 export interface JobSingleEntry {
   kind: 'single';
   key: string;
-  job: GpuJob;
+  job: GpuJobSummary;
   latestCreatedAt: string;
   allTerminal: boolean;
 }
@@ -75,8 +75,8 @@ const BUCKET_LABELS: Record<DateBucketKey, string> = {
  * Group jobs sharing the same batch_id (>= 2 items) into collapsible batch entries,
  * keeping standalone jobs (or single-item batches) as regular single cards.
  */
-export function groupJobsByBatch(jobs: GpuJob[]): JobDisplayEntry[] {
-  const byBatch = new Map<string, GpuJob[]>();
+export function groupJobsByBatch(jobs: GpuJobSummary[]): JobDisplayEntry[] {
+  const byBatch = new Map<string, GpuJobSummary[]>();
   for (const job of jobs) {
     if (job.batch_id) {
       const list = byBatch.get(job.batch_id) || [];

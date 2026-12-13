@@ -14,7 +14,7 @@ import {
   UploadCloud,
   Zap,
 } from 'lucide-react';
-import { apiMessage, type CuAccount, type GpuSpecKey } from '../lib/gpu-api';
+import { apiMessage, type CuAccountOverview, type GpuSpecKey } from '../lib/gpu-api';
 import { normalizeGpuSpecKey } from '../lib/gpu-spec-order';
 import { listReadyLibraryModels, type LibraryModel } from '../lib/model-library';
 import {
@@ -73,7 +73,7 @@ const IDLE_PRESETS = [5, 15, 30, 60] as const;
 
 export interface FizgigWorkbenchProps {
   accounts: GpuAccount[];
-  balances?: CuAccount[];
+  balances?: CuAccountOverview[];
   adminRole?: boolean;
   onOpenSettings?: () => void;
   slot: TrainingSlotStatus | null;

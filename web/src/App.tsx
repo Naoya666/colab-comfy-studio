@@ -11,12 +11,12 @@ import {
 } from 'lucide-react';
 import {
   apiFetch, apiMessage, cancelGpuJob, clearGpuJobHistory,
-  getGpuComputeSpecs, getGpuJob, getGpuJobs, listGpuInstances,
-  getRecoveryStatus, getGpuSettings, getGpuUsage,
-  isLoggedIn, logout, logoutSession, restoreSession,
-  stopGpuCompute,
-  type ComputeSpec, type GpuJob, type GpuSettings,
-  type GpuUsage, type NativeOutputAsset, type Provider, type RecoveryPlan,
+  getGpuComputeSpecs, getGpuJob, getGpuOverview, getGpuSettings, getGpuUsageOverview,
+  getRecoveryStatus, isLoggedIn, listAllActiveGpuInstances, listAllActiveGpuJobs,
+  logout, logoutSession, restoreSession, stopGpuCompute,
+  type ComputeSpec, type GpuInstanceSummary, type GpuJob, type GpuJobSummary,
+  type GpuOverview, type GpuSettings, type GpuUsageOverview,
+  type NativeOutputAsset, type Provider, type RecoveryPlan,
 } from './lib/gpu-api';
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import type { ReverseLaunchSource } from './components/ImageReverseModal';
@@ -64,6 +64,11 @@ import { listDriveStorageAccounts, type DriveQuotaAlert } from './lib/drive-stor
 import {
   instanceIdOf, keyId, record, uniqueBy,
 } from './lib/create-runtime-prefs';
+import {
+  isActiveInstanceSummary,
+  isActiveJobSummary,
+  mergeActiveWithRecent,
+} from './lib/history-pagination';
 import styles from './gpu.module.css';
 
 const NativeCreatePage = lazy(() => import('./pages/NativeCreatePage').then((m) => ({ default: m.NativeCreatePage })));
@@ -94,18 +99,6 @@ const tabIcons: Record<MainTab, typeof Sparkles> = {
 };
 const mobileLabels: Partial<Record<MainTab, string>> = { '原生 ComfyUI': '原生' };
 const terminalStates = new Set(['completed', 'succeeded', 'failed', 'failed_final', 'cancelled', 'cancelled_local', 'blocked']);
-const activeInstanceStates = new Set([
-  'requested',
-  'allocating',
-  'preparing',
-  'ready',
-  'busy',
-  'retained_idle',
-  'releasing',
-  'quarantined',
-  'cleanup_pending',
-  'unknown',
-]);
 
 export default function App() {
   const desktop = useDesktopLayout();
@@ -168,7 +161,8 @@ export default function App() {
   const closeGpuStatus = useCallback(() => setShowGpuStatus(false), []);
   const lastStatusRefreshRef = useRef(0);
 
-  const [jobs, setJobs] = useState<GpuJob[]>([]);
+  const [overview, setOverview] = useState<GpuOverview | null>(null);
+  const [jobs, setJobs] = useState<GpuJobSummary[]>([]);
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
   const [mossLayoutLaunch, setMossLayoutLaunch] = useState<MossLayoutLaunchRequest | null>(null);
@@ -176,16 +170,20 @@ export default function App() {
 
   const [accounts, setAccounts] = useState<GpuAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
-  const [instances, setInstances] = useState<GpuInstance[]>([]);
+  const [instances, setInstances] = useState<GpuInstanceSummary[]>([]);
   const [recoveryPlans, setRecoveryPlans] = useState<RecoveryPlan[]>([]);
   const resourceRefresh = useRef<(() => void) | null>(null);
   const [settings, setSettings] = useState<GpuSettings | null>(null);
-  const [usage, setUsage] = useState<GpuUsage | null>(null);
+  const [usage, setUsage] = useState<GpuUsageOverview | null>(null);
   const usageSequence = useRef(0);
+  const appliedUsageSequenceRef = useRef(0);
   const refreshUsage = useCallback(async (signal?: AbortSignal) => {
     const sequence = ++usageSequence.current;
-    const value = await getGpuUsage(signal);
-    if (!signal?.aborted && sequence === usageSequence.current) setUsage(value);
+    const value = await getGpuUsageOverview(signal);
+    if (!signal?.aborted && sequence >= appliedUsageSequenceRef.current) {
+      appliedUsageSequenceRef.current = sequence;
+      setUsage(value);
+    }
   }, []);
   const [specs, setSpecs] = useState<ComputeSpec[]>([]);
   const [specsNote, setSpecsNote] = useState('');
@@ -195,6 +193,7 @@ export default function App() {
   const [confirm, setConfirm] = useState<'stop' | null>(null);
   const [detail, setDetail] = useState<GpuJob | null>(null);
   const [detailId, setDetailId] = useState(initialRoute.jobId);
+  const [inspectedInstanceId, setInspectedInstanceId] = useState(initialRoute.instanceId || '');
   const [llmDetail, setLlmDetail] = useState<LlmGeneration | null>(null);
   const [removedLlmEvent, setRemovedLlmEvent] = useState<{ id: string; seq: number } | null>(null);
   const [pendingGalleryAssetId, setPendingGalleryAssetId] = useState(initialRoute.assetId);
@@ -202,38 +201,25 @@ export default function App() {
   const [pendingNativePageTurn, setPendingNativePageTurn] = useState<PendingNativePageTurn | null>(null);
   const [detailError, setDetailError] = useState('');
   const [detailRefresh, setDetailRefresh] = useState(0);
+  const [historyRefreshSeq, setHistoryRefreshSeq] = useState(0);
   const [loginRefresh, setLoginRefresh] = useState(0);
   const [refreshingJobs, setRefreshingJobs] = useState(false);
   const instanceRetentionKeys = useRef<Record<string, string>>({});
-  const jobSequence = useRef(0);
+  const overviewSequenceRef = useRef(0);
+  const appliedOverviewSequenceRef = useRef(0);
+  const detailSequenceRef = useRef(0);
   const resourceSequenceRef = useRef(0);
   const appliedResourceSequenceRef = useRef(0);
 
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const activeProvider: Provider = realEnabled ? 'colab' : 'mock';
-  const detailRevision = jobs.find((job) => job.id === detailId)?.updated_at;
 
-  const activeJobsCount = useMemo(
-    () => jobs.filter((j) => !isSystemJob(j) && !terminalStates.has(String(j.state || '').toLowerCase())).length,
-    [jobs],
-  );
-  const hasAnyActiveJob = useMemo(
-    () => jobs.some((j) => !terminalStates.has(String(j.state || '').toLowerCase())),
-    [jobs],
-  );
-  const hasActiveInstances = useMemo(
-    () => instances.some((i) => !i.runtime_deleted && activeInstanceStates.has(String(i.state || '').toLowerCase())),
-    [instances],
-  );
-  const onlineNativeReady = useMemo(
-    () => instances.some(
-      (i) =>
-        !i.runtime_deleted
-        && i.instance_pool === 'native'
-        && ['ready', 'busy', 'retained_idle'].includes(String(i.state || '').toLowerCase()),
-    ),
-    [instances],
-  );
+  // Server-aggregated counts & readiness flags drive polling cadence and badges (never infer from 20-item summaries).
+  const activeJobsCount = overview ? overview.active_jobs_count : 0;
+  const hasAnyActiveJob = overview ? overview.has_active_jobs : false;
+  const activeInstancesCount = overview ? overview.active_instances_count : 0;
+  const hasActiveInstances = overview ? overview.has_active_instances : false;
+  const onlineNativeReady = overview ? overview.native_ready : false;
   const hasActiveRecoveryPlans = recoveryPlans.length > 0;
 
   const openReverseWithFile = useCallback((file: File, label?: string) => {
@@ -318,6 +304,7 @@ export default function App() {
       settingsSection,
       ...(tab === '设置' && settingsSection === 'storage' ? { storageTab, storageFocus } : {}),
       jobId: tab === '监控' && computeSubTab === 'tasks' ? detailId : '',
+      instanceId: tab === '监控' && computeSubTab === 'instances' ? inspectedInstanceId : '',
       assetId: activeGalleryAssetId,
       galleryPage: tab === '作品' ? galleryPage : 1,
     });
@@ -326,7 +313,7 @@ export default function App() {
     if (window.location.hash !== nextHash) {
       window.history.pushState(null, '', nextHash);
     }
-  }, [tab, assetsSubTab, trainSubTab, trainDatasetId, trainRunId, computeSubTab, settingsSection, storageTab, storageFocus, detailId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
+  }, [tab, assetsSubTab, trainSubTab, trainDatasetId, trainRunId, computeSubTab, settingsSection, storageTab, storageFocus, detailId, inspectedInstanceId, activeGalleryAssetId, galleryPage, isTurningGalleryPage]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -343,6 +330,7 @@ export default function App() {
       setStorageTab(parsed.storageTab || 'drive');
       setStorageFocus(parsed.storageFocus);
       setDetailId(parsed.jobId);
+      setInspectedInstanceId(parsed.instanceId || '');
       setPendingGalleryAssetId(parsed.assetId);
       setGalleryPage(parsed.galleryPage);
       setPendingNativePageTurn(null);
@@ -427,21 +415,65 @@ export default function App() {
     return () => { alive = false; };
   }, [loggedIn, loginRefresh]);
 
+  const refreshOverview = useCallback(async (signal?: AbortSignal, options?: { bumpHistory?: boolean }) => {
+    const seq = ++overviewSequenceRef.current;
+    if (!signal) setRefreshingJobs(true);
+    try {
+      const nextOverview = await getGpuOverview(20, signal);
+      if (signal?.aborted || seq < appliedOverviewSequenceRef.current) return;
+
+      const recentJobs = nextOverview.recent_jobs || [];
+      const recentInstances = nextOverview.recent_instances || [];
+      const recentActiveJobsCount = recentJobs.filter(isActiveJobSummary).length;
+      const recentActiveInstancesCount = recentInstances.filter(isActiveInstanceSummary).length;
+
+      const [overflowActiveJobs, overflowActiveInstances] = await Promise.all([
+        nextOverview.active_jobs_total > recentActiveJobsCount
+          ? listAllActiveGpuJobs(signal).catch(() => null)
+          : Promise.resolve(null),
+        nextOverview.active_instances_count > recentActiveInstancesCount
+          ? listAllActiveGpuInstances(signal).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (signal?.aborted || seq < appliedOverviewSequenceRef.current) return;
+
+      appliedOverviewSequenceRef.current = seq;
+      setOverview(nextOverview);
+      setJobs(
+        overflowActiveJobs
+          ? mergeActiveWithRecent(overflowActiveJobs, recentJobs, (item) => item.id)
+          : uniqueBy(recentJobs, (item) => item.id),
+      );
+      setInstances(
+        overflowActiveInstances
+          ? mergeActiveWithRecent(overflowActiveInstances, recentInstances, (item) => instanceIdOf(item))
+          : uniqueBy(recentInstances, (item) => instanceIdOf(item)),
+      );
+      setJobError('');
+      if (options?.bumpHistory) {
+        setHistoryRefreshSeq((value) => value + 1);
+      }
+    } catch (cause) {
+      if (!signal?.aborted && seq >= appliedOverviewSequenceRef.current) {
+        setJobError(apiMessage(cause));
+      }
+    } finally {
+      if (!signal) setRefreshingJobs(false);
+    }
+  }, []);
+
   const refreshResources = useCallback(async (signal?: AbortSignal) => {
     const seq = ++resourceSequenceRef.current;
     try {
-      const [accountResult, instanceResult, recoveryResult] = await Promise.all([
+      const [accountResult, recoveryResult] = await Promise.all([
         apiFetch<unknown>('/api/gpu/accounts', { signal }),
-        listGpuInstances({}, signal),
         getRecoveryStatus(signal).catch(() => null),
       ]);
       if (signal?.aborted || seq < appliedResourceSequenceRef.current) return;
       appliedResourceSequenceRef.current = seq;
       const nextAccounts = (Array.isArray(accountResult) ? accountResult : record(accountResult) && Array.isArray(accountResult.data) ? accountResult.data : []) as GpuAccount[];
-      const nextInstances = instanceResult as unknown as GpuInstance[];
       setAccounts(uniqueBy(nextAccounts, (account) => account.account_id));
       setAccountsLoaded(true);
-      setInstances(uniqueBy(nextInstances, (instance) => instanceIdOf(instance)));
       if (recoveryResult && Array.isArray(recoveryResult.active_plans)) {
         setRecoveryPlans(recoveryResult.active_plans);
       }
@@ -450,10 +482,15 @@ export default function App() {
     }
   }, []);
 
+  const refreshAllMonitorState = useCallback((options?: { bumpHistory?: boolean }) => {
+    void refreshResources();
+    void refreshOverview(undefined, options);
+  }, [refreshOverview, refreshResources]);
+
   useEffect(() => {
-    resourceRefresh.current = () => void refreshResources();
+    resourceRefresh.current = () => refreshAllMonitorState({ bumpHistory: true });
     return () => { resourceRefresh.current = null; };
-  }, [refreshResources]);
+  }, [refreshAllMonitorState]);
 
   useSmartPoll(async (signal) => {
     try { await refreshUsage(signal); } catch { /* Retry on the next refresh. */ }
@@ -472,26 +509,12 @@ export default function App() {
   });
 
   const refreshJobs = useCallback(async (signal?: AbortSignal) => {
-    const seq = ++jobSequence.current;
-    if (!signal) setRefreshingJobs(true);
-    try {
-      const next = await getGpuJobs(signal);
-      if (!signal?.aborted && seq === jobSequence.current) {
-        setJobs(next);
-        setJobError('');
-      }
-    } catch (cause) {
-      if (!signal?.aborted && seq === jobSequence.current) {
-        setJobError(apiMessage(cause));
-      }
-    } finally {
-      if (!signal) setRefreshingJobs(false);
-    }
-  }, []);
+    await refreshOverview(signal, signal ? undefined : { bumpHistory: true });
+  }, [refreshOverview]);
 
-  useSmartPoll(refreshJobs, {
+  useSmartPoll(refreshOverview, {
     enabled: loggedIn,
-    active: hasAnyActiveJob || (tab === '监控' && computeSubTab === 'tasks'),
+    active: hasAnyActiveJob || hasActiveInstances || hasActiveRecoveryPlans || (tab === '监控' && (computeSubTab === 'tasks' || computeSubTab === 'instances')),
     activeMs: 4000,
     idleMs: 20000,
   });
@@ -501,23 +524,63 @@ export default function App() {
       setDetailId('');
       setLlmDetail(null);
     }
+    if (tab !== '监控' || computeSubTab !== 'instances') {
+      setInspectedInstanceId('');
+    }
   }, [tab, computeSubTab]);
+
+  const fetchDetailJob = useCallback(async (targetId: string, signal?: AbortSignal) => {
+    const seq = ++detailSequenceRef.current;
+    try {
+      const job = await getGpuJob(targetId, signal);
+      if (!signal?.aborted && seq === detailSequenceRef.current && job.id === targetId) {
+        setDetail(job);
+        setDetailError('');
+      }
+    } catch (cause) {
+      if (!signal?.aborted && seq === detailSequenceRef.current) {
+        setDetailError(apiMessage(cause));
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (!detailId || !loggedIn) {
+      detailSequenceRef.current += 1;
       setDetail(null);
       setDetailError('');
       return;
     }
-    let alive = true;
+    const controller = new AbortController();
     setDetailError('');
-    getGpuJob(detailId).then((job) => {
-      if (alive && job.id === detailId) setDetail(job);
-    }).catch((cause) => {
-      if (alive) setDetailError(apiMessage(cause));
-    });
-    return () => { alive = false; };
-  }, [detailId, detailRevision, detailRefresh, loggedIn]);
+    void fetchDetailJob(detailId, controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [detailId, detailRefresh, loggedIn, fetchDetailJob]);
+
+  const detailIsNonTerminal = Boolean(
+    detailId
+    && loggedIn
+    && tab === '监控'
+    && computeSubTab === 'tasks'
+    && detail?.id === detailId
+    && !terminalStates.has(String(detail.state || '').toLowerCase()),
+  );
+
+  useSmartPoll(
+    useCallback(async (signal) => {
+      if (!detailId) return;
+      await fetchDetailJob(detailId, signal);
+    }, [detailId, fetchDetailJob]),
+    {
+      enabled: detailIsNonTerminal,
+      active: detailIsNonTerminal,
+      activeMs: 4000,
+      idleMs: 12000,
+      immediate: false,
+    },
+  );
 
   async function action(name: string, fn: () => Promise<void>) {
     setError('');
@@ -583,17 +646,19 @@ export default function App() {
       } else {
         pushToast('已发出取消任务请求；不会自动释放保留中的空闲实例。', 'info');
       }
+      await refreshOverview(undefined, { bumpHistory: true });
     });
   }
 
-  function openInstanceWorkbench(instance: GpuInstance) {
+  function openInstanceWorkbench(instance: GpuInstanceSummary) {
     const id = instanceIdOf(instance);
     if (!id) return;
+    setInspectedInstanceId(id);
     setComputeSubTab('instances');
     setTab('监控');
   }
 
-  async function retainJob(job: GpuJob) {
+  async function retainJob(job: GpuJobSummary) {
     const instanceId = String(job.instance_id || '');
     if (!instanceId) { setJobError('该任务尚未分配实例，暂不能保留。'); return; }
     await action('retain', async () => {
@@ -615,7 +680,7 @@ export default function App() {
         return next;
       });
       pushToast('已确认保留当前 GPU 机器', 'success');
-      await refreshJobs();
+      await refreshOverview(undefined, { bumpHistory: true });
     });
   }
 
@@ -724,7 +789,7 @@ export default function App() {
         if (now - lastStatusRefreshRef.current >= 3000) {
           lastStatusRefreshRef.current = now;
           void refreshResources();
-          void refreshJobs();
+          void refreshOverview();
           void refreshUsage().catch(() => {});
         }
       }
@@ -965,7 +1030,7 @@ export default function App() {
               onConsumeReverseReview={() => setReverseReview(null)}
               onJob={(job) => {
                 setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
-                void refreshJobs();
+                void refreshOverview(undefined, { bumpHistory: true });
               }}
               onOpenNative={() => navigate('原生 ComfyUI')}
               onOpenWorkflows={() => { setAssetsSubTab('workflows'); navigate('资产'); }}
@@ -1124,6 +1189,11 @@ export default function App() {
               onSubTabChange={setComputeSubTab}
               onRefreshUsage={refreshUsage}
               instances={instances}
+              activeInstancesCount={activeInstancesCount}
+              nativeReady={onlineNativeReady}
+              historyRefreshSeq={historyRefreshSeq}
+              selectedInstanceId={inspectedInstanceId}
+              onSelectInstanceId={setInspectedInstanceId}
               recoveryPlans={recoveryPlans}
               onOpenWorkbench={openInstanceWorkbench}
               onOpenNative={() => navigate('原生 ComfyUI')}
@@ -1143,7 +1213,10 @@ export default function App() {
               tasksSlot={(
                 <TasksPanel
                   embedded
+                  active={computeSubTab === 'tasks'}
                   jobs={jobs}
+                  activeJobsCount={activeJobsCount}
+                  historyRefreshSeq={historyRefreshSeq}
                   showSystemJobs={showSystemJobs}
                   onShowSystemJobsChange={setShowSystemJobs}
                   workflows={[]}
@@ -1151,7 +1224,7 @@ export default function App() {
                   refreshing={refreshingJobs}
                   clearingHistory={loading === 'clear-jobs'}
                   onRefresh={() => void refreshJobs()}
-                  onCancel={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshJobs(); })}
+                  onCancel={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshOverview(undefined, { bumpHistory: true }); })}
                   onDetail={(job) => inspectJob(job.id)}
                   selectedId={detailId}
                   onLlmDetail={(item) => inspectLlm(item)}
@@ -1164,8 +1237,9 @@ export default function App() {
                   onRetain={(job) => void retainJob(job)}
                   onClearHistory={clearJobs}
                   onInstance={(job) => {
-                    const instance = instances.find((item) => instanceIdOf(item) === String(job.instance_id || ''));
-                    if (instance) {
+                    const targetInstanceId = String(job.instance_id || '');
+                    if (targetInstanceId) {
+                      setInspectedInstanceId(targetInstanceId);
                       setComputeSubTab('instances');
                       setTab('监控');
                     }
@@ -1192,7 +1266,11 @@ export default function App() {
                 void refreshJobs();
                 if (detailId) setDetailRefresh((value) => value + 1);
               }}
-              onAccountsChange={setAccounts}
+              onAccountsChange={(nextAccounts) => {
+                setAccounts(nextAccounts);
+                void refreshOverview(undefined, { bumpHistory: true });
+                void refreshUsage().catch(() => {});
+              }}
               showTrainTab={showTrainTab}
               onShowTrainTabChange={setShowTrainTab}
               settings={settings}

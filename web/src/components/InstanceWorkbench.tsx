@@ -44,6 +44,7 @@ import {
 } from '../lib/instance-display';
 import { useSmartPoll } from '../lib/smart-poll';
 import { DriveSyncStatusCard } from './DriveSyncStatusCard';
+import type { GpuInstanceSummary } from '../lib/gpu-api';
 import type { GpuInstance } from './AccountDirectory';
 import { ConfirmDialog } from './Feedback';
 import styles from './v020.module.css';
@@ -64,12 +65,12 @@ export interface WorkbenchApi {
   getInstanceInspector: (instanceId: string, refreshTelemetry?: boolean) => Promise<InstanceInspectorResponse>;
 }
 export interface InstanceWorkbenchProps {
-  instance: GpuInstance;
+  instance: GpuInstanceSummary;
   api?: Partial<WorkbenchApi>;
   onBack?: () => void;
   onOpenNative?: () => void;
-  onRetain?: (instance: GpuInstance) => void;
-  onStop?: (instance: GpuInstance) => void;
+  onRetain?: (instance: GpuInstanceSummary) => void;
+  onStop?: (instance: GpuInstanceSummary) => void;
   onRefresh?: () => void;
 }
 
@@ -90,7 +91,7 @@ interface UnifiedLogRow {
 
 let keySequence = 0;
 function newKey(prefix: string) { keySequence += 1; return `${prefix}-${Date.now().toString(36)}-${keySequence.toString(36)}`; }
-function instanceId(instance: GpuInstance) { return instance.id || instance.instance_id || ''; }
+function instanceId(instance: Pick<GpuInstanceSummary, 'id' | 'instance_id'>) { return instance.id || instance.instance_id || ''; }
 function record(value: unknown): Record<string, unknown> { return value && typeof value === 'object' ? value as Record<string, unknown> : {}; }
 function inspectorPayload(value: unknown): InstanceInspectorResponse {
   const body = record(value);
@@ -191,8 +192,8 @@ function formatCountdown(deadline: string | number | null | undefined, nowSec: n
   if (mins > 0) return `剩余 ${mins} 分 ${secs} 秒`;
   return `剩余 ${secs} 秒`;
 }
-function isInstanceActive(instance: GpuInstance): boolean {
-  return ['requested', 'allocating', 'ready', 'busy', 'retained_idle', 'transferring', 'releasing']
+function isInstanceActive(instance: Pick<GpuInstanceSummary, 'state' | 'runtime_deleted'>): boolean {
+  return ['requested', 'allocating', 'preparing', 'ready', 'busy', 'retained_idle', 'transferring', 'releasing']
     .includes(String(instance.state || '').toLowerCase()) && !instance.runtime_deleted;
 }
 function percentOf(used?: number | null, total?: number | null): number | null {
@@ -273,10 +274,11 @@ export function InstanceWorkbench({
   const storageAttemptedRef = useRef<string>('');
 
   const liveInstance: GpuInstance = useMemo(() => {
+    const base = instance as unknown as GpuInstance;
     const fromInspector = inspector?.instance;
-    if (!fromInspector) return instance;
+    if (!fromInspector) return base;
     return {
-      ...instance,
+      ...base,
       ...(fromInspector as unknown as Partial<GpuInstance>),
       id: id || fromInspector.instance_id,
       instance_id: id || fromInspector.instance_id,

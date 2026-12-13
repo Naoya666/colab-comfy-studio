@@ -1,14 +1,15 @@
-import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
+import type { GpuAccount } from '../components/AccountDirectory';
+import type { GpuInstanceSummary } from './gpu-api';
 
 export type InstancePool = 'native' | 'reverse' | 'cpu_transfer' | 'training';
 
-export function instanceIdOfCard(instance: Pick<GpuInstance, 'id' | 'instance_id'> | null | undefined): string {
+export function instanceIdOfCard(instance: Pick<GpuInstanceSummary, 'id' | 'instance_id'> | null | undefined): string {
   if (!instance) return '';
   return instance.id || instance.instance_id || '';
 }
 
 export function instanceSpecObject(
-  instance: Pick<GpuInstance, 'runtime_spec_reported' | 'runtime_spec_requested'> | null | undefined,
+  instance: Pick<GpuInstanceSummary, 'runtime_spec_reported' | 'runtime_spec_requested'> | null | undefined,
 ): Record<string, unknown> | null {
   if (!instance) return null;
   const raw = (instance.runtime_spec_reported || instance.runtime_spec_requested) as Record<string, unknown> | null | undefined;
@@ -18,7 +19,7 @@ export function instanceSpecObject(
 }
 
 export function isCpuInstance(
-  instance: Pick<GpuInstance, 'runtime_spec_reported' | 'runtime_spec_requested' | 'instance_pool'> | null | undefined,
+  instance: Pick<GpuInstanceSummary, 'runtime_spec_reported' | 'runtime_spec_requested' | 'instance_pool'> | null | undefined,
 ): boolean {
   if (!instance) return false;
   if (instance.instance_pool === 'cpu_transfer') return true;
@@ -29,7 +30,7 @@ export function isCpuInstance(
 }
 
 export function domainBadgeLabel(
-  instanceOrPool: Partial<GpuInstance> | string | null | undefined,
+  instanceOrPool: Partial<GpuInstanceSummary> | string | null | undefined,
 ): string {
   if (typeof instanceOrPool === 'string' || instanceOrPool == null) {
     const norm = String(instanceOrPool || '').toLowerCase();
@@ -51,7 +52,7 @@ export function domainBadgeLabel(
 }
 
 export function domainBadgeTone(
-  instanceOrPool: Partial<GpuInstance> | string | null | undefined,
+  instanceOrPool: Partial<GpuInstanceSummary> | string | null | undefined,
 ): 'native' | 'reverse' | 'cpu' | 'training' {
   if (typeof instanceOrPool === 'string' || instanceOrPool == null) {
     const norm = String(instanceOrPool || '').toLowerCase();

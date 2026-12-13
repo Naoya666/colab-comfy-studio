@@ -4,7 +4,15 @@ import {
   Square, RotateCcw, Trash2, Layers, Eraser, Terminal, ScanText,
   SlidersHorizontal, X, Workflow, Cpu, ArrowLeftRight, Sparkles, Copy,
 } from 'lucide-react';
-import { apiMessage, formatReverseModelLabel, formatReverseStyleLabel, reverseJobThumbnailUrl, type GpuJob, type GpuWorkflow } from '../lib/gpu-api';
+import {
+  apiMessage,
+  formatReverseModelLabel,
+  formatReverseStyleLabel,
+  listGpuHistoryJobs,
+  reverseJobThumbnailUrl,
+  type GpuJobSummary,
+  type GpuWorkflow,
+} from '../lib/gpu-api';
 import {
   clearLlmGenerations,
   deleteLlmGeneration,
@@ -13,7 +21,7 @@ import {
   type LlmGeneration,
 } from '../lib/llm-api';
 import styles from '../gpu.module.css';
-import { formatDateTime, jobSize, progressPercent, readableState, terminalStates } from '../lib/ui-helpers';
+import { formatDateTime, progressPercent, readableState, terminalStates } from '../lib/ui-helpers';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
 import { formatAllocationRetryHeadline } from '../lib/allocation-retry-copy';
 import { canRetainJobInstance, gpuLabel } from '../lib/gpu-label';
@@ -25,6 +33,14 @@ import {
   type JobBatchEntry,
   type JobDisplayEntry,
 } from '../lib/history-grouping';
+import {
+  isActiveJobSummary,
+  jobFilterToHistoryParams,
+  jobSummaryId,
+  matchesJobHistoryFilter,
+  mergeCursorPage,
+  overlayLiveSummaries,
+} from '../lib/history-pagination';
 import { isSystemJob } from '../lib/project-label';
 import { workflowTitle } from '../lib/workflow-copy';
 import { ConfirmDialog } from '../components/Feedback';
@@ -54,6 +70,9 @@ type PendingClearAction =
 
 export function TasksPanel({
   jobs,
+  active = true,
+  activeJobsCount,
+  historyRefreshSeq = 0,
   embedded = false,
   showSystemJobs = false,
   onShowSystemJobsChange,
@@ -75,7 +94,10 @@ export function TasksPanel({
   selectedId,
   selectedLlmId,
 }: {
-  jobs: GpuJob[];
+  jobs: GpuJobSummary[];
+  active?: boolean;
+  activeJobsCount?: number;
+  historyRefreshSeq?: number;
   embedded?: boolean;
   showSystemJobs?: boolean;
   onShowSystemJobsChange?: (show: boolean) => void;
@@ -86,20 +108,28 @@ export function TasksPanel({
   onRefresh: () => void;
   onCancel: (id: string) => void;
   onRetry?: (id: string) => void;
-  onDetail: (job: GpuJob) => void;
+  onDetail: (job: GpuJobSummary) => void;
   onLlmDetail?: (item: LlmGeneration) => void;
   onLlmDeleted?: (id: string) => void;
   onLlmCleared?: () => void;
   removedLlmEvent?: { id: string; seq: number } | null;
   selectedId?: string;
   selectedLlmId?: string;
-  onRetain?: (job: GpuJob) => void;
-  onInstance?: (job: GpuJob) => void;
+  onRetain?: (job: GpuJobSummary) => void;
+  onInstance?: (job: GpuJobSummary) => void;
   onClearHistory?: (request: JobClearRequest) => Promise<void> | void;
 }) {
   const [filter, setFilter] = useState<Filter>('all');
   const [jobKind, setJobKind] = useState<'all' | 'reverse' | 'caption' | 'lora_train' | 'fizgig_native' | 'prompts'>('all');
   const [query, setQuery] = useState('');
+  const [historyItems, setHistoryItems] = useState<GpuJobSummary[]>([]);
+  const [historyNextCursor, setHistoryNextCursor] = useState<string | null>(null);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const historyRequestRef = useRef<AbortController | null>(null);
+  const historySeqRef = useRef(0);
   const [llmPage, setLlmPage] = useState<Awaited<ReturnType<typeof listLlmGenerations>> | null>(null);
   const llmItems = llmPage?.items || [];
   const llmRequest = useRef<AbortController | null>(null);
@@ -267,36 +297,101 @@ export function TasksPanel({
     });
   }
 
-  const stateOf = (job: GpuJob) => String(job.state || 'queued').toLowerCase();
-  const isActive = (job: GpuJob) => !terminalStates.has(stateOf(job));
+  const loadGpuHistory = useCallback(async (cursor: string | null = null) => {
+    const isLoadMore = Boolean(cursor);
+    historyRequestRef.current?.abort();
+    const controller = new AbortController();
+    historyRequestRef.current = controller;
+    const seq = ++historySeqRef.current;
+    if (isLoadMore) {
+      setHistoryLoadingMore(true);
+    } else {
+      setHistoryLoading(true);
+    }
+    setHistoryError('');
+    try {
+      const params = jobFilterToHistoryParams(filter, showSystemJobs);
+      const page = await listGpuHistoryJobs({ limit: 20, cursor, ...params }, controller.signal);
+      if (controller.signal.aborted || seq !== historySeqRef.current) return;
+      setHistoryItems((prev) => (isLoadMore ? mergeCursorPage(prev, page.items, jobSummaryId) : mergeCursorPage([], page.items, jobSummaryId)));
+      setHistoryNextCursor(page.next_cursor);
+      setHistoryLoaded(true);
+    } catch (cause) {
+      if (!controller.signal.aborted && seq === historySeqRef.current) {
+        setHistoryError(apiMessage(cause));
+      }
+    } finally {
+      if (!controller.signal.aborted && seq === historySeqRef.current) {
+        setHistoryLoading(false);
+        setHistoryLoadingMore(false);
+      }
+    }
+  }, [filter, showSystemJobs]);
+
+  useEffect(() => {
+    if (!active || jobKind === 'prompts') return;
+    setHistoryNextCursor(null);
+    setLimit(30);
+    void loadGpuHistory(null);
+    return () => {
+      historyRequestRef.current?.abort();
+    };
+  }, [active, jobKind, loadGpuHistory, historyRefreshSeq]);
+
+  const stateOf = (job: GpuJobSummary) => String(job.state || 'queued').toLowerCase();
+  const isActive = (job: GpuJobSummary) => !terminalStates.has(stateOf(job));
+
+  const mergedGpuJobs = useMemo(() => {
+    if (!historyLoaded) return jobs;
+    return overlayLiveSummaries(
+      historyItems,
+      jobs,
+      jobSummaryId,
+      (item) => matchesJobHistoryFilter(item, filter, showSystemJobs),
+      isActiveJobSummary,
+    );
+  }, [historyLoaded, historyItems, jobs, filter, showSystemJobs]);
 
   const allUniqueJobs = useMemo(() => {
     const seen = new Set<string>();
-    return jobs.filter((job, index) => {
+    return mergedGpuJobs.filter((job, index) => {
       const key = String(job.id || job.job_id || `job-${index}`);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
-  }, [jobs]);
+  }, [mergedGpuJobs]);
 
-  const systemJobsCount = useMemo(
-    () => allUniqueJobs.filter(isSystemJob).length,
-    [allUniqueJobs],
-  );
+  const systemJobsCount = useMemo(() => {
+    const seen = new Set<string>();
+    let total = 0;
+    for (const job of [...jobs, ...historyItems]) {
+      const key = jobSummaryId(job);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      if (isSystemJob(job)) total += 1;
+    }
+    return total;
+  }, [jobs, historyItems]);
 
   const uniqueJobs = useMemo(
     () => (showSystemJobs ? allUniqueJobs : allUniqueJobs.filter((job) => !isSystemJob(job))),
     [allUniqueJobs, showSystemJobs],
   );
 
-  const counts = useMemo(() => ({
-    running: uniqueJobs.filter(isActive).length,
-    completed: uniqueJobs.filter((j) => DONE.includes(stateOf(j))).length,
-    failed: uniqueJobs.filter((j) => FAILED.includes(stateOf(j))).length,
-    terminal: uniqueJobs.filter((j) => terminalStates.has(stateOf(j))).length,
-    mockTerminal: uniqueJobs.filter((j) => j.provider === 'mock' && terminalStates.has(stateOf(j))).length,
-  }), [uniqueJobs]);
+  const counts = useMemo(() => {
+    const loadedRunning = uniqueJobs.filter(isActive).length;
+    const serverRunning = !showSystemJobs && typeof activeJobsCount === 'number'
+      ? Math.max(activeJobsCount, loadedRunning)
+      : loadedRunning;
+    return {
+      running: serverRunning,
+      completed: uniqueJobs.filter((j) => DONE.includes(stateOf(j))).length,
+      failed: uniqueJobs.filter((j) => FAILED.includes(stateOf(j))).length,
+      terminal: uniqueJobs.filter((j) => terminalStates.has(stateOf(j))).length,
+      mockTerminal: uniqueJobs.filter((j) => j.provider === 'mock' && terminalStates.has(stateOf(j))).length,
+    };
+  }, [uniqueJobs, showSystemJobs, activeJobsCount]);
 
   const llmCounts = useMemo(() => {
     const counts = llmPage?.state_counts || {};
@@ -374,7 +469,7 @@ export function TasksPanel({
     if (filter === 'completed' && !DONE.includes(s)) return false;
     if (filter === 'failed' && !FAILED.includes(s)) return false;
     if (!['all', 'running', 'completed', 'failed'].includes(filter) && job.state !== filter) return false;
-    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${job.reverse_request?.model_label || ''} ${job.reverse_request?.tag_model_label || ''} ${job.reverse_result?.prompt_text || ''} ${job.reverse_result?.caption_text || ''} ${job.reverse_result?.tags_text || ''} ${job.caption_request?.dataset_name || ''} ${job.caption_request?.engine_label || ''} ${job.caption_request?.engine || ''} ${job.train_summary?.run_name || ''} ${job.train_summary?.arch || ''}`.toLowerCase().includes(query.toLowerCase());
+    return `${job.workflow_key || ''} ${wfName(job.workflow_key)} ${job.id} ${job.batch_id || ''} ${job.reverse_request?.model_label || ''} ${job.reverse_request?.tag_model_label || ''} ${job.caption_request?.dataset_name || ''} ${job.caption_request?.engine_label || ''} ${job.caption_request?.engine || ''} ${job.train_summary?.run_name || ''} ${job.train_summary?.arch || ''}`.toLowerCase().includes(query.toLowerCase());
   }), [uniqueJobs, filter, jobKind, query, wfName]);
 
   const gpuEntries = useMemo<JobDisplayEntry[]>(() => {
@@ -478,7 +573,7 @@ export function TasksPanel({
     <button type="button" className={styles.chip} data-active={filter === value} onClick={() => setFilter(value)}>{label}</button>
   );
 
-  function renderJobThumbContent(job: GpuJob, opts: {
+  function renderJobThumbContent(job: GpuJobSummary, opts: {
     reverse: boolean;
     systemJob: boolean;
     video: boolean;
@@ -561,14 +656,14 @@ export function TasksPanel({
     );
   }
 
-  function handleJobCardClick(event: MouseEvent<HTMLElement>, job: GpuJob) {
+  function handleJobCardClick(event: MouseEvent<HTMLElement>, job: GpuJobSummary) {
     const target = event.target as HTMLElement | null;
     if (target?.closest('button, a, input, select, summary')) return;
     if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) return;
     onDetail(job);
   }
 
-  function renderJobCard(job: GpuJob, index: number, nested = false) {
+  function renderJobCard(job: GpuJobSummary, index: number, nested = false) {
     const jobKey = String(job.id || job.job_id || `job-${index}`);
     const s = stateOf(job);
     const reverse = job.job_kind === 'image_reverse';
@@ -598,8 +693,7 @@ export function TasksPanel({
       && job.reverse_request?.source_summary?.has_thumbnail
       && !failedReverseThumbs.has(job.id),
     );
-    const size = jobSize(job);
-    const err = job.error_message || job.error;
+    const err = job.error_message;
     const instanceId = String(job.instance_id || '');
     const accountSnapshot = String(job.account_alias_snapshot || job.account_id || '');
     const isHfSpace = job.provider === 'hf_space' || job.reverse_request?.target_mode === 'hf_space';
@@ -608,7 +702,7 @@ export function TasksPanel({
       : [
         accountSnapshot ? `账号 ${accountSnapshot}` : '',
         String(job.instance_label || instanceId.slice(0, 8)),
-        (job.reverse_request?.effective_spec.variant === 'VARIANT_CPU' || job.caption_request?.effective_spec?.variant === 'VARIANT_CPU') ? 'CPU' : gpuLabel(job),
+        (job.reverse_request?.effective_spec?.variant === 'VARIANT_CPU' || job.caption_request?.effective_spec?.variant === 'VARIANT_CPU') ? 'CPU' : gpuLabel(job),
         instanceId ? job.instance_deleted_reason === 'provider_runtime_missing' ? '已回收' : readableState(job.instance_state || '未知')
           : terminalStates.has(s) ? '未分配机器' : '等待分配机器',
       ].filter(Boolean).join(' · ');
@@ -627,7 +721,6 @@ export function TasksPanel({
               : systemJob ? '系统任务' : video ? '视频' : '图片',
       caption && job.caption_request?.borrowed_native ? '借用原生实例'
         : reverse && isHfSpace ? '云端免费' : reverse && job.reverse_request?.borrowed_native ? '复用原生实例' : reverse ? '独立 Colab 实例' : '',
-      size,
       job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : isHfSpace ? 'HF Space' : '',
       `创建于 ${formatDateTime(job.created_at)}`,
     ].filter(Boolean).join(' · ');
@@ -734,7 +827,6 @@ export function TasksPanel({
           </div>
         )}
 
-        {reverse && job.reverse_result && <p className={styles.reverseSummary}>{job.reverse_result.prompt_text}</p>}
         {err && <p className="status error" role="alert">{err}</p>}
       </article>
     );
@@ -1024,7 +1116,8 @@ export function TasksPanel({
     return entry.kind === 'batch' ? renderBatchCard(entry) : renderJobCard(entry.job, index);
   }
 
-  const canClearGpu = Boolean(onClearHistory && counts.terminal > 0);
+  const hasMoreGpuHistory = jobKind !== 'prompts' && Boolean(historyNextCursor);
+  const canClearGpu = Boolean(onClearHistory && (counts.terminal > 0 || (hasMoreGpuHistory && filter !== 'running')));
   const showingLlm = jobKind === 'all' || jobKind === 'prompts';
   const canClearLlm = showingLlm && llmCounts.terminal > 0 && !llmLoading;
   const nextOffset = llmPage ? llmPage.offset + llmPage.limit : 0;
@@ -1056,10 +1149,11 @@ export function TasksPanel({
             type="button"
             onClick={() => {
               onRefresh();
+              if (jobKind !== 'prompts') void loadGpuHistory(null);
               void loadLlmHistory();
             }}
           >
-            <RefreshCw size={14} strokeWidth={1.8} aria-hidden className={refreshing || llmLoading ? styles.spin : undefined} />{refreshing || llmLoading ? '刷新中' : '刷新'}
+            <RefreshCw size={14} strokeWidth={1.8} aria-hidden className={refreshing || historyLoading || llmLoading ? styles.spin : undefined} />{refreshing || historyLoading || llmLoading ? '刷新中' : '刷新'}
           </button>
         </div>
       </div>
@@ -1128,6 +1222,7 @@ export function TasksPanel({
       )}
 
       {error && <p className="status error" role="alert">{error}</p>}
+      {historyError && historyError !== error && <p className="status error" role="alert">{historyError}</p>}
       {llmError && <p className="status error" role="alert">{llmError}</p>}
       {llmNotice && <p className="status ok" role="status">{llmNotice}</p>}
 
@@ -1171,10 +1266,10 @@ export function TasksPanel({
 
       <div className={styles.filterBar}>
         <div className={`${styles.chipRow} ${styles.mobileChipScroll}`}>
-          {chip('all', `全部 ${headerCounts.total}`)}
+          {chip('all', hasMoreGpuHistory && filter === 'all' ? `全部 ${headerCounts.total}+` : `全部 ${headerCounts.total}`)}
           {chip('running', `进行中 ${headerCounts.running}`)}
-          {chip('completed', `已完成 ${headerCounts.completed}`)}
-          {headerCounts.failed > 0 && chip('failed', `失败/取消 ${headerCounts.failed}`)}
+          {chip('completed', headerCounts.completed > 0 ? `已完成 ${headerCounts.completed}` : '已完成')}
+          {(headerCounts.failed > 0 || historyLoaded) && chip('failed', headerCounts.failed > 0 ? `失败/取消 ${headerCounts.failed}` : '失败/取消')}
         </div>
         <div className={`${styles.filterRight} ${styles.mobileCollapsibleFilters}`} data-open={mobileFiltersOpen}>
           <div className={styles.mobileOnlyFilterBlock}>
@@ -1195,7 +1290,7 @@ export function TasksPanel({
             </div>
           </div>
 
-          {systemJobsCount > 0 && onShowSystemJobsChange && (
+          {onShowSystemJobsChange && (
             <button
               type="button"
               className={styles.chip}
@@ -1204,7 +1299,7 @@ export function TasksPanel({
               onClick={() => onShowSystemJobsChange(!showSystemJobs)}
               title="显示或隐藏原生 ComfyUI 开机、GPU 可行性检查等系统后台任务"
             >
-              <Terminal size={13} strokeWidth={1.7} aria-hidden />显示系统任务 ({systemJobsCount})
+              <Terminal size={13} strokeWidth={1.7} aria-hidden />{systemJobsCount > 0 ? `显示系统任务 (${systemJobsCount})` : '显示系统任务'}
             </button>
           )}
           {hasMultiBatches && (
@@ -1344,11 +1439,21 @@ export function TasksPanel({
         </div>
       )}
 
-      {(entries.length - activeEntries.length > limit || moreLlm) && (
-        <button className="button secondary block" type="button" disabled={moreLlm && llmLoading} onClick={() => {
-          if (moreLlm && limit + 30 + activeEntries.length > llmItems.length) void loadLlmHistory(nextOffset);
-          setLimit(limit + 30);
-        }}>加载更多任务</button>
+      {(entries.length - activeEntries.length > limit || hasMoreGpuHistory || moreLlm) && (
+        <button
+          className="button secondary block"
+          type="button"
+          disabled={(hasMoreGpuHistory && historyLoadingMore) || (moreLlm && llmLoading)}
+          onClick={() => {
+            if (hasMoreGpuHistory && historyNextCursor) {
+              void loadGpuHistory(historyNextCursor);
+            }
+            if (moreLlm && limit + 30 + activeEntries.length > llmItems.length) void loadLlmHistory(nextOffset);
+            setLimit(limit + 30);
+          }}
+        >
+          {historyLoadingMore ? '正在加载更多任务…' : '加载更多任务'}
+        </button>
       )}
 
       <ConfirmDialog

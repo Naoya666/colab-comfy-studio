@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import { Database, Flame, Terminal } from 'lucide-react';
 import type { TrainSubTab } from '../lib/route-state';
-import type { CuAccount } from '../lib/gpu-api';
+import type { CuAccountOverview } from '../lib/gpu-api';
 import {
   getTrainingSlot,
   type FizgigMountedLoraRef,
@@ -42,7 +42,7 @@ export function TrainStudioPage({
   runId?: string;
   onRunIdChange?: (id: string) => void;
   accounts?: GpuAccount[];
-  balances?: CuAccount[];
+  balances?: CuAccountOverview[];
   adminRole?: boolean;
   onOpenSettings?: () => void;
   externalRepairLora?: FizgigMountedLoraRef | null;

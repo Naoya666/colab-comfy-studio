@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { DriveStorageGovernance } from '../components/DriveStorageGovernance';
 import { LocalStorageGovernance } from '../components/LocalStorageGovernance';
-import type { GpuSettings, GpuSpecKey, GpuUsage } from '../lib/gpu-api';
+import type { GpuSettings, GpuSpecKey, GpuUsageOverview } from '../lib/gpu-api';
 import type { SettingsSection, StorageFocus, StorageTab } from '../lib/route-state';
 import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
 import { AccountDirectory, type GpuAccount } from '../components/AccountDirectory';
@@ -121,7 +121,7 @@ export function SettingsPanel({
   onBack,
 }: {
   settings: GpuSettings | null;
-  usage?: GpuUsage | null;
+  usage?: GpuUsageOverview | null;
   canEditGuard: boolean;
   desktop?: boolean;
   error: string;

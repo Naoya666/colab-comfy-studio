@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Cpu, X } from 'lucide-react';
-import type { GpuAccount, GpuInstance } from './AccountDirectory';
+import type { GpuAccount } from './AccountDirectory';
 import type { DriveQuotaAlert } from '../lib/drive-storage';
-import type { GpuJob, GpuSettings, GpuUsage, GpuWorkflow, RecoveryPlan } from '../lib/gpu-api';
+import type { GpuInstanceSummary, GpuJobSummary, GpuSettings, GpuUsageOverview, GpuWorkflow, RecoveryPlan } from '../lib/gpu-api';
 import {
   buildGpuStatusSummary,
   type GpuStatusActionTarget,
@@ -16,9 +16,9 @@ export interface GpuStatusPopoverProps {
   open: boolean;
   desktop: boolean;
   settings: GpuSettings | null;
-  instances: GpuInstance[];
-  jobs: GpuJob[];
-  usage: GpuUsage | null;
+  instances: GpuInstanceSummary[];
+  jobs: GpuJobSummary[];
+  usage: GpuUsageOverview | null;
   workflows: GpuWorkflow[];
   recoveryPlans?: RecoveryPlan[];
   accounts?: GpuAccount[];

@@ -2,8 +2,8 @@ import { useCallback, useMemo, useState } from 'react';
 import { Activity, HardDrive, Layers, MemoryStick, Monitor, RefreshCw } from 'lucide-react';
 import {
   getNativeTelemetry,
+  type GpuInstanceSummary,
   type GpuSettings,
-  type GpuUsage,
   type NativeTelemetryResponse,
 } from '../lib/gpu-api';
 import {
@@ -13,7 +13,6 @@ import {
   ratioTone,
   type MetricTone,
 } from '../lib/native-resource-metrics';
-import type { GpuInstance } from './AccountDirectory';
 import { useSmartPoll } from '../lib/smart-poll';
 import { formatDateTime } from '../lib/ui-helpers';
 import { DriveSyncStatusCard } from './DriveSyncStatusCard';
@@ -77,13 +76,13 @@ function MetricMeter({
 
 export function RuntimeTelemetryCard({
   settings,
-  usage,
   instances,
+  nativeReady = false,
   active = true,
 }: {
   settings: GpuSettings | null;
-  usage: GpuUsage | null;
-  instances: GpuInstance[];
+  instances: GpuInstanceSummary[];
+  nativeReady?: boolean;
   active?: boolean;
 }) {
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
@@ -93,14 +92,11 @@ export function RuntimeTelemetryCard({
     [instances],
   );
   const activeNativeInstances = useMemo(
-    () => activeColabInstances.filter((i) => i.native_comfy === true || i.instance_pool === 'native'),
+    () => activeColabInstances.filter((i) => i.instance_pool === 'native'),
     [activeColabInstances],
   );
-  const activeNativeSession = useMemo(
-    () => usage?.active_sessions?.find((s) => s.session_kind === 'native_comfy'),
-    [usage],
-  );
-  const shouldPollTelemetry = realEnabled && (activeNativeInstances.length > 0 || Boolean(activeNativeSession));
+  const primaryNativeInstance = activeNativeInstances[0] || null;
+  const shouldPollTelemetry = realEnabled && (nativeReady || activeNativeInstances.length > 0);
 
   const [snapshot, setSnapshot] = useState<NativeTelemetryResponse | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -167,7 +163,7 @@ export function RuntimeTelemetryCard({
     ? (BUSY_LABELS[telemetry.busy_reason] || telemetry.busy_reason)
     : (telemetry?.busy ? '处理中' : '空闲待命');
 
-  const isNativeStarting = shouldPollTelemetry && !telemetry && (Boolean(snapshot?.active) || activeNativeInstances.length > 0 || Boolean(activeNativeSession));
+  const isNativeStarting = shouldPollTelemetry && !telemetry && (Boolean(snapshot?.active) || activeNativeInstances.length > 0 || nativeReady);
 
   if (!telemetry && !isNativeStarting) {
     return null;
@@ -205,7 +201,7 @@ export function RuntimeTelemetryCard({
           <div className={styles.telemetryBar}>
             <div className={styles.telemetryIdentity}>
               <span className={styles.liveDot} data-busy={Boolean(telemetry.busy)} aria-hidden />
-              <strong>{telemetry.gpu_name || activeNativeSession?.gpu_label || '原生 ComfyUI GPU'}</strong>
+              <strong>{telemetry.gpu_name || primaryNativeInstance?.gpu_reported || '原生 ComfyUI GPU'}</strong>
               <span className="pill">原生 ComfyUI</span>
               <span className="pill" data-busy={Boolean(telemetry.busy)}>{busyText}</span>
             </div>
@@ -248,11 +244,7 @@ export function RuntimeTelemetryCard({
               primary={queueTotal > 0 ? `运行 ${queueRunning} · 排队 ${queuePending}` : '队列空闲'}
               percent={queueTotal > 0 ? null : 0}
               indeterminate={queueRunning > 0 || Boolean(telemetry.busy)}
-              sub={
-                activeNativeSession
-                  ? `${busyText} · 已运行 ${activeNativeSession.elapsed_minutes.toFixed(1)} 分钟`
-                  : busyText
-              }
+              sub={busyText}
             />
 
             <MetricMeter

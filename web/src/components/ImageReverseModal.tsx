@@ -77,7 +77,7 @@ import {
   type AccountSelectionStrategy,
 } from '../lib/account-selection';
 import { AccountSelectOptions } from './AccountSelectOptions';
-import type { CuAccount } from '../lib/gpu-api';
+import type { CuAccountOverview } from '../lib/gpu-api';
 import { isAccountSelectable } from '../lib/instance-display';
 
 export type ReverseApplyMode = 'replace' | 'append' | 'merge';
@@ -97,7 +97,7 @@ export function ImageReverseModal({
   initialAccount?: string | null;
   initialAccountStrategy?: AccountSelectionStrategy;
   accounts: GpuAccount[];
-  balances?: CuAccount[];
+  balances?: CuAccountOverview[];
   referenceId?: string;
   initialJob?: GpuJob | null;
   initialSource?: ReverseLaunchSource | null;

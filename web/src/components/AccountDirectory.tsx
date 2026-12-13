@@ -33,7 +33,7 @@ import {
   startColabCliAuth,
   startGoogleAccountAuth,
   updateGoogleAccount,
-  type CuAccount,
+  type CuAccountOverview,
 } from '../lib/gpu-api';
 import type {
   ColabCliAuthCompleteResponse,
@@ -251,7 +251,7 @@ export interface AccountDirectoryProps {
   accounts?: GpuAccount[];
   /** When true, parent already fetched accounts; skip redundant initial GET /api/gpu/accounts on mount. */
   accountsLoaded?: boolean;
-  balances?: CuAccount[];
+  balances?: CuAccountOverview[];
   api?: Partial<AccountDirectoryApi>;
   onAccountsChange?: (accounts: GpuAccount[]) => void;
   /** Hide inner section title when embedded inside a parent Card that already provides a heading. */

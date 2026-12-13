@@ -6,11 +6,12 @@ import {
   cancelRecoveryPlan,
   clearGpuInstanceHistory,
   getRecoveryStatus,
+  listGpuHistoryInstances,
   setInstanceRetention,
   stopInstance,
+  type GpuInstanceSummary,
   type RecoveryPlan,
 } from '../lib/gpu-api';
-import type { GpuInstance } from './AccountDirectory';
 import { InstanceWorkbench } from './InstanceWorkbench';
 import { formatInstanceTime as formatTime } from '../lib/instance-time';
 import {
@@ -26,21 +27,34 @@ import {
   domainBadgeTone,
   formatVmElapsed,
 } from '../lib/instance-display';
+import {
+  instanceFilterToHistoryParams,
+  instanceSummaryId,
+  isActiveInstanceSummary,
+  matchesInstanceHistoryFilter,
+  mergeCursorPage,
+  overlayLiveSummaries,
+  type InstanceCenterFilter,
+} from '../lib/history-pagination';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { useSmartPoll } from '../lib/smart-poll';
 import { ConfirmDialog } from './Feedback';
 import styles from './v020.module.css';
 
-type Filter = 'all' | 'active' | 'retained' | 'history';
+type Filter = InstanceCenterFilter;
 type Action = 'retain' | 'stop';
 const COLLAPSED_LIMIT = 5;
 
 export interface InstanceCenterProps {
-  instances?: GpuInstance[];
+  instances?: GpuInstanceSummary[];
+  activeInstancesCount?: number;
+  historyRefreshSeq?: number;
+  selectedInstanceId?: string;
+  onSelectInstanceId?: (id: string) => void;
   recoveryPlans?: RecoveryPlan[];
   active?: boolean;
   compactHeader?: boolean;
-  onOpenWorkbench?: (instance: GpuInstance) => void;
+  onOpenWorkbench?: (instance: GpuInstanceSummary) => void;
   onOpenNative?: () => void;
   onRefresh?: () => void;
 }
@@ -51,11 +65,11 @@ function newIdempotencyKey(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${keySequence.toString(36)}`;
 }
 
-function instanceId(instance: Pick<GpuInstance, 'id' | 'instance_id'>): string {
+function instanceId(instance: Pick<GpuInstanceSummary, 'id' | 'instance_id'>): string {
   return instance.id || instance.instance_id || '';
 }
 
-function normalizedInstance(instance: GpuInstance): GpuInstance {
+function normalizedInstance(instance: GpuInstanceSummary): GpuInstanceSummary {
   const id = instanceId(instance);
   return { ...instance, id, instance_id: instance.instance_id || id };
 }
@@ -66,9 +80,9 @@ function shortId(value?: string | null): string {
   return raw.length > 14 ? `#${raw.slice(0, 8)}` : raw;
 }
 
-function label(instance: GpuInstance): string {
+function label(instance: GpuInstanceSummary): string {
   const id = instanceId(instance);
-  return instance.instance_label || instance.label || (id ? `实例 ${shortId(id)}` : '未命名实例');
+  return instance.instance_label || (id ? `实例 ${shortId(id)}` : '未命名实例');
 }
 
 function stateLabel(value?: string): string {
@@ -109,15 +123,15 @@ function recoverySpecLabel(spec?: Record<string, unknown> | null): string {
   return acc ? `${acc}${shape}` : '原规格';
 }
 
-function isHistory(instance: GpuInstance): boolean {
+function isHistory(instance: GpuInstanceSummary): boolean {
   return ['deleted', 'unknown', 'cleanup_pending', 'quarantined'].includes(String(instance.state || '').toLowerCase());
 }
 
-function isActive(instance: GpuInstance): boolean {
-  return ['requested', 'allocating', 'ready', 'busy', 'retained_idle', 'transferring', 'releasing'].includes(String(instance.state || '').toLowerCase());
+function isActive(instance: GpuInstanceSummary): boolean {
+  return ['requested', 'allocating', 'preparing', 'ready', 'busy', 'retained_idle', 'transferring', 'releasing'].includes(String(instance.state || '').toLowerCase());
 }
 
-function isRetained(instance: GpuInstance): boolean {
+function isRetained(instance: GpuInstanceSummary): boolean {
   return instance.state === 'retained_idle' && !instance.runtime_deleted;
 }
 
@@ -145,6 +159,10 @@ const DOMAIN_TONE_CLASS: Record<ReturnType<typeof domainBadgeTone>, string> = {
 
 export function InstanceCenter({
   instances = [],
+  activeInstancesCount,
+  historyRefreshSeq = 0,
+  selectedInstanceId = '',
+  onSelectInstanceId,
   recoveryPlans,
   active = true,
   compactHeader = false,
@@ -154,12 +172,19 @@ export function InstanceCenter({
 }: InstanceCenterProps) {
   const [filter, setFilter] = useState<Filter>('all');
   const [expanded, setExpanded] = useState(false);
+  const [historyItems, setHistoryItems] = useState<GpuInstanceSummary[]>([]);
+  const [historyNextCursor, setHistoryNextCursor] = useState<string | null>(null);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const historyRequestRef = useRef<AbortController | null>(null);
+  const historySeqRef = useRef(0);
   const [clearingHistory, setClearingHistory] = useState(false);
-  const [authLostInstance, setAuthLostInstance] = useState<GpuInstance | null>(null);
+  const [authLostInstance, setAuthLostInstance] = useState<GpuInstanceSummary | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
-  const [workbench, setWorkbench] = useState<GpuInstance | null>(null);
-  const currentWorkbench = workbench ? instances.find((item) => instanceId(item) === instanceId(workbench)) || workbench : null;
-  const [confirm, setConfirm] = useState<{ action: Action; instance: GpuInstance } | null>(null);
+  const [workbench, setWorkbench] = useState<GpuInstanceSummary | null>(null);
+  const [confirm, setConfirm] = useState<{ action: Action; instance: GpuInstanceSummary } | null>(null);
   const [retainMinutes, setRetainMinutes] = useState(DEFAULT_RENEWAL_MINUTES);
   const [trainingRetMode, setTrainingRetMode] = useState<'save' | 'retain'>('retain');
   const [extendHardDeadline, setExtendHardDeadline] = useState(false);
@@ -208,15 +233,78 @@ export function InstanceCenter({
     idleMs: 15000,
   });
 
+  const loadInstanceHistory = useCallback(async (cursor: string | null = null) => {
+    const isLoadMore = Boolean(cursor);
+    historyRequestRef.current?.abort();
+    const controller = new AbortController();
+    historyRequestRef.current = controller;
+    const seq = ++historySeqRef.current;
+    if (isLoadMore) {
+      setHistoryLoadingMore(true);
+    } else {
+      setHistoryLoading(true);
+    }
+    setHistoryError('');
+    try {
+      const params = instanceFilterToHistoryParams(filter);
+      const page = await listGpuHistoryInstances({ limit: 20, cursor, ...params }, controller.signal);
+      if (controller.signal.aborted || seq !== historySeqRef.current) return;
+      setHistoryItems((prev) => (
+        isLoadMore
+          ? mergeCursorPage(prev, page.items, instanceSummaryId)
+          : mergeCursorPage([], page.items, instanceSummaryId)
+      ));
+      setHistoryNextCursor(page.next_cursor);
+      setHistoryLoaded(true);
+    } catch (cause) {
+      if (!controller.signal.aborted && seq === historySeqRef.current) {
+        setHistoryError(apiMessage(cause));
+      }
+    } finally {
+      if (!controller.signal.aborted && seq === historySeqRef.current) {
+        setHistoryLoading(false);
+        setHistoryLoadingMore(false);
+      }
+    }
+  }, [filter]);
+
+  useEffect(() => {
+    if (!active) return;
+    setHistoryNextCursor(null);
+    void loadInstanceHistory(null);
+    return () => {
+      historyRequestRef.current?.abort();
+    };
+  }, [active, loadInstanceHistory, historyRefreshSeq]);
+
   const rows = useMemo(() => {
+    const merged = historyLoaded
+      ? overlayLiveSummaries(
+        historyItems,
+        instances,
+        instanceSummaryId,
+        (item) => matchesInstanceHistoryFilter(item, filter),
+        isActiveInstanceSummary,
+      )
+      : instances;
     const seen = new Set<string>();
-    return instances.map(normalizedInstance).filter((item) => {
+    return merged.map(normalizedInstance).filter((item) => {
       const id = instanceId(item);
       if (!id || seen.has(id)) return false;
       seen.add(id);
       return true;
     }).sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
-  }, [instances]);
+  }, [historyLoaded, historyItems, instances, filter]);
+
+  const activeWorkbenchTarget = useMemo<GpuInstanceSummary | null>(() => {
+    const targetId = selectedInstanceId || (workbench ? instanceId(workbench) : '');
+    if (!targetId) return null;
+    const matched = rows.find((item) => instanceId(item) === targetId)
+      || instances.find((item) => instanceId(item) === targetId);
+    if (matched) return normalizedInstance(matched);
+    if (workbench && instanceId(workbench) === targetId) return normalizedInstance(workbench);
+    return { id: targetId, instance_id: targetId };
+  }, [selectedInstanceId, workbench, rows, instances]);
 
   const needsLiveClock = useMemo(
     () => confirm?.action === 'retain'
@@ -275,12 +363,16 @@ export function InstanceCenter({
     }
   }
 
-  const activeCount = rows.filter((instance) => isActive(instance) && !isHistory(instance)).length;
+  const loadedActiveCount = rows.filter((instance) => isActive(instance) && !isHistory(instance)).length;
+  const activeCount = typeof activeInstancesCount === 'number' && filter === 'all'
+    ? Math.max(activeInstancesCount, loadedActiveCount)
+    : loadedActiveCount;
   const retainedCount = rows.filter(isRetained).length;
   const historyCount = rows.filter(isHistory).length;
   const clearableCount = rows.filter((instance) => instance.state === 'deleted').length;
   const pendingCleanupCount = rows.filter((instance) => isHistory(instance) && instance.state !== 'deleted').length;
-  const hasClearableHistory = clearableCount > 0;
+  const hasMoreHistory = Boolean(historyNextCursor);
+  const hasClearableHistory = clearableCount > 0 || (hasMoreHistory && (filter === 'all' || filter === 'history'));
   const filtered = rows.filter((instance) => {
     if (filter === 'active') return isActive(instance) && !isHistory(instance);
     if (filter === 'retained') return isRetained(instance);
@@ -298,6 +390,7 @@ export function InstanceCenter({
       const { cleared } = await clearGpuInstanceHistory();
       setConfirmClearHistory(false);
       onRefresh?.();
+      void loadInstanceHistory(null);
       setStatus(cleared ? `已清除 ${cleared} 条实例历史。` : '没有可清除的实例历史。');
     } catch (cause) {
       setError(errorText(cause));
@@ -306,7 +399,7 @@ export function InstanceCenter({
     }
   }
 
-  function openRenewalModal(instance: GpuInstance) {
+  function openRenewalModal(instance: GpuInstanceSummary) {
     setError('');
     setRetainMinutes(
       instance.instance_pool === 'training' && typeof instance.retain_idle_minutes === 'number' && instance.retain_idle_minutes > 0
@@ -328,10 +421,11 @@ export function InstanceCenter({
     delete keyRef.current[operation];
   }
 
-  function updateAfterWrite(_result: GpuInstance, message: string) {
+  function updateAfterWrite(_result: GpuInstanceSummary, message: string) {
     setStatus(message);
     setError('');
     onRefresh?.();
+    void loadInstanceHistory(null);
   }
 
   const confirmInstance = useMemo(() => {
@@ -343,7 +437,7 @@ export function InstanceCenter({
   const renewalPreview = useMemo(() => {
     if (confirm?.action !== 'retain' || !confirmInstance) return null;
     return computeRenewalPreview({
-      idleDeadline: confirmInstance.retained_until || confirmInstance.idle_deadline_at,
+      idleDeadline: confirmInstance.idle_deadline_at,
       hardDeadline: confirmInstance.hard_deadline_at,
       nowSec: clockSec,
       addMinutes: retainMinutes,
@@ -382,7 +476,7 @@ export function InstanceCenter({
             : { extend_mode: 'extend' as const }),
           extend_hard_deadline: shouldExtendHard,
           expected_version: version,
-        }, keyFor(action, id, keySuffix)) as unknown as GpuInstance;
+        }, keyFor(action, id, keySuffix)) as unknown as GpuInstanceSummary;
         clearKey(action, id, keySuffix);
         updateAfterWrite(
           result,
@@ -393,7 +487,7 @@ export function InstanceCenter({
               : `已确认续期 ${minutes} 分钟。`,
         );
       } else {
-        const result = await stopInstance(id, keyFor(action, id)) as unknown as GpuInstance;
+        const result = await stopInstance(id, keyFor(action, id)) as unknown as GpuInstanceSummary;
         clearKey(action, id);
         updateAfterWrite(result, '已确认停止请求；实例仍需等待远端释放完成。');
       }
@@ -403,20 +497,25 @@ export function InstanceCenter({
     } finally { setBusy(null); }
   }
 
-  function chooseWorkbench(instance: GpuInstance) {
-    onOpenWorkbench?.(instance);
-    setWorkbench(normalizedInstance(instance));
+  function chooseWorkbench(instance: GpuInstanceSummary) {
+    const normalized = normalizedInstance(instance);
+    onOpenWorkbench?.(normalized);
+    onSelectInstanceId?.(instanceId(normalized));
+    setWorkbench(normalized);
   }
 
   return <section className={styles.center} aria-label="实例中心">
-    {workbench ? (
+    {activeWorkbenchTarget ? (
       <InstanceWorkbench
-        instance={currentWorkbench || workbench}
-        onBack={() => setWorkbench(null)}
+        instance={activeWorkbenchTarget}
+        onBack={() => {
+          setWorkbench(null);
+          onSelectInstanceId?.('');
+        }}
         onOpenNative={onOpenNative}
         onRetain={(inst) => openRenewalModal(inst)}
         onStop={(inst) => { setError(''); setConfirm({ action: 'stop', instance: inst }); }}
-        onRefresh={() => { onRefresh?.(); void refreshRecovery(); }}
+        onRefresh={() => { onRefresh?.(); void refreshRecovery(); void loadInstanceHistory(null); }}
       />
     ) : <>
     <div className={styles.sectionHeader}>
@@ -429,10 +528,11 @@ export function InstanceCenter({
             : '查看真实实例角色与状态，支持续租、停止与在线运维诊断。'}
         </p>
       </div>
-      <button type="button" className={styles.iconButton} aria-label="刷新实例" onClick={() => { onRefresh?.(); void refreshRecovery(); }}><RefreshCw size={18} aria-hidden /></button>
+      <button type="button" className={styles.iconButton} aria-label="刷新实例" disabled={historyLoading} onClick={() => { onRefresh?.(); void refreshRecovery(); void loadInstanceHistory(null); }}><RefreshCw size={18} aria-hidden /></button>
     </div>
     {status && <p className={styles.status} role="status">{status}</p>}
     {error && <p className={styles.error} role="alert">{error}</p>}
+    {historyError && historyError !== error && <p className={styles.error} role="alert">{historyError}</p>}
     {activePlans.length > 0 && (
       <div className={styles.recoveryPlanStack} aria-label="自动恢复中的计划">
         {activePlans.map((plan) => {
@@ -573,7 +673,7 @@ export function InstanceCenter({
             <div className={styles.metaCell}><span>物理卡已运行</span><b>{formatVmElapsed(instance.vm_allocated_at, clockSec)}</b></div>
             <div className={styles.metaCell}><span>实例 ID</span><b title={id}>{shortId(id)}</b></div>
             <div className={styles.metaCell}><span>当前任务</span><b title={instance.current_job_id || ''}>{instance.current_job_id ? shortId(instance.current_job_id) : '空闲'}</b></div>
-            <div className={styles.metaCell}><span>空闲回收</span><b>{formatTime(instance.retained_until || instance.idle_deadline_at)}</b></div>
+            <div className={styles.metaCell}><span>空闲回收</span><b>{formatTime(instance.idle_deadline_at)}</b></div>
           </div>
           <div className={styles.cardActions}>
             <button type="button" className={styles.buttonSecondary} onClick={() => chooseWorkbench(instance)}>
@@ -589,6 +689,19 @@ export function InstanceCenter({
       aria-expanded={expanded} onClick={() => setExpanded((current) => !current)}>
       {expanded ? '收起，仅显示最新 5 条' : `展开其余 ${filtered.length - COLLAPSED_LIMIT} 条`}
     </button>}
+    {hasMoreHistory && (expanded || filtered.length <= COLLAPSED_LIMIT) && (
+      <button
+        type="button"
+        className={styles.buttonSecondary}
+        disabled={historyLoadingMore}
+        onClick={() => {
+          setExpanded(true);
+          if (historyNextCursor) void loadInstanceHistory(historyNextCursor);
+        }}
+      >
+        {historyLoadingMore ? '正在加载更多历史实例…' : '加载更多历史实例'}
+      </button>
+    )}
     </>}
 
     {authLostInstance && <div className={styles.sheetBackdrop} role="presentation">

@@ -21,7 +21,7 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { apiMessage, type CuAccount, type GpuSpecKey, type NativeOutputAsset } from '../lib/gpu-api';
+import { apiMessage, type CuAccountOverview, type GpuSpecKey, type NativeOutputAsset } from '../lib/gpu-api';
 import { listReadyLibraryModels, type LibraryModel } from '../lib/model-library';
 import {
   bindTrainBaseModelPreset,
@@ -87,7 +87,7 @@ const GalleryViewer = lazy(() => import('./GalleryViewer').then((m) => ({ defaul
 
 export interface TrainRunsPanelProps {
   accounts: GpuAccount[];
-  balances?: CuAccount[];
+  balances?: CuAccountOverview[];
   slot: TrainingSlotStatus | null;
   selectedRunId: string;
   onSelectRunId: (runId: string) => void;

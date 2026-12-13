@@ -19,9 +19,12 @@ import {
   cancelGpuJob,
   cancelRecoveryPlan,
   freeNativeMemory,
+  getInstanceInspector,
   getNativeTelemetry,
   type AllocationRetryState,
-  type GpuUsage,
+  type GpuInstanceSummary,
+  type GpuUsageOverview,
+  type InstanceInspectorResponse,
   type NativeDriveSyncStatus,
   type NativeTelemetry,
   type RecoveryPlan,
@@ -50,7 +53,7 @@ import { NativeSetupWizard } from '../components/NativeSetupWizard';
 import { nativeAccountReason, nativeConnectionLabel, type NativeAccountEligibility, type NativeConnectionMode } from '../lib/native-setup';
 import { NativeWorkspaceManager } from '../components/NativeWorkspaceManager';
 import { StageTimelineBar } from '../components/StageTimelineBar';
-import type { GpuAccount, GpuInstance } from '../components/AccountDirectory';
+import type { GpuAccount } from '../components/AccountDirectory';
 import { formatInstanceTime } from '../lib/instance-time';
 import type { TimingDetail } from '../lib/job-history';
 import { submitNativeHandoff } from '../lib/native-handoff';
@@ -329,10 +332,10 @@ const NativeStageTimelines = memo(function NativeStageTimelines({
 });
 
 export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [], desktop, onOpenSettings, onOpenCompute }: {
-  usage: GpuUsage | null;
+  usage: GpuUsageOverview | null;
   accounts: GpuAccount[];
   accountsLoaded: boolean;
-  instances?: GpuInstance[];
+  instances?: GpuInstanceSummary[];
   desktop: boolean;
   onOpenSettings?: () => void;
   onOpenCompute?: () => void;
@@ -437,7 +440,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
   const restartDialog = useRef<HTMLDialogElement>(null);
   const sendingRestart = useRef(false);
   const sendingStart = useRef(false);
-  const scheduledSession = usage?.active_sessions?.find(session => session.instance_id === status?.instance_id);
+  const [sessionInspector, setSessionInspector] = useState<InstanceInspectorResponse | null>(null);
   const selectedBalance = isAutoAccount ? undefined : usage?.accounts?.find(row => row.account_id === effectiveAccount);
   const allEligibleBelowFloor = isAutoAccount && selectableAccounts.length > 0 && selectableAccounts.every(
     a => Boolean(usage?.accounts?.find(row => row.account_id === a.account_id)?.below_floor),
@@ -564,9 +567,43 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
     && storage.cache_gb <= 2147483647 && Number.isInteger(storage.cache_max_age_minutes)
     && storage.cache_max_age_minutes >= 1 && storage.cache_max_age_minutes <= 153722867;
   const effective = status?.model_storage;
-  const instance = status?.instance_id
+  const summaryInstance = status?.instance_id
     ? instances.find(item => (item.id || item.instance_id) === status.instance_id)
     : undefined;
+  const inspectorMatchesCurrent = Boolean(
+    status?.instance_id
+    && sessionInspector?.instance
+    && (sessionInspector.instance.instance_id === status.instance_id || (sessionInspector.instance as unknown as { id?: string }).id === status.instance_id),
+  );
+  const instance: GpuInstanceSummary | undefined = inspectorMatchesCurrent && sessionInspector?.instance
+    ? { ...(summaryInstance || {}), ...(sessionInspector.instance as unknown as GpuInstanceSummary) }
+    : summaryInstance;
+  const scheduledSession = inspectorMatchesCurrent && sessionInspector?.billing?.found
+    ? sessionInspector.billing
+    : null;
+  const shouldPollInspector = Boolean(
+    status?.instance_id
+    && (status.ready || Boolean(summaryInstance) || (status.state !== 'stopped' && !terminalStates.has(status.state))),
+  );
+  const pollInspector = useCallback(async (signal?: AbortSignal) => {
+    const targetId = status?.instance_id;
+    if (!targetId) return;
+    try {
+      const res = await getInstanceInspector(targetId, false, signal);
+      if (!signal?.aborted) setSessionInspector(res);
+    } catch {
+      /* retain previous billing/inspector snapshot on transient read failure */
+    }
+  }, [status?.instance_id]);
+  useEffect(() => {
+    if (!shouldPollInspector) setSessionInspector(null);
+  }, [shouldPollInspector, status?.instance_id]);
+  useSmartPoll(pollInspector, {
+    enabled: shouldPollInspector,
+    active: shouldPollInspector,
+    activeMs: 15000,
+    idleMs: 25000,
+  });
   const restart = status?.restart;
   const restartInProgress = submittingRestart || Boolean(pendingRestart)
     || restart?.phase === 'checking' || restart?.phase === 'syncing'
@@ -675,7 +712,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
   const diskTotalBytes = telemetry?.disk_total_bytes ?? status?.disk?.disk_total_bytes ?? null;
   const diskUsedBytes = telemetry?.disk_used_bytes ?? status?.disk?.disk_used_bytes ?? null;
   const diskMinFreeGb = status?.local_storage_policy?.min_free_gb ?? telemetry?.disk_min_free_gb ?? null;
-  const driveSync = telemetry?.drive_sync ?? status?.drive_sync ?? null;
+  const driveSync = telemetry?.drive_sync ?? status?.drive_sync ?? (inspectorMatchesCurrent ? sessionInspector?.runtime?.native_drive_sync : null) ?? null;
   const diskMetric = computeDiskMetric({
     freeBytes: diskFreeBytes,
     totalBytes: diskTotalBytes,
@@ -696,6 +733,11 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
   })();
   const queueRunning = telemetry?.queue_running ?? 0;
   const queuePending = telemetry?.queue_pending ?? 0;
+  const sessionDraining = Boolean(
+    (inspectorMatchesCurrent && sessionInspector?.runtime?.native_draining)
+    || driveSync?.draining
+    || instance?.state === 'releasing',
+  );
   const hasActiveSession = Boolean(scheduledSession || instance);
   const showResourceCard = Boolean(status?.ready && !restartInProgress);
   const {
@@ -711,7 +753,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
     hasRestartRecord: Boolean(restart),
     startupPending,
     pendingStart,
-    draining: Boolean(scheduledSession?.draining),
+    draining: sessionDraining,
     restartPhaseLabel: restart && !['failed', 'succeeded'].includes(restart.phase)
       ? restartMessages[restart.phase]
       : restartMessages.checking,
@@ -892,7 +934,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
               <span className={styles.nativeOverviewBadge} data-tone={sessionStatusTone}>
                 <span
                   className={styles.liveDot}
-                  data-busy={Boolean(telemetry?.busy || startupPending || restartInProgress || scheduledSession?.draining)}
+                  data-busy={Boolean(telemetry?.busy || startupPending || restartInProgress || sessionDraining)}
                   aria-hidden
                 />
                 {sessionStatusLabel}
@@ -914,7 +956,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
               </span>
             </div>
             <strong className={styles.nativeOverviewMetric}>
-              {scheduledSession ? (
+              {scheduledSession && scheduledSession.elapsed_minutes != null ? (
                 <>
                   {scheduledSession.elapsed_minutes.toFixed(1)}
                   <em> 分钟</em>
@@ -972,7 +1014,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
             </dl>
           </div>
         </div>
-        {scheduledSession?.draining && (
+        {sessionDraining && (
           <p className={styles.cuWarning} role="status">
             正在排空会话，队列与 Drive 同步空闲后释放。
           </p>

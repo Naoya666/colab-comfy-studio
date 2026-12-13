@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
   BarChart3,
@@ -12,7 +12,18 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { apiMessage, queryCcuBalance, type CcuAnomaly, type ComputeSpec, type GpuSettings, type GpuUsage, type RecoveryPlan } from '../lib/gpu-api';
+import {
+  apiMessage,
+  getGpuUsage,
+  queryCcuBalance,
+  type CcuAnomaly,
+  type ComputeSpec,
+  type GpuInstanceSummary,
+  type GpuSettings,
+  type GpuUsage,
+  type GpuUsageOverview,
+  type RecoveryPlan,
+} from '../lib/gpu-api';
 import type { ComputeSubTab } from '../lib/route-state';
 import { CuDynamicRatesCard } from '../components/CuDynamicRatesCard';
 import { CuGuardSettings } from '../components/CuGuardSettings';
@@ -20,7 +31,6 @@ import { CuSessionDetails } from '../components/CuSessionDetails';
 import { ComputeSpecs } from '../components/ComputeSpecs';
 import { InstanceCenter } from '../components/InstanceCenter';
 import { RuntimeTelemetryCard } from '../components/RuntimeTelemetryCard';
-import type { GpuInstance } from '../components/AccountDirectory';
 import { Card, Segmented } from '../components/ui';
 import styles from '../gpu.module.css';
 import { cuNumber, formatDateTime, shown } from '../lib/ui-helpers';
@@ -36,7 +46,7 @@ const ACTIVE_INSTANCE_STATES = new Set([
   'releasing',
 ]);
 
-function CcuAccountBalanceList({ usage, error }: { usage: GpuUsage | null; error: string }) {
+function CcuAccountBalanceList({ usage, error }: { usage: GpuUsageOverview | null; error: string }) {
   const colabAccounts = (usage?.accounts || []).filter(snapshot => snapshot.colab_connected !== false
     || snapshot.colab_auth_state === 'reauth_required' || snapshot.colab_auth_state === 'client_misconfigured');
   const failedCount = colabAccounts.filter(snapshot => snapshot.error === 'sample_failed').length;
@@ -120,6 +130,11 @@ export function ComputePage({
   onSubTabChange,
   onRefreshUsage,
   instances = [],
+  activeInstancesCount,
+  nativeReady = false,
+  historyRefreshSeq = 0,
+  selectedInstanceId = '',
+  onSelectInstanceId,
   recoveryPlans,
   onStop,
   onCheck,
@@ -136,17 +151,22 @@ export function ComputePage({
   tasksSlot,
 }: {
   settings: GpuSettings | null;
-  usage: GpuUsage | null;
+  usage: GpuUsageOverview | null;
   canEditGuard: boolean;
   subTab?: ComputeSubTab;
   onSubTabChange?: (next: ComputeSubTab) => void;
   onRefreshUsage: () => Promise<void>;
-  instances?: GpuInstance[];
+  instances?: GpuInstanceSummary[];
+  activeInstancesCount?: number;
+  nativeReady?: boolean;
+  historyRefreshSeq?: number;
+  selectedInstanceId?: string;
+  onSelectInstanceId?: (id: string) => void;
   recoveryPlans?: RecoveryPlan[];
   onStop?: () => void;
   onCheck?: () => void;
   onClearSpecs?: () => void;
-  onOpenWorkbench?: (instance: GpuInstance) => void;
+  onOpenWorkbench?: (instance: GpuInstanceSummary) => void;
   onOpenNative?: () => void;
   onRefreshInstances?: () => void;
   loadingStop?: boolean;
@@ -162,6 +182,40 @@ export function ComputePage({
   const [visitedTabs, setVisitedTabs] = useState<Set<ComputeSubTab>>(() => new Set([activeSubTab]));
   const [queryingBalance, setQueryingBalance] = useState(false);
   const [balanceError, setBalanceError] = useState('');
+  const [billingUsage, setBillingUsage] = useState<GpuUsage | null>(null);
+  const billingSeqRef = useRef(0);
+
+  const loadBillingUsage = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++billingSeqRef.current;
+    try {
+      const fullUsage = await getGpuUsage(signal);
+      if (!signal?.aborted && seq === billingSeqRef.current) {
+        setBillingUsage(fullUsage);
+      }
+    } catch {
+      /* retain previous billing ledger snapshot on transient read failure */
+    }
+  }, []);
+
+  const billingSyncKey = `${usage?.today_actual_cu ?? ''}:${usage?.active_runtimes ?? ''}:${usage?.ccu?.sampled_at ?? ''}:${usage?.local_date ?? ''}`;
+
+  useEffect(() => {
+    if (activeSubTab !== 'billing') return;
+    const controller = new AbortController();
+    void loadBillingUsage(controller.signal);
+    return () => controller.abort();
+  }, [activeSubTab, billingSyncKey, loadBillingUsage]);
+
+  const effectiveBillingUsage = useMemo<GpuUsage | null>(() => {
+    if (!billingUsage) return null;
+    return {
+      ...billingUsage,
+      ...(usage?.today_actual_cu !== undefined ? { today_actual_cu: usage.today_actual_cu } : {}),
+      ...(usage?.active_runtimes !== undefined ? { active_runtimes: usage.active_runtimes } : {}),
+      ...(usage?.guard ? { guard: usage.guard } : {}),
+      ...(usage?.ccu ? { ccu: usage.ccu } : {}),
+    };
+  }, [billingUsage, usage]);
 
   useEffect(() => {
     setVisitedTabs((prev) => (prev.has(activeSubTab) ? prev : new Set(prev).add(activeSubTab)));
@@ -186,10 +240,13 @@ export function ComputePage({
     ? (limit === 0 ? 100 : Math.max(0, Math.min(100, (actual / limit) * 100)))
     : null;
 
-  const activeInstanceCount = useMemo(
+  const loadedActiveInstanceCount = useMemo(
     () => instances.filter((item) => !item.runtime_deleted && ACTIVE_INSTANCE_STATES.has(String(item.state || '').toLowerCase())).length,
     [instances],
   );
+  const activeInstanceCount = typeof activeInstancesCount === 'number'
+    ? activeInstancesCount
+    : loadedActiveInstanceCount;
   const onlineCount = Math.max(Number(usage?.active_runtimes ?? 0), activeInstanceCount);
   const usableBalance = usage?.ccu?.usable_balance ?? usage?.ccu?.total_balance;
 
@@ -210,6 +267,9 @@ export function ComputePage({
     try {
       await queryCcuBalance();
       await onRefreshUsage();
+      if (activeSubTab === 'billing') {
+        await loadBillingUsage();
+      }
     } catch (e) {
       setBalanceError(apiMessage(e));
     } finally {
@@ -485,8 +545,8 @@ export function ComputePage({
 
           <RuntimeTelemetryCard
             settings={settings}
-            usage={usage}
             instances={instances}
+            nativeReady={nativeReady}
             active={activeSubTab === 'instances'}
           />
 
@@ -494,6 +554,10 @@ export function ComputePage({
             compactHeader
             active={activeSubTab === 'instances'}
             instances={instances}
+            activeInstancesCount={activeInstancesCount}
+            historyRefreshSeq={historyRefreshSeq}
+            selectedInstanceId={selectedInstanceId}
+            onSelectInstanceId={onSelectInstanceId}
             recoveryPlans={recoveryPlans}
             onOpenWorkbench={onOpenWorkbench}
             onOpenNative={onOpenNative}
@@ -551,7 +615,7 @@ export function ComputePage({
               </div>
               <div className={styles.statBox}>
                 <small className="muted">历史累计扣费</small>
-                <strong>{cuNumber(usage?.history_actual_cu)}<em> CU</em></strong>
+                <strong>{cuNumber(effectiveBillingUsage?.history_actual_cu)}<em> CU</em></strong>
               </div>
               <div className={styles.statBox}>
                 <small className="muted">当前剩余 CU</small>
@@ -567,7 +631,7 @@ export function ComputePage({
             <CcuAccountBalanceList usage={usage} error={balanceError} />
           </Card>
 
-          <CuSessionDetails usage={usage} />
+          <CuSessionDetails usage={effectiveBillingUsage} />
         </div>
       )}
 
@@ -580,7 +644,7 @@ export function ComputePage({
           <CuGuardSettings guard={usage?.guard} canEdit={canEditGuard} onSaved={onRefreshUsage} />
           <CuDynamicRatesCard
             canEdit={canEditGuard}
-            refreshSignal={usage?.recent_sessions_count ?? usage?.history_actual_cu ?? null}
+            refreshSignal={effectiveBillingUsage?.recent_sessions_count ?? effectiveBillingUsage?.history_actual_cu ?? usage?.today_actual_cu ?? null}
           />
           <div className={styles.note}>
             <Info size={16} strokeWidth={1.6} aria-hidden />

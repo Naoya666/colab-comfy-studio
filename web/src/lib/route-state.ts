@@ -79,6 +79,7 @@ export interface RouteState {
   storageTab?: StorageTab;
   storageFocus?: StorageFocus;
   jobId: string;
+  instanceId?: string;
   assetId: string;
   galleryPage: number;
 }
@@ -165,6 +166,7 @@ export function parseHashRoute(hash: string): RouteState {
     }
   }
   const jobId = tab === '监控' && computeSubTab === 'tasks' ? params.get('job') || '' : '';
+  const instanceId = tab === '监控' && computeSubTab === 'instances' ? params.get('instance') || '' : '';
   const assetId = tab === '作品' ? params.get('asset') || '' : '';
   let galleryPage = 1;
   if (tab === '作品') {
@@ -192,6 +194,7 @@ export function parseHashRoute(hash: string): RouteState {
     }
   }
   const parsed: RouteState = { tab, assetsSubTab, computeSubTab, settingsSection, jobId, assetId, galleryPage };
+  if (instanceId) parsed.instanceId = instanceId;
   if (tab === '炼丹') {
     parsed.trainSubTab = trainSubTab;
     if (trainDatasetId) parsed.trainDatasetId = trainDatasetId;
@@ -234,6 +237,9 @@ export function formatHashRoute(state: Omit<RouteState, 'galleryPage'> & { galle
   }
   if (state.tab === '监控' && state.computeSubTab === 'tasks' && state.jobId) {
     params.set('job', state.jobId);
+  }
+  if (state.tab === '监控' && state.computeSubTab === 'instances' && state.instanceId) {
+    params.set('instance', state.instanceId);
   }
   if (state.tab === '作品') {
     if (state.galleryPage && state.galleryPage > 1) {
