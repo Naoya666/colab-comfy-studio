@@ -682,6 +682,8 @@ def heal_cycle(
     sync_pid = sync_doc.get("sync_pid") or state.get("sync_pid")
     sync_start_id = sync_doc.get("sync_start_id") or state.get("sync_start_id")
     sync_args = state.get("sync_args") or sync_doc.get("sync_args")
+    if isinstance(sync_args, list) and sync_args and str(sync_args[0]).endswith(".py") and sys.executable:
+        sync_args = [sys.executable, *sync_args]
     sync_addr = str(sync_doc.get("sync_addr") or state.get("sync_addr") or "127.0.0.1:5573")
     if self_heal_enabled and sync_pid and sync_start_id and isinstance(sync_args, list) and sync_args:
         if proc_alive(sync_pid, sync_start_id, proc_root=proc_root):
@@ -1115,7 +1117,7 @@ def start_drive_sync(
             try:
                 parsed = json.loads(state_file.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict):
-                    for key in ("sync_pid", "sync_start_id", "sync_args", "sync_addr"):
+                    for key in ("sync_pid", "sync_start_id", "sync_addr"):
                         if parsed.get(key) is not None:
                             sync_meta[key] = parsed[key]
             except (OSError, ValueError):

@@ -1382,3 +1382,23 @@ def test_superseded_failed_job_clears_errored_count_and_hydrate_meta_persists(tm
         daemon2.stop()
 
 
+def test_publish_state_file_prepends_python_executable_for_py_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sys as _sys
+
+    mock_drive = MockDriveV3(enforce_auth=True)
+    ids = mock_drive.seed_native_layout("owner-1")
+    root = tmp_path / "root"
+    daemon = NativeDriveSyncDaemon(root, _make_client(mock_drive, ids["owner"]), port=0)
+    try:
+        monkeypatch.setattr(_sys, "argv", ["/content/ai-studio/native/native_drive_sync.py", "serve", "--root", str(root)])
+        daemon._publish_state_file()
+        doc = json.loads((root / "sync-state.json").read_text(encoding="utf-8"))
+        assert doc["sync_args"][0] == _sys.executable
+        assert doc["sync_args"][1] == "/content/ai-studio/native/native_drive_sync.py"
+    finally:
+        daemon.stop()
+
+
+
