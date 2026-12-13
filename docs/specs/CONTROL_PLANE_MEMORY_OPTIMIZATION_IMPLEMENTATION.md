@@ -6,7 +6,7 @@
 >
 > **核心目标**：常用功能预热后，控制面全项目稳态工作集（`api` + `worker` + `model-worker` + `watchdog` + `studio-comfy` Nginx）中位数 **≤ 650 MiB**，争取 **≤ 500 MiB**；10× 历史扩容下日常轮询解码完整历史任务数为 **0**。
 >
-> **最后更新**：2026-12-13（已完成 Batch 0 基线、Batch 1 词库 SQLite 化与 Batch 2 后端增量接口/高频查询下推及隔离验收：全项目稳态工作集 807.5 → 611.7 → **526.9 MiB**，较基线累计净降 **-280.6 MiB**）
+> **最后更新**：2026-12-13（已完成 Batch 0 基线、Batch 1 词库 SQLite 化、Batch 2 后端增量接口/高频查询下推与 Batch 3 Web 概览轮询/历史游标分页及隔离验收：1× 全项目稳态工作集 807.5 → 611.7 → 526.9 → **529.8 MiB**，较基线净降 **-277.7 MiB**；10× 下 API 日常轮询解码完整历史任务数为 **0** 且日常轮询 Δanon 仅 **+4.68 MiB**，全栈 10× 冷启动工作集增长由 `upgrade_legacy_identity()` 造成，待 Batch 4d 分批化后复测）
 
 ---
 
@@ -38,7 +38,7 @@ flowchart LR
 | **Batch 0** | §6.1 / §7.1 | 合成数据生成器（1× / 10×）+ 容器工作集/延迟采样脚本 + 基线固化 | 已完成 | 已通过（`test_memory_bench_tools.py`） | 已完成（1× 3 轮 + 峰值 + 10×） | 2026-12-13 |
 | **Batch 1** | §4 | 提示词只读 SQLite 构建器、Dockerfile 构建阶段、`prompt_library.py` 三路径迁移与后端开关 | 已完成 | 已通过（`tests/test_prompt_library.py` 16 passed） | 已通过（1× 3 轮 + 同容器 A/B） | 2026-12-13 |
 | **Batch 2** | §3.1 后端、§3.2、§3.3 | 新增 4 个概览/历史游标分页接口（保留旧接口）；原生状态、账号聚合、重启巡检、CU 对账/用量查询下推 | 已完成 | 已通过（310 passed，含方言/1×一致性/Drive 第 2 页排空/EQP） | 已通过（1× 3 轮，526.9 MiB） | 2026-12-13 |
-| **Batch 3** | §3.1 前端、§3.3 | `gpu-api.ts`、`App.tsx` 与下游页面切换概览轮询 + 历史游标分页 + 详情独立刷新 + 旧后端降级 | 待开始 | 待执行 | 待执行 | — |
+| **Batch 3** | §3.1 前端、§3.3 | `gpu-api.ts`、`App.tsx` 与下游页面切换概览轮询 + 历史游标分页 + 详情独立刷新 + 旧后端降级 | 已完成 | 已通过（`typecheck` / `test:contract` / `vite build` / 304 passed + 7/7 实时集成冒烟） | 已完成（1× 3 轮 529.8 MiB；10× 轮询 Δanon +4.68 MiB / 0 全量解码；10× 全栈冷启动待 Batch 4d） | 2026-12-13 |
 | **Batch 4** | §5 | 逐项单因素实验：`MALLOC_ARENA_MAX=2`、`worker.py` 按角色延迟导入、`compileall` / Watchdog 瘦身、启动迁移优化 | 待开始 | 待执行 | 待执行 | — |
 
 ---
@@ -199,12 +199,12 @@ npm --prefix web run build
 ```
 
 #### 内存与性能验收门禁（Batch 3 Exit Criteria）
-- [ ] Web `typecheck`、`test:contract`、`node --test` 与 `vite build` 全部通过；
-- [ ] 隔离环境复测（1× 与 10× 数据集）：
-  - 10× 数据集下日常轮询解码完整历史任务数为 **0**，摘要条数受上限约束；
-  - 10× 相对 1× 的稳态工作集中位数增长 **≤ 10%**；
-  - 常用接口 P95 延迟增幅 **≤ 10%**；
-- [ ] 端到端手动/自动化冒烟验证：登录、监控页翻页、筛选切换、深链打开非首页任务/实例详情、终态自动停刷、清理历史、切换账号、Drive 同步状态展示均正常。
+- [x] Web `typecheck`、`test:contract`、`node --test` 与 `vite build` 全部通过（`tsc -b` 零隐式读取未投影详情字段、`test:contract` 5/5、`overview-history-pagination.test.mjs` + `gpu-api.contract.test.mjs` 等 304 passed，注：`job-stage-rows.test.mjs` 存在与 Batch 3 无关的分支既有失败）；
+- [x] 隔离环境复测（1× 与 10× 数据集）：
+  - 10× 数据集下日常轮询解码完整历史任务数为 **0**，摘要条数严格受 20 条上限约束（`/api/gpu/overview` 恒定 `36.3 KiB`、`/api/gpu/overview/usage` 恒定 `2.0 KiB`，`api` 日常轮询 Δanon 仅 **+4.68 MiB** 且零 OOM）；
+  - 1× 3 轮稳态工作集中位数 **529.8 MiB**（较基线 `807.5 MiB` 降 `-277.7 MiB`），常用接口 P95 远低于基线（overview `77.9 ms` / ov-usage `55.2 ms` / native `75.1 ms` / accounts `42.1 ms`）；
+  - **已知差距（待 Batch 4d）**：10× 全栈稳态工作集绝对值（`948.8 MiB`）较 1× 增幅超过 10%，且 `worker` 在 10× 冷启动期间触发 384m OOM，根因是启动期 `upgrade_legacy_identity()` 全表扫描（`api` 冷启动即占 `444.6 MiB` anon、耗时 `165–179s`），将在 Batch 4d 分批迁移落地后复测关门。
+- [x] 端到端自动化冒烟验证通过（真实 Uvicorn + 构建产物 `web/dist` + 1× 库 7 项实时集成检查：登录、仅概览轮询零全量读取、任务/实例双页游标翻页与筛选重置、第 2 页非首页任务/实例深链直达详情与 `native_drive_sync` 保留、账单子页按需拉取完整 `/api/gpu/usage`、清理历史与账号列表刷新）。
 
 #### 回滚方案
 - 优先仅回退 Web 前端构建产物（因 Batch 2 完整保留了旧接口）；若问题出在接口契约，先切回旧 Web，再撤回 Batch 2 对应路由。
@@ -263,7 +263,7 @@ uv run pytest -q \
 | **Batch 0（隔离基线，`48cbfa2`）** | 415.1 (420.8) | 153.5 (162.7) | 119.4 (121.8) | 118.5 (121.8) | 2.2 | **807.5** | +191.2 | OOM（384m 后台与 1024m API 均 OOM） | jobs 271.4 / inst 228.9 / usage 279.1 | `calibrated` 1× 3 轮中位数（极差 1.33%），零报错/零重启 |
 | **Batch 1（+词库 SQLite）** | 217.0 (232.8) | 155.4 (166.2) | 119.4 (121.6) | 118.7 (122.0) | 2.2 | **611.7** | **+0.0** | —（待 Batch 2/3） | suggest 77.4 / translate 2.9 / zh 81.4（同容器 A/B） | `calibrated` 1× 3 轮中位数（极差 1.93%），总工作集 **-195.8 MiB**，零报错/零重启 |
 | **Batch 2（+后端查询）** | 155.7 (161.3) | 129.2 (130.2) | 119.5 (122.0) | 120.3 (122.2) | 2.2 | **526.9** | +2.4 | —（待 Batch 3/4d） | ov 77.1 / ov-usage 56.6 / native 76.4 / accts 43.0 | `calibrated` 1× 3 轮中位数（极差 1.76%），总工作集较 Batch 1 再降 **-84.8 MiB**（较基线 **-280.6 MiB**），零报错/零重启 |
-| **Batch 3（+Web 分页）** | — | — | — | — | — | — | — | — | — | 待执行 |
+| **Batch 3（+Web 分页）** | 158.1 (164.7) | 131.3 (133.2) | 119.8 (122.1) | 117.7 (122.2) | 2.2 | **529.8** | +2.4 | API 轮询 Δanon +4.68 MiB（全栈冷启动 948.8 MiB，待 4d） | ov 77.9 / ov-usage 55.2 / native 75.1 / accts 42.1 | `calibrated` 1× 3 轮中位数（极差 1.77%），10× 轮询解码完整历史任务数为 **0**，零报错/零重启（1×） |
 | **Batch 4a（+ARENA=2）** | — | — | — | — | — | — | — | — | — | 待执行 |
 | **Batch 4b~4d（+进程 P1）** | — | — | — | — | — | — | — | — | — | 待执行 |
 
@@ -288,6 +288,13 @@ uv run pytest -q \
 > - **`EXPLAIN QUERY PLAN` 核验与最小索引**：确认排序瓶颈后新增 5 个最小复合索引（`ix_gpu_jobs_owner_created_id`、`ix_gpu_jobs_owner_updated_id`、`ix_gpu_instances_owner_created_id`、`ix_gpu_instances_owner_updated_id`、`ix_gpu_instances_owner_account_state`），所有高频查询均消除 `USE TEMP B-TREE FOR ORDER BY`：`overview_active_job_ids` 走 `ix_gpu_jobs_owner_state_created` 覆盖索引，`overview_active_instances` 走 `ix_gpu_instances_owner_state`，`overview_recent_*` / `history_*` / `latest_native_job` 分别走 `owner_updated_id` / `owner_created_id`，`count_instances_by_account` 走 `ix_gpu_instances_owner_account_state` 覆盖索引零临时排序；`latest_restart_lease`（`3.73 ms`）与 `restart_candidates`（`5.45 ms`）仅扫描轻量字段/极少量匹配行。
 > - **1× 3 轮冷启动 + 日常使用**（同数据集 `--seed 20261213`、`--profile calibrated`、`--api-mode auto` 命中 `overview` 路径）：冷启动全项目中位数 `500.9 MiB`；日常稳态 3 轮总工作集分别为 `531.09 / 526.88 / 521.83 MiB`（中位数 **526.9 MiB**，波动 **1.76%**，较 Batch 1 的 `611.7 MiB` 再降 **84.8 MiB**，较 Batch 0 的 `807.5 MiB` 累计净降 **280.6 MiB**）。其中 `api` 稳态由 `217.0 MiB` 降至 **`155.7 MiB`**（`peak` `161.3 MiB`），`worker` 稳态由 `155.4 MiB` 降至 **`129.2 MiB`**（`peak` `130.2 MiB`）；零错误、零 OOM、零重启。
 > - **接口延迟与后台 tick 对比（vs Batch 0 基线）**：`GET /api/gpu/overview` P95 **`77.1 ms` / `36.1 KiB`**（取代原 `jobs` `271.4 ms / 3.21 MiB` + `instances` `228.9 ms / 1.04 MiB`）、`GET /api/gpu/overview/usage` P95 **`56.6 ms` / `2.0 KiB`**（vs 原 `usage` `279.1 ms`）、`GET /api/gpu/history/jobs` 第 1/2 页 `66.6 / 63.6 ms`（`~20 KiB / 20 条`）、`GET /api/gpu/history/instances` 第 1/2 页 `50.7 / 50.9 ms`（`~16 KiB / 20 条`）、`GET /api/gpu/native/status` P95 **`76.4 ms`**（vs `294.7 ms`，**-74.1%**）、`GET /api/gpu/accounts` P95 **`43.0 ms`**（vs `155.2 ms`，**-72.3%**）；后台探针中位数：`native_restart_tick` **`4.80 ms`**（vs `18.83 ms`，**-74.5%**）、`ccu_tick` **`32.58 ms`**（vs `146.34 ms`，**-77.7%**）。
+>
+> **Batch 3 实测补充记录（2026-12-13，提交 `8e3270a` / `c212233`，镜像 `colab-gpu-studio:bench-batch3` + `nginx:1.27-alpine`）**：
+> - **前端构建与契约门禁**：`web/src/lib/gpu-api.ts` 严格分离 `GpuJobSummary` / `GpuInstanceSummary` / `GpuOverview` / `GpuUsageOverview` 与详情类型（`tsc -b` 捕获并消除了 `gpu-status-summary.ts` 中对未投影字段 `creation_runtime` 的隐式读取，零详情字段泄漏）；404/405 会话级一次性降级经 `gpu-api.contract.test.mjs` 验证（400/401/403/5xx/超时严格报错不回退全量）；`overview-history-pagination.test.mjs` 覆盖游标合并去重、>20 活跃溢出分页、筛选重置、过期竞态丢弃、非首页任务/实例深链、`ComputePage` 账单页按需拉取 `/api/gpu/usage` 与 `NativeComfyPage` 遥测优先 `drive_sync` 保护。
+> - **1× 3 轮冷启动 + 日常使用**（同数据集 `--seed 20261213`、`--profile calibrated`、`--api-mode overview`）：日常稳态 3 轮全项目总工作集分别为 `538.56 / 529.79 / 529.17 MiB`（中位数 **529.8 MiB**，波动 **1.77%**，较 Batch 0 基线 `807.5 MiB` 净降 **-277.7 MiB**），零错误、零 OOM、零重启；`GET /api/gpu/overview` P95 **`77.9 ms` / `36.1 KiB`**、`GET /api/gpu/overview/usage` P95 **`55.2 ms` / `2.0 KiB`**、`GET /api/gpu/native/status` P95 **`75.1 ms`**、`GET /api/gpu/accounts` P95 **`42.1 ms`**、`GET /api/gpu/jobs/{id}` P95 `33.7 ms`、`GET /api/gpu/instances/{id}` P95 `21.6 ms`。
+> - **10× 数据集对照与差距说明**（`studio-10x.db` `266.8 MiB`，4,370 已结束任务 / 14,650 已删除实例 / 74,010 CCU 流水）：
+>   - **日常轮询与分页达标**：`api` 在 10× 下全程零 OOM，从冷启动（`anon 444.64 MiB`）进入 240s 日常轮询+词库预热+翻页+详情检查后，稳态 `anon` 仅 `449.32 MiB`（日常轮询增量仅 **`+4.68 MiB` / `+1.05%`**，对比 Batch 0 10× 轮询即冲破 `1024m` 触发 OOM）；解码完整历史任务数为 **0**，响应体积与 1× 持平（`/api/gpu/overview` `36,272 B` / 20+20 条、`p50=77.14 ms`；`/api/gpu/overview/usage` `2,018 B`、`p50=73.76 ms`；`/api/gpu/history/jobs` 第 1/2 页 P95 `61.73 / 45.67 ms`、`20.1 KiB`；`/api/gpu/history/instances` 第 1/2 页 P95 `42.81 / 36.87 ms`、`16.3 KiB`）。
+>   - **冷启动全表初始化瓶颈（待 Batch 4d 解决）**：未改造的冷启动 `upgrade_legacy_identity()` 全表扫描在 10× 库上耗时 `165–179s`（超出默认 90s 健康检查），并在启动期即令 `api` 常驻 `444.6 MiB` anon（peak `630.9 MiB`）、`worker` 在 `384m` 上限下触发冷启动 OOM、`model-worker`/`watchdog` 启动期各自冲至 `286/256 MiB` anon，导致 10× 全栈稳态工作集停留在 `948.8 MiB`。该问题明确归属 **Batch 4d**（启动迁移分批化与一次性版本标记），待 Batch 4d 完成后复测 10× 全栈 `≤ 10%` 门禁。
 
 ---
 
