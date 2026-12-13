@@ -2814,14 +2814,11 @@ class NativeDriveSyncDaemon:
 
     def _publish_state_file(self, args: list[str] | None = None) -> None:
         pid = os.getpid()
-        if args is not None:
-            resolved_args = list(args)
+        argv = list(args) if args is not None else list(sys.argv)
+        if argv and str(argv[0]).endswith(".py") and sys.executable:
+            resolved_args = [sys.executable, *argv]
         else:
-            argv = list(sys.argv)
-            if argv and str(argv[0]).endswith(".py") and sys.executable:
-                resolved_args = [sys.executable, *argv]
-            else:
-                resolved_args = argv
+            resolved_args = argv
         payload = {
             "sync_pid": pid,
             "sync_start_id": proc_start_id(pid, proc_root=self._proc_root),
