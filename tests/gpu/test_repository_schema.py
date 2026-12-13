@@ -422,3 +422,21 @@ def test_targeted_repository_queries_legacy_and_null_handling(tmp_path):
         "owner", terminal_states={"completed", "failed", "cancelled", "expired"}, account_ids={"acc-1"}
     )
     assert [j["id"] for j in active] == ["j-live"]
+
+
+def test_native_ready_matches_instance_pool_for_explicit_and_legacy_instances(tmp_path):
+    from app.gpu.instances import POOL_NATIVE, VALID_POOLS, instance_pool_of
+
+    repo = Repository(db.Store(f"sqlite:///{tmp_path / 'pools.db'}"))
+    examples = [{"instance_pool": pool} for pool in sorted(VALID_POOLS | {"ephemeral"})]
+    examples.extend([
+        {},
+        {"runtime_spec_requested": {"key": {"variant": "VARIANT_CPU"}}},
+        {"instance_pool": "reverse", "native_comfy": True},
+    ])
+    for idx, payload in enumerate(examples):
+        owner = f"owner-{idx}"
+        repo.create("instances", owner, {"state": "busy", **payload})
+        overview = repo.get_overview_summary(owner)
+        assert overview["active_instances_count"] == 1
+        assert overview["native_ready"] == (instance_pool_of(payload) == POOL_NATIVE), payload

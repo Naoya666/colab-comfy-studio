@@ -2737,9 +2737,12 @@ class NativeDriveSyncDaemon:
                 return {"drained": False, "reason": "open_writes_timeout", "status": status}
             self._sleeper(poll_sleep)
 
-        # 2. Final scan + upload loop until zero pending, zero in-progress, zero observations.
+        # A file can be created and closed while an earlier upload is in flight.
+        # Require a second quiet scan after the queue empties, including when
+        # the background worker consumed the job instead of this thread.
+        quiet_completed = None
         while True:
-            self.scan_once(bypass_debounce=True)
+            enqueued = self.scan_once(bypass_debounce=True)
             while self.process_one_job(ignore_backoff=True):
                 if self._monotonic() >= deadline:
                     break
@@ -2748,7 +2751,7 @@ class NativeDriveSyncDaemon:
             counts = self.store.get_counts()
             with self._state_lock:
                 self._last_open_writes = len(open_writes)
-                pending_observation = bool(self._observed or self._sqlite_observed)
+                pending_observation = bool(self._observed or self._sqlite_observed or self._active_upload_jobs)
 
             if (
                 not open_writes
@@ -2760,11 +2763,15 @@ class NativeDriveSyncDaemon:
                     status = self.get_status()
                     self._publish_status_file()
                     return {"drained": False, "reason": "errored_files", "status": status}
-                with self._state_lock:
-                    self._drained = True
-                status = self.get_status()
-                self._publish_status_file()
-                return {"drained": True, "reason": None, "status": status}
+                if not enqueued and quiet_completed == counts["completed_count"]:
+                    with self._state_lock:
+                        self._drained = True
+                    status = self.get_status()
+                    self._publish_status_file()
+                    return {"drained": True, "reason": None, "status": status}
+                quiet_completed = counts["completed_count"]
+            else:
+                quiet_completed = None
 
             if self._monotonic() >= deadline:
                 reason = "open_writes_timeout" if open_writes else "drain_timeout"

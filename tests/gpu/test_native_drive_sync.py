@@ -1033,6 +1033,33 @@ def test_http_control_plane_auth_redaction_flush_drain_and_delete(tmp_path: Path
         daemon.stop()
 
 
+def test_drain_rescans_after_upload_for_late_closed_files(tmp_path, monkeypatch):
+    drive = MockDriveV3(enforce_auth=True)
+    client = _make_client(drive, drive.seed_native_layout("owner-1")["owner"])
+    mono = _FakeMonotonic()
+    daemon = NativeDriveSyncDaemon(
+        tmp_path, client, proc_root=tmp_path / "proc", monotonic=mono, sleeper=mono.advance,
+        file_settle_sec=0.02, media_settle_sec=0.02,
+    )
+    try:
+        workspace = daemon.ensure_local_workspace()
+        (workspace / "output/first.png").write_bytes(b"first")
+        upload = client.upload_new_immutable
+
+        def upload_with_late_write(relpath, *args, **kwargs):
+            result = upload(relpath, *args, **kwargs)
+            if relpath == "output/first.png":
+                (workspace / "output/last.png").write_bytes(b"late output")
+            return result
+
+        monkeypatch.setattr(client, "upload_new_immutable", upload_with_late_write)
+        assert daemon.drain(timeout=3)["drained"] is True
+        for name in ("first.png", "last.png"):
+            assert len(client.find_files(f"output/{name}")) == 1
+    finally:
+        daemon.stop()
+
+
 def test_drain_fails_closed_on_upload_errors_and_open_writes(tmp_path: Path, allow_loopback_http):
     mock_drive = MockDriveV3(enforce_auth=True)
     ids = mock_drive.seed_native_layout("owner-1")

@@ -129,8 +129,41 @@ export function mergeActiveWithRecent<T>(
   return result;
 }
 
+type HistorySummary = GpuJobSummary | GpuInstanceSummary;
+
+function latestSummary<T extends HistorySummary>(current: T, incoming: T): T {
+  if (current === incoming) return current;
+  if (current.updated_at && incoming.updated_at) {
+    const diff = Date.parse(incoming.updated_at) - Date.parse(current.updated_at);
+    if (diff < 0) return current;
+    // The API emits UTC ISO timestamps with up to six fractional digits.
+    // Date.parse alone loses the last three, even for consecutive transitions.
+    if (diff === 0) {
+      const fraction = (iso: string) => (iso.match(/\.(\d+)/)?.[1] ?? '').padEnd(6, '0');
+      if (fraction(incoming.updated_at) < fraction(current.updated_at)) return current;
+    }
+  }
+  return incoming;
+}
+
+/** Persist updates only for loaded rows, without growing the cache on each poll. */
+export function refreshHistoryRows<T extends HistorySummary>(
+  history: T[], live: T[], keyOf: (item: T) => string,
+): T[] {
+  if (!history.length || !live.length) return history;
+  const byId = new Map(live.map((item) => [keyOf(item), item]));
+  let changed = false;
+  const rows = history.map((item) => {
+    const candidate = byId.get(keyOf(item));
+    const next = candidate ? latestSummary(item, candidate) : item;
+    if (next !== item) changed = true;
+    return next;
+  });
+  return changed ? rows : history;
+}
+
 /** Append next cursor page items while preserving order and deduplicating by ID. */
-export function mergeCursorPage<T>(
+export function mergeCursorPage<T extends HistorySummary>(
   existing: T[],
   incoming: T[],
   keyOf: (item: T) => string,
@@ -148,7 +181,7 @@ export function mergeCursorPage<T>(
     if (!key) continue;
     const existingIdx = indexByKey.get(key);
     if (existingIdx !== undefined) {
-      merged[existingIdx] = item;
+      merged[existingIdx] = latestSummary(merged[existingIdx], item);
     } else {
       indexByKey.set(key, merged.length);
       merged.push(item);
@@ -163,29 +196,21 @@ export function mergeCursorPage<T>(
  * - Prepends newly-arrived active items matching the current filter.
  * - Keeps items strictly deduplicated by ID.
  */
-export function overlayLiveSummaries<T>(
+export function overlayLiveSummaries<T extends HistorySummary>(
   historyItems: T[],
   liveItems: T[],
   keyOf: (item: T) => string,
   matchesFilter: (item: T) => boolean,
   isLiveCandidate: (item: T) => boolean,
 ): T[] {
-  const liveByKey = new Map<string, T>();
-  for (const item of liveItems) {
-    const key = keyOf(item);
-    if (key && !liveByKey.has(key)) liveByKey.set(key, item);
-  }
-
   const seen = new Set<string>();
   const updatedHistory: T[] = [];
-  for (const item of historyItems) {
+  for (const item of refreshHistoryRows(historyItems, liveItems, keyOf)) {
     const key = keyOf(item);
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    const fresher = liveByKey.get(key);
-    const resolved = fresher ?? item;
-    if (matchesFilter(resolved)) {
-      updatedHistory.push(resolved);
+    if (matchesFilter(item)) {
+      updatedHistory.push(item);
     }
   }
 

@@ -127,6 +127,8 @@ npm --prefix web run build
 PYTHONPATH=api uv run python -m app.launcher --host 127.0.0.1 --port 8788
 ```
 
+本机和 Termux 启动器会在首次启动或词库更新时构建并校验 SQLite 提示词索引，缓存位于 `DATA_DIR/prompt_index_cache/`。如已设置 `PROMPT_LIBRARY_SQLITE_PATH`，启动器会使用指定索引。直接运行生产环境 API 时，可先执行 `python scripts/build_prompt_index.py` 生成内置索引。
+
 Android Termux 一键安装与启动：
 
 ```bash

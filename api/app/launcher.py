@@ -10,6 +10,7 @@ import argparse
 import os
 import secrets
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -65,6 +66,32 @@ def _ensure_env(root: Path, host: str, port: int, site_url: str | None) -> dict[
     return config
 
 
+def _prepare_prompt_index(root: Path, env: dict[str, str]) -> None:
+    """Prepare the standalone SQLite index before starting any child processes."""
+    if env.get("PROMPT_LIBRARY_BACKEND", "sqlite").strip().lower() == "memory":
+        return
+    sources = root / "api" / "app" / "prompt_data"
+    if env.get("PROMPT_LIBRARY_SQLITE_PATH", "").strip() or (sources / "prompt_index.sqlite").is_file():
+        return
+
+    from .prompt_index_builder import build_prompt_index, compute_source_fingerprint, verify_prompt_index
+
+    csv = sources / "danbooru_tags_full_zh.csv"
+    builtin = sources / "builtin_prompt_zh.json"
+    fingerprint = compute_source_fingerprint(csv, builtin)
+    cache = root / env.get("DATA_DIR", "data") / "prompt_index_cache"
+    target = cache / f"prompt_index-{fingerprint['source_fingerprint'][:16]}.sqlite"
+    try:
+        verify_prompt_index(
+            target, csv, builtin, expected_fingerprints=fingerprint,
+            verify_full_mapping=False, verify_queries=False,
+        )
+    except (sqlite3.DatabaseError, RuntimeError):
+        print("正在构建并校验提示词索引…", flush=True)
+        build_prompt_index(csv, builtin, target)
+    env["PROMPT_LIBRARY_SQLITE_PATH"] = str(target.resolve())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Colab GPU Studio 一键启动器")
     parser.add_argument("--host", default=os.getenv("BIND_IP", "127.0.0.1"))
@@ -81,6 +108,7 @@ def main() -> None:
 
     child_env = os.environ.copy()
     child_env.update(config)
+    _prepare_prompt_index(root, child_env)
     site_pkgs = root / "runtime" / "site-packages"
     if site_pkgs.is_dir():
         child_env["PYTHONPATH"] = f"{root / 'api'}{os.pathsep}{site_pkgs}"

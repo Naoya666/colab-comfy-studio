@@ -22,6 +22,8 @@ from typing import Any
 from sqlalchemy import bindparam, inspect, text
 from sqlalchemy.exc import OperationalError
 
+from .instances import POOL_TRAINING, VALID_POOLS, VALID_TRAINING_MODES
+
 _LEGACY_NAMESPACE = uuid.NAMESPACE_URL
 _LEGACY_ACCOUNT_PREFIX = "colab-gpu-studio:v0.2.0:legacy-account:"
 _LEGACY_INSTANCE_PREFIX = "colab-gpu-studio:v0.2.0:legacy-instance:"
@@ -33,12 +35,11 @@ _IDENTITY_FIELDS = {
     "gpu_leases": ("account_id", "instance_id"),
     "gpu_instances": ("account_id", "current_job_id"),
 }
-_VALID_POOLS = ("native", "reverse", "cpu_transfer", "legacy_creation")
-_VALID_POOL_SET = frozenset(_VALID_POOLS)
+_VALID_POOL_SET = VALID_POOLS | {"legacy_creation"}
 _UNSET = object()
 
 LEGACY_BACKFILL_SETTING_KEY = "gpu-legacy-identity-backfill-v1"
-LEGACY_BACKFILL_VERSION = 1
+LEGACY_BACKFILL_VERSION = 2
 DEFAULT_MIGRATION_BATCH_SIZE = 250
 
 
@@ -362,16 +363,15 @@ def verify_and_repair_identity_consistency(
     return repaired
 
 
-def _one_time_backfill_completed(bind, schema: _SchemaCache) -> bool:
+def _backfill_version(bind, schema: _SchemaCache) -> int:
     if "settings" not in schema.tables:
-        return False
+        return 0
     row = bind.execute(
         text("SELECT data FROM settings WHERE id=:id"),
         {"id": LEGACY_BACKFILL_SETTING_KEY},
     ).mappings().first()
-    if row is None:
-        return False
-    return _json(row.get("data")).get("version") == LEGACY_BACKFILL_VERSION
+    version = _json(row["data"]).get("version") if row else None
+    return version if type(version) is int else 0
 
 
 def _record_one_time_backfill_completed(bind, schema: _SchemaCache) -> None:
@@ -593,6 +593,7 @@ def _backfill_instance_pool(
     *,
     schema: _SchemaCache | None = None,
     batch_size: int = DEFAULT_MIGRATION_BATCH_SIZE,
+    training_only: bool = False,
 ) -> None:
     """Backfill instance_pool on legacy gpu_instances rows in keyset batches."""
     sc = schema or _SchemaCache(bind)
@@ -604,12 +605,19 @@ def _backfill_instance_pool(
 
     pool_expr = _json_text_expr(bind, "instance_pool")
     state_expr = _json_text_expr(bind, "state")
-    valid_sql = ", ".join(f"'{p}'" for p in _VALID_POOLS)
-    where_sql = (
+    valid_sql = ", ".join(f"'{p}'" for p in sorted(_VALID_POOL_SET))
+    # Older releases classified training instances as native. Only training
+    # allocations persist both active_mode and training_active, even when idle.
+    training_sql = (
+        f"{pool_expr} IN ('native', 'cpu_transfer') "
+        f"AND {_json_text_expr(bind, 'active_mode')} IS NOT NULL "
+        f"AND {_json_text_expr(bind, 'training_active')} IS NOT NULL"
+    )
+    where_sql = training_sql if training_only else (
         f"state = 'transferring' "
         f"OR {state_expr} = 'transferring' "
         f"OR {pool_expr} IS NULL "
-        f"OR {pool_expr} NOT IN ({valid_sql})"
+        f"OR {pool_expr} NOT IN ({valid_sql}) OR ({training_sql})"
     )
     wanted = ("id", "state", "data", "current_job_id")
     job_cols = sc.columns("gpu_jobs")
@@ -622,14 +630,25 @@ def _backfill_instance_pool(
             need_pool_rows: list[tuple[dict, dict, bool]] = []
             for row in batch:
                 payload = _json(row.get("data"))
+                repair_training = (
+                    payload.get("instance_pool") in ("native", "cpu_transfer")
+                    and payload.get("native_comfy") is not True
+                    and isinstance(payload.get("training_active"), bool)
+                    and (payload.get("active_mode") in VALID_TRAINING_MODES or payload.get("active_mode") == "lora_train")
+                )
+                if repair_training:
+                    payload["instance_pool"] = POOL_TRAINING
+                elif training_only:
+                    continue
                 state_needs_fix = row.get("state") == "transferring" or payload.get("state") == "transferring"
                 if state_needs_fix:
                     payload["state"] = "unknown"
                 if payload.get("instance_pool") in _VALID_POOL_SET:
-                    if state_needs_fix:
+                    if state_needs_fix or repair_training:
                         bind.execute(
-                            text("UPDATE gpu_instances SET state='unknown', data=:data WHERE id=:id"),
-                            {"data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")), "id": row["id"]},
+                            text("UPDATE gpu_instances SET state=:state, data=:data WHERE id=:id"),
+                            {"data": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                             "state": "unknown" if state_needs_fix else row.get("state"), "id": row["id"]},
                         )
                     continue
                 need_pool_rows.append((row, payload, state_needs_fix))
@@ -1008,9 +1027,13 @@ def repair_legacy_identity(
 
     # One-time historical backfill is guarded by a versioned marker in settings
     # written inside the same transaction only after every step completes.
-    if not force_one_time and _one_time_backfill_completed(bind, schema):
+    version = 0 if force_one_time else _backfill_version(bind, schema)
+    if version >= LEGACY_BACKFILL_VERSION:
         return
-    _run_one_time_legacy_backfill(bind, schema, batch_size=batch_size)
+    if version == 1:
+        _backfill_instance_pool(bind, schema=schema, batch_size=batch_size, training_only=True)
+    else:
+        _run_one_time_legacy_backfill(bind, schema, batch_size=batch_size)
     _record_one_time_backfill_completed(bind, schema)
 
 

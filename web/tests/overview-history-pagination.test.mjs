@@ -199,3 +199,35 @@ test('JobsPage, InstanceCenter, ComputePage, and NativeComfyPage enforce paginat
   assert.match(nativePage, /getInstanceInspector\(/);
   assert.doesNotMatch(nativePage, /usage\?\.active_sessions/);
 });
+
+test('loaded history keeps terminal states after overview eviction and late page responses', () => {
+  for (const [keyOf, isActive, active, terminal] of [
+    [mod.jobSummaryId, mod.isActiveJobSummary, 'running', 'completed'],
+    [mod.instanceSummaryId, mod.isActiveInstanceSummary, 'busy', 'deleted'],
+  ]) {
+    const before = { id: 'old', state: active, updated_at: '2026-12-13T08:00:00.123100+00:00' };
+    const after = { ...before, state: terminal, updated_at: '2026-12-13T08:00:00.123900+00:00' };
+    const page = [before];
+    const updated = mod.refreshHistoryRows(page, [after], keyOf);
+    assert.equal(page[0].state, active);
+    assert.equal(updated[0].state, terminal);
+    const recent = Array.from({ length: 20 }, (_, i) => ({ id: String(i), state: terminal }));
+    assert.equal(mod.refreshHistoryRows(updated, recent, keyOf), updated);
+    assert.deepEqual(mod.overlayLiveSummaries(updated, recent, keyOf, () => true, isActive), [after]);
+    assert.deepEqual(mod.overlayLiveSummaries(updated, [before], keyOf, isActive, isActive), []);
+    assert.deepEqual(mod.mergeCursorPage(updated, [before], keyOf), [after]);
+    assert.equal(mod.refreshHistoryRows(updated, [before], keyOf), updated);
+  }
+});
+
+test('global cleanup confirmations cover unloaded history without page-local totals', () => {
+  const jobs = read('src/pages/JobsPage.tsx');
+  const instances = read('src/components/InstanceCenter.tsx');
+  for (const source of [jobs, instances]) {
+    assert.match(source, /包含尚未加载的记录/);
+    assert.doesNotMatch(source, /将隐藏 \$\{counts\.|将从列表隐藏 \$\{clearableCount\}/);
+    assert.doesNotMatch(source, /清[理除].*\(\{(?:counts\.|clearableCount)/);
+  }
+  assert.match(jobs, /相关反推缩略图会被删除/);
+  assert.equal(jobs.match(/\$\{cleanupScope\}/g)?.length, 3);
+});

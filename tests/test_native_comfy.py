@@ -1899,7 +1899,7 @@ def test_worker_skips_sleep_on_advance_and_ccu_skips_drive_only_accounts(monkeyp
                 return {"advanced": False}
 
     monkeypatch.setattr(worker_mod, "Store", lambda url: store)
-    monkeypatch.setattr(worker_mod, "Scheduler", FakeScheduler)
+    monkeypatch.setattr("app.gpu.scheduler.Scheduler", FakeScheduler)
     monkeypatch.setattr("app.gpu.native_restart.tick", lambda _repo: None)
     monkeypatch.setattr(worker_mod, "_run_ccu_tick", lambda _store: None)
     monkeypatch.setattr(worker_mod.time, "sleep", lambda s: (sleeps.append(s), worker_mod.stop()))

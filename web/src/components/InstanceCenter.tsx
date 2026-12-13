@@ -34,6 +34,7 @@ import {
   matchesInstanceHistoryFilter,
   mergeCursorPage,
   overlayLiveSummaries,
+  refreshHistoryRows,
   type InstanceCenterFilter,
 } from '../lib/history-pagination';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -180,6 +181,10 @@ export function InstanceCenter({
   const [historyError, setHistoryError] = useState('');
   const historyRequestRef = useRef<AbortController | null>(null);
   const historySeqRef = useRef(0);
+  useEffect(() => {
+    const updated = refreshHistoryRows(historyItems, instances, instanceSummaryId);
+    if (updated !== historyItems) setHistoryItems((prev) => prev === historyItems ? updated : prev);
+  }, [historyItems, instances]);
   const [clearingHistory, setClearingHistory] = useState(false);
   const [authLostInstance, setAuthLostInstance] = useState<GpuInstanceSummary | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
@@ -600,7 +605,7 @@ export function InstanceCenter({
         ))}
       </div>
       <button type="button" className={styles.buttonSecondary} disabled={!hasClearableHistory || clearingHistory} onClick={() => setConfirmClearHistory(true)}>
-        <Trash2 size={15} aria-hidden />{clearingHistory ? '正在清除…' : clearableCount ? `清除历史 (${clearableCount})` : '清除历史'}
+        <Trash2 size={15} aria-hidden />{clearingHistory ? '正在清除…' : '清除全部已释放实例历史'}
       </button>
     </div>
     {filter === 'history' && !hasClearableHistory && pendingCleanupCount > 0 && (
@@ -871,7 +876,7 @@ export function InstanceCenter({
     <ConfirmDialog
       open={confirmClearHistory}
       title="清除已释放实例历史？"
-      description={`将从列表隐藏 ${clearableCount} 条已释放的实例记录，关联任务和 CU 用量仍可查询。`}
+      description="将隐藏全部已释放的实例记录，包含尚未加载的记录，不受当前筛选限制。关联任务和 CU 用量仍可查询。"
       confirmLabel="确认清除"
       danger
       busy={clearingHistory}

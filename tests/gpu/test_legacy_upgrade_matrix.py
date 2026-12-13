@@ -647,3 +647,49 @@ def test_four_processes_concurrent_startup_initialization(tmp_path, monkeypatch)
             {"id": LEGACY_BACKFILL_SETTING_KEY},
         ).scalar_one() == LEGACY_BACKFILL_SETTING_KEY
     verify_store.engine.dispose()
+
+
+@pytest.mark.parametrize("previous_version", [None, 1])
+def test_training_pool_preserved_and_older_misclassification_repaired(tmp_path, previous_version):
+    from app.gpu.legacy_migration import LEGACY_BACKFILL_SETTING_KEY, LEGACY_BACKFILL_VERSION
+
+    url = f"sqlite:///{tmp_path / 'training-upgrade.db'}"
+    store = Store(url)
+    repo = Repository(store)
+    examples = {
+        "existing": {"instance_pool": "training"},
+        "headless": {"instance_pool": "native", "active_mode": "headless", "training_active": True},
+        "fizgig": {"instance_pool": "native", "active_mode": "native_webui", "training_active": False},
+        "idle": {"instance_pool": "native", "active_mode": "idle", "training_active": False},
+        "native": {"instance_pool": "native", "native_comfy": True,
+                   "active_mode": "headless", "training_active": True},
+        "ambiguous": {"instance_pool": "native", "training_active": False},
+        "reverse": {"instance_pool": "reverse"},
+    }
+    for rid, data in examples.items():
+        repo.create("instances", "owner", {"state": "busy", **data}, record_id=rid)
+    with store.engine.begin() as conn:
+        if previous_version is None:
+            conn.execute(text("DELETE FROM settings WHERE id=:id"), {"id": LEGACY_BACKFILL_SETTING_KEY})
+        else:
+            conn.execute(
+                text("UPDATE settings SET data=:data WHERE id=:id"),
+                {"id": LEGACY_BACKFILL_SETTING_KEY, "data": json.dumps({"version": previous_version})},
+            )
+    store.engine.dispose()
+    for _ in range(2):
+        store = Store(url)
+        repo = Repository(store)
+        for rid, data in examples.items():
+            item = repo.get("instances", rid, "owner")
+            expected = "training" if rid in {"headless", "fizgig", "idle"} else data["instance_pool"]
+            assert item["instance_pool"] == expected
+            assert item["state"] == "busy"
+            assert item.get("training_active") == data.get("training_active")
+            assert item.get("active_mode") == data.get("active_mode")
+        with store.engine.connect() as conn:
+            marker = conn.execute(
+                text("SELECT data FROM settings WHERE id=:id"), {"id": LEGACY_BACKFILL_SETTING_KEY},
+            ).scalar_one()
+            assert json.loads(marker)["version"] == LEGACY_BACKFILL_VERSION
+        store.engine.dispose()

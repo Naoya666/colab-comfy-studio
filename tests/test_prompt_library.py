@@ -881,3 +881,50 @@ def test_build_prompt_index_cli_verify_and_corruption_exit_code(tmp_path):
         check=False,
     )
     assert r_tampered.returncode != 0
+
+
+def test_standalone_launcher_prepares_verified_index_before_production_startup(tmp_path, monkeypatch):
+    from app.launcher import _prepare_prompt_index
+
+    sources = tmp_path / "api/app/prompt_data"
+    sources.mkdir(parents=True)
+    csv = sources / "danbooru_tags_full_zh.csv"
+    csv.write_text("cat,0,100,,猫\n", encoding="utf-8")
+    (sources / "builtin_prompt_zh.json").write_text("{}", encoding="utf-8")
+
+    def prepare():
+        env = {"ENVIRONMENT": "production", "DATA_DIR": "./test-data"}
+        _prepare_prompt_index(tmp_path, env)
+        return Path(env["PROMPT_LIBRARY_SQLITE_PATH"])
+
+    first = prepare()
+    assert first.parent == tmp_path / "test-data/prompt_index_cache"
+    mtime = first.stat().st_mtime_ns
+    assert prepare() == first
+    assert first.stat().st_mtime_ns == mtime
+    first.write_bytes(b"corrupt")
+    assert prepare() == first
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "prompt_library_backend", "sqlite")
+    monkeypatch.setattr(settings, "prompt_library_sqlite_path", str(first))
+    assert lookup_tag_zh("cat") == "猫"
+    csv.write_text("dog,0,100,,狗\n", encoding="utf-8")
+    second = prepare()
+    assert second != first
+    monkeypatch.setattr(settings, "prompt_library_sqlite_path", str(second))
+    assert lookup_tag_zh("dog") == "狗"
+
+
+def test_standalone_launcher_leaves_memory_explicit_and_bundled_options_alone(tmp_path):
+    from app.launcher import _prepare_prompt_index
+
+    for env in ({"PROMPT_LIBRARY_BACKEND": "memory"}, {"PROMPT_LIBRARY_SQLITE_PATH": "/custom.sqlite"}):
+        before = dict(env)
+        _prepare_prompt_index(tmp_path, env)
+        assert env == before
+    sources = tmp_path / "api/app/prompt_data"
+    sources.mkdir(parents=True)
+    (sources / "prompt_index.sqlite").touch()
+    env = {}
+    _prepare_prompt_index(tmp_path, env)
+    assert env == {}

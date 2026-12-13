@@ -1892,6 +1892,8 @@ class Repository:
         )
 
     def _instance_native_pool_predicate(self):
+        from .instances import POOL_NATIVE, VALID_POOLS
+
         pool_expr = self._json_text(GpuInstanceRow, "instance_pool")
         var_direct = self._json_text(GpuInstanceRow, "runtime_spec_requested", "variant")
         var_nested = self._json_text(GpuInstanceRow, "runtime_spec_requested", "key", "variant")
@@ -1901,9 +1903,9 @@ class Repository:
         )
         return or_(
             self._json_is_true(GpuInstanceRow, "native_comfy", strict_bool=True),
-            pool_expr == "native",
+            pool_expr == POOL_NATIVE,
             and_(
-                or_(pool_expr.is_(None), pool_expr.notin_(("training", "cpu_transfer", "ephemeral"))),
+                or_(pool_expr.is_(None), pool_expr.notin_(tuple(VALID_POOLS | {"ephemeral"}))),
                 not_cpu,
             ),
         )

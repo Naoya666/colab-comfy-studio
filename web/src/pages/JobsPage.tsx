@@ -40,6 +40,7 @@ import {
   matchesJobHistoryFilter,
   mergeCursorPage,
   overlayLiveSummaries,
+  refreshHistoryRows,
 } from '../lib/history-pagination';
 import { isSystemJob } from '../lib/project-label';
 import { workflowTitle } from '../lib/workflow-copy';
@@ -130,6 +131,10 @@ export function TasksPanel({
   const [historyError, setHistoryError] = useState('');
   const historyRequestRef = useRef<AbortController | null>(null);
   const historySeqRef = useRef(0);
+  useEffect(() => {
+    const updated = refreshHistoryRows(historyItems, jobs, jobSummaryId);
+    if (updated !== historyItems) setHistoryItems((prev) => prev === historyItems ? updated : prev);
+  }, [historyItems, jobs]);
   const [llmPage, setLlmPage] = useState<Awaited<ReturnType<typeof listLlmGenerations>> | null>(null);
   const llmItems = llmPage?.items || [];
   const llmRequest = useRef<AbortController | null>(null);
@@ -1123,6 +1128,7 @@ export function TasksPanel({
   const nextOffset = llmPage ? llmPage.offset + llmPage.limit : 0;
   const moreLlm = showingLlm && nextOffset < (llmPage?.total || 0);
   const canOpenCleanup = canClearGpu || canClearLlm;
+  const cleanupScope = `包含尚未加载的记录，不受搜索和列表筛选限制。${showSystemJobs ? '包含' : '不包含'}系统任务。相关反推缩略图会被删除，作品和账单会保留。`;
 
   return (
     <div className={styles.stack}>
@@ -1170,11 +1176,11 @@ export function TasksPanel({
                 onClick={() => setPendingClear({
                   kind: 'gpu',
                   title: '清理失败和已取消任务？',
-                  description: `将隐藏 ${counts.failed} 条失败/已取消的任务记录。`,
+                  description: `将隐藏全部失败和已取消的 GPU 任务。${cleanupScope}`,
                   request: { scope: 'failed_cancelled', includeSystem: showSystemJobs },
                 })}
               >
-                清理失败/取消 ({counts.failed})
+                清理全部失败/取消任务
               </button>
             )}
             {canClearGpu && counts.mockTerminal > 0 && (
@@ -1185,11 +1191,11 @@ export function TasksPanel({
                 onClick={() => setPendingClear({
                   kind: 'gpu',
                   title: '清理离线模拟任务？',
-                  description: `将隐藏 ${counts.mockTerminal} 条已结束的模拟任务记录。`,
+                  description: `将隐藏全部已结束的模拟任务。${cleanupScope}`,
                   request: { scope: 'mock', includeSystem: showSystemJobs },
                 })}
               >
-                清理模拟任务 ({counts.mockTerminal})
+                清理全部已结束模拟任务
               </button>
             )}
             {canClearGpu && (
@@ -1200,11 +1206,11 @@ export function TasksPanel({
                 onClick={() => setPendingClear({
                   kind: 'gpu',
                   title: '清理全部已结束任务？',
-                  description: `将隐藏 ${counts.terminal} 条已结束 GPU 任务（进行中的任务和提示词记录不受影响），已生成的作品和账单会保留。`,
+                  description: `将隐藏全部已结束的 GPU 任务，进行中的任务和提示词记录不受影响。${cleanupScope}`,
                   request: { scope: 'all_terminal', includeSystem: showSystemJobs },
                 })}
               >
-                清理已结束任务 ({counts.terminal})
+                清理全部已结束任务
               </button>
             )}
             {canClearLlm && (
