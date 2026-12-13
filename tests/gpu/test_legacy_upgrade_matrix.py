@@ -458,3 +458,192 @@ def test_typed_json_drift_rejects_cross_owner_identity_and_rolls_back(
         ).mappings().one()
         assert row[field] == typed_before
         assert json.loads(row["data"])[field] == wrong_value
+
+
+def test_batched_legacy_migration_records_version_marker_and_keeps_ongoing_consistency(tmp_path, monkeypatch):
+    """Batch 4d: batched backfill across small batch_size records marker once while ongoing drift checks still run."""
+    from app.gpu import legacy_migration
+
+    _prepare_virtual_encryption(monkeypatch)
+    path, _ = _legacy_fixture(tmp_path)
+    # Add extra legacy rows so batch_size=2 spans multiple keyset batches
+    engine = create_engine(f"sqlite:///{path}")
+    with engine.begin() as connection:
+        for idx in range(5):
+            owner = f"owner-batch-{idx}"
+            job_id = f"{owner}-job"
+            lease_id = f"{owner}-lease"
+            _insert_legacy_row(
+                connection,
+                "gpu_leases",
+                lease_id,
+                owner,
+                "active",
+                {"owner_job_id": job_id, "runtime_id": f"rt-{owner}"},
+            )
+            _insert_legacy_row(
+                connection,
+                "gpu_jobs",
+                job_id,
+                owner,
+                "completed",
+                {"lease_id": lease_id, "provider": "colab", "native_comfy": True},
+                idempotency_key=f"legacy-{owner}-job",
+                body_hash=f"legacy-{owner}-hash",
+            )
+    engine.dispose()
+
+    monkeypatch.setattr(legacy_migration, "DEFAULT_MIGRATION_BATCH_SIZE", 2)
+    store = Store(f"sqlite:///{path}")
+    Repository(store)
+
+    with store.engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM gpu_accounts")).scalar_one() == 7
+        assert connection.execute(text("SELECT COUNT(*) FROM gpu_instances")).scalar_one() == 7
+        marker = connection.execute(
+            text("SELECT data FROM settings WHERE id=:id"),
+            {"id": legacy_migration.LEGACY_BACKFILL_SETTING_KEY},
+        ).scalar_one()
+        assert json.loads(marker)["version"] == legacy_migration.LEGACY_BACKFILL_VERSION
+        # Every backfilled instance received a valid instance_pool
+        pools = [
+            json.loads(r[0]).get("instance_pool")
+            for r in connection.execute(text("SELECT data FROM gpu_instances")).all()
+        ]
+        assert all(p in {"native", "reverse", "cpu_transfer", "legacy_creation"} for p in pools)
+
+    # Subsequent startup skips one-time historical backfill once marker is present
+    backfill_calls: list[int] = []
+    orig_backfill = legacy_migration._run_one_time_legacy_backfill
+
+    def tracked_backfill(*args, **kwargs):
+        backfill_calls.append(1)
+        return orig_backfill(*args, **kwargs)
+
+    monkeypatch.setattr(legacy_migration, "_run_one_time_legacy_backfill", tracked_backfill)
+    store2 = Store(f"sqlite:///{path}")
+    Repository(store2)
+    assert backfill_calls == []
+
+    # Ongoing consistency check STILL catches cross-owner drift even after one-time marker is set
+    with store2.engine.begin() as connection:
+        wrong_acct = AccountService.default_account_id("owner-b")
+        row = connection.execute(
+            text("SELECT data FROM gpu_credentials WHERE id='owner-a-cred-colab'")
+        ).mappings().one()
+        payload = json.loads(row["data"])
+        payload["account_id"] = wrong_acct
+        connection.execute(
+            text("UPDATE gpu_credentials SET data=:data WHERE id='owner-a-cred-colab'"),
+            {"data": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
+        )
+    with pytest.raises(ValueError, match="owner mismatch"):
+        with store2.engine.begin() as connection:
+            upgrade_legacy_identity(connection)
+    store.engine.dispose()
+    store2.engine.dispose()
+
+
+def test_interrupted_legacy_migration_rolls_back_marker_and_retries_cleanly(tmp_path, monkeypatch):
+    """Batch 4d: a mid-migration failure must not persist the one-time marker and must retry cleanly."""
+    from app.gpu import legacy_migration
+
+    _prepare_virtual_encryption(monkeypatch)
+    store, _ = _open_legacy_store(tmp_path)
+    orig_pool_backfill = legacy_migration._backfill_instance_pool
+    attempts = {"count": 0}
+
+    def fail_first_pool_backfill(bind, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("simulated mid-migration interruption")
+        return orig_pool_backfill(bind, **kwargs)
+
+    monkeypatch.setattr(legacy_migration, "_backfill_instance_pool", fail_first_pool_backfill)
+    with pytest.raises(RuntimeError, match="simulated mid-migration interruption"):
+        Repository(store)
+
+    assert store._gpu_schema_ready is False
+    with store.engine.connect() as connection:
+        marker = connection.execute(
+            text("SELECT id FROM settings WHERE id=:id"),
+            {"id": legacy_migration.LEGACY_BACKFILL_SETTING_KEY},
+        ).first()
+        assert marker is None
+
+    # Retry succeeds and records the one-time marker
+    Repository(store)
+    assert store._gpu_schema_ready is True
+    assert attempts["count"] == 2
+    with store.engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM gpu_accounts")).scalar_one() == 2
+        assert connection.execute(text("SELECT COUNT(*) FROM gpu_instances")).scalar_one() == 2
+        marker = connection.execute(
+            text("SELECT data FROM settings WHERE id=:id"),
+            {"id": legacy_migration.LEGACY_BACKFILL_SETTING_KEY},
+        ).scalar_one()
+        assert json.loads(marker)["version"] == legacy_migration.LEGACY_BACKFILL_VERSION
+    store.engine.dispose()
+
+
+def test_four_processes_concurrent_startup_initialization(tmp_path, monkeypatch):
+    """Batch 4d: 4 concurrent processes initializing the same pre-0003 legacy SQLite DB succeed cleanly."""
+    import os
+    import subprocess
+    import sys
+
+    _prepare_virtual_encryption(monkeypatch)
+    path, _ = _legacy_fixture(tmp_path)
+    api_dir = Path(__file__).resolve().parents[2] / "api"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(api_dir)
+    env["DATABASE_URL"] = f"sqlite:///{path}"
+    env["DATA_DIR"] = str(tmp_path)
+    env["ENCRYPTION_KEY"] = settings.encryption_key
+
+    script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from app.db import Store\n"
+        "from app.gpu.repository import Repository\n"
+        "ready_dir = Path(sys.argv[1])\n"
+        "slot = sys.argv[2]\n"
+        "(ready_dir / f'ready-{slot}').write_text('1')\n"
+        "deadline = time.monotonic() + 15\n"
+        "while len(list(ready_dir.glob('ready-*'))) < 4 and time.monotonic() < deadline:\n"
+        "    time.sleep(0.01)\n"
+        "store = Store()\n"
+        "repo = Repository(store)\n"
+        "assert len(repo.list('accounts')) == 2\n"
+        "assert len(repo.list('instances')) == 2\n"
+        "store.engine.dispose()\n"
+    )
+    ready_dir = tmp_path / "barrier"
+    ready_dir.mkdir()
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(ready_dir), str(i)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for i in range(4)
+    ]
+    results = []
+    for proc in procs:
+        out, err = proc.communicate(timeout=30)
+        results.append((proc.returncode, out, err))
+    assert all(rc == 0 for rc, _out, _err in results), results
+
+    verify_store = Store(f"sqlite:///{path}")
+    with verify_store.engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM gpu_accounts")).scalar_one() == 2
+        assert connection.execute(text("SELECT COUNT(*) FROM gpu_instances")).scalar_one() == 2
+        from app.gpu.legacy_migration import LEGACY_BACKFILL_SETTING_KEY
+
+        assert connection.execute(
+            text("SELECT id FROM settings WHERE id=:id"),
+            {"id": LEGACY_BACKFILL_SETTING_KEY},
+        ).scalar_one() == LEGACY_BACKFILL_SETTING_KEY
+    verify_store.engine.dispose()

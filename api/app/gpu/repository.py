@@ -194,10 +194,20 @@ def ensure_unallocated_sessions_archived(connection):
     return archived
 
 
+_SCHEMA_INIT_PG_LOCK_KEY = int.from_bytes(
+    hashlib.sha256(b"colab-gpu-studio:gpu-schema-init").digest()[:8], "big", signed=True
+)
+
+
 def _initialize_schema(store: Store) -> None:
     for attempt in range(6):
         try:
             with store.engine.begin() as connection:
+                if store.engine.dialect.name == "postgresql":
+                    connection.execute(
+                        text("SELECT pg_advisory_xact_lock(:key)"),
+                        {"key": _SCHEMA_INIT_PG_LOCK_KEY},
+                    )
                 Base.metadata.create_all(connection, tables=_GPU_TABLES, checkfirst=True)
                 ensure_cu_cutover(connection)
                 ensure_unallocated_sessions_archived(connection)
