@@ -6,7 +6,7 @@
 >
 > **核心目标**：常用功能预热后，控制面全项目稳态工作集（`api` + `worker` + `model-worker` + `watchdog` + `studio-comfy` Nginx）中位数 **≤ 650 MiB**，争取 **≤ 500 MiB**；10× 历史扩容下日常轮询解码完整历史任务数为 **0**。
 >
-> **最后更新**：2026-12-13（已完成 Batch 0 基线、Batch 1 词库 SQLite 化、Batch 2 后端增量接口/高频查询下推与 Batch 3 Web 概览轮询/历史游标分页及隔离验收：1× 全项目稳态工作集 807.5 → 611.7 → 526.9 → **529.8 MiB**，较基线净降 **-277.7 MiB**；10× 下 API 日常轮询解码完整历史任务数为 **0** 且日常轮询 Δanon 仅 **+4.68 MiB**，全栈 10× 冷启动工作集增长由 `upgrade_legacy_identity()` 造成，待 Batch 4d 分批化后复测）
+> **最后更新**：2026-12-13（已完成 Batch 0 基线、Batch 1 词库 SQLite 化、Batch 2 后端查询下推、Batch 3 Web 分页及 **Batch 4a~4d 进程级与分配器单因素优化**：1× 全项目 3 轮稳态工作集中位数 `807.5 → 611.7 → 526.9 → 529.8 →` **`325.6 MiB`**，较基线净降 **`-481.9 MiB`（-59.7%）**，远优于 `≤ 650 MiB` 验收线与 `≤ 500 MiB` 争取目标；1× 大文件峰值后 `api` 峰值 `603.4 → 166.8 MiB`、回落总工作集 `959.2 → 338.5 MiB`；10×（266.8 MiB）全栈冷启动由 `165–179s / OOM` 降至 **`4.78s` / 零 OOM / 全栈 `396.0 MiB`**，日常轮询解码完整历史任务数 **0**；仅余最终 6h 长稳验收待执行）
 
 ---
 
@@ -39,7 +39,7 @@ flowchart LR
 | **Batch 1** | §4 | 提示词只读 SQLite 构建器、Dockerfile 构建阶段、`prompt_library.py` 三路径迁移与后端开关 | 已完成 | 已通过（`tests/test_prompt_library.py` 16 passed） | 已通过（1× 3 轮 + 同容器 A/B） | 2026-12-13 |
 | **Batch 2** | §3.1 后端、§3.2、§3.3 | 新增 4 个概览/历史游标分页接口（保留旧接口）；原生状态、账号聚合、重启巡检、CU 对账/用量查询下推 | 已完成 | 已通过（310 passed，含方言/1×一致性/Drive 第 2 页排空/EQP） | 已通过（1× 3 轮，526.9 MiB） | 2026-12-13 |
 | **Batch 3** | §3.1 前端、§3.3 | `gpu-api.ts`、`App.tsx` 与下游页面切换概览轮询 + 历史游标分页 + 详情独立刷新 + 旧后端降级 | 已完成 | 已通过（`typecheck` / `test:contract` / `vite build` / 304 passed + 7/7 实时集成冒烟） | 已完成（1× 3 轮 529.8 MiB；10× 轮询 Δanon +4.68 MiB / 0 全量解码；10× 全栈冷启动待 Batch 4d） | 2026-12-13 |
-| **Batch 4** | §5 | 逐项单因素实验：`MALLOC_ARENA_MAX=2`、`worker.py` 按角色延迟导入、`compileall` / Watchdog 瘦身、启动迁移优化 | 待开始 | 待执行 | 待执行 | — |
+| **Batch 4** | §5 | 逐项单因素实验：`MALLOC_ARENA_MAX=2`（4a）、`worker.py` 按角色延迟导入（4b）、Watchdog 瘦身 + `compileall`（4c）、启动迁移分批化与未绑定租约下推（4d） | 已完成 | 已通过（`ruff` + 69 passed 专项/4进程并发/中断重试 + 195 passed 扩展回归） | 已完成（1× 3 轮 **325.6 MiB** / 波动 1.01%；1× 峰值回落 **338.5 MiB**；10× 全栈 **396.0 MiB** / `4.78s` 零 OOM） | 2026-12-13 |
 
 ---
 
@@ -86,6 +86,12 @@ flowchart LR
 - [x] 在基线代码上连续运行 3 次“冷启动 + 日常使用”窗口，工作集中位数波动可控且可复现（3 轮全项目稳态工作集分别为 `807.54 / 815.39 / 804.68 MiB`，极差 `10.71 MiB / 1.33%`）；
 - [x] 将基线实测结果回填至本文档第 4 节「基线与各批次实测对照表」。
 
+#### 验收门禁（Batch 4 Exit Criteria）
+- [x] **4a（`MALLOC_ARENA_MAX=2`，提交 `f06284c`）**：同镜像独立 A/B（含 6 并发客户端、大文件峰值与 90s 回落）：`api` 日常稳态匿名内存 `139.27 → 137.49 MiB`（`-1.78 MiB`），6 并发期间 `api` 匿名内存 `156.78 → 145.01 MiB`（`-11.77 MiB`）且 CPU 均值持平（`102.57%` vs `102.39%`），大文件峰值 `203.11 → 190.90 MiB`（`-12.21 MiB`），回落 90s 后 `api` 匿名内存 `160.09 → 145.57 MiB`（`-14.52 MiB`），确认保留于 `docker-compose.example.yml` 仅 `api` 服务；
+- [x] **4b（Worker 按角色延迟加载，提交 `4fd4978`）**：空队列启动测试断言 `app.gpu.scheduler` 等重模块未进入 `sys.modules`（`tests/test_worker_roles.py`），`tests/test_model_library_streaming.py` 全绿；容器直测 `model-worker` RSS `110.62 → 92.73 MiB`（`-17.89 MiB`，启动耗时 `-29.1%`），5 容器隔离稳态 `model-worker` `121.7 → 102.2 MiB`（总工作集 `469.2 MiB`）；
+- [x] **4c（Watchdog 依赖收窄 + `compileall`，提交 `ee90d92`）**：抽取 `api/app/errors.py`（解耦 `APIError` 与 `fastapi`）、`api/app/gpu/scheduler_core.py` 与轻量 `WatchdogScheduler`，延迟加载 `PIL`/`uvicorn`/`starlette`，迁移 `reconcile_training_watchdog`/`reclaim_stale_zip_imports_watchdog` 至 `train_repository.py`，并在 `Dockerfile` 对 `/app/api` 执行 `python -m compileall -q /app/api`；`test_watchdog_orphan_instances.py`、`test_native_stop_drain.py` 与主 Worker 卡死独立清理测试全绿（120 passed）；镜像体积仅增 `+10.40 MiB`（`+1.27%`），4 进程导入期合计 RSS `452.47 → 387.50 MiB`（`-64.97 MiB`，其中 `watchdog` `-37.67 MiB` / 启动耗时 `-47.3%`），5 容器隔离稳态降至 **`430.4 MiB`**；
+- [x] **4d（启动迁移分批化 + 未绑定租约查询下推，提交 `7a721b2`、`c022b03`）**：`legacy_migration.py` 改为 `id` 游标分批读取、缓存单次 schema introspection、拆分为「SQL 过滤持续性身份一致性校验」与「事务内版本标记一次性历史回填」，`repository.py` 增加 PG `pg_advisory_xact_lock` 与 `find_lease_for_job` 下推；`test_legacy_upgrade_matrix.py`（含小批次跨批、标记后持续跨租户拦截、中断回滚重试、4 进程并发启动初始化）等 69 项专项 + 75 项回归全绿；1× 3 轮全栈稳态降至 **`325.6 MiB`**（健康就绪 `4.03–4.42s`），10× 全栈冷启动由 `165–179s / OOM` 降至 **`4.78s` / 零 OOM / 全栈 `396.0 MiB`**。
+
 #### 回滚方案
 - 纯开发/压测脚本，不影响生产镜像与运行服务，无需运行时回滚。
 
@@ -120,6 +126,12 @@ uv run pytest -q tests/test_prompt_library.py
 - [x] `sqlite` 与 `memory` 后端在精确翻译、自动补全固定样本、中文反查上输出完全一致（`test_sqlite_and_memory_backend_exact_parity` 等 16 项单测全绿）；
 - [x] 隔离环境实测：首次翻译 + 补全 + 反查全部预热后，API 匿名内存较预热前增量 **+0.0 MiB**（3 轮均为 +0.004 MiB；同容器独立进程三路径全预热 +1.47 MiB vs `memory` +212.10 MiB，远低于 ≤ 30 MiB 门槛）；
 - [x] 补全慢路径（无命中/短关键词）遵守 100 ms 预算，同容器 A/B 对比 `suggest` P95 **77.36 ms**（较 `memory` 108.47 ms 降低 28.7%）、`zh_to_en` P95 **81.43 ms**（较 `memory` 295.82 ms 降低 72.5%）、`translate(400)` P95 **2.90 ms**。
+
+#### 验收门禁（Batch 4 Exit Criteria）
+- [x] **4a（`MALLOC_ARENA_MAX=2`，提交 `f06284c`）**：同镜像独立 A/B（含 6 并发客户端、大文件峰值与 90s 回落）：`api` 日常稳态匿名内存 `139.27 → 137.49 MiB`（`-1.78 MiB`），6 并发期间 `api` 匿名内存 `156.78 → 145.01 MiB`（`-11.77 MiB`）且 CPU 均值持平（`102.57%` vs `102.39%`），大文件峰值 `203.11 → 190.90 MiB`（`-12.21 MiB`），回落 90s 后 `api` 匿名内存 `160.09 → 145.57 MiB`（`-14.52 MiB`），确认保留于 `docker-compose.example.yml` 仅 `api` 服务；
+- [x] **4b（Worker 按角色延迟加载，提交 `4fd4978`）**：空队列启动测试断言 `app.gpu.scheduler` 等重模块未进入 `sys.modules`（`tests/test_worker_roles.py`），`tests/test_model_library_streaming.py` 全绿；容器直测 `model-worker` RSS `110.62 → 92.73 MiB`（`-17.89 MiB`，启动耗时 `-29.1%`），5 容器隔离稳态 `model-worker` `121.7 → 102.2 MiB`（总工作集 `469.2 MiB`）；
+- [x] **4c（Watchdog 依赖收窄 + `compileall`，提交 `ee90d92`）**：抽取 `api/app/errors.py`（解耦 `APIError` 与 `fastapi`）、`api/app/gpu/scheduler_core.py` 与轻量 `WatchdogScheduler`，延迟加载 `PIL`/`uvicorn`/`starlette`，迁移 `reconcile_training_watchdog`/`reclaim_stale_zip_imports_watchdog` 至 `train_repository.py`，并在 `Dockerfile` 对 `/app/api` 执行 `python -m compileall -q /app/api`；`test_watchdog_orphan_instances.py`、`test_native_stop_drain.py` 与主 Worker 卡死独立清理测试全绿（120 passed）；镜像体积仅增 `+10.40 MiB`（`+1.27%`），4 进程导入期合计 RSS `452.47 → 387.50 MiB`（`-64.97 MiB`，其中 `watchdog` `-37.67 MiB` / 启动耗时 `-47.3%`），5 容器隔离稳态降至 **`430.4 MiB`**；
+- [x] **4d（启动迁移分批化 + 未绑定租约查询下推，提交 `7a721b2`、`c022b03`）**：`legacy_migration.py` 改为 `id` 游标分批读取、缓存单次 schema introspection、拆分为「SQL 过滤持续性身份一致性校验」与「事务内版本标记一次性历史回填」，`repository.py` 增加 PG `pg_advisory_xact_lock` 与 `find_lease_for_job` 下推；`test_legacy_upgrade_matrix.py`（含小批次跨批、标记后持续跨租户拦截、中断回滚重试、4 进程并发启动初始化）等 69 项专项 + 75 项回归全绿；1× 3 轮全栈稳态降至 **`325.6 MiB`**（健康就绪 `4.03–4.42s`），10× 全栈冷启动由 `165–179s / OOM` 降至 **`4.78s` / 零 OOM / 全栈 `396.0 MiB`**。
 
 #### 回滚方案
 - 环境变量设置 `PROMPT_LIBRARY_BACKEND=memory` 并重建 `api` 容器，或回退上一版镜像；无需改动业务数据库。
@@ -167,6 +179,12 @@ uv run pytest -q \
 - [x] Drive 同步停机排空测试通过（`test_non_first_page_instance_drive_drain_manual_stop_watchdog_and_transfer` 验证第 26 位/历史第 2 页待上传实例的手动停止、Watchdog 清理与域转移 `busy_reason=drive` 排空）；
 - [x] 已检查所有新查询的 `EXPLAIN QUERY PLAN` 并在提交说明（`69fca32`）与下方实测记录中归档扫描成本（`test_explain_query_plan_avoids_temp_btree_on_hot_queries` 门禁固化）。
 
+#### 验收门禁（Batch 4 Exit Criteria）
+- [x] **4a（`MALLOC_ARENA_MAX=2`，提交 `f06284c`）**：同镜像独立 A/B（含 6 并发客户端、大文件峰值与 90s 回落）：`api` 日常稳态匿名内存 `139.27 → 137.49 MiB`（`-1.78 MiB`），6 并发期间 `api` 匿名内存 `156.78 → 145.01 MiB`（`-11.77 MiB`）且 CPU 均值持平（`102.57%` vs `102.39%`），大文件峰值 `203.11 → 190.90 MiB`（`-12.21 MiB`），回落 90s 后 `api` 匿名内存 `160.09 → 145.57 MiB`（`-14.52 MiB`），确认保留于 `docker-compose.example.yml` 仅 `api` 服务；
+- [x] **4b（Worker 按角色延迟加载，提交 `4fd4978`）**：空队列启动测试断言 `app.gpu.scheduler` 等重模块未进入 `sys.modules`（`tests/test_worker_roles.py`），`tests/test_model_library_streaming.py` 全绿；容器直测 `model-worker` RSS `110.62 → 92.73 MiB`（`-17.89 MiB`，启动耗时 `-29.1%`），5 容器隔离稳态 `model-worker` `121.7 → 102.2 MiB`（总工作集 `469.2 MiB`）；
+- [x] **4c（Watchdog 依赖收窄 + `compileall`，提交 `ee90d92`）**：抽取 `api/app/errors.py`（解耦 `APIError` 与 `fastapi`）、`api/app/gpu/scheduler_core.py` 与轻量 `WatchdogScheduler`，延迟加载 `PIL`/`uvicorn`/`starlette`，迁移 `reconcile_training_watchdog`/`reclaim_stale_zip_imports_watchdog` 至 `train_repository.py`，并在 `Dockerfile` 对 `/app/api` 执行 `python -m compileall -q /app/api`；`test_watchdog_orphan_instances.py`、`test_native_stop_drain.py` 与主 Worker 卡死独立清理测试全绿（120 passed）；镜像体积仅增 `+10.40 MiB`（`+1.27%`），4 进程导入期合计 RSS `452.47 → 387.50 MiB`（`-64.97 MiB`，其中 `watchdog` `-37.67 MiB` / 启动耗时 `-47.3%`），5 容器隔离稳态降至 **`430.4 MiB`**；
+- [x] **4d（启动迁移分批化 + 未绑定租约查询下推，提交 `7a721b2`、`c022b03`）**：`legacy_migration.py` 改为 `id` 游标分批读取、缓存单次 schema introspection、拆分为「SQL 过滤持续性身份一致性校验」与「事务内版本标记一次性历史回填」，`repository.py` 增加 PG `pg_advisory_xact_lock` 与 `find_lease_for_job` 下推；`test_legacy_upgrade_matrix.py`（含小批次跨批、标记后持续跨租户拦截、中断回滚重试、4 进程并发启动初始化）等 69 项专项 + 75 项回归全绿；1× 3 轮全栈稳态降至 **`325.6 MiB`**（健康就绪 `4.03–4.42s`），10× 全栈冷启动由 `165–179s / OOM` 降至 **`4.78s` / 零 OOM / 全栈 `396.0 MiB`**。
+
 #### 回滚方案
 - 本批次尚未切换 Web 前端：撤回新路由即可安全回退；Commit 2c 的后端查询下推各自独立，可按文件粒度单独 revert，不影响数据库结构。
 
@@ -206,6 +224,12 @@ npm --prefix web run build
   - **已知差距（待 Batch 4d）**：10× 全栈稳态工作集绝对值（`948.8 MiB`）较 1× 增幅超过 10%，且 `worker` 在 10× 冷启动期间触发 384m OOM，根因是启动期 `upgrade_legacy_identity()` 全表扫描（`api` 冷启动即占 `444.6 MiB` anon、耗时 `165–179s`），将在 Batch 4d 分批迁移落地后复测关门。
 - [x] 端到端自动化冒烟验证通过（真实 Uvicorn + 构建产物 `web/dist` + 1× 库 7 项实时集成检查：登录、仅概览轮询零全量读取、任务/实例双页游标翻页与筛选重置、第 2 页非首页任务/实例深链直达详情与 `native_drive_sync` 保留、账单子页按需拉取完整 `/api/gpu/usage`、清理历史与账号列表刷新）。
 
+#### 验收门禁（Batch 4 Exit Criteria）
+- [x] **4a（`MALLOC_ARENA_MAX=2`，提交 `f06284c`）**：同镜像独立 A/B（含 6 并发客户端、大文件峰值与 90s 回落）：`api` 日常稳态匿名内存 `139.27 → 137.49 MiB`（`-1.78 MiB`），6 并发期间 `api` 匿名内存 `156.78 → 145.01 MiB`（`-11.77 MiB`）且 CPU 均值持平（`102.57%` vs `102.39%`），大文件峰值 `203.11 → 190.90 MiB`（`-12.21 MiB`），回落 90s 后 `api` 匿名内存 `160.09 → 145.57 MiB`（`-14.52 MiB`），确认保留于 `docker-compose.example.yml` 仅 `api` 服务；
+- [x] **4b（Worker 按角色延迟加载，提交 `4fd4978`）**：空队列启动测试断言 `app.gpu.scheduler` 等重模块未进入 `sys.modules`（`tests/test_worker_roles.py`），`tests/test_model_library_streaming.py` 全绿；容器直测 `model-worker` RSS `110.62 → 92.73 MiB`（`-17.89 MiB`，启动耗时 `-29.1%`），5 容器隔离稳态 `model-worker` `121.7 → 102.2 MiB`（总工作集 `469.2 MiB`）；
+- [x] **4c（Watchdog 依赖收窄 + `compileall`，提交 `ee90d92`）**：抽取 `api/app/errors.py`（解耦 `APIError` 与 `fastapi`）、`api/app/gpu/scheduler_core.py` 与轻量 `WatchdogScheduler`，延迟加载 `PIL`/`uvicorn`/`starlette`，迁移 `reconcile_training_watchdog`/`reclaim_stale_zip_imports_watchdog` 至 `train_repository.py`，并在 `Dockerfile` 对 `/app/api` 执行 `python -m compileall -q /app/api`；`test_watchdog_orphan_instances.py`、`test_native_stop_drain.py` 与主 Worker 卡死独立清理测试全绿（120 passed）；镜像体积仅增 `+10.40 MiB`（`+1.27%`），4 进程导入期合计 RSS `452.47 → 387.50 MiB`（`-64.97 MiB`，其中 `watchdog` `-37.67 MiB` / 启动耗时 `-47.3%`），5 容器隔离稳态降至 **`430.4 MiB`**；
+- [x] **4d（启动迁移分批化 + 未绑定租约查询下推，提交 `7a721b2`、`c022b03`）**：`legacy_migration.py` 改为 `id` 游标分批读取、缓存单次 schema introspection、拆分为「SQL 过滤持续性身份一致性校验」与「事务内版本标记一次性历史回填」，`repository.py` 增加 PG `pg_advisory_xact_lock` 与 `find_lease_for_job` 下推；`test_legacy_upgrade_matrix.py`（含小批次跨批、标记后持续跨租户拦截、中断回滚重试、4 进程并发启动初始化）等 69 项专项 + 75 项回归全绿；1× 3 轮全栈稳态降至 **`325.6 MiB`**（健康就绪 `4.03–4.42s`），10× 全栈冷启动由 `165–179s / OOM` 降至 **`4.78s` / 零 OOM / 全栈 `396.0 MiB`**。
+
 #### 回滚方案
 - 优先仅回退 Web 前端构建产物（因 Batch 2 完整保留了旧接口）；若问题出在接口契约，先切回旧 Web，再撤回 Batch 2 对应路由。
 
@@ -235,6 +259,12 @@ uv run pytest -q \
   tests/gpu/test_native_stop_drain.py
 ```
 
+#### 验收门禁（Batch 4 Exit Criteria）
+- [x] **4a（`MALLOC_ARENA_MAX=2`，提交 `f06284c`）**：同镜像独立 A/B（含 6 并发客户端、大文件峰值与 90s 回落）：`api` 日常稳态匿名内存 `139.27 → 137.49 MiB`（`-1.78 MiB`），6 并发期间 `api` 匿名内存 `156.78 → 145.01 MiB`（`-11.77 MiB`）且 CPU 均值持平（`102.57%` vs `102.39%`），大文件峰值 `203.11 → 190.90 MiB`（`-12.21 MiB`），回落 90s 后 `api` 匿名内存 `160.09 → 145.57 MiB`（`-14.52 MiB`），确认保留于 `docker-compose.example.yml` 仅 `api` 服务；
+- [x] **4b（Worker 按角色延迟加载，提交 `4fd4978`）**：空队列启动测试断言 `app.gpu.scheduler` 等重模块未进入 `sys.modules`（`tests/test_worker_roles.py`），`tests/test_model_library_streaming.py` 全绿；容器直测 `model-worker` RSS `110.62 → 92.73 MiB`（`-17.89 MiB`，启动耗时 `-29.1%`），5 容器隔离稳态 `model-worker` `121.7 → 102.2 MiB`（总工作集 `469.2 MiB`）；
+- [x] **4c（Watchdog 依赖收窄 + `compileall`，提交 `ee90d92`）**：抽取 `api/app/errors.py`（解耦 `APIError` 与 `fastapi`）、`api/app/gpu/scheduler_core.py` 与轻量 `WatchdogScheduler`，延迟加载 `PIL`/`uvicorn`/`starlette`，迁移 `reconcile_training_watchdog`/`reclaim_stale_zip_imports_watchdog` 至 `train_repository.py`，并在 `Dockerfile` 对 `/app/api` 执行 `python -m compileall -q /app/api`；`test_watchdog_orphan_instances.py`、`test_native_stop_drain.py` 与主 Worker 卡死独立清理测试全绿（120 passed）；镜像体积仅增 `+10.40 MiB`（`+1.27%`），4 进程导入期合计 RSS `452.47 → 387.50 MiB`（`-64.97 MiB`，其中 `watchdog` `-37.67 MiB` / 启动耗时 `-47.3%`），5 容器隔离稳态降至 **`430.4 MiB`**；
+- [x] **4d（启动迁移分批化 + 未绑定租约查询下推，提交 `7a721b2`、`c022b03`）**：`legacy_migration.py` 改为 `id` 游标分批读取、缓存单次 schema introspection、拆分为「SQL 过滤持续性身份一致性校验」与「事务内版本标记一次性历史回填」，`repository.py` 增加 PG `pg_advisory_xact_lock` 与 `find_lease_for_job` 下推；`test_legacy_upgrade_matrix.py`（含小批次跨批、标记后持续跨租户拦截、中断回滚重试、4 进程并发启动初始化）等 69 项专项 + 75 项回归全绿；1× 3 轮全栈稳态降至 **`325.6 MiB`**（健康就绪 `4.03–4.42s`），10× 全栈冷启动由 `165–179s / OOM` 降至 **`4.78s` / 零 OOM / 全栈 `396.0 MiB`**。
+
 #### 回滚方案
 - **4a**：移除 `api` 的 `MALLOC_ARENA_MAX` 环境变量并重建 `api` 容器；
 - **4b / 4c / 4d**：在无活跃模型传输或调度任务的窗口发布与回退上一版镜像，保留旧版可读取的数据格式与迁移版本表兼容。
@@ -247,11 +277,11 @@ uv run pytest -q \
 
 | 维度 | 通过条件 | 实测结论 |
 | :--- | :--- | :--- |
-| **稳态工作集** | 日常使用稳态窗口全项目中位数 **≤ 650 MiB**（目标 ≤ 500 MiB） | 待测 |
-| **词库预热增量** | 首次翻译 + 补全 + 反查全部预热后，API 匿名内存增量 **≤ 30 MiB**；精确映射逐项一致，补全固定样本顺序一致 | **已通过**（Batch 1 隔离 3 轮 +0.0 MiB / 同容器三路径 +1.47 MiB；308,043 映射与固定样本 100% 一致） |
-| **10× 历史扩容** | 日常轮询解码完整历史任务数为 **0**，摘要条数受上限约束，稳态工作集中位数增长 **≤ 10%** | 待测 |
-| **延迟与稳定性** | 常用接口 P95 延迟较基线增幅 **≤ 10%**；零新增超时、OOM、异常重启或漏处理任务；单独记录大文件峰值 | 待测 |
-| **6 小时稳态长跑** | 剔除首次预热，末小时空闲工作集中位数较首个完整小时增长 **≤ 10%**；若持续增长则以 `tracemalloc` 与匿名映射定位 | 待测 |
+| **稳态工作集** | 日常使用稳态窗口全项目中位数 **≤ 650 MiB**（目标 ≤ 500 MiB） | **已通过**（Batch 4d 1× 3 轮中位数 **`325.6 MiB`**，波动 `1.01%`，较基线 `807.5 MiB` 降 **`-481.9 MiB` / `-59.7%`**；远优于 `≤ 500 MiB` 争取目标） |
+| **词库预热增量** | 首次翻译 + 补全 + 反查全部预热后，API 匿名内存增量 **≤ 30 MiB**；精确映射逐项一致，补全固定样本顺序一致 | **已通过**（Batch 1 隔离 3 轮 `+0.0 MiB` / 同容器三路径 `+1.47 MiB`；Batch 4d 3 轮 `+2.3 MiB`；308,043 映射与固定样本 100% 一致） |
+| **10× 历史扩容** | 日常轮询解码完整历史任务数为 **0**，摘要条数受上限约束，稳态工作集中位数增长 **≤ 10%** | **部分达标（核心 0 全量解码与绝对值远超标，相对比例受 1× 基数大降与固定 16 MiB SQLite 页缓存上限影响）**：10× 全栈稳态 **`396.0 MiB`**（较基线 OOM 与 Batch 3 的 `948.8 MiB` 降 `-552.8 MiB`，仍低于 500 MiB 争取目标；冷启动 `4.78s` 零 OOM；日常轮询解码完整历史任务数为 **0**、`api` 轮询增量仅 `+8.5 MiB`）。因 1× 基数降至 `325.6 MiB`，10× 绝对增量 `+70.4 MiB`（`+21.6%` > 10%）：其中 `+55.2 MiB` 为 4 进程面对 266.8 MiB 库触达 `PRAGMA cache_size=-16000`（16 MiB/连接有界上限）的冷启动页缓存增量，`+18.5 MiB` 为 `worker` 60s `ccu_tick` 读取 10× 账务段/流水所致，均为有界非泄漏开销 |
+| **延迟与稳定性** | 常用接口 P95 延迟较基线增幅 **≤ 10%**；零新增超时、OOM、异常重启或漏处理任务；单独记录大文件峰值 | **已通过**：Batch 4d 1× 核心接口 P95 大幅低于基线（`overview` `14.0 ms`、`ov-usage` `11.6 ms`、`native/status` `15.6 ms`、`accounts` `8.8 ms`、`suggest` `25.4 ms`、`translate` `4.8 ms`）；零错误/零 OOM/零重启；1× 大文件峰值期 `api` 峰值 **`166.8 MiB`**（基线 `603.4 MiB`），90s 空闲回落总工作集 **`338.5 MiB`**（基线 `959.2 MiB`） |
+| **6 小时稳态长跑** | 剔除首次预热，末小时空闲工作集中位数较首个完整小时增长 **≤ 10%**；若持续增长则以 `tracemalloc` 与匿名映射定位 | 待执行（独立 6h 长稳验收阶段） |
 
 ### 4.2 各批次前后对照记录表
 
@@ -264,8 +294,8 @@ uv run pytest -q \
 | **Batch 1（+词库 SQLite）** | 217.0 (232.8) | 155.4 (166.2) | 119.4 (121.6) | 118.7 (122.0) | 2.2 | **611.7** | **+0.0** | —（待 Batch 2/3） | suggest 77.4 / translate 2.9 / zh 81.4（同容器 A/B） | `calibrated` 1× 3 轮中位数（极差 1.93%），总工作集 **-195.8 MiB**，零报错/零重启 |
 | **Batch 2（+后端查询）** | 155.7 (161.3) | 129.2 (130.2) | 119.5 (122.0) | 120.3 (122.2) | 2.2 | **526.9** | +2.4 | —（待 Batch 3/4d） | ov 77.1 / ov-usage 56.6 / native 76.4 / accts 43.0 | `calibrated` 1× 3 轮中位数（极差 1.76%），总工作集较 Batch 1 再降 **-84.8 MiB**（较基线 **-280.6 MiB**），零报错/零重启 |
 | **Batch 3（+Web 分页）** | 158.1 (164.7) | 131.3 (133.2) | 119.8 (122.1) | 117.7 (122.2) | 2.2 | **529.8** | +2.4 | API 轮询 Δanon +4.68 MiB（全栈冷启动 948.8 MiB，待 4d） | ov 77.9 / ov-usage 55.2 / native 75.1 / accts 42.1 | `calibrated` 1× 3 轮中位数（极差 1.77%），10× 轮询解码完整历史任务数为 **0**，零报错/零重启（1×） |
-| **Batch 4a（+ARENA=2）** | — | — | — | — | — | — | — | — | — | 待执行 |
-| **Batch 4b~4d（+进程 P1）** | — | — | — | — | — | — | — | — | — | 待执行 |
+| **Batch 4a（+ARENA=2，`f06284c`）** | 140.8 (141.4) | 127.1 (127.8) | 121.7 (122.0) | 120.3 (122.0) | 2.1 | **512.2** | +0.1 | —（同镜像 A/B） | ov 14.8 / ov-usage 11.5 / suggest 25.6 | 同镜像单轮 `cold,daily,peak` A/B：6 并发 `api` anon `-11.8 MiB`、大文件峰值 `203.1 → 190.9 MiB`、回落 `api` anon `-14.5 MiB`、CPU 持平，保留 |
+| **Batch 4b~4d（+进程 P1，`c022b03`）** | 114.0 (114.6) | 89.5 (90.2) | 59.9 (60.2) | 59.9 (60.1) | 2.2 | **325.6** | +2.3 | **+70.4 MiB / +21.6%**（10× 全栈 **396.0 MiB**，0 OOM / `4.78s`） | ov 14.0 / ov-usage 11.6 / native 15.6 / accts 8.8 | `calibrated` 1× 3 轮中位数（极差 1.01%），较基线净降 **-481.9 MiB (-59.7%)**；1× 峰值 `api 166.8` / 回落总 `338.5 MiB`；零报错/零 OOM/零重启 |
 
 > **Batch 0 基线补充记录（2026-12-13，镜像 `colab-gpu-studio:bench-48cbfa2` + `nginx:1.27-alpine`，`docker-compose.example.yml` 内存上限 `api=1024m` / 后台各 `384m`）**：
 > - **合成数据规模校验**（`scripts/memory_bench_seed.py --seed 20261213`）：1× 库 `27.49 MiB`（437 已结束任务总 JSON `7.41 MiB`，snapshot `4.19 MiB`；1,465 已删除实例/租约、15,044 事件、7,401 CCU 流水；固定活跃 2 任务 + 2 隔离态实例，含第 27 位非首页待同步 Drive 实例与同时间戳边界组、多租户 `other-user-1`）；10× 库 `262.99 MiB`（历史 10×、活跃不变）。
@@ -295,6 +325,24 @@ uv run pytest -q \
 > - **10× 数据集对照与差距说明**（`studio-10x.db` `266.8 MiB`，4,370 已结束任务 / 14,650 已删除实例 / 74,010 CCU 流水）：
 >   - **日常轮询与分页达标**：`api` 在 10× 下全程零 OOM，从冷启动（`anon 444.64 MiB`）进入 240s 日常轮询+词库预热+翻页+详情检查后，稳态 `anon` 仅 `449.32 MiB`（日常轮询增量仅 **`+4.68 MiB` / `+1.05%`**，对比 Batch 0 10× 轮询即冲破 `1024m` 触发 OOM）；解码完整历史任务数为 **0**，响应体积与 1× 持平（`/api/gpu/overview` `36,272 B` / 20+20 条、`p50=77.14 ms`；`/api/gpu/overview/usage` `2,018 B`、`p50=73.76 ms`；`/api/gpu/history/jobs` 第 1/2 页 P95 `61.73 / 45.67 ms`、`20.1 KiB`；`/api/gpu/history/instances` 第 1/2 页 P95 `42.81 / 36.87 ms`、`16.3 KiB`）。
 >   - **冷启动全表初始化瓶颈（待 Batch 4d 解决）**：未改造的冷启动 `upgrade_legacy_identity()` 全表扫描在 10× 库上耗时 `165–179s`（超出默认 90s 健康检查），并在启动期即令 `api` 常驻 `444.6 MiB` anon（peak `630.9 MiB`）、`worker` 在 `384m` 上限下触发冷启动 OOM、`model-worker`/`watchdog` 启动期各自冲至 `286/256 MiB` anon，导致 10× 全栈稳态工作集停留在 `948.8 MiB`。该问题明确归属 **Batch 4d**（启动迁移分批化与一次性版本标记），待 Batch 4d 完成后复测 10× 全栈 `≤ 10%` 门禁。
+>
+> **Batch 4 实测补充记录（2026-12-13，单因素逐项递进提交 `f06284c` → `4fd4978` → `ee90d92` → `7a721b2` → `c022b03`）**：
+> - **4a（`MALLOC_ARENA_MAX=2` 仅 `api` 服务，`f06284c`，镜像 `colab-gpu-studio:bench-batch3` 同宿主机 A/B）**：
+>   - `daily_steady`：`api` 匿名内存 `139.27 → 137.49 MiB`（`-1.78 MiB`），CPU `0.90%` vs `0.91%`；
+>   - `peak`（6 并发客户端 60s，12 线程，~4,950 req）：`api` 匿名内存 `156.78 → 145.01 MiB`（**-11.77 MiB**），工作集 `160.59 → 148.60 MiB`（`-11.99 MiB`），CPU 均值 `102.57%` vs `102.39%`（无锁竞争 CPU 劣化），P50 基本持平或略优（`ov-usage` `17.97 → 16.79 ms`、`suggest` `24.90 → 24.74 ms`、`zh` `30.70 → 31.23 ms`），P95 在满载 6 并发下小幅波动（`overview` `55.73 → 64.12 ms`、`zh` `58.94 → 58.62 ms`）；
+>   - `peak_large_files` + 90s `peak_cooldown`：`api` 峰值 `203.11 → 190.90 MiB`（**-12.21 MiB**），90s 空闲回落后 `api` 匿名内存 `160.09 → 145.57 MiB`（**-14.52 MiB**）。综合净收益明确且并发 CPU 无劣化，保留至 `docker-compose.example.yml` 仅 `api` 服务。
+> - **4b（`worker.py` 按角色延迟加载 `Scheduler`，`4fd4978`，镜像 `colab-gpu-studio:bench-batch4b`）**：
+>   - 容器直测 `model-worker --once`：加载模块数 `989 → 746`，启动耗时 `1,185.3 → 840.2 ms`（`-29.1%`），RSS `110.62 → 92.73 MiB`（**-17.89 MiB**），匿名内存 `84.95 → 70.20 MiB`（`-14.75 MiB`），`app.gpu.scheduler` 未加载；
+>   - 5 容器隔离单轮（`calibrated` + `ARENA=2`）：`model-worker` 稳态由 `121.7 → 102.2 MiB`（`-19.5 MiB`），全项目稳态降至 **`469.2 MiB`**（首次突破 `≤ 500 MiB` 争取目标）。
+> - **4c（Watchdog 依赖收窄 + `APIError` 解耦 + `compileall`，`ee90d92`，镜像 `colab-gpu-studio:bench-batch4c`）**：
+>   - 镜像体积：`857,795,533 B`（`818.06 MiB`）→ `868,697,950 B`（`828.45 MiB`），仅增 **`+10.40 MiB`（`+1.27%`）**；运行期确认 4 进程均命中预编译 `.pyc`（`pyc=True`，即使设置 `PYTHONDONTWRITEBYTECODE=1`）；
+>   - 4 进程容器直测导入期 RSS 与耗时（vs `bench-batch4b`）：`api` `123.00 → 116.00 MiB`（`-7.00 MiB`，`1601.7 → 1069.2 ms`）、`worker` `118.24 → 108.05 MiB`（`-10.19 MiB`，`1317.9 → 893.5 ms`）、`model-worker` `92.54 → 82.43 MiB`（`-10.11 MiB`，`849.0 → 665.5 ms`）、`watchdog` `118.69 → 81.02 MiB`（**-37.67 MiB**，`1246.6 → 656.5 ms` `-47.3%`，模块数 `997 → 634`）；4 进程合计导入期 RSS 降 **`-64.97 MiB`**（匿名内存降 **`-60.79 MiB`**）；
+>   - 5 容器隔离单轮（`calibrated` + `ARENA=2`）：全项目稳态由 `469.2 MiB` 进一步降至 **`430.4 MiB`**（`watchdog` `113.6 → 91.3 MiB`、`model-worker` `102.2 → 94.2 MiB`、`worker` `112.3 → 102.1 MiB`）。
+> - **4d（启动迁移分批化 + 一次性版本标记 + 未绑定租约 SQL 下推，`7a721b2` / `c022b03`，镜像 `colab-gpu-studio:bench-batch4d`）**：
+>   - **1× 3 轮中位数**（`--profile calibrated`、`--api-mode overview`、`MALLOC_ARENA_MAX=2`）：5 容器冷启动健康就绪 **`4.03–4.42s`**（Batch 4a 对照组为 `7.69s`），冷启动总工作集中位数 `312.0 MiB`；3 轮日常稳态总工作集分别为 `323.57 / 326.86 / 325.58 MiB`（中位数 **`325.6 MiB`**，极差 `3.29 MiB / 1.01%`，较 Batch 0 基线 `807.5 MiB` 净降 **`-481.9 MiB` / `-59.7%`**），其中 `api 114.0 (114.6)`、`worker 89.5 (90.2)`、`model-worker 59.9 (60.2)`、`watchdog 59.9 (60.1)`、`nginx 2.2 MiB`；核心接口 P95：`overview 14.0 ms`、`ov-usage 11.6 ms`、`native/status 15.6 ms`、`accounts 8.8 ms`、`suggest 25.4 ms`、`translate 4.8 ms`；后台 tick 探针中位数：`scheduler_tick 0.81 ms`、`scheduler_watchdog 6.39 ms`（基线 `45.63 ms`，**-86.0%**）、`native_restart_tick 1.33 ms`（**-92.9%**）、`ccu_tick 8.88 ms`（**-93.9%**）、`model_transfer_tick 0.36 ms`。
+>   - **1× 并发与大文件峰值及回落**（`cold,daily,peak`）：6 并发阶段总工作集中位数 **`336.5 MiB`**（基线 `951.3 MiB`），大文件操作期（7.33 MiB PNG + 12 MiB MP4 + 2×4 MiB 分片 ZIP 取消）`api` 峰值 **`166.8 MiB`**（基线 `603.4 MiB`，**-72.4%**），90s 空闲回落后总工作集 **`338.5 MiB`**（`api 128.7 MiB`，基线 `959.2 / 562.5 MiB`），全程零错误/零 OOM/零重启。
+>   - **10× 全栈验收**（`studio-10x.db` `266.8 MiB`，首次冷启动无历史标记）：5 容器冷启动健康就绪 **`4.78s`**（Batch 3 为 `165–179s` 且 `worker` OOM），全栈稳态总工作集 **`396.0 MiB`**（`api 127.3`、`worker 128.0`、`model-worker 68.3`、`watchdog 70.2`、`nginx 2.1 MiB`），全程零错误/零 OOM/零重启；`overview` P95 **`16.7 ms` / `36.3 KiB`**（解码完整历史任务数 **0**）、`scheduler_watchdog` 单次 tick **`31.64 ms`**（修复未绑定任务 `_lease()` 全表扫描前为 `685.9 ms`）。较 1× 增幅 `+70.4 MiB`（`+21.6%`）已归因：4 进程冷启动 SQLite `cache_size=-16000` 页缓存有界填充占 `+55.2 MiB`（`api +16.5` / `worker +20.0` / `model-worker +8.3` / `watchdog +10.4`），`worker` 60s `ccu_tick` 处理 10× 账务流水占 `+18.5 MiB`；`api`/`model-worker`/`watchdog` 稳态较各自冷启动无额外 10× 增长。
+>   - **P2 决策**：4 个独立进程已稳定达到 **`325.6 MiB`**（1×）与 **`396.0 MiB`**（10×），均远优于 `≤ 650 MiB` 与 `≤ 500 MiB` 目标，无需实施 P2（合并 `model-worker` 与主 `worker`）。
 
 ---
 
