@@ -807,14 +807,23 @@ def _load_status_snapshot(repo, owner_id: str):
     from .gpu.specs import _instance_spec_key
 
     lease = native.active_lease(repo, owner_id)
-    restart_lease = lease or max(
-        (row for row in repo.list("leases", owner_id) if row.get("native_restart")),
-        key=lambda row: row["native_restart"]["created_at"], default=None,
-    )
+    if lease is not None:
+        restart_lease = lease
+    elif hasattr(repo, "get_latest_native_restart_lease"):
+        restart_lease = repo.get_latest_native_restart_lease(owner_id)
+    else:
+        restart_lease = max(
+            (row for row in repo.list("leases", owner_id) if row.get("native_restart")),
+            key=lambda row: row["native_restart"]["created_at"],
+            default=None,
+        )
     now = time.time()
     restart = native_restart.public_restart(restart_lease, now=now)
-    native_jobs = [j for j in repo.list("jobs", owner_id) if (j.get("snapshot") or {}).get("native_comfy")]
-    job = max(native_jobs, key=lambda j: j.get("created_at") or "", default=None)
+    if hasattr(repo, "get_latest_native_job"):
+        job = repo.get_latest_native_job(owner_id)
+    else:
+        native_jobs = [j for j in repo.list("jobs", owner_id) if (j.get("snapshot") or {}).get("native_comfy")]
+        job = max(native_jobs, key=lambda j: j.get("created_at") or "", default=None)
     last_instance_id = (job or {}).get("instance_id")
     lease_instance = repo.get("instances", lease.get("instance_id"), owner_id) if lease and lease.get("instance_id") else None
     instance = lease_instance or (repo.get("instances", last_instance_id, owner_id) if last_instance_id else None)

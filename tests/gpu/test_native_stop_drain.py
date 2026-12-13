@@ -820,3 +820,161 @@ def test_local_native_sync_check_waits_for_drive_drain_when_busy_reason_is_drive
     assert len(waited) == 1
 
 
+def test_non_first_page_instance_drive_drain_manual_stop_watchdog_and_transfer(tmp_path, monkeypatch):
+    """An active native instance pushed to page 2 by >20 newer deleted instances must still enforce
+    Drive drain on manual stop, Watchdog orphan cleanup, and domain transfer without relying on page-1 visibility."""
+    from datetime import datetime, timedelta, timezone
+
+    from app import instance_routes
+    from app.gpu.repository import GpuInstanceRow
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from sqlalchemy import update
+
+    store, repo = _make_repo(tmp_path, "page2-drain.db")
+    try:
+        # 1. Seed active native instance first (older timestamp -> pushed to page 2!)
+        _, inst, lease = _seed_native_lease_and_instance(
+            repo,
+            lease_id="lease-page2",
+            instance_id="inst-page2",
+            job_id="job-page2",
+            lease_state="idle",
+            instance_state="retained_idle",
+            now=1000.0,
+            extra_lease={"native_drive_sync": {"pending_files": 2, "errored_files": 0}},
+        )
+        # Seed 25 newer deleted instances so inst-page2 is #26 (strictly off page 1 & off 20-item overview recent list)
+        base_dt = datetime(2026, 12, 13, 2, 0, 0, tzinfo=timezone.utc)
+        with store.Session.begin() as s:
+            s.execute(
+                update(GpuInstanceRow)
+                .where(GpuInstanceRow.id == inst["id"])
+                .values(created_at=base_dt - timedelta(hours=2), updated_at=base_dt - timedelta(hours=2))
+            )
+        for idx in range(25):
+            row = repo.create(
+                "instances",
+                "owner",
+                {"state": "deleted", "provider": "colab", "account_id": "acc-1", "runtime_deleted": True},
+                record_id=f"inst-hist-{idx:02d}",
+            )
+            ts = base_dt + timedelta(seconds=idx)
+            with store.Session.begin() as s:
+                s.execute(
+                    update(GpuInstanceRow)
+                    .where(GpuInstanceRow.id == row["id"])
+                    .values(created_at=ts, updated_at=ts)
+                )
+
+        # Verify inst-page2 is NOT in page 1 of /history/instances nor in overview.recent_instances,
+        # yet overview aggregation accurately reports active_instances_count=1 and native_ready=True.
+        ov = repo.get_overview_summary("owner", recent_limit=20)
+        assert ov["active_instances_count"] == 1
+        assert ov["has_active_instances"] is True
+        assert ov["native_ready"] is True
+        assert inst["id"] not in {i["id"] for i in ov["recent_instances"]}
+
+        service = InstanceService(repo, clock=lambda: 1000.0)
+        app = FastAPI()
+        app.state.repo = repo
+        app.state.instance_service = service
+        app.include_router(instance_routes.router)
+        app.dependency_overrides[instance_routes.current_user] = lambda: {"id": "owner"}
+
+        closed_ssh: list[str] = []
+        deleted_handles: list[dict] = []
+        monkeypatch.setattr(native, "close_ssh_session", lambda lease_obj: closed_ssh.append(lease_obj["id"]))
+
+        with TestClient(app) as client:
+            p1 = client.get("/api/gpu/history/instances", params={"limit": 20}).json()["data"]
+            assert inst["id"] not in {i["id"] for i in p1["items"]}
+            assert p1["next_cursor"] is not None
+            p2 = client.get("/api/gpu/history/instances", params={"limit": 20, "cursor": p1["next_cursor"]}).json()["data"]
+            assert inst["id"] in {i["id"] for i in p2["items"]}
+            active_page = client.get("/api/gpu/history/instances", params={"active_only": "true", "limit": 20}).json()["data"]
+            assert [i["id"] for i in active_page["items"]] == [inst["id"]]
+
+            # 2. Manual stop on page-2 instance keeps SSH alive for drain
+            stop_res = client.post(
+                f"/api/gpu/instances/{inst['id']}/stop",
+                json={"confirmed": True, "key": "stop-page2-1"},
+            )
+            assert stop_res.status_code == 202, stop_res.text
+            assert closed_ssh == []
+            assert repo.get("instances", inst["id"], "owner")["state"] == "releasing"
+            assert repo.get("leases", lease["id"], "owner")["native_draining"] is True
+
+        # 3. Watchdog cleanup path re-reads full lease by owner_id and gates on ensure_native_drained()
+        class FakeProvider:
+            def inspect(self, handle):
+                return {"deleted": False, "status": "present"}
+
+            def delete(self, handle):
+                deleted_handles.append(handle)
+                return {"deleted": True}
+
+        monkeypatch.setattr(native, "protect_lease", lambda *a, **kw: False)
+        monkeypatch.setattr(native, "_drain_remote", lambda *a, **kw: ("busy", "uploads_in_progress", None, []))
+        now_box = [1005.0]
+        sched = Scheduler(
+            repo,
+            provider_factory=lambda job: FakeProvider(),
+            clock=lambda: now_box[0],
+            config=GpuConfig(enabled=True, real_enabled=True),
+        )
+        monkeypatch.setattr(sched, "_inspect_runtime", lambda *a, **kw: "present")
+
+        # While pending files exist -> wait -> MUST NOT close SSH or delete VM
+        assert sched._cleanup_orphan_lease(repo.get("leases", lease["id"], "owner")) is False
+        assert closed_ssh == []
+        assert deleted_handles == []
+
+        # 4. Domain transfer local sync check still waits on busy_reason=drive independently of pagination
+        native_root = tmp_path / "native-transfer"
+        native_root.mkdir()
+        monkeypatch.setattr(runtime_worker, "_native_open_writes", lambda _w: False)
+        waited: list[float] = []
+        monkeypatch.setattr(
+            runtime_worker,
+            "_http_json",
+            lambda url, timeout=5: (
+                {"queue_running": [], "queue_pending": []}
+                if url.endswith("/queue")
+                else {"busy": True, "busy_reason": "drive", "plugins": {"durable": True, "backup_failed": False}}
+            ),
+        )
+        monkeypatch.setattr(runtime_worker, "_wait_drive_sync_drained", lambda _r, timeout=15.0: waited.append(timeout) or None)
+        ok, reason = runtime_worker._local_native_sync_check(native_root)
+        assert ok is True and reason is None and len(waited) == 1
+
+        # 5. Once remote drain completes -> Watchdog binds completions, closes SSH, and deletes cleanly
+        completions = [
+            {
+                "file_id": "fid-page2-1",
+                "relpath": "ComfyUI/output/page2_art.png",
+                "prompt_id": "prompt-page2",
+                "size_bytes": 2048,
+                "uploaded_at": 1008.0,
+            }
+        ]
+        native_output_attribution.record_prompt_attribution(
+            store,
+            "owner",
+            "prompt-page2",
+            workflow_key="comfy:page2.json",
+            workflow_title="Page2Art",
+            origin="native_comfy",
+        )
+        now_box[0] = 1020.0
+        monkeypatch.setattr(native, "_drain_remote", lambda *a, **kw: ("drained", None, {"ok": True}, completions))
+        assert sched._cleanup_orphan_lease(repo.get("leases", lease["id"], "owner")) is True
+        assert closed_ssh == [lease["id"]]
+        assert len(deleted_handles) == 1
+        assert repo.get("leases", lease["id"], "owner")["state"] == "deleted"
+        assert repo.get("instances", inst["id"], "owner")["state"] == "deleted"
+    finally:
+        store.engine.dispose()
+
+
+

@@ -285,6 +285,7 @@ class AccountService:
         all_accounts: list[dict] | None = None,
         accounts_by_id: dict[str, dict] | None = None,
         instances_by_account: dict[str, list[dict]] | None = None,
+        instance_counts_by_account: dict[str, tuple[int, int]] | None = None,
         credentials: list[dict] | None = None,
     ) -> dict:
         account_id = str(row.get("account_id") or row.get("id"))
@@ -297,10 +298,19 @@ class AccountService:
             accounts_by_id=accounts_by_id,
             credentials=credentials,
         )
-        if instances_by_account is not None:
+        if instance_counts_by_account is not None:
+            instance_count, active_instance_count = instance_counts_by_account.get(account_id, (0, 0))
+        elif instances_by_account is not None:
             instances = instances_by_account.get(account_id, [])
+            instance_count = len(instances)
+            active_instance_count = sum(item.get("state") in self.ACTIVE_INSTANCE_STATES for item in instances)
+        elif hasattr(self.repo, "count_instances_by_account"):
+            counts = self.repo.count_instances_by_account(self.owner_id, self.ACTIVE_INSTANCE_STATES)
+            instance_count, active_instance_count = counts.get(account_id, (0, 0))
         else:
             instances = [item for item in self._rows("instances") if item.get("account_id") == account_id]
+            instance_count = len(instances)
+            active_instance_count = sum(item.get("state") in self.ACTIVE_INSTANCE_STATES for item in instances)
         own_drive = authorization["drive"]
         if drive_account_id:
             from .google import GoogleService
@@ -333,8 +343,8 @@ class AccountService:
             "strategy": self._clean_text(row.get("strategy"), 32, "manual"),
             "status": "archived" if row.get("archived") else status,
             "authorization": authorization,
-            "instance_count": len(instances),
-            "active_instance_count": sum(item.get("state") in self.ACTIVE_INSTANCE_STATES for item in instances),
+            "instance_count": instance_count,
+            "active_instance_count": active_instance_count,
         }
         for key in ("created_at", "updated_at", "last_error_code", "last_checked_at", "archived_at", "archived_reason", "replaced_by_account_id", "eligible_gpus_checked_at"):
             if row.get(key) is not None:
@@ -348,17 +358,25 @@ class AccountService:
             return []
         accounts_by_id = {str(item.get("account_id") or item.get("id")): item for item in all_accounts}
         credentials = self._rows("credentials")
-        instances_by_account: dict[str, list[dict]] = {}
-        for inst in self._rows("instances"):
-            aid = inst.get("account_id")
-            if aid:
-                instances_by_account.setdefault(aid, []).append(inst)
+        instance_counts_by_account: dict[str, tuple[int, int]] | None = None
+        instances_by_account: dict[str, list[dict]] | None = None
+        if hasattr(self.repo, "count_instances_by_account"):
+            instance_counts_by_account = self.repo.count_instances_by_account(
+                self.owner_id, self.ACTIVE_INSTANCE_STATES
+            )
+        else:
+            instances_by_account = {}
+            for inst in self._rows("instances"):
+                aid = inst.get("account_id")
+                if aid:
+                    instances_by_account.setdefault(aid, []).append(inst)
         return [
             self._public(
                 row,
                 all_accounts=all_accounts,
                 accounts_by_id=accounts_by_id,
                 instances_by_account=instances_by_account,
+                instance_counts_by_account=instance_counts_by_account,
                 credentials=credentials,
             )
             for row in all_accounts

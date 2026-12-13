@@ -1568,6 +1568,26 @@ def _detect(snapshots: dict[str, dict], previous: list[dict], now: float) -> lis
     return combined[:20]
 
 
+def _load_reconciliation_inventory_sources(
+    repo,
+    owner_id: str,
+    account_ids: set[str] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    if hasattr(repo, "list_ccu_reconciliation_leases") and hasattr(repo, "list_ccu_active_jobs"):
+        leases = repo.list_ccu_reconciliation_leases(
+            owner_id,
+            active_states=ACTIVE_LEASE_STATES,
+            account_ids=account_ids,
+        )
+        jobs = repo.list_ccu_active_jobs(
+            owner_id,
+            terminal_states=TERMINAL_JOB_STATES,
+            account_ids=account_ids,
+        )
+        return leases, jobs
+    return repo.list("leases", owner_id), repo.list("jobs", owner_id)
+
+
 def reconcile_anomalies(
     repo,
     owner_id: str,
@@ -1581,8 +1601,8 @@ def reconcile_anomalies(
 ) -> list[dict]:
     """Run two-stage untracked runtime reconciliation outside DB lock, persist anomalies, and optionally alert."""
     moment = time.time() if now is None else float(now)
-    all_leases = repo.list("leases", owner_id)
-    all_jobs = repo.list("jobs", owner_id)
+    monitored_ids = set(values.keys())
+    all_leases, all_jobs = _load_reconciliation_inventory_sources(repo, owner_id, monitored_ids)
 
     with repo.store.db_lock(), repo.store.Session() as session:
         stored = setting(session, f"cu-anomalies:{owner_id}")
@@ -1633,8 +1653,7 @@ def reconcile_anomalies(
                 checked_at[account_id] = moment
                 # Re-read local leases/jobs after live HTTP inspection to avoid false-positive
                 # untracked runtime alerts when a lease was created/updated during the probe window.
-                fresh_leases = repo.list("leases", owner_id)
-                fresh_jobs = repo.list("jobs", owner_id)
+                fresh_leases, fresh_jobs = _load_reconciliation_inventory_sources(repo, owner_id, {account_id})
                 local_inv = _build_local_inventory(fresh_leases, fresh_jobs, account_id)
                 snapshot["active_jobs"] = local_inv["active_jobs_count"]
                 snapshot["active_leases"] = local_inv["active_leases_count"]
@@ -1710,12 +1729,17 @@ def balance_snapshots(repo, owner_id, *, sampler=None, source="manual", now=None
 
 def sync_sessions(repo, owner, now):
     """Recover live sessions and confirmed closures across restarts and upgrades."""
-    instances = {row["id"]: row for row in repo.list("instances", owner) if row.get("provider") == "colab"}
-    if not instances:
-        return
     with repo.store.db_lock(), repo.store.Session() as session:
         rows = {row.instance_id: row.state for row in _segments(session, owner)}
-    for lease in repo.list("leases", owner):
+    open_instance_ids = {iid for iid, st in rows.items() if st == "open" and iid}
+    if hasattr(repo, "list_sync_session_candidates"):
+        instances, candidate_leases = repo.list_sync_session_candidates(owner, open_instance_ids)
+    else:
+        instances = {row["id"]: row for row in repo.list("instances", owner) if row.get("provider") == "colab"}
+        candidate_leases = repo.list("leases", owner) if instances else []
+    if not instances:
+        return
+    for lease in candidate_leases:
         instance_id = lease.get("instance_id")
         instance = instances.get(instance_id)
         if not instance or instance.get("lease_id") != lease["id"]:
@@ -2117,14 +2141,21 @@ def _collect_daily_entries(session, rows, owner, *, today=None, start_date=None,
     if end_date:
         padded_end = _shift_iso_date(end_date, 1) or end_date
         ledger_conds.append(ledger.local_date <= padded_end)
-    for row in session.scalars(select(ledger).where(*ledger_conds)):
-        day = _ledger_effective_day(row)
+    for account_id, row_local_date, sampled_raw, delta_raw in session.execute(
+        select(
+            ledger.account_id,
+            ledger.local_date,
+            _ledger_json_scalar(session, "sampled_at"),
+            _ledger_json_scalar(session, "delta_spent"),
+        ).where(*ledger_conds)
+    ):
+        day = _ledger_effective_day_values(row_local_date, sampled_raw)
         if start_date and day < start_date:
             continue
         if end_date and day > end_date:
             continue
-        units = float((row.data or {}).get("delta_spent") or 0.0)
-        add(day, row.account_id, units)
+        units = _parse_ledger_float(delta_raw) or 0.0
+        add(day, account_id, units)
 
     segments = GpuInstanceUsageSegmentRow
     day_col = segments.data["local_date"].as_string()

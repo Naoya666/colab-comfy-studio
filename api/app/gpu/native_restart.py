@@ -92,7 +92,12 @@ def _validate(repo, lease, instance_id, operation=None, *, check_jobs=True):
     if check_jobs:
         from .instances import POOL_NATIVE, job_pool
 
-        for job in repo.list("jobs", owner):
+        active_jobs = (
+            repo.list_by_states("jobs", native.TERMINAL, owner, exclude=True)
+            if hasattr(repo, "list_by_states")
+            else repo.list("jobs", owner)
+        )
+        for job in active_jobs:
             policy = job.get("execution_policy") or {}
             if (
                 (job.get("provider") or policy.get("provider")) == "colab"
@@ -318,16 +323,24 @@ def _recover(repo, lease, operation, client, url, headers):
     return None
 
 
-def tick(repo):
+def _iter_restart_candidates(repo):
+    if hasattr(repo, "list_native_restart_candidate_refs"):
+        return repo.list_native_restart_candidate_refs(RESTART_PHASES)
+    candidates = []
     for lease in repo.list("leases"):
         operation = lease.get("native_restart") or {}
-        phase = operation.get("phase")
-        if not native.restart_active(lease) and not operation.get("retry_blocked"):
-            continue
-        with repo.store.upload_lock("native-restart:" + lease["id"]) as acquired:
+        if native.restart_active(lease) or operation.get("retry_blocked"):
+            candidates.append({"id": lease["id"], "owner_id": lease.get("owner_id")})
+    return candidates
+
+
+def tick(repo):
+    for ref in _iter_restart_candidates(repo):
+        lease_id = ref["id"]
+        with repo.store.upload_lock("native-restart:" + lease_id) as acquired:
             if not acquired:
                 continue
-            lease = _fresh(repo, lease)
+            lease = repo.get("leases", lease_id, ref.get("owner_id"))
             operation = (lease or {}).get("native_restart") or {}
             phase = operation.get("phase")
             if not lease:
