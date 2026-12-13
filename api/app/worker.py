@@ -4,12 +4,10 @@ import argparse
 import logging
 import signal
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from .config import settings
 from .db import Store
 from .gpu.node_persistence import env_flag
-from .gpu.scheduler import Scheduler
 
 log = logging.getLogger("studio.worker")
 running = True
@@ -77,12 +75,12 @@ def _run_dataset_zip_import(store: Store) -> bool:
     return False
 
 
-def main():
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["worker", "watchdog", "model-worker"], default="worker", nargs="?")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=float, default=2)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     # Colab proxy credentials appear in HTTP query strings; never log URLs.
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -93,14 +91,28 @@ def main():
     from .gpu.repository import Repository
 
     repo = Repository(store)
-    scheduler = Scheduler(repo)
+    scheduler = None
+    transfer_tick_fn = None
+    restart_pool = None
+    ccu_pool = None
+    tg_pool = None
+    zip_import_pool = None
+    if args.mode == "model-worker":
+        from .gpu.model_library import transfer_tick as transfer_tick_fn
+    else:
+        from .gpu.scheduler import Scheduler
+
+        scheduler = Scheduler(repo)
+        if args.mode == "worker" and not args.once:
+            from concurrent.futures import ThreadPoolExecutor
+
+            restart_pool = ThreadPoolExecutor(max_workers=1)
+            ccu_pool = ThreadPoolExecutor(max_workers=1)
+            tg_pool = ThreadPoolExecutor(max_workers=1)
+            zip_import_pool = ThreadPoolExecutor(max_workers=1)
     last_ccu_tick = 0.0
     last_tg_dispatch = 0.0
     last_tg_periodic = 0.0
-    restart_pool = ThreadPoolExecutor(max_workers=1) if args.mode == "worker" and not args.once else None
-    ccu_pool = ThreadPoolExecutor(max_workers=1) if args.mode == "worker" and not args.once else None
-    tg_pool = ThreadPoolExecutor(max_workers=1) if args.mode == "worker" and not args.once else None
-    zip_import_pool = ThreadPoolExecutor(max_workers=1) if args.mode == "worker" and not args.once else None
     restart_future = None
     ccu_future = None
     tg_future = None
@@ -110,9 +122,10 @@ def main():
         fast_control = env_flag("NATIVE_FAST_CONTROL_PLANE", True)
         try:
             if args.mode == "model-worker":
-                from .gpu.model_library import transfer_tick
-                result = transfer_tick(repo, stopping=lambda: not running)
+                assert transfer_tick_fn is not None
+                result = transfer_tick_fn(repo, stopping=lambda: not running)
             else:
+                assert scheduler is not None
                 result = scheduler.watchdog() if args.mode == "watchdog" else scheduler.tick()
             if args.mode == "worker" and (restart_future is None or restart_future.done()):
                 from .gpu.native_restart import tick as restart_tick
