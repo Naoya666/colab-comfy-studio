@@ -20,9 +20,9 @@ from typing import Any, Mapping
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
-from app.common import APIError
 from app.config import settings
 from app.db import utc_isoformat
+from app.errors import APIError
 
 from .hashing import digest
 

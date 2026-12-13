@@ -14,16 +14,14 @@ import uuid
 import warnings
 import zlib
 
-from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import select
 
-from .common import APIError
 from .config import settings
 from .db import AssetRow, ReverseStageRow
+from .errors import APIError
 from .gpu.repository import GpuJobRow
 from .image_metadata import _PNG_KEEP_CHUNKS, _PNG_SIGNATURE
 from .reverse_url_fetch import MAX_IMAGE_BYTES, too_large
-from .storage import asset_path
 
 _TERMINAL = {"completed", "failed", "failed_final", "cancelled"}
 _DECODE_SLOTS = threading.BoundedSemaphore(4)
@@ -139,6 +137,8 @@ def prepare_image(data):
         raise too_large()
     if not _DECODE_SLOTS.acquire(timeout=5):
         raise APIError("REVERSE_STAGE_BUSY", "图片解码繁忙，请稍后再试", 429)
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
     try:
         metadata = {}
         if data.startswith(_PNG_SIGNATURE):
@@ -210,6 +210,8 @@ def persist_job_thumbnail(owner, job_id, stage_id):
     if stage_thumb.is_file() and not stage_thumb.is_symlink():
         thumb_bytes = stage_thumb.read_bytes()
     else:
+        from PIL import Image
+
         raw_jpg = _path(owner, stage_id).read_bytes()
         with Image.open(io.BytesIO(raw_jpg)) as img:
             rgb = img.convert("RGB")
@@ -294,6 +296,8 @@ def bind_stage(session, job, stage_id):
     if (asset_id := row.data.get("source_asset_id")) and not str(asset_id).startswith("native:"):
         asset = session.get(AssetRow, asset_id, with_for_update=True)
         try:
+            from .storage import asset_path
+
             readable = asset is not None and asset.owner_id == job.owner_id and asset_path(asset.data).is_file()
         except (ValueError, OSError):
             readable = False

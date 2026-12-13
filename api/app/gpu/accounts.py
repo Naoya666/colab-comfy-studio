@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from app.common import APIError
+from app.errors import APIError
 
 # Keep this algorithm byte-for-byte compatible with migration 0003.
 DEFAULT_ACCOUNT_NAMESPACE = uuid.NAMESPACE_URL

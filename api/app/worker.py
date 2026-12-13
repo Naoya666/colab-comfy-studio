@@ -99,6 +99,10 @@ def main(argv: list[str] | None = None):
     zip_import_pool = None
     if args.mode == "model-worker":
         from .gpu.model_library import transfer_tick as transfer_tick_fn
+    elif args.mode == "watchdog":
+        from .gpu.scheduler_watchdog import WatchdogScheduler
+
+        scheduler = WatchdogScheduler(repo)
     else:
         from .gpu.scheduler import Scheduler
 

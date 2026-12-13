@@ -7,18 +7,8 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from .config import settings
+from .errors import APIError
 from .studio_sessions import read_studio_session
-
-
-class APIError(Exception):
-    def __init__(self, code, message, status=422, retryable=False, detail=None):
-        self.code, self.message, self.status, self.retryable, self.detail = (
-            code,
-            message,
-            status,
-            retryable,
-            detail,
-        )
 
 
 def envelope(data=None, error=None, request_id=None):

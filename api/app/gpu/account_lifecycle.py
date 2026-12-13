@@ -6,8 +6,8 @@ import time
 
 from sqlalchemy import func, select
 
-from app.common import APIError
 from app.db import SettingRow, utc_isoformat, utcnow
+from app.errors import APIError
 
 from .account_health import (
     account_credential,

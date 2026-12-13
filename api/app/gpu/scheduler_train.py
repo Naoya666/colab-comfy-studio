@@ -6,7 +6,6 @@ import base64
 import hashlib
 import logging
 import re
-import time
 import uuid
 from typing import Any
 
@@ -28,12 +27,11 @@ from .native_ssh import normalize_host_keys
 from .train_fizgig_backend import FIZGIG_REMOTE_ROOT, FIZGIG_WEB_PORT, FizgigBackend
 from .train_recipes import headless_model_mounts, native_model_mounts, unique_model_mounts
 from .train_repository import (
-    ACTIVE_FIZGIG_SESSION_STATES,
-    TERMINAL_TRAIN_RUN_STATES,
     TrainRepository,
     apply_training_stop_control_in_tx,
     downsample_loss_history,
     handle_training_runtime_missing_in_tx,
+    reconcile_training_watchdog,  # noqa: F401 - re-exported for callers/tests
     sanitize_tail_log_lines,
 )
 from .train_service import TrainRunService, train_sample_thumbs_dir
@@ -1370,55 +1368,3 @@ class SchedulerTrainMixin:
             job_patch.update(stage=stage, stage_started=now)
             self._event(job, "running", merged_stages[stage])
         return self._update("jobs", job["id"], job_patch, owner_id)
-
-
-def reconcile_training_watchdog(store, *, now_epoch: float | None = None) -> int:
-    """Multi-process-safe watchdog reconciliation for uploading checkpoints & orphaned fizgig sessions."""
-    now = float(time.time() if now_epoch is None else now_epoch)
-    del now
-    recovered = 0
-    from sqlalchemy import select
-
-    from .train_repository import FizgigSessionRow, TrainCheckpointRow, TrainRunRow
-
-    with store.db_lock(), store.Session() as session:
-        store.begin_immediate(session)
-        # 1. Converge checkpoints stuck in 'uploading' whose parent train_run is already terminal
-        uploading_ckpts = session.scalars(
-            select(TrainCheckpointRow).where(TrainCheckpointRow.state == "uploading")
-        ).all()
-        for ckpt in uploading_ckpts:
-            run_row = session.get(TrainRunRow, ckpt.run_id)
-            if run_row is None or run_row.state in TERMINAL_TRAIN_RUN_STATES:
-                cdata = dict(ckpt.data or {})
-                cdata["abort_reason"] = "run_terminal_reconcile"
-                ckpt.state = "upload_aborted"
-                ckpt.data = cdata
-                ckpt.version = int(ckpt.version or 0) + 1
-                ckpt.updated_at = utcnow()
-                recovered += 1
-
-        # 2. Converge active fizgig_sessions whose linked instance is already deleted
-        from app.db import MODELS as DB_MODELS
-
-        instance_model = DB_MODELS.get("gpu_instances")
-        active_sessions = session.scalars(
-            select(FizgigSessionRow).where(FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)))
-        ).all()
-        for srow in active_sessions:
-            if not srow.instance_id or instance_model is None:
-                continue
-            inst = session.get(instance_model, srow.instance_id)
-            if inst is None or inst.owner_id != srow.owner_id or inst.state == "deleted":
-                sdata = dict(srow.data or {})
-                sdata["close_reason"] = sdata.get("close_reason") or "instance_deleted_reconcile"
-                sdata["training_active"] = False
-                srow.state = "closed"
-                srow.data = sdata
-                srow.version = int(srow.version or 0) + 1
-                srow.updated_at = utcnow()
-                recovered += 1
-
-        if recovered > 0:
-            session.commit()
-    return recovered

@@ -20,9 +20,7 @@ from .colab import (
     RUNTIME_MISSING,
     ColabAllocationError,
     ColabError,
-    GoogleColabProvider,
     runtime_status,
-    tunnel_reconcile_ready_at,
 )
 from .compute import (
     ComputeError,
@@ -33,11 +31,9 @@ from .compute import (
     default_provider_factory,
 )
 from .cu_guard import CuGuardService
-from .google import GoogleError
-from .hashing import digest
 from .inputs import lock_staged_input_assets, staged_input_files
 from .instances import job_fifo_key
-from .mcp import MCPError, MCPStartAborted
+from .mcp import MCPStartAborted
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .scheduler_caption import (
     CAPTION_STAGE_TEXT,
@@ -46,6 +42,7 @@ from .scheduler_caption import (
     caption_job_model_keys,
     is_caption,
 )
+from .scheduler_core import SchedulerCoreMixin
 from .scheduler_instances import SchedulerError, SchedulerInstancesMixin
 from .scheduler_reverse import SchedulerReverseMixin, borrowed_native, is_reverse
 from .scheduler_train import TRAIN_STAGE_TEXT, SchedulerTrainMixin, is_training_job
@@ -106,7 +103,14 @@ _PREP_TEXT = {
 }
 
 
-class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerReverseMixin, SchedulerCaptionMixin, SchedulerTrainMixin):
+class Scheduler(
+    SchedulerCoreMixin,
+    SchedulerInstancesMixin,
+    SchedulerWatchdogMixin,
+    SchedulerReverseMixin,
+    SchedulerCaptionMixin,
+    SchedulerTrainMixin,
+):
     """Advance one persisted phase per tick; never hold the lock over adapter I/O."""
 
     def __init__(
@@ -147,19 +151,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             )
         )
         self.storage_factory = storage_factory
-
-    def _factory(self, factory: Callable, job: dict):
-        """Injected adapters take ``job`` and optionally the base Store."""
-        import inspect
-
-        parameters = inspect.signature(factory).parameters.values()
-        positional = [p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-        if any(p.kind == p.VAR_POSITIONAL for p in parameters) or len(positional) >= 2:
-            return factory(job, self.db_store)
-        return factory(job)
-
-    def _provider(self, job: dict):
-        return self._factory(self.provider_factory, job)
 
     def _executor(self, job: dict):
         return self._factory(self.executor_factory, job)
@@ -204,36 +195,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             patch = {"trusted_plugin_cleanup_error": "trusted_plugin_cleanup_failed"}
         return self._update("jobs", job["id"], patch, job.get("owner_id"))
 
-    def _list(self, kind: str, owner_id: str | None = None) -> list[dict]:
-        return list(self.store.list(kind, owner_id=owner_id))
-
-    def _list_by_states(
-        self, kind: str, states, owner_id: str | None = None, *, exclude: bool = False, order_asc: bool = False
-    ) -> list[dict]:
-        if hasattr(self.store, "list_by_states"):
-            return list(
-                self.store.list_by_states(kind, states, owner_id=owner_id, exclude=exclude, order_asc=order_asc)
-            )
-        rows = self._list(kind, owner_id)
-        if order_asc:
-            rows = list(reversed(rows))
-        wanted = set(states)
-        if exclude:
-            return [row for row in rows if row.get("state") not in wanted]
-        return [row for row in rows if row.get("state") in wanted]
-
-    def _get(self, kind: str, record_id: str, owner_id: str | None = None) -> dict | None:
-        return self.store.get(kind, record_id, owner_id=owner_id)
-
-    def _create(self, kind: str, owner_id: str, data: dict, record_id: str | None = None) -> dict:
-        return self.store.create(kind, owner_id, data, record_id=record_id)
-
-    def _update(self, kind: str, record_id: str, patch: dict, owner_id: str | None = None) -> dict:
-        return self.store.update(kind, record_id, patch, owner_id=owner_id)
-
-    def _event(self, job: dict, state: str, message: str, progress: float | None = None) -> None:
-        self.store.event(job["id"], job.get("owner_id"), state, message, progress)
-
     def _set_state(self, job: dict, state: str, message: str, *, retry_execution_error=None, **patch) -> dict:
         if state in TERMINAL_STATES:
             # Worker and watchdog can both finish the same cleanup; only the first one records it.
@@ -253,9 +214,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             expected_state=job.get("state"), expected_execution_id=job.get("execution_id"),
             retry_execution_error=retry_execution_error,
         )
-
-    def _provider_name(self, job: dict) -> str:
-        return job.get("provider") or (job.get("execution_policy") or {}).get("provider", "mock")
 
     def _effective_runtime(self, job: dict) -> int:
         requested = job.get("max_runtime_minutes")
@@ -330,15 +288,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             job.get("account_id") or policy.get("account_id"), job.get("instance_id") or policy.get("instance_id"),
         )
 
-    def _leases_for(self, owner_id: str | None = None, *, active_only: bool = False) -> list[dict]:
-        if active_only:
-            return self._list_by_states("leases", ("deleted",), owner_id, exclude=True)
-        return self._list("leases", owner_id)
-
-    @staticmethod
-    def _lease_blocks(lease: dict) -> bool:
-        return lease.get("state") in {"creating", "active", "busy", "idle", "cleanup_pending", "quarantined", "releasing", "deleting"}
-
     def _has_capacity_blocker(self, job: dict) -> bool:
         from .account_health import auth_lost_quarantine
 
@@ -347,24 +296,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             self._lease_blocks(lease) and lease.get("owner_job_id") != job["id"]
             and not (auth_lost_quarantine(lease) and lease.get("account_id") != account)
             for lease in self._leases_for(active_only=True)
-        )
-
-    def _lease(self, job: dict) -> dict | None:
-        if job.get("lease_id"):
-            lease = self._get("leases", job["lease_id"], job.get("owner_id"))
-            if borrowed_native(job) or borrowed_native_caption(job):
-                return lease
-            return lease if lease and lease.get("owner_job_id") == job["id"] else None
-        attempt_id = job.get("attempt_id")
-        return next(
-            (
-                x
-                for x in self._leases_for(job.get("owner_id"))
-                if x.get("owner_job_id") == job["id"]
-                and not ((job.get("attempt_retry_keys") or attempt_id) and x.get("state") == "deleted")
-                and (not attempt_id or x.get("attempt_id") == attempt_id)
-            ),
-            None,
         )
 
     def _ensure_lease(self, job: dict) -> dict:
@@ -406,62 +337,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             if job.get(key) is not None:
                 payload[key] = job[key]
         return self._create("leases", job["owner_id"], payload)
-
-    @staticmethod
-    def _safe_error(exc: Exception) -> str:
-        """Expose only messages from deliberately safe adapter exception classes."""
-        if not isinstance(exc, (ComputeError, GoogleError, MCPError)):
-            logging.getLogger(__name__).warning("unexpected GPU error: %s: %s", type(exc).__name__, str(exc)[:300])
-            return f"GPU operation failed ({type(exc).__name__})"
-        message = str(exc).replace("token", "[redacted]").replace("secret", "[redacted]")
-        return message[:1400] or "GPU operation failed"
-
-    @staticmethod
-    def _runtime_id(provider: str, runtime_id: str) -> str:
-        if provider == "colab":
-            return f"runtimes/{runtime_id}"
-        return f"mock-runtime-{runtime_id}"
-
-    def _lease_handle(self, lease: dict) -> dict | None:
-        """The lease's runtime handle, always owned by the lease's current owner job.
-
-        Lease reuse (handoff / idle attach) moves owner_job_id; providers verify the handle against it,
-        so a handle that still names an earlier job is re-owned (and persisted) before any provider call.
-        """
-        handle = lease.get("handle")
-        owner = lease.get("owner_job_id")
-        if not isinstance(handle, dict) or not isinstance(owner, str):
-            return handle
-        if handle.get("job_id") == owner and handle.get("owner_job_id") == owner:
-            return handle
-        fixed = {**handle, "job_id": owner, "owner_job_id": owner}
-        self._update("leases", lease["id"], {"handle": fixed}, lease.get("owner_id"))
-        return fixed
-
-    def _intent_handle(self, job: dict, lease: dict) -> dict | None:
-        """Build only a lease-owned handle; never infer a platform runtime name."""
-        runtime_id = lease.get("runtime_id")
-        if not (
-            isinstance(runtime_id, str)
-            and lease.get("owner_job_id") == job.get("id")
-            and isinstance(lease.get("request_id"), str)
-            and lease.get("request_id")
-        ):
-            return None
-        handle = {
-            "runtime_name": self._runtime_id(self._provider_name(job), runtime_id),
-            "runtime_id": runtime_id,
-            "request_id": lease["request_id"],
-            "job_id": job["id"],
-            "owner_job_id": job["id"],
-            "owner_id": job.get("owner_id"),
-            "intent": "gpu-studio",
-        }
-        if lease.get("operation_name"):
-            handle["operation_name"] = lease["operation_name"]
-        if self._provider_name(job) == "mock":
-            handle["mock"] = True
-        return handle
 
     @staticmethod
     def _spec_key(spec: dict) -> str | None:
@@ -520,50 +395,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             if self._spec_key(spec) == requested_key:
                 return spec
         raise SpecIneligibleError("请求的 GPU 规格无申请资格或当前不可用；未切换其他 GPU：" + str(requested_key))
-
-    def _record_confirmed_runtime_before_delete(
-        self,
-        job: dict,
-        lease: dict,
-        handle: dict,
-        status: dict | None = None,
-    ) -> dict:
-        """Persist provider evidence and open a CU session once cleanup confirms a remote runtime exists."""
-        owner_id = lease.get("owner_id") or job.get("owner_id")
-        fresh_lease = self._get("leases", lease["id"], owner_id) or lease
-        if fresh_lease.get("provider") != "colab":
-            return fresh_lease
-        if fresh_lease.get("allocation_reconciliation") in ccu.UNALLOCATED_RECONCILIATION_MARKERS:
-            return fresh_lease
-        if isinstance(status, dict) and (
-            status.get("deleted") is True
-            or status.get("allocation_unknown")
-            or status.get("operation_pending")
-        ):
-            return fresh_lease
-        confirmed_handle = dict(fresh_lease.get("handle") or handle)
-        if (isinstance(status, dict) and status.get("ready") is True) or fresh_lease.get("tunnel_endpoint"):
-            confirmed_handle["ready"] = True
-        patch: dict[str, Any] = {"last_seen": self.clock()}
-        if not fresh_lease.get("handle") or confirmed_handle != fresh_lease.get("handle"):
-            patch["handle"] = confirmed_handle
-        if (isinstance(status, dict) and status.get("ready") is True) or fresh_lease.get("tunnel_endpoint"):
-            if fresh_lease.get("allocation_confirmed") is not True:
-                patch["allocation_confirmed"] = True
-            if not fresh_lease.get("operation_done"):
-                patch["operation_done"] = True
-        elif isinstance(status, dict) and status.get("deleted") is False:
-            if not fresh_lease.get("operation_done"):
-                patch["operation_done"] = True
-        updated_lease = self._update("leases", lease["id"], patch, owner_id)
-        real_job = self._get("jobs", updated_lease.get("owner_job_id") or job.get("id"), owner_id) or job
-        ccu.open_instance_session(
-            self.store,
-            real_job,
-            updated_lease,
-            updated_lease.get("create_started") or real_job.get("started_epoch") or self.clock(),
-        )
-        return updated_lease
 
     def _recover_unknown_create(self, job: dict, lease: dict, provider: Any, *, restarting: bool = False) -> str | bool:
         """Reconcile a create that may have succeeded before its response was lost."""
@@ -660,22 +491,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             "ccu_before": baseline["balance"], "ccu_before_at": baseline["sampled_at"],
             "ccu_before_source": "google_balance",
         }, job["owner_id"])
-
-    @staticmethod
-    def _tunnel_reconcile_ready_at(lease: dict | None) -> float | None:
-        ready_at = tunnel_reconcile_ready_at(lease, require_nbh=True)
-        return (ready_at + 0.5) if ready_at is not None else None
-
-    def _cleanup_retry_next_epoch(self, lease: dict | None, attempts: int) -> tuple[float, bool]:
-        now = self.clock()
-        ready_at = self._tunnel_reconcile_ready_at(lease)
-        if ready_at is not None and now < ready_at:
-            return ready_at, True
-        delay = min(
-            self.config.cleanup_retry_max_seconds,
-            self.config.cleanup_retry_base_seconds * (2 ** max(0, attempts - 1)),
-        )
-        return now + delay, False
 
     @staticmethod
     def _error_diagnostics(
@@ -1324,15 +1139,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 diag = {**diag, "reconciling": True}
             job = self._update("jobs", job["id"], {"error_details": diag}, job.get("owner_id"))
         return self._begin_failure(job, code, str(exc))
-
-    def _expired(self, job: dict) -> bool:
-        if ((is_reverse(job) or is_caption(job)) and job.get("state") in {"queued", "validating", "waiting_for_capacity"}
-                and self.clock() >= float(job.get("reverse_queue_deadline") or float("inf"))):
-            return True
-        lease = self._lease(job)
-        deadline = None if (borrowed_native(job) or borrowed_native_caption(job)) else job.get("deadline_epoch") or (lease or {}).get("deadline_epoch")
-        return any(value is not None and self.clock() > float(value)
-                   for value in (deadline, job.get("task_deadline_epoch")))
 
     def _prepare(self, job: dict) -> dict:
         lease = self._lease(job)
@@ -2307,9 +2113,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             cleanup_final_state="completed",
         )
 
-    def _close_cu_session(self, owner, instance_id, ended_at, reason):
-        ccu.close_instance_session(self.store, owner, instance_id, ended_at, reason)
-
     def _record_usage(self, job: dict, lease: dict, stopped_at: float) -> None:
         if self._provider_name(job) == "mock":
             started = float(job.get("started_epoch") or lease.get("created_epoch") or stopped_at)
@@ -2384,154 +2187,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
             state=state,
             now=now,
         )
-
-    def _inspect_runtime(self, lease: dict, claim_token: str | None = None) -> str | None:
-        """Check a bound runtime independently of Comfy, retention and idle deadlines."""
-        from .credential_lifecycle import handle_lease_auth_failure
-        from .native import _lease_identity
-
-        if handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=claim_token):
-            return "stale"
-
-        if (
-            lease.get("provider") != "colab"
-            or lease.get("state") not in {"active", "idle", "releasing", "cleanup_pending"}
-            or not all(lease.get(key) for key in ("account_id", "instance_id", "owner_job_id", "runtime_id", "request_id"))
-            or not isinstance(lease.get("handle"), dict)
-            or lease.get("cleanup_claim_token")
-        ):
-            return None
-        # A CLI intent without an endpoint must go through cleanup's exact
-        # notebook lookup before it can use bound-runtime inspection.
-        if lease.get("tunnel_nbh") and not lease.get("tunnel_endpoint"):
-            return None
-        owner = lease["owner_id"]
-        instance = self._get("instances", lease["instance_id"], owner)
-        if (
-            not instance or instance.get("state") == "deleted"
-            or instance.get("lease_id") != lease["id"] or instance.get("account_id") != lease["account_id"]
-            or instance.get("current_job_id") not in {None, lease["owner_job_id"]}
-            or instance.get("cleanup_claim_token")
-        ):
-            return None
-        identity = digest(_lease_identity(lease))
-        instance_version = instance.get("version", 0)
-        check = lease.get("provider_runtime_check") or {}
-        now = float(self.clock())
-        hint_at = float(lease.get("provider_runtime_check_hint_at") or 0.0)
-        checked_at_prev = float(check.get("checked_at") or 0.0)
-        hint_due = hint_at > checked_at_prev and (now - checked_at_prev) >= 10.0
-        if (
-            check.get("identity") == identity
-            and check.get("instance_version") == instance_version
-            and now < float(check.get("next_check_at") or 0)
-            and not hint_due
-        ):
-            return check["status"]
-        job_id = lease["owner_job_id"]
-        job_snapshot = self._get("jobs", job_id, owner) or {}
-        if (
-            job_snapshot.get("claim_token") not in {None, claim_token}
-            and float(job_snapshot.get("claim_until") or 0) > now
-        ):
-            return "stale"
-        handle = {**lease["handle"], "job_id": job_id, "owner_job_id": job_id, "inspection_lease_id": lease["id"]}
-        try:
-            provider = self._provider({
-                "id": job_id, "owner_id": owner, "provider": "colab", "account_id": lease["account_id"],
-            })
-            try:
-                status = runtime_status(provider.inspect(handle))
-            finally:
-                if isinstance(provider, GoogleColabProvider):
-                    provider.close()
-        except Exception:
-            if handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=claim_token):
-                return "stale"
-            # Transport, authentication and provider errors carry no deletion evidence.
-            status = "unknown"
-        if status == "missing":
-            from . import recovery
-            from .instances import POOL_NATIVE, instance_pool_of
-
-            cfg = recovery.RecoveryConfig.from_env()
-            pool = instance_pool_of(instance)
-            voluntary_drain = bool(
-                instance.get("native_draining")
-                or (lease.get("native_draining") and not lease.get("native_remote_deleted_verified_at"))
-            )
-            is_l3_candidate = (
-                cfg.enabled
-                and not instance.get("auth_lost_at")
-                and not instance.get("native_bootstrap_failed")
-                and pool == POOL_NATIVE
-                and not instance.get("manual_stop_requested")
-                and not instance.get("force_stop")
-                and not lease.get("force_stop")
-                and not instance.get("fuse_forced_stop")
-                and not voluntary_drain
-            )
-            if is_l3_candidate:
-                first_seen = check.get("missing_first_seen_at") if check.get("identity") == identity else None
-                if first_seen is None or (now - float(first_seen)) < 5.0:
-                    status = "missing_pending"
-                elif pool == POOL_NATIVE and lease.get("native_ready"):
-                    from .native import native_proxy_healthy
-
-                    if native_proxy_healthy(self.store, owner):
-                        status = "unknown"
-        import inspect as _inspect
-
-        apply_fn = getattr(self.instance_service, "apply_runtime_inspection", None)
-        kwargs: dict[str, Any] = {}
-        if apply_fn is not None and "process_started_at" in _inspect.signature(apply_fn).parameters:
-            kwargs["process_started_at"] = getattr(self, "_started_at", None)
-        if not self._instance_call(
-            "apply_runtime_inspection",
-            lease,
-            instance_version,
-            job_snapshot,
-            identity,
-            status,
-            self.clock(),
-            claim_token,
-            **kwargs,
-        ):
-            return "stale"
-        if status == "missing":
-            if is_reverse(job_snapshot):
-                from . import allocation_retry
-
-                now_check = self.clock()
-                final_state = job_snapshot.get("cleanup_final_state") or job_snapshot.get("requested_outcome") or "failed"
-                queue_deadline = job_snapshot.get("reverse_queue_deadline")
-                not_expired = queue_deadline is None or float(queue_deadline) > now_check
-                err_code = job_snapshot.get("error_code")
-                err_msg = job_snapshot.get("error_message")
-                err_details = job_snapshot.get("error_details")
-                retryable_err = True
-                if err_code is not None or err_msg is not None or err_details is not None:
-                    err_kind = allocation_retry.classify_allocation_error(err_code, err_msg, err_details)
-                    if err_kind == "global_fatal" or (
-                        err_kind == "account_fatal" and not allocation_retry.is_auto_account_job(job_snapshot)
-                    ):
-                        retryable_err = False
-                keep_for_retry = bool(
-                    final_state == "failed"
-                    and not_expired
-                    and retryable_err
-                    and not borrowed_native(job_snapshot)
-                    and not job_snapshot.get("recovery_plan_id")
-                    and allocation_retry.is_retry_eligible_job(job_snapshot)
-                )
-                if not keep_for_retry:
-                    self._reverse_delete_input(job_snapshot)
-            borrowed_job_id = lease.get("reverse_borrow_job_id")
-            if borrowed_job_id:
-                reverse_job = self._get("jobs", borrowed_job_id, owner)
-                if reverse_job:
-                    self._reverse_delete_input(reverse_job)
-        return status
 
     def _cleanup(self, job: dict) -> dict:
         lease = self._lease(job)
@@ -3206,13 +2861,6 @@ class Scheduler(SchedulerInstancesMixin, SchedulerWatchdogMixin, SchedulerRevers
                 rr["fresh_seq"] += 1
             return claimed, token
         return None, None
-
-    def _release_claim(self, job_id: str, token: str | None, owner_id: str | None = None) -> None:
-        if not token:
-            return
-        current = self._get("jobs", job_id, owner_id)
-        if current and current.get("claim_token") == token:
-            self._update("jobs", job_id, {"claim_token": None, "claim_until": None}, owner_id)
 
     def _next_job(self) -> dict | None:
         return next(

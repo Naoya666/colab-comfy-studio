@@ -334,7 +334,7 @@ def handle_lease_auth_failure(repo, lease, now, *, claim_token=None, cleanup=Fal
 
 
 def acknowledge_auth_lost(repo, owner, instance_id, now):
-    from app.common import APIError
+    from app.errors import APIError
 
     from .ccu import transaction
 

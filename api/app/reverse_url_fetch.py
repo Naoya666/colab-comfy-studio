@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-from .common import APIError
+from .errors import APIError
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _REDIRECTS = {301, 302, 303, 307, 308}

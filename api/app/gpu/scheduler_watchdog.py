@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import time
 import uuid
+from typing import Any, Callable
 
 from . import ccu
 from .colab import runtime_status
+from .compute import GpuConfig, default_provider_factory
 from .credential_lifecycle import confirmed_unallocated_lease, handle_lease_auth_failure
 from .cu_guard import CuGuardService
-from .scheduler_instances import SchedulerError
+from .scheduler_core import SchedulerCoreMixin
+from .scheduler_instances import SchedulerError, SchedulerInstancesMixin
 
 TERMINAL_STATES = {"completed", "failed", "cancelled"}
 ACTIVE_STATES = {
@@ -576,15 +580,109 @@ class SchedulerWatchdogMixin:
             process_started_at=getattr(self, "_started_at", None),
         )
         try:
-            from .dataset_service import reclaim_stale_zip_imports
+            from .train_repository import reclaim_stale_zip_imports_watchdog
 
-            recovered += reclaim_stale_zip_imports(self.db_store, now_epoch=self.clock())
+            recovered += reclaim_stale_zip_imports_watchdog(self.db_store, now_epoch=self.clock())
         except Exception:  # noqa: BLE001 - isolate dataset import reclaim from GPU watchdog
             pass
         try:
-            from .scheduler_train import reconcile_training_watchdog
+            from .train_repository import reconcile_training_watchdog
 
             recovered += reconcile_training_watchdog(self.db_store, now_epoch=self.clock())
         except Exception:  # noqa: BLE001 - isolate training reconcile from GPU watchdog
             pass
         return {"acquired": True, "recovered": recovered}
+
+
+class WatchdogScheduler(SchedulerCoreMixin, SchedulerInstancesMixin, SchedulerWatchdogMixin):
+    """Lightweight standalone watchdog runtime that lazily loads full Scheduler only when needed."""
+
+    def __init__(
+        self,
+        store,
+        provider_factory: Callable | None = None,
+        executor_factory: Callable | None = None,
+        storage_factory: Callable | None = None,
+        config: GpuConfig | None = None,
+        clock: Callable[[], float] | None = None,
+        instance_service: Any | None = None,
+        instance_service_factory: Callable | None = None,
+    ):
+        from .instances import InstanceService
+        from .repository import Repository
+
+        self.store = store if isinstance(store, Repository) else Repository(store)
+        self.db_store = self.store.store
+        self.config = config or GpuConfig.from_env()
+        self.clock = clock or time.time
+        self._started_at = float(self.clock())
+        if instance_service is not None:
+            self.instance_service = instance_service
+        elif instance_service_factory is not None:
+            self.instance_service = self._factory(instance_service_factory, {})
+        else:
+            self.instance_service = InstanceService(self.store, self.clock, self.config)
+        self.instances = self.instance_service
+        self.provider_factory = provider_factory or (
+            lambda job: default_provider_factory(
+                job, self.config, store=self.store, owner_id=job.get("owner_id")
+            )
+        )
+        self._executor_factory_override = executor_factory
+        self._storage_factory_override = storage_factory
+        self._full_scheduler_instance: Any | None = None
+
+    def _full_scheduler(self):
+        if self._full_scheduler_instance is None:
+            from .scheduler import Scheduler
+
+            full = Scheduler(
+                self.store,
+                provider_factory=self.provider_factory,
+                executor_factory=self._executor_factory_override,
+                storage_factory=self._storage_factory_override,
+                config=self.config,
+                clock=self.clock,
+                instance_service=self.instance_service,
+            )
+            full._started_at = self._started_at
+            self._full_scheduler_instance = full
+        else:
+            self._full_scheduler_instance.clock = self.clock
+        return self._full_scheduler_instance
+
+    def _advance(self, job: dict) -> dict:
+        return self._full_scheduler()._advance(job)
+
+    def cancel(self, owner_id: str, job_id: str) -> dict:
+        return self._full_scheduler().cancel(owner_id, job_id)
+
+    def _reverse_delete_input(self, job: dict) -> None:
+        if job.get("job_kind") == "image_reverse" and job.get("reverse_stage_id"):
+            from ..reverse_stage import delete_stage
+
+            delete_stage(self.db_store, job["owner_id"], job["reverse_stage_id"], job_id=job["id"])
+
+    def _reverse_watchdog(self) -> None:
+        now = self.clock()
+        if now - getattr(self, "_last_reverse_sweep", -float("inf")) < 300:
+            return
+        from ..reverse_stage import sweep_stages
+
+        sweep_stages(self.db_store, now)
+        try:
+            from ..llm_image_prep import sweep_llm_stages
+
+            sweep_llm_stages(self.db_store, now)
+        except Exception:  # noqa: BLE001 - isolate LLM stage sweep from watchdog
+            pass
+        borrowing = (
+            self.store.list_borrowing_leases()
+            if hasattr(self.store, "list_borrowing_leases")
+            else [lease for lease in self._list("leases") if lease.get("reverse_borrow_job_id")]
+        )
+        if any(now - float(lease.get("reverse_borrow_epoch") or 0) >= 90 for lease in borrowing):
+            full = self._full_scheduler()
+            full._last_reverse_sweep = -float("inf")
+            full._reverse_watchdog()
+        self._last_reverse_sweep = now

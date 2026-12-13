@@ -30,6 +30,7 @@ RUN pip install --no-cache-dir -r requirements.lock
 COPY packages/studio-client/ ./packages/studio-client/
 RUN pip install --no-cache-dir --no-deps ./packages/studio-client
 COPY api/ ./api/
+RUN python -m compileall -q /app/api
 COPY --from=prompt-index --chmod=444 /build/prompt_index.sqlite ./api/app/prompt_data/prompt_index.sqlite
 COPY scripts/ ./scripts/
 COPY migrations/ ./migrations/

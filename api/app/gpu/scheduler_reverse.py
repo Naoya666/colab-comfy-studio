@@ -207,7 +207,12 @@ class SchedulerReverseMixin:
             sweep_llm_stages(self.db_store, now)
         except Exception:
             pass
-        for lease in self._list("leases"):
+        leases = (
+            self.store.list_borrowing_leases()
+            if hasattr(self.store, "list_borrowing_leases")
+            else self._list("leases")
+        )
+        for lease in leases:
             job_id = lease.get("reverse_borrow_job_id")
             if not job_id or now - float(lease.get("reverse_borrow_epoch") or 0) < 90:
                 continue

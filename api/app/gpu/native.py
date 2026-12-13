@@ -16,8 +16,8 @@ from uuid import uuid4
 
 import httpx
 
-from app.common import APIError
 from app.config import settings
+from app.errors import APIError
 from app.security import decrypt_secret
 
 from . import native_config

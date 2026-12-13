@@ -57,7 +57,91 @@ def test_model_worker_empty_queue_does_not_import_scheduler(tmp_path):
     assert probe["heavy"]["PIL"] is False
     assert probe["heavy"]["uvicorn"] is False
     assert probe["heavy"]["asyncssh"] is False
+    assert probe["heavy"]["fastapi"] is False
     assert probe["heavy"]["app.gpu.model_library"] is True
+
+
+def test_watchdog_idle_tick_avoids_heavy_scheduler_dependencies(tmp_path):
+    """Batch 4c exit criterion: watchdog inspection avoids training/reverse/PIL/Uvicorn/FastAPI/AsyncSSH."""
+    probe = _run_worker_probe(tmp_path, "watchdog")
+    assert probe["heavy"]["app.gpu.scheduler"] is False
+    assert probe["heavy"]["app.gpu.scheduler_train"] is False
+    assert probe["heavy"]["app.gpu.scheduler_reverse"] is False
+    assert probe["heavy"]["app.gpu.scheduler_caption"] is False
+    assert probe["heavy"]["app.gpu.model_library"] is False
+    assert probe["heavy"]["PIL"] is False
+    assert probe["heavy"]["uvicorn"] is False
+    assert probe["heavy"]["asyncssh"] is False
+    assert probe["heavy"]["fastapi"] is False
+
+
+def test_watchdog_independently_recovers_stuck_job_and_orphan_lease_when_main_worker_stalled(tmp_path):
+    """When the main worker is stalled, WatchdogScheduler independently cleans up expired jobs & orphan leases."""
+    from app.gpu.compute import GpuConfig
+    from app.gpu.scheduler_watchdog import WatchdogScheduler
+
+    store = Store(f"sqlite:///{tmp_path / 'watchdog-stalled.db'}")
+    repo = Repository(store)
+    now = 2000.0
+    deleted_handles: list[dict] = []
+
+    class FakeProvider:
+        def inspect(self, handle):
+            return {"deleted": False, "ready": True}
+
+        def delete(self, handle):
+            deleted_handles.append(dict(handle))
+            return {"deleted": True}
+
+    # Seed an active job in cleanup_pending whose main-worker claim expired (simulating stalled worker)
+    repo.create(
+        "jobs",
+        "owner-1",
+        {
+            "state": "cleanup_pending",
+            "provider": "mock",
+            "requested_outcome": "failed",
+            "claim_token": "stalled-worker-claim",
+            "claim_until": now - 60.0,
+            "deadline_epoch": now - 120.0,
+            "lease_id": "lease-stalled",
+        },
+        record_id="job-stalled",
+    )
+    repo.create(
+        "leases",
+        "owner-1",
+        {
+            "state": "cleanup_pending",
+            "provider": "mock",
+            "owner_job_id": "job-stalled",
+            "runtime_id": "rt-stalled",
+            "request_id": "req-stalled",
+            "handle": {
+                "runtime_id": "rt-stalled",
+                "request_id": "req-stalled",
+                "job_id": "job-stalled",
+                "owner_job_id": "job-stalled",
+                "mock": True,
+            },
+            "deadline_epoch": now - 120.0,
+            "create_attempts": 1,
+        },
+        record_id="lease-stalled",
+    )
+
+    watchdog = WatchdogScheduler(
+        repo,
+        provider_factory=lambda _job: FakeProvider(),
+        clock=lambda: now,
+        config=GpuConfig(),
+    )
+    result = watchdog.watchdog()
+    assert result["acquired"] is True
+    assert result["recovered"] >= 1
+    assert repo.get("leases", "lease-stalled", "owner-1")["state"] == "deleted"
+    assert repo.get("jobs", "job-stalled", "owner-1")["state"] == "failed"
+    assert len(deleted_handles) == 1
 
 
 def test_model_worker_preserves_scratch_cleanup_and_stop_flag(tmp_path, monkeypatch):

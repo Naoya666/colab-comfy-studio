@@ -7,9 +7,9 @@ import uuid
 
 from sqlalchemy import select
 
-from app.common import APIError
 from app.config import settings
 from app.db import utcnow
+from app.errors import APIError
 
 from . import ccu
 from .repository import (

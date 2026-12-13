@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..common import APIError
+from ..errors import APIError
 
 
 def _resource(repo, kind, resource_id, user, code, message):

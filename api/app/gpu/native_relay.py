@@ -18,11 +18,6 @@ from functools import partial
 from urllib.parse import urlsplit
 
 import httpx
-import uvicorn
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
 
 from app.config import settings
 
@@ -114,6 +109,11 @@ def check_local_relay():
 
 
 def create_relay(manager, key):
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, Response
+    from starlette.routing import Route
+
     nonces = {}
 
     async def authenticate(request):
@@ -199,14 +199,15 @@ def create_relay(manager, key):
     ])
 
 
-class RelayServer(uvicorn.Server):
-    @contextmanager
-    def capture_signals(self):
-        yield
-
-
 @asynccontextmanager
 async def listen(manager):
+    import uvicorn
+
+    class _RelayServer(uvicorn.Server):
+        @contextmanager
+        def capture_signals(self):
+            yield
+
     path = settings.data_dir / ANNOUNCEMENT
     port = settings.studio_internal_relay_port
     if not port:
@@ -223,7 +224,7 @@ async def listen(manager):
     app = create_relay(manager, settings.encryption_key)
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=30) as client:
         app.state.client = client
-        server = RelayServer(uvicorn.Config(app, host=host, port=port, lifespan="off", access_log=False, log_config=None))
+        server = _RelayServer(uvicorn.Config(app, host=host, port=port, lifespan="off", access_log=False, log_config=None))
         task = asyncio.create_task(server.serve(sockets=[listener]))
         try:
             async with asyncio.timeout(5):

@@ -31,9 +31,9 @@ from typing import Any, Mapping
 
 from sqlalchemy import select
 
-from app.common import APIError
 from app.config import settings
 from app.db import SettingRow, utcnow
+from app.errors import APIError
 
 from .colab import RUNTIME_MISSING
 from .compute import GpuConfig

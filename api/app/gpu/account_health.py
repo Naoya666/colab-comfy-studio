@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from app.common import APIError
+from app.errors import APIError
 
 _ALLOCATION_KEY_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{0,31}$")
 

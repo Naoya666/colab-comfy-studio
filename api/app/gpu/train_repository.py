@@ -14,8 +14,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app import db as db_module
-from app.common import APIError
 from app.db import Base, CommonMixin, Store, utc_isoformat, utcnow
+from app.errors import APIError
 
 
 class TrainDatasetRow(CommonMixin, Base):
@@ -2731,3 +2731,81 @@ def compute_tag_frequencies(items: list[dict[str, Any]], *, top_n: int = 60) -> 
         }
         for key, count in counts.most_common(top_n)
     ]
+
+
+_ZIP_IMPORT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
+
+
+def reclaim_stale_zip_imports_watchdog(store: Store, *, now_epoch: float | None = None) -> int:
+    """Lightweight watchdog entry point to expire stale ZIP imports without loading PIL/dataset_service."""
+    import shutil
+
+    from app.config import settings
+
+    reclaimed = TrainRepository(store).reclaim_stale_zip_imports(now_epoch=now_epoch)
+    if not reclaimed:
+        return 0
+    root = (settings.data_dir / "train-import-tmp").resolve()
+    for row in reclaimed:
+        rid = row.get("id")
+        if not isinstance(rid, str) or not _ZIP_IMPORT_ID_RE.fullmatch(rid):
+            continue
+        try:
+            target = (root / rid).resolve()
+            if target.is_relative_to(root) and target.exists() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+        except OSError:
+            pass
+        try:
+            lock_file = root / ".locks" / f"{rid}.lock"
+            if lock_file.exists() and not lock_file.is_symlink():
+                lock_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return len(reclaimed)
+
+
+def reconcile_training_watchdog(store: Store, *, now_epoch: float | None = None) -> int:
+    """Multi-process-safe watchdog reconciliation for uploading checkpoints & orphaned fizgig sessions."""
+    now = float(time.time() if now_epoch is None else now_epoch)
+    del now
+    recovered = 0
+    with store.db_lock(), store.Session() as session:
+        store.begin_immediate(session)
+        # 1. Converge checkpoints stuck in 'uploading' whose parent train_run is already terminal
+        uploading_ckpts = session.scalars(
+            select(TrainCheckpointRow).where(TrainCheckpointRow.state == "uploading")
+        ).all()
+        for ckpt in uploading_ckpts:
+            run_row = session.get(TrainRunRow, ckpt.run_id)
+            if run_row is None or run_row.state in TERMINAL_TRAIN_RUN_STATES:
+                cdata = dict(ckpt.data or {})
+                cdata["abort_reason"] = "run_terminal_reconcile"
+                ckpt.state = "upload_aborted"
+                ckpt.data = cdata
+                ckpt.version = int(ckpt.version or 0) + 1
+                ckpt.updated_at = utcnow()
+                recovered += 1
+
+        # 2. Converge active fizgig_sessions whose linked instance is already deleted
+        instance_model = db_module.MODELS.get("gpu_instances")
+        active_sessions = session.scalars(
+            select(FizgigSessionRow).where(FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)))
+        ).all()
+        for srow in active_sessions:
+            if not srow.instance_id or instance_model is None:
+                continue
+            inst = session.get(instance_model, srow.instance_id)
+            if inst is None or inst.owner_id != srow.owner_id or inst.state == "deleted":
+                sdata = dict(srow.data or {})
+                sdata["close_reason"] = sdata.get("close_reason") or "instance_deleted_reconcile"
+                sdata["training_active"] = False
+                srow.state = "closed"
+                srow.data = sdata
+                srow.version = int(srow.version or 0) + 1
+                srow.updated_at = utcnow()
+                recovered += 1
+
+        if recovered > 0:
+            session.commit()
+    return recovered

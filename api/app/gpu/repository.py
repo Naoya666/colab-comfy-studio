@@ -599,6 +599,15 @@ class Repository:
                 stmt = stmt.where(GpuJobRow.owner_id == owner_id)
             return {row.id: self._row(row) for row in session.scalars(stmt).all()}
 
+    def list_borrowing_leases(self, owner_id: str | None = None) -> list[dict]:
+        """Return only leases with a non-empty reverse_borrow_job_id (avoids full lease scans)."""
+        borrow_expr = self._json_text(GpuLeaseRow, "reverse_borrow_job_id")
+        with self.store.db_lock(), self.store.Session() as session:
+            stmt = select(GpuLeaseRow).where(borrow_expr.is_not(None), borrow_expr != "")
+            if owner_id is not None:
+                stmt = stmt.where(GpuLeaseRow.owner_id == owner_id)
+            return [self._row(row) for row in session.scalars(stmt).all()]
+
     def get_by_idempotency_key(self, kind: str, owner_id: str, key: str) -> dict | None:
         model = self._model(kind)
         with self.store.db_lock(), self.store.Session() as session:

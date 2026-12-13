@@ -26,9 +26,9 @@ import httpx
 
 from app import offline
 from app.api_access import gateway_hosts_overlap
-from app.common import APIError
 from app.config import settings
 from app.db import utc_isoformat, utcnow
+from app.errors import APIError
 from app.security import decrypt_secret, encrypt_secret
 
 from .native_connection import CLOUDFLARE, MODES, SSH

@@ -13,14 +13,16 @@ import time
 import uuid
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import select
 
-from .common import APIError
 from .config import settings
 from .db import LlmGenerationRow, LlmStageRow
+from .errors import APIError
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB raw upload limit
 MAX_IMAGE_PIXELS = 64_000_000  # 64 MP hard ceiling
@@ -102,6 +104,8 @@ def _decode_clean_rgb(raw_bytes: bytes, *, max_edge: int | None = None) -> tuple
         raise APIError("LLM_IMAGE_TOO_LARGE", "单张图片不能超过 20 MiB", 413)
     if not _DECODE_SLOTS.acquire(timeout=5):
         raise APIError("LLM_IMAGE_DECODE_BUSY", "图片解码繁忙，请稍后再试", 429)
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -139,6 +143,8 @@ def prepare_staged_image_bytes(raw_bytes: bytes, *, stage_max_edge: int = 2048) 
     bin_buf = io.BytesIO()
     rgb.save(bin_buf, "JPEG", quality=92)
     staged_w, staged_h = rgb.size
+
+    from PIL import Image
 
     thumb_img = rgb.copy()
     thumb_img.thumbnail((400, 400), Image.Resampling.LANCZOS)
