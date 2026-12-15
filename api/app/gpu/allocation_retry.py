@@ -1492,6 +1492,8 @@ def maybe_defer_allocation_retry(
             "request_id",
             "poll_retry_count",
             "poll_retry_at",
+            "start_retry_count",
+            "start_retry_at",
             "claim_token",
             "claim_until",
             "ccu_before",

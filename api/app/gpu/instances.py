@@ -2746,6 +2746,7 @@ class InstanceService:
                     "cleanup_final_state", "requested_outcome", "cleanup_attempts", "cleanup_next_epoch",
                     "instance_completion_recorded", "stage", "stage_started", "selection_reason",
                     "instance_state", "runtime_id", "request_id", "poll_retry_count", "poll_retry_at",
+                    "start_retry_count", "start_retry_at",
                     "claim_token", "claim_until", "retained_until", "idle_deadline_at",
                 ):
                     payload.pop(cleared_key, None)

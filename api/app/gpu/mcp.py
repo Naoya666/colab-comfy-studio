@@ -82,6 +82,7 @@ def _connect_ipv4_socket(ws_url: str, timeout: float) -> socket.socket | None:
     if not host:
         return None
     port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+    deadline = time.monotonic() + timeout
     try:
         infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
     except OSError:
@@ -90,7 +91,10 @@ def _connect_ipv4_socket(ws_url: str, timeout: float) -> socket.socket | None:
     for af, socktype, proto, _, sa in infos:
         sock = socket.socket(af, socktype, proto)
         try:
-            sock.settimeout(timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("TCP connection timed out")
+            sock.settimeout(remaining)
             sock.connect(sa)
             return sock
         except OSError as exc:
@@ -232,6 +236,13 @@ else:
         with _proc.stdin:
             _proc.stdin.write(_base64.b64decode({secrets_b64!r}))
         _result.update({{"started": True, "pid": _proc.pid}})
+if _result["existing"] and not _status.exists():
+    # A lost reply may leave a reservation without a launched worker. Never launch twice.
+    try:
+        _prior = _json.loads(_marker.read_text(encoding="utf-8"))
+        _result["pending"] = _prior.get("state") != "launched" or _prior.get("execution_id") != _execution_id
+    except (OSError, ValueError):
+        _result["pending"] = True
 print(_json.dumps(_result, separators=(",", ":")))
 """
 
@@ -874,7 +885,10 @@ class MCPGPUExecutor:
             raise MCPError("Colab 隧道代理凭据缺失")
         return str(url).rstrip("/"), decrypt_secret(enc_tok)
 
-    def _execute_tunnel_code(self, lease: dict, code: str, *, exec_timeout: float | None = None) -> dict:
+    def _execute_tunnel_code(
+        self, lease: dict, code: str, *, exec_timeout: float | None = None,
+        bootstrap_deadline: float | None = None, check_allowed: Callable[[], None] | None = None,
+    ) -> dict:
         from websockets.exceptions import InvalidStatus
         from websockets.sync.client import connect as ws_connect
 
@@ -882,8 +896,19 @@ class MCPGPUExecutor:
         base_timeout = float(getattr(self, "timeout", 30.0))
         override_timeout = getattr(self, "_exec_timeout_override", None)
         effective_timeout = float(exec_timeout if exec_timeout is not None else (override_timeout if override_timeout is not None else base_timeout))
-        ws_open_timeout = min(6.0, effective_timeout) if fast_cp else min(15.0, effective_timeout)
-        http_timeout = min(8.0, effective_timeout) if fast_cp else effective_timeout
+        bootstrap = bootstrap_deadline is not None
+        ws_open_timeout = min(15.0 if bootstrap or not fast_cp else 6.0, effective_timeout)
+        http_timeout = min(20.0 if bootstrap else 8.0, effective_timeout) if fast_cp else effective_timeout
+
+        def bounded(seconds: float) -> float:
+            if bootstrap_deadline is None:
+                return seconds
+            remaining = bootstrap_deadline - time.monotonic()
+            if remaining <= 0:
+                raise MCPTransient("Colab 启动连接重试时间已耗尽")
+            return min(seconds, remaining)
+
+        bounded(effective_timeout)
 
         t_start = time.monotonic()
         proxy_url, proxy_token = self._refresh_tunnel_proxy(lease)
@@ -898,35 +923,39 @@ class MCPGPUExecutor:
 
         def _ensure_kernel(current_id: str | None, *, verify_existing: bool) -> str:
             kid = current_id
+            phase = "inspect"
+            started = time.monotonic()
             try:
                 if kid and verify_existing:
                     r = self.client.get(
                         f"{proxy_url}/api/kernels/{kid}",
                         headers=headers,
                         params=auth_params,
-                        timeout=http_timeout,
+                        timeout=bounded(http_timeout),
                     )
                     if r.status_code == 404:
                         kid = None
                     elif r.status_code >= 400:
                         raise MCPTransient(f"Colab kernel inspect HTTP {r.status_code}")
                 if not kid:
+                    phase = "list"
                     rk = self.client.get(
                         f"{proxy_url}/api/kernels",
                         headers=headers,
                         params=auth_params,
-                        timeout=http_timeout,
+                        timeout=bounded(http_timeout),
                     )
                     existing = rk.json() if rk.status_code == 200 else None
                     if isinstance(existing, list) and existing:
                         kid = existing[0].get("id")
                     else:
+                        phase = "create"
                         rc = self.client.post(
                             f"{proxy_url}/api/kernels",
                             json={"name": "python3"},
                             headers=headers,
                             params=auth_params,
-                            timeout=http_timeout,
+                            timeout=bounded(http_timeout),
                         )
                         if rc.status_code >= 400:
                             raise MCPTransient(f"Colab kernel start HTTP {rc.status_code}")
@@ -937,6 +966,12 @@ class MCPGPUExecutor:
                     lease["kernel_id"] = kid
                 return kid
             except httpx.HTTPError as exc:
+                log.warning(
+                    "tunnel_exec http_error=%s phase=kernel_%s kernel_http_s=%.3f total_s=%.3f",
+                    type(exc).__name__, phase, time.monotonic() - started, time.monotonic() - t_start,
+                )
+                if isinstance(exc, httpx.TimeoutException):
+                    raise MCPTransient(f"Colab 隧道 Kernel HTTP 超时（{phase}，{type(exc).__name__}）") from exc
                 raise MCPTransient(f"Colab kernel HTTP error ({type(exc).__name__})") from exc
 
         kernel_id = lease.get("kernel_id")
@@ -981,27 +1016,48 @@ class MCPGPUExecutor:
             error_info = None
             reply_seen = False
             idle_seen = False
-            deadline = time.monotonic() + effective_timeout
+            deadline = time.monotonic() + bounded(effective_timeout)
             t_ws = time.monotonic()
-            ws_open_s = 0.0
+            ws_open_s = tcp_connect_s = ws_handshake_s = ws_send_s = kernel_exec_s = 0.0
+            phase = "tcp_connect"
+            phase_start = t_ws
             try:
                 ws_kwargs: dict[str, Any] = {
                     "additional_headers": {
                         "X-Colab-Client-Agent": "colab-cli",
                         "X-Colab-Runtime-Proxy-Token": proxy_token,
                     },
-                    "open_timeout": ws_open_timeout,
-                    "close_timeout": 3.0 if fast_cp else 5.0,
+                    "close_timeout": bounded(3.0 if fast_cp else 5.0),
                     "max_size": 32 * 1024 * 1024,
                 }
-                sock = _connect_ipv4_socket(ws_url, ws_open_timeout)
+                sock = _connect_ipv4_socket(ws_url, bounded(ws_open_timeout))
+                tcp_connect_s = time.monotonic() - t_ws
+                phase = "ws_handshake" if sock is not None else "ws_connect"
+                phase_start = time.monotonic()
+                try:
+                    ws_kwargs["open_timeout"] = bounded(ws_open_timeout)
+                except MCPTransient:
+                    if sock is not None:
+                        sock.close()
+                    raise
                 if sock is not None:
                     ws_kwargs["sock"] = sock
                 with ws_connect(ws_url, **ws_kwargs) as ws:
                     ws_open_s = time.monotonic() - t_ws
+                    ws_handshake_s = time.monotonic() - phase_start
+                    if check_allowed is not None:
+                        check_allowed()
+                    bounded(effective_timeout)
+                    phase = "ws_send"
+                    phase_start = time.monotonic()
                     ws.send(self._ws_pack_default(req_msg))
-                    while time.monotonic() < deadline:
-                        remaining = max(0.5, deadline - time.monotonic())
+                    ws_send_s = time.monotonic() - phase_start
+                    phase = "kernel_exec"
+                    phase_start = time.monotonic()
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("Kernel reply timed out")
                         raw = ws.recv(timeout=remaining)
                         msg = self._ws_unpack_default(raw)
                         if (msg.get("parent_header") or {}).get("msg_id") != msg_id:
@@ -1031,6 +1087,9 @@ class MCPGPUExecutor:
                             idle_seen = True
                         if reply_seen and idle_seen:
                             break
+                    kernel_exec_s = time.monotonic() - phase_start
+                    phase = "ws_close"
+                    phase_start = time.monotonic()
                 break
             except InvalidStatus as exc:
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -1047,25 +1106,38 @@ class MCPGPUExecutor:
                 )
                 raise MCPTransient(f"Colab 隧道 WebSocket HTTP {status_code or 'error'}") from exc
             except TimeoutError as exc:
+                elapsed = time.monotonic() - phase_start
                 log.warning(
-                    "tunnel_exec timeout total_s=%.3f refresh_s=%.3f kernel_http_s=%.3f ws_open_s=%.3f",
-                    time.monotonic() - t_start, refresh_s, kernel_http_s, ws_open_s,
+                    "tunnel_exec timeout phase=%s total_s=%.3f refresh_s=%.3f kernel_http_s=%.3f "
+                    "ws_open_s=%.3f tcp_connect_s=%.3f ws_handshake_s=%.3f ws_send_s=%.3f kernel_exec_s=%.3f",
+                    phase, time.monotonic() - t_start, refresh_s, kernel_http_s, ws_open_s,
+                    elapsed if phase == "tcp_connect" else tcp_connect_s,
+                    elapsed if phase in {"ws_handshake", "ws_connect"} else ws_handshake_s,
+                    elapsed if phase == "ws_send" else ws_send_s,
+                    elapsed if phase == "kernel_exec" else kernel_exec_s,
                 )
-                raise MCPTransient("Colab 隧道 Kernel 执行超时") from exc
+                label = {
+                    "tcp_connect": "TCP 连接", "ws_connect": "WebSocket 建连",
+                    "ws_handshake": "TLS / WebSocket 握手", "ws_send": "WebSocket 发送",
+                    "kernel_exec": "Kernel 执行", "ws_close": "WebSocket 关闭",
+                }[phase]
+                raise MCPTransient(f"Colab 隧道 {label}超时") from exc
             except Exception as exc:
                 if isinstance(exc, (MCPError, MCPTransient)):
                     raise
                 log.warning(
-                    "tunnel_exec ws_error=%s total_s=%.3f refresh_s=%.3f kernel_http_s=%.3f ws_open_s=%.3f",
-                    type(exc).__name__, time.monotonic() - t_start, refresh_s, kernel_http_s, ws_open_s,
+                    "tunnel_exec ws_error=%s phase=%s total_s=%.3f refresh_s=%.3f kernel_http_s=%.3f ws_open_s=%.3f",
+                    type(exc).__name__, phase, time.monotonic() - t_start, refresh_s, kernel_http_s, ws_open_s,
                 )
                 raise MCPTransient(f"Colab 隧道 WebSocket 异常（{type(exc).__name__}）") from exc
         total_s = time.monotonic() - t_start
         ws_exec_s = max(0.0, total_s - refresh_s - kernel_http_s - ws_open_s)
-        if total_s >= 2.0:
+        if bootstrap or total_s >= 2.0:
             log.info(
-                "tunnel_exec slow total_s=%.3f refresh_s=%.3f kernel_http_s=%.3f ws_open_s=%.3f ws_exec_s=%.3f",
-                total_s, refresh_s, kernel_http_s, ws_open_s, ws_exec_s,
+                "tunnel_exec %s total_s=%.3f refresh_s=%.3f kernel_http_s=%.3f ws_open_s=%.3f ws_exec_s=%.3f "
+                "tcp_connect_s=%.3f ws_handshake_s=%.3f ws_send_s=%.3f kernel_exec_s=%.3f",
+                "bootstrap" if bootstrap else "slow", total_s, refresh_s, kernel_http_s, ws_open_s, ws_exec_s,
+                tcp_connect_s, ws_handshake_s, ws_send_s, kernel_exec_s,
             )
         if error_info is not None:
             return {"isError": True, "executionError": error_info, "stdout": "".join(stdout_parts)}
@@ -1182,9 +1254,17 @@ class MCPGPUExecutor:
     def _exec_code_on_handle(
         self, handle: dict, session: str, execution_id: str, code: str, *,
         check_allowed: Callable[[], None] | None = None,
+        bootstrap_deadline: float | None = None,
     ) -> Any:
         tunnel_lease = self._tunnel_lease(handle)
         if tunnel_lease is not None:
+            # Scheduler owns durable bootstrap backoff. Do not sleep or multiply attempts here.
+            if bootstrap_deadline is not None:
+                if check_allowed is not None:
+                    check_allowed()
+                return self._tool_value(self._execute_tunnel_code(
+                    tunnel_lease, code, bootstrap_deadline=bootstrap_deadline, check_allowed=check_allowed,
+                ))
             fast_cp = env_flag("NATIVE_FAST_CONTROL_PLANE", True)
             for attempt in range(_NETWORK_ATTEMPTS):
                 if check_allowed is not None:
@@ -1323,6 +1403,7 @@ class MCPGPUExecutor:
 
     def start(
         self, handle: dict, job: dict, execution_id: str, *, check_allowed: Callable[[], None] | None = None,
+        bootstrap_deadline: float | None = None,
     ) -> dict:
         execution_id = _uuid4(execution_id)
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):
@@ -1339,7 +1420,13 @@ class MCPGPUExecutor:
             payload["native_plugin_generation"] = job["snapshot"].get("native_plugin_generation")
             payload["native_flags"] = native_optimization_flags()
         code = build_bootstrap_code(execution_id, payload)
+        if bootstrap_deadline is not None:
+            options["bootstrap_deadline"] = bootstrap_deadline
         result = self._exec_code_on_handle(handle, session, execution_id, code, **options)
+        if isinstance(result, dict) and result.get("execution_id") not in {None, execution_id}:
+            raise MCPError("Colab 启动返回的执行 ID 不匹配")
+        if isinstance(result, dict) and result.get("pending"):
+            raise MCPTransient("Colab 启动已登记，等待远端进程确认")
         return {
             "execution_id": execution_id,
             "session": session,

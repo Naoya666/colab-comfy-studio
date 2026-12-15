@@ -33,7 +33,7 @@ from .compute import (
 from .cu_guard import CuGuardService
 from .inputs import lock_staged_input_assets, staged_input_files
 from .instances import job_fifo_key
-from .mcp import MCPStartAborted
+from .mcp import MCPGPUExecutor, MCPStartAborted, MCPTransient
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .scheduler_caption import (
     CAPTION_STAGE_TEXT,
@@ -50,6 +50,8 @@ from .scheduler_watchdog import ACTIVE_STATES, TERMINAL_STATES, SchedulerWatchdo
 
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
 _MAX_STALLED_JOB_DEFERRALS = 8
+_START_RETRY_DELAYS = (2, 4, 8, 16)
+_START_BUDGET_SECONDS = 120
 
 
 class SpecIneligibleError(ComputeError):
@@ -1304,6 +1306,8 @@ class Scheduler(
             return self._caption_start(job)
         if is_training_job(job):
             return self._training_start(job)
+        if float(job.get("start_retry_at") or 0) > self.clock():
+            return job
         lease = self._lease(job)
         if not lease:
             return self._begin_failure(job, "gpu_lease_missing", "GPU lease is missing")
@@ -1320,6 +1324,12 @@ class Scheduler(
             return self._begin_failure(job, "gpu_execution_prepare_failed", f"Execution registration refused: {exc}")
         execution_id = job["execution_id"]
 
+        # prepare_execution persists this timestamp and reuses the same identity after a restart.
+        colab = self._provider_name(job) == "colab"
+        start_until = float(job.get("execution_started_at", self.clock())) + _START_BUDGET_SECONDS
+        if colab and self.clock() >= start_until:
+            return self._begin_failure(job, "gpu_start_failed", "Colab 启动连接重试时间已耗尽")
+
         def current_loading_job():
             current = self._get("jobs", job["id"], job["owner_id"])
             if current and (
@@ -1330,10 +1340,10 @@ class Scheduler(
                 return current
             return None
 
-        def check_staged_start():
+        def check_start_allowed():
             current = current_loading_job()
             if not current or current.get("cancel_requested") or self._expired(current):
-                raise MCPStartAborted("原图上传或 GPU 执行启动已停止")
+                raise MCPStartAborted("GPU 执行启动已停止")
             now = self.clock()
             claim_until = float(current.get("claim_until") or 0)
             if current.get("claim_token") and claim_until - now < self.config.claim_ttl_seconds / 2:
@@ -1341,10 +1351,10 @@ class Scheduler(
                     if acquired:
                         fresh = current_loading_job()
                         if not fresh or fresh.get("cancel_requested") or self._expired(fresh):
-                            raise MCPStartAborted("原图上传或 GPU 执行启动已停止")
+                            raise MCPStartAborted("GPU 执行启动已停止")
                         self._update("jobs", job["id"], {"claim_until": now + self.config.claim_ttl_seconds}, job["owner_id"])
                     elif claim_until <= now:
-                        raise MCPStartAborted("原图上传的调度占用已失效")
+                        raise MCPStartAborted("GPU 启动的调度占用已失效")
 
         if self._provider_name(job) == "colab" and job.get("creation_fingerprint") and job.get("instance_id"):
             self._update("instances", job["instance_id"], {"creation_runtime": None}, job["owner_id"])
@@ -1356,7 +1366,6 @@ class Scheduler(
             if lease.get("native_bootstrap_job_id") != job["id"]:
                 patch.update(ssh_host_pubkeys=None, native_ready=False)
             lease = self._update("leases", lease["id"], patch, job["owner_id"])
-        staging = False
         try:
             from .model_download_priority import get_model_download_priority
 
@@ -1373,24 +1382,44 @@ class Scheduler(
                 else lease.get("deadline_epoch"),
             }
             executor = self._executor(job)
-            result = executor.start(self._lease_handle(lease), executor_job, execution_id)
+            options = {}
+            if colab and isinstance(executor, MCPGPUExecutor):
+                deadlines = (start_until, executor_job.get("deadline_epoch"), job.get("task_deadline_epoch"))
+                remaining = min(float(d) for d in deadlines if d is not None) - self.clock()
+                options = {"check_allowed": check_start_allowed, "bootstrap_deadline": time.monotonic() + remaining}
+            result = executor.start(self._lease_handle(lease), executor_job, execution_id, **options)
         except Exception as exc:
-            if staging:
-                current = current_loading_job()
-                if current is None:
-                    return self._get("jobs", job["id"], job["owner_id"]) or job
-                if current.get("cancel_requested") or self._expired(current):
-                    return self._advance(current)
-                if isinstance(exc, MCPStartAborted):
-                    return current
-            return self._begin_failure(job, "gpu_start_failed", self._safe_error(exc))
-        current = self._get("jobs", job["id"], job["owner_id"])
-        if current and current.get("cancel_requested") and current.get("error_code") == "CU_BALANCE_FLOOR_REACHED":
-            return current
+            current = current_loading_job()
+            if current is None:
+                return self._get("jobs", job["id"], job["owner_id"]) or job
+            if current.get("cancel_requested") or self._expired(current):
+                return self._advance(current)
+            if isinstance(exc, MCPStartAborted):
+                return current
+            retries = int(current.get("start_retry_count") or 0)
+            if colab and isinstance(exc, MCPTransient) and retries < len(_START_RETRY_DELAYS):
+                retry_at = self.clock() + _START_RETRY_DELAYS[retries]
+                if retry_at < start_until:
+                    logging.getLogger(__name__).warning(
+                        "Colab start retry job=%s execution=%s attempt=%d delay_s=%d",
+                        job["id"], execution_id, retries + 1, _START_RETRY_DELAYS[retries],
+                    )
+                    return self._set_state(
+                        current, "loading",
+                        f"Colab 启动连接中断，等待重试（{retries + 1}/{len(_START_RETRY_DELAYS)}）：{self._safe_error(exc)}",
+                        start_retry_count=retries + 1, start_retry_at=retry_at,
+                    )
+            return self._begin_failure(current, "gpu_start_failed", self._safe_error(exc))
+        current = current_loading_job()
+        if current is None:
+            return self._get("jobs", job["id"], job["owner_id"]) or job
+        if current.get("cancel_requested") or self._expired(current):
+            return self._advance(current)
         if isinstance(result, dict) and result.get("execution_id") not in {None, execution_id}:
             return self._begin_failure(job, "gpu_execution_id_mismatch", "executor changed execution ID")
         job = self._mark_instance("job_busy", job)
-        return self._set_state(job, "running", "GPU execution started")
+        reset = {"start_retry_count": 0, "start_retry_at": 0} if job.get("start_retry_count") else {}
+        return self._set_state(job, "running", "GPU execution started", **reset)
 
     def _note_restored(self, job: dict, lease: dict, timings: dict) -> dict:
         """Remember on the lease which environment the runtime now has, and whether this job reused it."""
@@ -1585,8 +1614,6 @@ class Scheduler(
                 }
                 result = self._executor(job).poll(self._lease_handle(lease), executor_job)
             except Exception as exc:
-                from .mcp import MCPTransient
-
                 if self._provider_name(job) == "colab":
                     from .native import record_runtime_check_hint
 
@@ -2827,10 +2854,10 @@ class Scheduler(
             state = job.get("state")
             if state not in ACTIVE_STATES:
                 continue
-            # Do not repeatedly claim/unclaim a running job sitting in poll backoff unless cancelled or expired.
+            # Backoff must leave the worker available for other jobs and never delay cancellation.
             if (
-                state == "running"
-                and float(job.get("poll_retry_at") or 0) > now
+                state in {"loading", "running"}
+                and float(job.get("start_retry_at" if state == "loading" else "poll_retry_at") or 0) > now
                 and not job.get("cancel_requested")
                 and not self._expired(job)
             ):
