@@ -444,15 +444,15 @@ def _detect_native_slot_conflict(repo, owner: str, *, session=None) -> dict[str,
 
 def _resolve_drive_binding_info(repo, owner: str, account_id: str) -> tuple[str | None, str | None, APIError | None]:
     svc = AccountService(repo, owner)
+    drive_id = svc.resolve_drive_account_id(account_id) or svc.default_account_id(owner)
+    drive_row = repo.get("accounts", drive_id, owner) if drive_id else None
+    drive_alias = (drive_row or {}).get("alias")
     try:
-        drive_acct = svc.resolve_drive_account(account_id)
-        drive_id = drive_acct["id"]
-        drive_alias = drive_acct.get("alias")
-    except Exception:
-        drive_id = None
-        drive_alias = None
-    try:
-        require_drive_account(repo, owner, account_id)
+        resolved_id = require_drive_account(repo, owner, account_id)
+        if resolved_id and resolved_id != drive_id:
+            drive_id = resolved_id
+            drive_row = repo.get("accounts", drive_id, owner)
+            drive_alias = (drive_row or {}).get("alias")
         return drive_id, drive_alias, None
     except APIError as exc:
         return drive_id, drive_alias, exc

@@ -1050,3 +1050,66 @@ def test_http_routes_status_and_standby_retry_inheritance(tmp_path, monkeypatch)
     assert retry_job["allow_allocation_retry"] is False
     assert float(retry_job["hard_deadline_at"]) <= orig_hard_deadline + 0.01
 
+
+def test_delegated_drive_binding_is_resolved_signed_and_pinned(tmp_path, monkeypatch):
+    """Compute account delegating Drive to a dedicated Drive account resolves alias, pins ID, and invalidates candidate on rebind."""
+    _store, repo = _setup_env(tmp_path, monkeypatch)
+    _seed_account(repo, "owner-1", "acc-1", "十五", cli_auth=True, drive_connected=False)
+    _seed_account(repo, "owner-1", "acc-drive", "drive账号", cli_auth=False, drive_connected=True)
+    _seed_account(repo, "owner-1", "acc-drive-2", "备用drive", cli_auth=False, drive_connected=True)
+    repo.update("accounts", "acc-1", {"drive_account_id": "acc-drive"}, "owner-1")
+
+    upstream = FakeUpstream()
+    upstream.assignments = [upstream.make_assignment("gpu-l4-s-delegated-drv01")]
+    _bind_upstream(monkeypatch, upstream)
+
+    disc = native_external_adoption.discover_external_runtimes(repo, "owner-1", "acc-1")
+    assert disc["drive_account_id"] == "acc-drive"
+    assert disc["drive_account_alias"] == "drive账号"
+    assert len(disc["items"]) == 1 and disc["items"][0]["eligible"] is True
+    cid = disc["items"][0]["candidate_id"]
+
+    # Rebinding Drive after discovery must invalidate the signed candidate with 409 CANDIDATE_STALE
+    repo.update("accounts", "acc-1", {"drive_account_id": "acc-drive-2"}, "owner-1")
+    with pytest.raises(APIError) as exc_stale:
+        native_external_adoption.adopt_external_runtime(
+            repo,
+            "owner-1",
+            {
+                "account_id": "acc-1",
+                "candidate_id": cid,
+                "confirm_full_control": True,
+                "retain_idle_minutes": 30,
+                "max_runtime_minutes": 120,
+            },
+            "delegated-rebind-stale",
+            http_client_factory=upstream.make_client,
+        )
+    assert exc_stale.value.status == 409
+    assert exc_stale.value.code == "CANDIDATE_STALE"
+
+    # Re-discover with acc-drive and adopt: job, instance, and lease must all pin acc-drive
+    repo.update("accounts", "acc-1", {"drive_account_id": "acc-drive"}, "owner-1")
+    disc2 = native_external_adoption.discover_external_runtimes(repo, "owner-1", "acc-1")
+    cid2 = disc2["items"][0]["candidate_id"]
+    adopted = native_external_adoption.adopt_external_runtime(
+        repo,
+        "owner-1",
+        {
+            "account_id": "acc-1",
+            "candidate_id": cid2,
+            "confirm_full_control": True,
+            "retain_idle_minutes": 30,
+            "max_runtime_minutes": 120,
+        },
+        "delegated-adopt-ok",
+        http_client_factory=upstream.make_client,
+    )
+    job = repo.get("jobs", adopted["job_id"], "owner-1")
+    inst = repo.get("instances", adopted["instance_id"], "owner-1")
+    lease = repo.get("leases", job["lease_id"], "owner-1")
+    for rec in (job, inst, lease):
+        assert rec["drive_account_id"] == "acc-drive"
+        assert rec["native_drive_account_id"] == "acc-drive"
+
+
