@@ -313,6 +313,7 @@ class InstanceService:
         "auth_lost_at", "remote_delete_unconfirmed", "auth_loss_acknowledged_at",
         "active_mode", "training_active", "actual_spec", "soft_deadline_epoch",
         "fizgig_session_id", "train_run_id", "suspended_fizgig_session_id",
+        "runtime_origin", "adopted_at", "adopted_endpoint_hint",
     }
 
     def __init__(self, repo, clock=time.time, config=None):
@@ -371,7 +372,7 @@ class InstanceService:
         values = {"data": copy.deepcopy(payload), "version": expected + 1, "updated_at": self._utcnow()}
         if state is not None:
             values["state"] = state
-        for field in ("account_id", "instance_id", "current_job_id"):
+        for field in ("account_id", "instance_id", "current_job_id", "adopted_endpoint_key"):
             if hasattr(type(row), field) and field in payload:
                 values[field] = payload[field]
         stmt = update(type(row)).where(type(row).id == row.id, type(row).version == expected).values(**values)
@@ -2653,6 +2654,7 @@ class InstanceService:
             "model_storage": native_storage,
             "comfy_commit": (((boot_job or {}).get("snapshot") or {}).get("manifest") or {}).get("comfy_commit"),
             "plugin_generation": ((boot_job or {}).get("snapshot") or {}).get("native_plugin_generation"),
+            "runtime_origin": inst_data_before.get("runtime_origin") or lease_data_before.get("runtime_origin"),
         }
 
         evidence = {
@@ -2669,7 +2671,7 @@ class InstanceService:
         self._set(lease, {
             **lease_data_before, **remote, "state": "deleted", "provider_runtime_delete_evidence": evidence,
             "native_remote_deleted_verified_at": checked_at if binding.get("native_comfy") else None,
-            "cleanup_next_epoch": 0, "last_seen": checked_at,
+            "cleanup_next_epoch": 0, "last_seen": checked_at, "adopted_endpoint_key": None,
         }, state="deleted", session=session)
         archived_inst_payload = {
             **inst_data_before, **remote, "state": "deleted", "runtime_deleted": True, "budget_reserved": 0.0,

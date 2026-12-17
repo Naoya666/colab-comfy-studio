@@ -104,6 +104,8 @@ AI-Studio/<owner>/
 
 ## 6. 会话生命周期、保活与自动恢复
 
+设计草案（尚未上线）见[手动接管外部 Colab 实例](specs/NATIVE_COMFYUI_EXTERNAL_RUNTIME_ADOPTION.md)，包含从浏览器开卡到 Studio 完全接管的实施步骤和实机验收清单。
+
 - **灵活超时控制与统一停机排空**：启动时可自定义任意正整数分钟的「空闲回收时间」（默认 `NATIVE_COMFY_IDLE_MINUTES=120`）与「会话上限时间」（默认 `NATIVE_COMFY_MAX_RUNTIME_MINUTES=720`）。回收判定综合检查 `/queue`、ComfyUI-Manager 安装队列、模型预热活动、Drive API 同步守护队列（`127.0.0.1:5573`）与持久目录写句柄；所有正常停止、闲置到期、CU 软熔断与域转移路径统一经 `ensure_native_drained()` 先止新写并保持通道在线完成 `/studio_native/sync/drain` 确认 0 待传 0 错误后才关闭 SSH 并释放 GPU，排空失败则 Fail-Closed 转入 `quarantined` 保护隔离。
 - **CU 熔断联动**：触及今日总上限（温和熔断）时会话进入排空模式等待既有队列与同步完成后平滑释放；触及账号余额底线（强制熔断）时执行有界快速排空后优先止损释放。
 - **L0–L3 保活与恢复**：

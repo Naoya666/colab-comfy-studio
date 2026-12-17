@@ -381,6 +381,8 @@ class SchedulerCoreMixin:
             )
             is_l3_candidate = (
                 cfg.enabled
+                and instance.get("runtime_origin") != "external_adopted"
+                and lease.get("runtime_origin") != "external_adopted"
                 and not instance.get("auth_lost_at")
                 and not instance.get("native_bootstrap_failed")
                 and pool == POOL_NATIVE

@@ -887,6 +887,10 @@ def on_runtime_reclaimed_in_tx(
     cfg = RecoveryConfig.from_env()
     if not cfg.enabled:
         return None
+    if snapshot.get("runtime_origin") == "external_adopted":
+        # External adopted runtimes are strictly bound to their user-selected VM;
+        # never auto-allocate a successor VM or switch accounts on reclamation.
+        return None
 
     owner_id = str(snapshot["owner_id"])
     instance_id = str(snapshot["instance_id"])

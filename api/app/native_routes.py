@@ -24,6 +24,7 @@ from .gpu import (
     allocation_retry,
     native,
     native_config,
+    native_external_adoption,
     native_form,
     native_output_attribution,
     native_presets,
@@ -848,6 +849,9 @@ def _load_status_snapshot(repo, owner_id: str):
                 "idle_deadline_at": idle_deadline,
                 "remaining_seconds": max(0, int(round(float(idle_deadline) - now))) if idle_deadline is not None else None,
                 "error": lease_instance.get("native_bootstrap_error") or (job or {}).get("error_message"),
+                "runtime_origin": lease_instance.get("runtime_origin") or lease.get("runtime_origin"),
+                "adopted_at": lease_instance.get("adopted_at") or lease.get("adopted_at"),
+                "adopted_endpoint_hint": lease_instance.get("adopted_endpoint_hint") or lease.get("adopted_endpoint_hint"),
             }
 
     job_events = (
@@ -1037,7 +1041,39 @@ async def status(request: Request, user=Depends(current_user)):
     configured = ncfg.tunnel_configured or (
         ncfg.connection_mode == native.CLOUDFLARE and not ncfg.has_db_override and ncfg.any_configured
     )
+    runtime_origin = (
+        (lease or {}).get("runtime_origin")
+        or (instance or {}).get("runtime_origin")
+        or (job or {}).get("runtime_origin")
+    )
+    adopted_at = (
+        (lease or {}).get("adopted_at")
+        or (instance or {}).get("adopted_at")
+        or (job or {}).get("adopted_at")
+    )
+    adopted_endpoint_hint = (
+        (lease or {}).get("adopted_endpoint_hint")
+        or (instance or {}).get("adopted_endpoint_hint")
+        or (job or {}).get("adopted_endpoint_hint")
+    )
+    inst_state = (instance or {}).get("state")
+    release_unverified = bool(
+        (
+            inst_state in {"releasing", "deleting", "cleanup_pending", "quarantined"}
+            and not (instance or {}).get("runtime_deleted")
+        )
+        or (
+            (job or {}).get("state") in {"cleaning_up", "cleanup_pending"}
+            and not (instance or {}).get("runtime_deleted")
+        )
+        or bool((instance or {}).get("remote_delete_unconfirmed"))
+    )
     return ok({"configured": configured,
+               "external_adoption_enabled": native_external_adoption.external_adoption_enabled(),
+               "runtime_origin": runtime_origin,
+               "adopted_at": adopted_at,
+               "adopted_endpoint_hint": adopted_endpoint_hint,
+               "release_unverified": release_unverified,
                "tunnel_configured": ncfg.tunnel_configured,
                "connection_configured": ncfg.tunnel_configured,
                "connection_mode": ncfg.connection_mode,
@@ -1089,6 +1125,37 @@ def start(body: dict, request: Request, user=Depends(current_user)):
         raise APIError("NATIVE_INPUT", "不支持的启动参数", 422)
     job = native.admit(request.app.state.repo, user["id"], body, request.headers.get("Idempotency-Key"))
     return ok({"job_id": job["id"], "state": job["state"], "warnings": job.get("warnings") or []}, request, 202)
+
+
+@router.get("/external-runtimes")
+async def list_external_runtimes(
+    request: Request,
+    account_id: str = Query(..., min_length=1),
+    user=Depends(current_user),
+):
+    result = await asyncio.to_thread(
+        native_external_adoption.discover_external_runtimes,
+        request.app.state.repo,
+        user["id"],
+        account_id,
+    )
+    response = ok(result, request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.post("/adopt", status_code=202)
+async def adopt_external_runtime(body: dict, request: Request, user=Depends(current_user)):
+    result = await asyncio.to_thread(
+        native_external_adoption.adopt_external_runtime,
+        request.app.state.repo,
+        user["id"],
+        body,
+        request.headers.get("Idempotency-Key"),
+    )
+    response = ok(result, request, 202)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _local_lease(request, owner):

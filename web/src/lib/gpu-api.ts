@@ -589,6 +589,9 @@ export interface GpuInstanceSummary {
   retention_mode?: RetentionMode | string | null;
   retain_idle_minutes?: number | null;
   manual_stop_requested?: boolean;
+  runtime_origin?: string | null;
+  adopted_at?: string | null;
+  adopted_endpoint_hint?: string | null;
   created_at?: string;
   updated_at?: string;
   last_seen_at?: string | null;
@@ -2121,6 +2124,48 @@ export const freeNativeMemory = (options?: { unload_models?: boolean; free_memor
       free_memory: options?.free_memory ?? true,
     }),
   }, 30_000);
+
+export interface NativeAdoptRequest {
+  account_id: string;
+  candidate_id: string;
+  confirm_full_control: true;
+  retain_idle_minutes: number;
+  max_runtime_minutes: number;
+  model_storage_mode: 'local';
+  cache_gb: number;
+  cache_max_age_minutes: number;
+  plugin_generation?: string | null;
+}
+
+export interface NativeAdoptResponse {
+  job_id: string;
+  instance_id: string | null;
+  state: string;
+  adopted_at: string | null;
+  runtime_origin: string;
+  endpoint_hint: string | null;
+}
+
+export const listExternalNativeRuntimes = (accountId: string, signal?: AbortSignal) =>
+  apiFetch<import('./native-external-adoption').ExternalRuntimesResponse>(
+    `/api/gpu/native/external-runtimes?account_id=${encodeURIComponent(accountId)}`,
+    { method: 'GET', cache: 'no-store', signal },
+    25_000,
+  );
+
+export const adoptExternalNativeRuntime = (
+  payload: NativeAdoptRequest,
+  idempotencyKey: string,
+) =>
+  apiFetch<NativeAdoptResponse>(
+    '/api/gpu/native/adopt',
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify(payload),
+    },
+    35_000,
+  );
 
 export type NativeOutputOrigin = 'create' | 'canvas' | 'external';
 export type NativeOutputOriginBucket = NativeOutputOrigin | 'unknown';

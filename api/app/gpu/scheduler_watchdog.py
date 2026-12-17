@@ -121,7 +121,12 @@ class SchedulerWatchdogMixin:
                         owner_id, lease["id"], instance_id, token, self.clock(),
                         confirmed=True, error=error, attempts=attempts,
                     ))
-                self._update("leases", lease["id"], {"state": "deleted", "last_seen": self.clock()}, owner_id)
+                self._update(
+                    "leases",
+                    lease["id"],
+                    {"state": "deleted", "last_seen": self.clock(), "adopted_endpoint_key": None},
+                    owner_id,
+                )
                 return True
             fresh_lease = self._get("leases", lease["id"], owner_id) or lease
             next_retry, _ = self._cleanup_retry_next_epoch(fresh_lease, attempts)

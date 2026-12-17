@@ -913,6 +913,17 @@ class MCPGPUExecutor:
         t_start = time.monotonic()
         proxy_url, proxy_token = self._refresh_tunnel_proxy(lease)
         refresh_s = time.monotonic() - t_start
+        requires_dedicated = bool(
+            lease.get("dedicated_kernel_required")
+            or lease.get("runtime_origin") == "external_adopted"
+        )
+        if requires_dedicated:
+            from .native_ssh import proxy_host
+
+            try:
+                proxy_host(proxy_url)
+            except (ValueError, TypeError) as exc:
+                raise MCPError("Colab 代理主机不在受信任白名单内") from exc
         auth_params = {"colab-runtime-proxy-token": proxy_token, "authuser": "0"}
         headers = {
             "Accept": "application/json",
@@ -938,14 +949,16 @@ class MCPGPUExecutor:
                     elif r.status_code >= 400:
                         raise MCPTransient(f"Colab kernel inspect HTTP {r.status_code}")
                 if not kid:
-                    phase = "list"
-                    rk = self.client.get(
-                        f"{proxy_url}/api/kernels",
-                        headers=headers,
-                        params=auth_params,
-                        timeout=bounded(http_timeout),
-                    )
-                    existing = rk.json() if rk.status_code == 200 else None
+                    existing = None
+                    if not requires_dedicated:
+                        phase = "list"
+                        rk = self.client.get(
+                            f"{proxy_url}/api/kernels",
+                            headers=headers,
+                            params=auth_params,
+                            timeout=bounded(http_timeout),
+                        )
+                        existing = rk.json() if rk.status_code == 200 else None
                     if isinstance(existing, list) and existing:
                         kid = existing[0].get("id")
                     else:

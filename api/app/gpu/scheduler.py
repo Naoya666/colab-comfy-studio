@@ -568,6 +568,14 @@ class Scheduler(
         if lease.get("handle"):
             ccu.open_instance_session(self.store, job, lease, job.get("started_epoch") or lease.get("create_started") or self.clock())
             return self._set_state(job, "preparing", "GPU runtime allocation recovered")
+        from .native_external_adoption import is_external_adopted
+
+        if is_external_adopted(job) or is_external_adopted(lease):
+            return self._begin_failure(
+                job,
+                "external_adopted_allocation_forbidden",
+                "外部接管任务缺失有效租约，已停止并禁止重新申请 GPU",
+            )
         if lease.get("create_in_flight") or (
             lease.get("tunnel_post_sent")
             and not lease.get("allocation_reconciliation")
@@ -1143,7 +1151,20 @@ class Scheduler(
         return self._begin_failure(job, code, str(exc))
 
     def _prepare(self, job: dict) -> dict:
+        from .native_external_adoption import is_external_adopted
+
         lease = self._lease(job)
+        if is_external_adopted(job) and (
+            not lease
+            or not lease.get("handle")
+            or not lease.get("tunnel_endpoint")
+            or lease.get("state") == "deleted"
+        ):
+            return self._begin_failure(
+                job,
+                "external_adopted_lease_missing",
+                "外部接管任务缺失有效租约，已停止并禁止重新开卡",
+            )
         if not lease or not lease.get("handle"):
             return self._begin_failure(job, "gpu_lease_missing", "GPU lease is missing")
         try:
@@ -2536,7 +2557,8 @@ class Scheduler(
             lease["id"],
             {"state": "deleted", "delete_attempts": attempts, "last_seen": self.clock(),
              "remote_deleted": True, "remote_deleted_at": self.clock(),
-             "remote_delete_source": delete_source},
+             "remote_delete_source": delete_source,
+             "adopted_endpoint_key": None},
             job.get("owner_id"),
         )
         self._record_usage(job, lease, self.clock())

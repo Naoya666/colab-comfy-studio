@@ -659,10 +659,13 @@ class _borrow:
         pass
 
 
-def _validate_admit_request(repo, owner, body, key, *, connection_mode=None):
+def validate_common_native_options(repo, owner, body, key, *, connection_mode=None):
+    """Shared input validation for normal native start and external runtime adoption."""
     cfg = GpuConfig.from_env()
-    timeouts = {"retain_idle_minutes": settings.native_comfy_idle_minutes,
-                "max_runtime_minutes": settings.native_comfy_max_runtime_minutes}
+    timeouts = {
+        "retain_idle_minutes": settings.native_comfy_idle_minutes,
+        "max_runtime_minutes": settings.native_comfy_max_runtime_minutes,
+    }
     for field in timeouts:
         value = body.get(field, timeouts[field])
         if type(value) is not int or not 1 <= value <= 153722867:
@@ -686,11 +689,36 @@ def _validate_admit_request(repo, owner, body, key, *, connection_mode=None):
     commit = ncfg.native_comfy_commit
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise APIError("NATIVE_CONFIG", "NATIVE_COMFY_COMMIT 必须锁定 40 位官方提交", 503)
-    if not key or len(key) > 200:
+    if not isinstance(key, str) or not key or len(key) > 200:
         raise APIError("IDEMPOTENCY_REQUIRED", "必须提供固定幂等键", 422)
     generation = body.get("plugin_generation")
     if generation is not None and (not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation)):
         raise APIError("NATIVE_INPUT", "plugin_generation 必须为历史清单的 64 位 SHA256", 422)
+    return cfg, timeouts, storage, commit, generation, ncfg.connection_mode
+
+
+def build_native_snapshot(*, mode: str, commit: str, canonical_spec_key: dict, plugin_generation: str | None = None, runtime_origin: str | None = None) -> dict:
+    snapshot = {
+        "native_comfy": True,
+        "native_connection_mode": mode,
+        "native_plugin_generation": plugin_generation,
+        "bound_graph": {},
+        "manifest": {
+            "reviewed": True,
+            "state": "published",
+            "comfy_commit": commit,
+            "compute_spec": canonical_spec_key,
+        },
+    }
+    if runtime_origin:
+        snapshot["runtime_origin"] = runtime_origin
+    return snapshot
+
+
+def _validate_admit_request(repo, owner, body, key, *, connection_mode=None):
+    cfg, timeouts, storage, commit, _generation, mode = validate_common_native_options(
+        repo, owner, body, key, connection_mode=connection_mode
+    )
     raw_account = body.get("account_id")
     if raw_account is None or raw_account == "":
         account = None
@@ -710,7 +738,7 @@ def _validate_admit_request(repo, owner, body, key, *, connection_mode=None):
         raise APIError("NATIVE_INPUT", str(exc), 422) from exc
     if not isinstance(body.get("spec"), dict):
         raise APIError("NATIVE_INPUT", "请选择 GPU 规格", 422)
-    return cfg, timeouts, storage, commit, account, account_strategy, ncfg.connection_mode
+    return cfg, timeouts, storage, commit, account, account_strategy, mode
 
 
 def _admit_locked(
@@ -966,14 +994,27 @@ def _admit_locked(
     raw = {"kind": "native-comfy", **body}
     job, _ = repo.create_job(owner, raw, key)
     now_admit = time.time()
+    standby_origin = (
+        standby_retry_instance.get("runtime_origin")
+        if isinstance(standby_retry_instance, dict)
+        else None
+    )
+    is_adopted_standby = standby_origin == "external_adopted"
     new_hard_deadline = now_admit + timeouts["max_runtime_minutes"] * 60
+    if is_adopted_standby and standby_retry_instance.get("hard_deadline_at") is not None:
+        new_hard_deadline = min(new_hard_deadline, float(standby_retry_instance["hard_deadline_at"]))
     policy = {"provider": "colab", "lifecycle": "retain", "account_id": account, "native_connection_mode": mode,
+              **({"runtime_origin": standby_origin} if is_adopted_standby else {}),
               **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),
               **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
               **timeouts, **storage}
     patch = {
         **({"native_api_key_id": api_key_id} if api_key_id else {}),
         **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
+        **({"runtime_origin": standby_origin,
+            "adopted_at": standby_retry_instance.get("adopted_at"),
+            "adopted_endpoint_hint": standby_retry_instance.get("adopted_endpoint_hint"),
+            "allow_allocation_retry": False} if is_adopted_standby else {}),
         "instance_pool": "native",
         "native_request_hash": digest(body), "project_id": None, "provider": "colab",
         "account_id": account, "requested_account_id": account,
@@ -992,9 +1033,13 @@ def _admit_locked(
         "deadline_epoch": new_hard_deadline,
         "native_session_deadline_epoch": new_hard_deadline,
         "estimated_units": None,
-        "snapshot": {"native_comfy": True, "native_connection_mode": mode, "native_plugin_generation": body.get("plugin_generation"), "bound_graph": {},
-                     "manifest": {"reviewed": True, "state": "published", "comfy_commit": commit,
-                                  "compute_spec": canonical_spec_key}},
+        "snapshot": build_native_snapshot(
+            mode=mode,
+            commit=commit,
+            canonical_spec_key=canonical_spec_key,
+            plugin_generation=body.get("plugin_generation"),
+            runtime_origin=standby_origin if is_adopted_standby else None,
+        ),
     }
     if isinstance(extra_job_fields, dict):
         patch.update(extra_job_fields)
@@ -1912,7 +1957,18 @@ def ensure_native_drained(
     ):
         return "allow"
     if not fresh_lease.get("native_ready") and not fresh_lease.get("native_draining"):
-        return "allow"
+        sync_state = fresh_lease.get("native_drive_sync")
+        sync_potentially_dirty = bool(
+            isinstance(sync_state, dict)
+            and (
+                int(sync_state.get("pending_files") or 0) > 0
+                or int(sync_state.get("in_flight_files") or 0) > 0
+                or int(sync_state.get("errored_files") or 0) > 0
+                or sync_state.get("state") in {"syncing", "degraded", "error", "unknown"}
+            )
+        )
+        if not sync_potentially_dirty:
+            return "allow"
 
     # Already confirmed drained.
     if fresh_lease.get("native_sync_drained_at"):

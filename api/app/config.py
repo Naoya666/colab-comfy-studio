@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     native_comfy_download_segment_mb: int = Field(default=32, ge=4, le=128)
     native_comfy_download_min_parallel_mb: int = Field(default=32, ge=1, le=1024)
     native_comfy_max_upload_mb: int = Field(default=2048, ge=1)
+    native_external_adoption_enabled: bool = False
     gpu_auto_recovery_enabled: bool = False
     gpu_auto_recovery_max_rounds: int = Field(default=3, ge=1, le=10)
     gpu_auto_recovery_min_remaining_minutes: int = Field(default=15, ge=1)

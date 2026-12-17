@@ -319,6 +319,14 @@ def is_retry_eligible_job(job: Mapping[str, Any]) -> bool:
         return False
     if job.get("recovery_plan_id"):
         return False
+    if job.get("allow_allocation_retry") is False:
+        return False
+    if (
+        job.get("runtime_origin") == "external_adopted"
+        or policy.get("runtime_origin") == "external_adopted"
+        or (job.get("snapshot") or {}).get("runtime_origin") == "external_adopted"
+    ):
+        return False
     if job.get("cancel_requested"):
         return False
     if job.get("allocation_confirmed_ready") is True:
@@ -1146,6 +1154,8 @@ def maybe_defer_allocation_retry(
     ``waiting_for_capacity`` for its next retry attempt, or return ``None`` to finalize failure.
     """
     if not is_retry_eligible_job(job):
+        return None
+    if isinstance(lease, Mapping) and lease.get("runtime_origin") == "external_adopted":
         return None
     owner_id = job.get("owner_id")
     if not owner_id:

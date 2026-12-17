@@ -58,6 +58,16 @@ class GpuLeaseRow(CommonMixin, Base):
     __tablename__ = "gpu_leases"
     account_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
     instance_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    adopted_endpoint_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    __table_args__ = (
+        Index(
+            "uq_gpu_leases_adopted_endpoint_key",
+            "adopted_endpoint_key",
+            unique=True,
+            sqlite_where=text("adopted_endpoint_key IS NOT NULL"),
+            postgresql_where=text("adopted_endpoint_key IS NOT NULL"),
+        ),
+    )
 
 
 class GpuEventRow(CommonMixin, Base):
@@ -237,6 +247,17 @@ def _initialize_schema(store: Store) -> None:
                     text(
                         "CREATE UNIQUE INDEX IF NOT EXISTS uq_gpu_instances_owner_current_job "
                         "ON gpu_instances (owner_id, current_job_id)"
+                    )
+                )
+                lease_cols = {column["name"] for column in inspector.get_columns("gpu_leases")}
+                if "adopted_endpoint_key" not in lease_cols:
+                    connection.execute(
+                        text("ALTER TABLE gpu_leases ADD COLUMN adopted_endpoint_key VARCHAR(128)")
+                    )
+                connection.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_gpu_leases_adopted_endpoint_key "
+                        "ON gpu_leases (adopted_endpoint_key) WHERE adopted_endpoint_key IS NOT NULL"
                     )
                 )
                 for index_ddl in (
@@ -493,7 +514,7 @@ class Repository:
         # v0.2 stores identity in typed columns as well as JSON.  Old rows may
         # have only the typed value after Alembic 0003; expose and reconcile it
         # at the repository boundary instead of silently dropping ownership.
-        for field in ("account_id", "instance_id", "current_job_id", "local_date"):
+        for field in ("account_id", "instance_id", "current_job_id", "local_date", "adopted_endpoint_key"):
             if hasattr(row, field):
                 value = getattr(row, field)
                 if value is not None:
@@ -529,7 +550,7 @@ class Repository:
             "created_at": utcnow(),
             "updated_at": utcnow(),
         }
-        for field in ("account_id", "instance_id", "current_job_id", "local_date"):
+        for field in ("account_id", "instance_id", "current_job_id", "local_date", "adopted_endpoint_key"):
             if hasattr(model, field) and field in payload:
                 kwargs[field] = payload[field]
         if model is GpuJobRow:
@@ -826,7 +847,7 @@ class Repository:
                 raise KeyError(id)
             changes = copy.deepcopy(dict(patch))
             row.data = {**(row.data or {}), **changes}
-            for field in ("account_id", "instance_id", "current_job_id", "local_date"):
+            for field in ("account_id", "instance_id", "current_job_id", "local_date", "adopted_endpoint_key"):
                 if hasattr(model, field) and field in changes:
                     setattr(row, field, changes[field])
             if "state" in changes:
@@ -1249,8 +1270,10 @@ class Repository:
                         state='deleted', last_seen=now, cleanup_claim_token=None,
                         remote_deleted=True, remote_deleted_at=now,
                         remote_delete_source='orphan_cleanup_provider_confirmation',
+                        adopted_endpoint_key=None,
                     )
                     lease.state = 'deleted'
+                    lease.adopted_endpoint_key = None
                 else:
                     if isinstance(error, dict):
                         try:

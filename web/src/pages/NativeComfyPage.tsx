@@ -38,6 +38,7 @@ import { formatRateSourceTag } from '../lib/rate-format';
 import { normalizeGpuSpecKey } from '../lib/gpu-spec-order';
 import { WorkflowGpuSelection } from '../components/WorkflowGpuSelection';
 import { NativeModelSettings, type ModelStorage } from '../components/NativeModelSettings';
+import { NativeExternalAdoptionPanel } from '../components/NativeExternalAdoptionPanel';
 import { DriveSyncStatusCard } from '../components/DriveSyncStatusCard';
 import { NativeModelPreparation } from '../components/NativeModelPreparation';
 import { NativeLocalStorageDialog } from '../components/NativeLocalStorageDialog';
@@ -155,6 +156,11 @@ type RestartPhase = 'checking' | 'syncing' | 'rebooting' | 'recovering' | 'succe
 type NativeRestart = NativeRestartInfo & { created_at?: number; completed_at?: number };
 type NativeEvent = { state?: string; message?: string; created_at?: string };
 type NativeStatus = {
+  external_adoption_enabled?: boolean;
+  runtime_origin?: string | null;
+  adopted_at?: string | null;
+  adopted_endpoint_hint?: string | null;
+  release_unverified?: boolean;
   connection_mode?: NativeConnectionMode;
   active_connection_mode?: NativeConnectionMode | null;
   native_ssh_account_eligibility?: NativeAccountEligibility | null;
@@ -198,6 +204,9 @@ type NativeStatus = {
     idle_deadline_at?: number | null;
     remaining_seconds?: number | null;
     error?: string | null;
+    runtime_origin?: string | null;
+    adopted_at?: string | null;
+    adopted_endpoint_hint?: string | null;
   } | null;
   transferring_in?: {
     instance_id: string;
@@ -382,6 +391,8 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
   const [storage, setStorage] = useState<ModelStorage | undefined>(() => initialPrefs.storage);
   const [idleMinutes, setIdleMinutes] = useState(() => initialPrefs.idleMinutes ?? '');
   const [runtimeMinutes, setRuntimeMinutes] = useState(() => initialPrefs.runtimeMinutes ?? '');
+  const [startMode, setStartMode] = useState<'normal' | 'adopt'>('normal');
+  const [stoppingStandby, setStoppingStandby] = useState(false);
   const [wizardRequest, setWizardRequest] = useState<{ seq: number; step?: 1 | 2 | 3 | 4 | 5 } | null>(null);
   const timeoutsInitialized = useRef(Boolean(initialPrefs.storage && initialPrefs.idleMinutes && initialPrefs.runtimeMinutes));
   const isSsh = status?.connection_mode === 'native_ssh';
@@ -835,6 +846,56 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
   const openSetupWizard = useCallback((step?: 1 | 2 | 3 | 4 | 5) => {
     setWizardRequest(current => ({ seq: (current?.seq || 0) + 1, step }));
   }, []);
+  const handleStopStandby = useCallback(async (instanceId: string) => {
+    if (!instanceId || stoppingStandby) return;
+    setStoppingStandby(true);
+    setError('');
+    try {
+      await apiFetch(`/api/gpu/instances/${encodeURIComponent(instanceId)}/stop`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': `native-standby-stop:${instanceId}` },
+        body: JSON.stringify({ confirmed: true }),
+      });
+      refreshStatusNow();
+    } catch (cause) {
+      setError(apiMessage(cause));
+    } finally {
+      setStoppingStandby(false);
+    }
+  }, [stoppingStandby, refreshStatusNow]);
+
+  const isExternalAdopted = Boolean(
+    status?.runtime_origin === 'external_adopted' || instance?.runtime_origin === 'external_adopted',
+  );
+  const adoptedEndpointHint = status?.adopted_endpoint_hint || instance?.adopted_endpoint_hint || null;
+  const externalSlotConflict = useMemo(() => {
+    if (recoveryPlan && recoveryInProgress) {
+      return {
+        code: 'NATIVE_ACTIVE',
+        message: '原生 ComfyUI 自动恢复计划正在推进中，请先取消自动恢复后再接管外部实例。',
+        action: 'cancel_recovery' as const,
+        plan_id: recoveryPlan.plan_id,
+      };
+    }
+    if (standbyInstance) {
+      return {
+        code: 'NATIVE_ACTIVE',
+        message: '原生域已有启动失败待命实例，请先原地重试或停止释放该待命卡后再接管外部实例。',
+        action: 'stop_standby' as const,
+        instance_id: standbyInstance.instance_id,
+      };
+    }
+    if (status?.release_unverified) {
+      return {
+        code: 'NATIVE_ACTIVE',
+        message: '上一原生实例的释放尚未完成远端核对，请等待释放确认后再接管外部实例。',
+        action: 'instances' as const,
+        instance_id: status.instance_id || null,
+      };
+    }
+    return null;
+  }, [recoveryPlan, recoveryInProgress, standbyInstance, status?.release_unverified, status?.instance_id]);
+
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const webUiReady = status?.web_ui_configured !== false;
   if (workspaceOpen) {
@@ -906,19 +967,51 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
         <button type="button" className="button" onClick={() => openSetupWizard(1)}>连接配置</button>
       </div>
     )}
+    {status?.release_unverified && !status?.ready && (
+      <div className={styles.recoveryBanner} data-tone="warn" role="alert" aria-label="释放待确认提示">
+        <div className={styles.recoveryBannerBody}>
+          <div className={styles.recoveryBannerTitle}>
+            <strong>释放待确认，Colab 可能仍在计费</strong>
+          </div>
+          <p className="muted small">
+            Studio 正在核对远端释放或处于隔离保护状态，确认前请勿重复创建或假定已停止计费。
+          </p>
+        </div>
+        {onOpenCompute && (
+          <button type="button" className="button secondary" onClick={() => onOpenCompute()}>
+            查看清理进度
+          </button>
+        )}
+      </div>
+    )}
     {standbyInstance && !status?.ready && (
       <div className={styles.recoveryBanner} data-tone="warn" role="alert" aria-label="原生启动失败待命提示">
         <div className={styles.recoveryBannerBody}>
           <div className={styles.recoveryBannerTitle}>
             <strong>上次原生 ComfyUI 启动失败，底层 GPU 处于 10 分钟安全待命（剩余约 {Math.floor(standbyRemainingSec / 60)} 分 {standbyRemainingSec % 60} 秒）</strong>
+            {standbyInstance.runtime_origin === 'external_adopted' && (
+              <span className={styles.adoptedOriginBadge}>
+                外部接管 · 完全管理{standbyInstance.adopted_endpoint_hint ? `（${standbyInstance.adopted_endpoint_hint}）` : ''}
+              </span>
+            )}
           </div>
           <p className="muted small">
             {standbyInstance.gpu_reported ? `当前待命显卡：${standbyInstance.gpu_reported} · ` : ''}
             失败原因：{standbyInstance.error || '原生 ComfyUI 启动失败'}
           </p>
           <p className="muted small">
-            你可以直接调整下方存储或超时参数后点击「原地重试启动（复用原卡）」，或前往监控页释放该实例。超时未操作将自动释放。
+            你可以直接调整下方存储或超时参数后点击「原地重试启动（复用原卡）」，或立即停止释放该实例。超时未操作将自动释放。
           </p>
+        </div>
+        <div className="actions">
+          <button
+            type="button"
+            className="button secondary"
+            disabled={stoppingStandby}
+            onClick={() => void handleStopStandby(standbyInstance.instance_id)}
+          >
+            {stoppingStandby ? '正在停止…' : '立即停止'}
+          </button>
         </div>
       </div>
     )}
@@ -943,6 +1036,11 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
             <strong className={styles.nativeOverviewValue}>
               {instance?.gpu_reported || status?.gpu_reported || scheduledSession?.gpu_label || '型号待确认'}
             </strong>
+            {isExternalAdopted && (
+              <span className={styles.adoptedOriginBadge}>
+                外部接管 · 完全管理{adoptedEndpointHint ? ` · ${adoptedEndpointHint}` : ''}
+              </span>
+            )}
             <span className={styles.nativeOverviewSub}>
               {effective ? '本地模型模式 · Drive API 同步' : '与 Studio 共用 GPU'}
             </span>
@@ -1321,74 +1419,138 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
             }}
           />
         </> : <>
-          <label className="field">Google 账号<select
-            value={effectiveAccount ? effectiveAccount : encodeAccountSelectValue(null, accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY)}
-            onChange={e => {
-              const decoded = decodeAccountSelectValue(e.target.value, accountStrategy);
-              setAccount(decoded.accountId || '');
-              if (!decoded.accountId) setAccountStrategy(decoded.strategy);
-              key.current = crypto.randomUUID();
-            }}
-          >
-            <AccountSelectOptions
-              accounts={(isSsh ? accounts.filter(a => !a.archived) : eligibleAccounts).map(a => {
-                const sshDisabled = isSsh && !sshEligibility?.[a.account_id]?.eligible;
-                const specReason = accountAllowsNativeSpec(a) ? undefined : accountAllocationDisabledReason(a, spec);
-                return {
-                  ...a,
-                  keyId: a.account_id,
-                  disabled: sshDisabled || Boolean(specReason),
-                  statusSuffix: sshDisabled
-                    ? nativeAccountReason(sshEligibility?.[a.account_id]?.reason_code)
-                    : specReason,
-                };
-              })}
-              eligibleCount={selectableAccounts.length}
-              selectedAccountId={effectiveAccount || null}
-              selectedStrategy={accountStrategy}
-              defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
-              balances={usage?.accounts}
-              forceShowAutoOption={!effectiveAccount && selectableAccounts.length === 0}
-            />
-          </select></label>
-          {isAutoAccount && showAutoStrategies && (
-            <p className="muted small">
-              {ACCOUNT_STRATEGY_OPTIONS.find(item => item.value === accountStrategy)?.shortHint}
-            </p>
+          {status?.external_adoption_enabled && (
+            <div className={styles.startModeBar} role="tablist" aria-label="启动方式切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={startMode === 'normal'}
+                className={startMode === 'normal' ? 'button' : 'button secondary'}
+                onClick={() => setStartMode('normal')}
+              >
+                启动 / 复用 GPU
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={startMode === 'adopt'}
+                className={startMode === 'adopt' ? 'button' : 'button secondary'}
+                onClick={() => setStartMode('adopt')}
+              >
+                接管外部实例
+              </button>
+            </div>
           )}
-          {autoAccountMixedDrives && (
-            <p className="status" role="status">
-              提示：当前多个可用账号的 Google Drive 存储盘未统一。切换到不同账号时将同步至该账号各自的 Drive 工作区；建议在「设置 → Google 账号」将小号存储盘绑定到主号，实现工作流与插件完全互通。
-            </p>
+          {startMode === 'adopt' && status?.external_adoption_enabled ? (
+            <>
+              <NativeExternalAdoptionPanel
+                accounts={accounts}
+                balances={usage?.accounts}
+                initialAccountId={effectiveAccount}
+                storage={storage ?? null}
+                idleMinutes={idleMinutes}
+                runtimeMinutes={runtimeMinutes}
+                validTimeouts={Boolean(validTimeouts)}
+                validStorage={Boolean(validStorage)}
+                configured={Boolean(status?.configured)}
+                externalConflict={externalSlotConflict}
+                onAdopted={() => {
+                  setStartMode('normal');
+                  setPendingStart(true);
+                  setAutoOpen(!desktop);
+                  refreshStatusNow();
+                }}
+                onCancelMode={() => setStartMode('normal')}
+                onOpenCompute={onOpenCompute}
+                onCancelRecovery={() => void handleCancelRecovery()}
+                onStopStandby={id => void handleStopStandby(id)}
+                onOpenSettings={onOpenSettings}
+              />
+              {storage && <NativeModelSettings value={storage} onChange={value => { setStorage(value); key.current = crypto.randomUUID(); }} />}
+              <div className={styles.nativeFieldPair}>
+                <label className="field">空闲回收时间（分钟）
+                  <input type="number" min={1} step={1} required value={idleMinutes} onChange={e => { setIdleMinutes(e.target.value); key.current = crypto.randomUUID(); }} />
+                  <span className="muted small">填写正整数分钟数，无最大值限制；生成、安装和同步等活动结束后开始计时。</span>
+                </label>
+                <label className="field">会话上限时间（分钟）
+                  <input type="number" min={1} step={1} required value={runtimeMinutes} onChange={e => { setRuntimeMinutes(e.target.value); key.current = crypto.randomUUID(); }} />
+                  <span className="muted small">填写正整数分钟数，无最大值限制，从接管生效时计时；不重置 Colab 自身运行时限。</span>
+                </label>
+              </div>
+              {status && !status.configured && <p className="status">请先完成{activeMode ? nativeConnectionLabel[activeMode] : '原生 ComfyUI'}连接配置。</p>}
+            </>
+          ) : (
+            <>
+              <label className="field">Google 账号<select
+                value={effectiveAccount ? effectiveAccount : encodeAccountSelectValue(null, accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY)}
+                onChange={e => {
+                  const decoded = decodeAccountSelectValue(e.target.value, accountStrategy);
+                  setAccount(decoded.accountId || '');
+                  if (!decoded.accountId) setAccountStrategy(decoded.strategy);
+                  key.current = crypto.randomUUID();
+                }}
+              >
+                <AccountSelectOptions
+                  accounts={(isSsh ? accounts.filter(a => !a.archived) : eligibleAccounts).map(a => {
+                    const sshDisabled = isSsh && !sshEligibility?.[a.account_id]?.eligible;
+                    const specReason = accountAllowsNativeSpec(a) ? undefined : accountAllocationDisabledReason(a, spec);
+                    return {
+                      ...a,
+                      keyId: a.account_id,
+                      disabled: sshDisabled || Boolean(specReason),
+                      statusSuffix: sshDisabled
+                        ? nativeAccountReason(sshEligibility?.[a.account_id]?.reason_code)
+                        : specReason,
+                    };
+                  })}
+                  eligibleCount={selectableAccounts.length}
+                  selectedAccountId={effectiveAccount || null}
+                  selectedStrategy={accountStrategy}
+                  defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}
+                  balances={usage?.accounts}
+                  forceShowAutoOption={!effectiveAccount && selectableAccounts.length === 0}
+                />
+              </select></label>
+              {isAutoAccount && showAutoStrategies && (
+                <p className="muted small">
+                  {ACCOUNT_STRATEGY_OPTIONS.find(item => item.value === accountStrategy)?.shortHint}
+                </p>
+              )}
+              {autoAccountMixedDrives && (
+                <p className="status" role="status">
+                  提示：当前多个可用账号的 Google Drive 存储盘未统一。切换到不同账号时将同步至该账号各自的 Drive 工作区；建议在「设置 → Google 账号」将小号存储盘绑定到主号，实现工作流与插件完全互通。
+                </p>
+              )}
+              <WorkflowGpuSelection manifest={null} accountId={effectiveAccount || null} value={spec} onChange={value => { setSpec(value); key.current = crypto.randomUUID(); }}
+                rateHint={(rate, selectedSpec) => {
+                  const sourceTag = formatRateSourceTag(selectedSpec);
+                  return <p className="muted small">{rate == null || rate <= 0 ? '估算费率未知' : <>
+                    {String(spec?.accelerator || 'GPU')} 约 {cuNumber(rate)} CU/小时{sourceTag ? `（${sourceTag}）` : ''}
+                    {selectedBalance?.balance != null && !selectedBalance.error && ` · 当前余额约可运行 ${(selectedBalance.balance / rate).toFixed(1)} 小时`}
+                  </>}</p>;
+                }} />
+              {blocked && <p className="status error" role="alert">{(isAutoAccount ? allEligibleBelowFloor : selectedBalance?.below_floor) ? currentGuard?.message : currentGuard?.daily_message}</p>}
+              {storage && <NativeModelSettings value={storage} onChange={value => { setStorage(value); key.current = crypto.randomUUID(); }} />}
+              <div className={styles.nativeFieldPair}>
+                <label className="field">空闲回收时间（分钟）
+                  <input type="number" min={1} step={1} required value={idleMinutes} onChange={e => { setIdleMinutes(e.target.value); key.current = crypto.randomUUID(); }} />
+                  <span className="muted small">填写正整数分钟数，无最大值限制；生成、安装和同步等活动结束后开始计时。</span>
+                </label>
+                <label className="field">会话上限时间（分钟）
+                  <input type="number" min={1} step={1} required value={runtimeMinutes} onChange={e => { setRuntimeMinutes(e.target.value); key.current = crypto.randomUUID(); }} />
+                  <span className="muted small">填写正整数分钟数，无最大值限制，从提交启动时计时；复用 GPU 时仍受原实例截止时间限制。</span>
+                </label>
+              </div>
+              <p className="muted small">参数在本次启动时生效。到期后停止接收新任务，等待生成和同步完成后释放 GPU。调整已有原生会话的参数需先停止旧实例。</p>
+              <button className="button" disabled={!!blocked || starting || startupPending || !accountsLoaded || !accountEligible || !spec || !status?.configured || !validTimeouts || !validStorage} onClick={() => void start()}>
+                {starting ? '正在提交…' : startupPending ? '正在启动…' : standbyInstance ? '原地重试启动（复用原卡）' : desktop || !webUiReady ? '启动 / 复用 GPU' : '启动 / 复用 GPU 并进入'}
+              </button>
+              {status && !status.configured && <p className="status">请先完成{activeMode ? nativeConnectionLabel[activeMode] : '原生 ComfyUI'}连接配置。</p>}
+              {!accountEligible && (nativeSpecBlockedReason || isSsh) && <p className="status" role="status">
+                {nativeSpecBlockedReason || nativeAccountReason(sshEligibility?.[effectiveAccount]?.reason_code) || '当前没有可用的 Native SSH 账号。请检查 CLI 授权、Drive 和 CU 余额。'}
+              </p>}
+            </>
           )}
-          <WorkflowGpuSelection manifest={null} accountId={effectiveAccount || null} value={spec} onChange={value => { setSpec(value); key.current = crypto.randomUUID(); }}
-            rateHint={(rate, selectedSpec) => {
-              const sourceTag = formatRateSourceTag(selectedSpec);
-              return <p className="muted small">{rate == null || rate <= 0 ? '估算费率未知' : <>
-                {String(spec?.accelerator || 'GPU')} 约 {cuNumber(rate)} CU/小时{sourceTag ? `（${sourceTag}）` : ''}
-                {selectedBalance?.balance != null && !selectedBalance.error && ` · 当前余额约可运行 ${(selectedBalance.balance / rate).toFixed(1)} 小时`}
-              </>}</p>;
-            }} />
-          {blocked && <p className="status error" role="alert">{(isAutoAccount ? allEligibleBelowFloor : selectedBalance?.below_floor) ? currentGuard?.message : currentGuard?.daily_message}</p>}
-          {storage && <NativeModelSettings value={storage} onChange={value => { setStorage(value); key.current = crypto.randomUUID(); }} />}
-          <div className={styles.nativeFieldPair}>
-            <label className="field">空闲回收时间（分钟）
-              <input type="number" min={1} step={1} required value={idleMinutes} onChange={e => { setIdleMinutes(e.target.value); key.current = crypto.randomUUID(); }} />
-              <span className="muted small">填写正整数分钟数，无最大值限制；生成、安装和同步等活动结束后开始计时。</span>
-            </label>
-            <label className="field">会话上限时间（分钟）
-              <input type="number" min={1} step={1} required value={runtimeMinutes} onChange={e => { setRuntimeMinutes(e.target.value); key.current = crypto.randomUUID(); }} />
-              <span className="muted small">填写正整数分钟数，无最大值限制，从提交启动时计时；复用 GPU 时仍受原实例截止时间限制。</span>
-            </label>
-          </div>
-          <p className="muted small">参数在本次启动时生效。到期后停止接收新任务，等待生成和同步完成后释放 GPU。调整已有原生会话的参数需先停止旧实例。</p>
-          <button className="button" disabled={!!blocked || starting || startupPending || !accountsLoaded || !accountEligible || !spec || !status?.configured || !validTimeouts || !validStorage} onClick={() => void start()}>
-            {starting ? '正在提交…' : startupPending ? '正在启动…' : standbyInstance ? '原地重试启动（复用原卡）' : desktop || !webUiReady ? '启动 / 复用 GPU' : '启动 / 复用 GPU 并进入'}
-          </button>
-          {status && !status.configured && <p className="status">请先完成{activeMode ? nativeConnectionLabel[activeMode] : '原生 ComfyUI'}连接配置。</p>}
-          {!accountEligible && (nativeSpecBlockedReason || isSsh) && <p className="status" role="status">
-            {nativeSpecBlockedReason || nativeAccountReason(sshEligibility?.[effectiveAccount]?.reason_code) || '当前没有可用的 Native SSH 账号。请检查 CLI 授权、Drive 和 CU 余额。'}
-          </p>}
         </>}
         <dialog className="nativeRestartDialog" ref={restartDialog} aria-labelledby="native-restart-title" aria-describedby="native-restart-description">
           <h2 id="native-restart-title">重启原生 ComfyUI</h2>

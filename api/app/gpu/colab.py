@@ -1068,12 +1068,74 @@ class GoogleColabProvider:
             return None
         return self._json(response)
 
+    def _verify_adopted_identity(self, lease: dict, matched: dict | None = None) -> None:
+        """Guard adopted external leases against account/subject/host/spec drift before any operation."""
+        if lease.get("runtime_origin") != "external_adopted":
+            return
+        if self.account_id and lease.get("account_id") and lease.get("account_id") != self.account_id:
+            raise ColabError(
+                "接管实例的算力账号绑定不一致，已停止操作",
+                error_code="adopted_account_mismatch",
+            )
+        expected_subject = lease.get("tunnel_auth_subject")
+        if expected_subject and self.store is not None and self.owner_id and self.account_id:
+            from .native_external_adoption import _account_auth_subject
+
+            current_subject = _account_auth_subject(self.store, self.owner_id, self.account_id)
+            if current_subject != expected_subject:
+                raise ColabError(
+                    "接管实例的 Google 授权主体已变更，已停止操作",
+                    error_code="adopted_auth_subject_mismatch",
+                )
+        if matched is None:
+            return
+        expected_ep = lease.get("tunnel_endpoint")
+        if expected_ep and matched.get("endpoint") != expected_ep:
+            raise ColabError(
+                "接管实例的远端标识与记录不一致，已停止操作",
+                error_code="adopted_identity_mismatch",
+            )
+        expected_nbh = lease.get("tunnel_nbh")
+        actual_nbh = matched.get("nbh")
+        if expected_nbh and isinstance(actual_nbh, str) and actual_nbh and actual_nbh != expected_nbh:
+            raise ColabError(
+                "接管实例的远端会话标识与记录不一致，已停止操作",
+                error_code="adopted_identity_mismatch",
+            )
+        proxy = matched.get("runtimeProxyInfo") or {}
+        new_url = proxy.get("url")
+        if isinstance(new_url, str) and new_url:
+            from .native_ssh import proxy_host
+
+            try:
+                proxy_host(new_url.rstrip("/"))
+            except (ValueError, TypeError) as exc:
+                raise ColabError(
+                    "接管实例代理地址不在受信任的 Colab 域名白名单内",
+                    error_code="untrusted_proxy_host",
+                ) from exc
+        recorded_spec = lease.get("selected_spec")
+        actual_spec = self._assignment_spec(matched)
+        if isinstance(recorded_spec, dict) and isinstance(actual_spec, dict):
+            from .specs import spec_key
+
+            try:
+                if spec_key(recorded_spec) != spec_key(actual_spec):
+                    raise ColabError(
+                        "接管实例的远端硬件规格与记录不一致，已停止操作",
+                        error_code="adopted_identity_mismatch",
+                    )
+            except ValueError:
+                pass
+
     def _sync_tunnel_lease(self, lease: dict) -> dict | None:
+        self._verify_adopted_identity(lease)
         endpoint = lease.get("tunnel_endpoint")
         assignments = self._tunnel_assignments()
         matched = next((a for a in assignments if a.get("endpoint") == endpoint), None) if endpoint else None
         if matched is None:
             return None
+        self._verify_adopted_identity(lease, matched)
         proxy = matched.get("runtimeProxyInfo") or {}
         patch: dict = {}
         if isinstance(proxy.get("url"), str) and proxy["url"]:
@@ -1170,7 +1232,10 @@ class GoogleColabProvider:
                 )
                 return {"ready": False, "deleted": not unknown, "allocation_unknown": unknown}
             if reclaim_check:
+                self._verify_adopted_identity(lease)
                 matched = next((row for row in self._tunnel_assignments() if row["endpoint"] == endpoint), None)
+                if matched is not None:
+                    self._verify_adopted_identity(lease, matched)
             else:
                 matched = self._sync_tunnel_lease(lease)
             if matched is None:
@@ -1241,6 +1306,9 @@ class GoogleColabProvider:
         return {"url": info["url"], "token": info["token"], "expire_time": info.get("expireTime")}
 
     def _resolve_proxy_credentials(self, lease: dict, *, force_refresh: bool = False) -> tuple[str, str, dict]:
+        is_adopted = lease.get("runtime_origin") == "external_adopted"
+        if is_adopted:
+            self._verify_adopted_identity(lease)
         url = lease.get("proxy_url")
         enc_tok = lease.get("encrypted_proxy_token")
         exp = float(lease.get("proxy_token_expires_at") or 0)
@@ -1252,6 +1320,13 @@ class GoogleColabProvider:
             and enc_tok
             and (exp == 0 or exp > time.time() + 180)
         ):
+            if is_adopted:
+                from .native_ssh import proxy_host
+
+                try:
+                    proxy_host(url.rstrip("/"))
+                except (ValueError, TypeError) as exc:
+                    raise ColabError("接管实例代理地址不受信任", error_code="untrusted_proxy_host") from exc
             return url.rstrip("/"), decrypt_secret(enc_tok), {}
         if self._is_cli_tunnel(lease):
             endpoint = lease.get("tunnel_endpoint")
@@ -1260,6 +1335,7 @@ class GoogleColabProvider:
             matched = next((a for a in self._tunnel_assignments() if a.get("endpoint") == endpoint), None)
             if matched is None:
                 raise ColabError("Colab 隧道运行时不存在")
+            self._verify_adopted_identity(lease, matched)
             proxy = matched.get("runtimeProxyInfo") or {}
             new_url = proxy.get("url")
             raw_tok = proxy.get("token")
@@ -1274,6 +1350,8 @@ class GoogleColabProvider:
                 if not isinstance(url, str) or not url:
                     raise ColabError("Colab 隧道缺少代理地址")
                 return url.rstrip("/"), raw_tok, patch
+            if is_adopted:
+                raise ColabError("接管实例刷新代理凭据失败，禁止沿用旧 Token", error_code="adopted_proxy_refresh_failed")
             if isinstance(url, str) and url and isinstance(enc_tok, str) and enc_tok:
                 return url.rstrip("/"), decrypt_secret(enc_tok), patch
             raise ColabError("Colab 隧道缺少代理凭据")
@@ -1343,7 +1421,21 @@ class GoogleColabProvider:
         lease_patch: dict = {}
         raw_kernel_id = lease.get("kernel_id")
         kernel_id = raw_kernel_id if isinstance(raw_kernel_id, str) and raw_kernel_id else None
+        requires_dedicated = bool(
+            lease.get("dedicated_kernel_required")
+            or lease.get("runtime_origin") == "external_adopted"
+        )
         proxy_url = proxy_token = None
+        if requires_dedicated and not kernel_id:
+            # Never hijack a browser kernel before bootstrap binds a dedicated kernel_id.
+            tfe_ok = (tfe_status.startswith("ok:") or tfe_status == "read_timeout_ack") if is_cli else True
+            return {
+                "ok": bool(tfe_ok),
+                "tfe": tfe_status,
+                "proxy": "waiting_dedicated_kernel",
+                "kernel_exec": "skipped",
+                "lease_patch": lease_patch,
+            }
         try:
             proxy_url, proxy_token, patch = self._resolve_proxy_credentials(lease)
             lease_patch.update(patch)
@@ -1362,10 +1454,17 @@ class GoogleColabProvider:
                     lease_patch.update(patch)
                     continue
                 if kernel_id and r.status_code == 404:
+                    if requires_dedicated:
+                        proxy_status = "dedicated_kernel_missing"
+                        kernel_id = None
+                        break
                     kernel_id = None
                     r = self.client.get(f"{proxy_url}/api/kernels", headers=p_headers, params=auth_params, timeout=8.0)
                 if r.status_code == 200:
                     if not kernel_id:
+                        if requires_dedicated:
+                            proxy_status = "waiting_dedicated_kernel"
+                            break
                         existing = r.json()
                         if isinstance(existing, list) and existing and isinstance(existing[0].get("id"), str) and existing[0]["id"]:
                             kernel_id = existing[0]["id"]
