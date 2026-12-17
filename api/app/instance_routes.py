@@ -499,7 +499,7 @@ def stop_instance(instance_id: str, body: StopInput, request: Request, user=Depe
     except (InstanceServiceError, KeyError) as exc:
         raise _domain_error(exc) from exc
     if row.get("lease_id"):
-        from .gpu.native import close_ssh_session
+        from .gpu.native import close_ssh_session, native_sync_potentially_dirty
 
         lease = service.repo.get("leases", row["lease_id"], user["id"])
         if lease:
@@ -508,7 +508,7 @@ def stop_instance(instance_id: str, body: StopInput, request: Request, user=Depe
             already_drained = bool(
                 lease.get("native_sync_drained_at")
                 or lease.get("native_remote_deleted_verified_at")
-                or lease.get("native_bootstrap_failed")
+                or (lease.get("native_bootstrap_failed") and not native_sync_potentially_dirty(lease.get("native_drive_sync")))
             )
             # For normal stop of an active native instance, keep SSH alive so control plane
             # can execute /studio_native/sync/drain; close immediately only for non-native,

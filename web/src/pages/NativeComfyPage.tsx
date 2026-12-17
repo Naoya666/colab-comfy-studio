@@ -829,6 +829,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
         headers: { 'Idempotency-Key': key.current },
         body: JSON.stringify({
           account_id: effectiveAccount || null,
+          ...(standbyInstance ? { instance_id: standbyInstance.instance_id } : {}),
           ...(!effectiveAccount ? { account_selection_strategy: accountStrategy } : {}),
           spec: { key: spec },
           retain_idle_minutes: Number(idleMinutes),

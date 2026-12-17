@@ -827,6 +827,10 @@ class MCPGPUExecutor:
                 continue
             if lease.get("tunnel_endpoint"):
                 return lease
+            if lease.get("runtime_origin") == "external_adopted":
+                raise MCPError("接管实例缺少隧道绑定")
+        if handle.get("runtime_origin") == "external_adopted":
+            raise MCPError("接管实例的租约已变更或丢失")
         return None
 
     @staticmethod
@@ -864,7 +868,8 @@ class MCPGPUExecutor:
         url = lease.get("proxy_url")
         enc_tok = lease.get("encrypted_proxy_token")
         exp = float(lease.get("proxy_token_expires_at") or 0)
-        if url and enc_tok and (exp == 0 or exp > time.time() + 120):
+        adopted = lease.get("runtime_origin") == "external_adopted"
+        if not adopted and url and enc_tok and (exp == 0 or exp > time.time() + 120):
             return str(url).rstrip("/"), decrypt_secret(enc_tok)
         from .colab import GoogleColabProvider
 
@@ -875,6 +880,11 @@ class MCPGPUExecutor:
             client=self.client,
             google=self.google,
         )
+        if adopted:
+            url, token, patch = provider._resolve_proxy_credentials(lease)
+            if patch:
+                self.store.update("leases", lease["id"], patch, self.owner_id)
+            return url, token
         matched = provider._sync_tunnel_lease(lease)
         if matched is None:
             raise MCPError("Colab 隧道运行时已释放或不存在")

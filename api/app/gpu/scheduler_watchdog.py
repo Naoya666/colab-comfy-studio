@@ -38,6 +38,11 @@ class SchedulerWatchdogMixin:
             return False
         if lease.get("state") == "quarantined" and not lease.get("force_stop"):
             return False
+        if lease.get("runtime_origin") == "external_adopted" and not (
+            lease.get("handle") and lease.get("tunnel_endpoint")
+        ):
+            self._instance_call("quarantine_incomplete_adoption", lease)
+            return False
         if handle_lease_auth_failure(self.store, lease, self.clock(), cleanup=True):
             return False
         observation = None if lease.get("force_stop") else self._inspect_runtime(lease)

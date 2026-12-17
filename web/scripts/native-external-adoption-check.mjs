@@ -139,5 +139,6 @@ const pageSrc = readFileSync('src/pages/NativeComfyPage.tsx', 'utf8');
 assert.match(pageSrc, /外部接管 · 完全管理/);
 assert.match(pageSrc, /释放待确认，Colab 可能仍在计费/);
 assert.match(pageSrc, /接管外部实例/);
+assert.match(pageSrc, /instance_id: standbyInstance\.instance_id/, 'standby retry must target the original instance');
 
 console.log('native-external-adoption UI contract checks passed');

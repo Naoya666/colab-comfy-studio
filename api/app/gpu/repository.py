@@ -1669,6 +1669,10 @@ class Repository:
             if job.state!='loading':
                 raise ValueError('job is not ready to start')
             lease_data = lease.data or {}
+            if lease_data.get("runtime_origin") == "external_adopted" and (
+                job.data.get("cancel_requested") or lease_data.get("native_draining")
+            ):
+                raise ValueError("adopted runtime is stopping")
             lease_owner_job = lease_data.get('owner_job_id')
             borrowed = (
                 job.data.get("cu_accounting_mode") == "native_session_reference"

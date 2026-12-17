@@ -37,7 +37,12 @@ from app.security import decrypt_secret, encrypt_secret
 
 from . import ccu, native, native_admission, recovery
 from .account_admission import _require_colab_account
-from .account_health import account_allows_allocation_spec, account_error, require_drive_account
+from .account_health import (
+    account_allows_allocation_spec,
+    account_credential,
+    account_error,
+    require_drive_account,
+)
 from .accounts import AccountService
 from .colab import ColabError, GoogleColabProvider
 from .cu_guard import CuGuardService
@@ -47,7 +52,6 @@ from .instances import (
     instance_pool_of,
 )
 from .mcp import _make_colab_http_client
-from .native_connection import SSH
 from .native_ssh import proxy_host
 from .rates import dynamic_rate_map, minute_rate
 from .repository import (
@@ -156,7 +160,7 @@ def _extract_started_at(row: Mapping[str, Any]) -> str | None:
 
 
 def _extract_created_id(row: Mapping[str, Any]) -> str | None:
-    for key in ("createdAt", "created_at", "startedAt", "started_at", "assignedAt", "createTime", "assignmentId", "id"):
+    for key in ("createdAt", "created_at", "startedAt", "started_at", "assignedAt", "assigned_at", "createTime", "assignmentId", "id"):
         val = row.get(key)
         if isinstance(val, (str, int, float)) and not isinstance(val, bool) and str(val).strip():
             return f"{key}:{str(val).strip()}"
@@ -214,16 +218,7 @@ def _account_auth_subject(
     account_row: dict | None = None,
 ) -> str:
     creds = credentials if credentials is not None else repo.list("credentials", owner)
-    colab_cred = next(
-        (
-            c
-            for c in creds
-            if c.get("purpose") == "colab"
-            and c.get("account_id") == account_id
-            and not c.get("revoked")
-        ),
-        None,
-    )
+    colab_cred = account_credential({"id": account_id, "owner_id": owner}, "colab", creds)
     acct = account_row if account_row is not None else repo.get("accounts", account_id, owner)
     refresh_fp = ""
     if colab_cred and isinstance(colab_cred.get("encrypted_refresh_token"), str) and colab_cred["encrypted_refresh_token"]:
@@ -486,6 +481,33 @@ def _expand_endpoint_hints(items: list[dict[str, Any]], raw_endpoints: list[str]
             break
 
 
+def usable_proxy_ttl(proxy: Mapping[str, Any]) -> int | None:
+    """An explicit expired or malformed TTL must never become a fresh default token."""
+    if not all(isinstance(proxy.get(key), str) and proxy[key].strip() for key in ("url", "token")):
+        return None
+    ttl = proxy.get("tokenExpiresInSeconds", 3600)
+    if isinstance(ttl, bool):
+        return None
+    try:
+        seconds = int(ttl)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if seconds > 0 else None
+
+
+def duplicate_assignment_ids(assignments: list[dict]) -> tuple[set[str], set[str]]:
+    from collections import Counter
+
+    def duplicates(field: str) -> set[str]:
+        counts = Counter(
+            row[field] for row in assignments
+            if isinstance(row, Mapping) and isinstance(row.get(field), str) and row[field]
+        )
+        return {value for value, count in counts.items() if count > 1}
+
+    return duplicates("endpoint"), duplicates("nbh")
+
+
 def _classify_assignment_row(
     row: Mapping[str, Any],
     *,
@@ -565,8 +587,7 @@ def _classify_assignment_row(
 
     proxy_info = row.get("runtimeProxyInfo") if isinstance(row.get("runtimeProxyInfo"), Mapping) else {}
     p_url = proxy_info.get("url")
-    p_tok = proxy_info.get("token")
-    if not isinstance(p_url, str) or not p_url or not isinstance(p_tok, str) or not p_tok:
+    if usable_proxy_ttl(proxy_info) is None:
         return "show", canonical_spec, "RUNTIME_PROXY_UNAVAILABLE"
     try:
         proxy_host(p_url.rstrip("/"))
@@ -638,19 +659,7 @@ def discover_external_runtimes(
         local_inv = ccu._build_local_inventory(owner_leases, owner_jobs, account_id)
         pending_alloc = _has_pending_account_allocation(owner_leases, owner_jobs, account_id)
 
-        endpoint_counts: dict[str, int] = {}
-        nbh_counts: dict[str, int] = {}
-        for row in assignments:
-            if not isinstance(row, Mapping):
-                continue
-            ep = row.get("endpoint")
-            if isinstance(ep, str) and ep:
-                endpoint_counts[ep] = endpoint_counts.get(ep, 0) + 1
-            nbh = row.get("nbh")
-            if isinstance(nbh, str) and nbh:
-                nbh_counts[nbh] = nbh_counts.get(nbh, 0) + 1
-        dup_eps = {ep for ep, cnt in endpoint_counts.items() if cnt > 1}
-        dup_nbhs = {n for n, cnt in nbh_counts.items() if cnt > 1}
+        dup_eps, dup_nbhs = duplicate_assignment_ids(assignments)
 
         items: list[dict[str, Any]] = []
         raw_endpoints: list[str] = []
@@ -868,13 +877,18 @@ def adopt_external_runtime(
         raise APIError("NATIVE_INPUT", "必须提供有效的候选实例标识 candidate_id", 422)
     candidate_id = raw_candidate.strip()
 
-    cfg, timeouts, storage, commit, generation, mode = native.validate_common_native_options(
-        repo, owner, body, idempotency_key
-    )
-    assert isinstance(idempotency_key, str)
-
+    timeouts, storage, generation = native.validate_native_inputs(body, idempotency_key)
+    # An identical request must replay even if server defaults changed after the handoff.
+    input_hash = digest({**body, "account_id": account_id, "candidate_id": candidate_id})
     canonical_req = _canonical_adopt_body(body, timeouts, storage)
     req_hash = digest(canonical_req)
+
+    def replay(existing):
+        if not is_external_adopted(existing) or (
+            existing.get("native_request_hash") != req_hash and existing.get("adoption_input_hash") != input_hash
+        ):
+            raise APIError("IDEMPOTENCY_CONFLICT", "幂等键参数冲突", 409)
+        return _adoption_response_from_job(existing)
 
     # 1. Early idempotency replay check (BEFORE feature flag & candidate expiry per §3 & §7)
     previous = (
@@ -883,16 +897,13 @@ def adopt_external_runtime(
         else next((j for j in repo.list("jobs", owner) if j.get("idempotency_key") == idempotency_key), None)
     )
     if previous is not None:
-        if (
-            previous.get("native_request_hash") != req_hash
-            or not is_external_adopted(previous)
-        ):
-            raise APIError("IDEMPOTENCY_CONFLICT", "幂等键参数冲突", 409)
-        return _adoption_response_from_job(previous)
+        return replay(previous)
 
     # 2. Server-side rollout / emergency kill switch (blocks NEW adoptions only)
     if not external_adoption_enabled():
         raise APIError("NATIVE_EXTERNAL_ADOPTION_DISABLED", "外部实例接管功能未启用", 503)
+
+    cfg, commit, mode = native.validate_native_configuration(repo, owner)
 
     # 3. Validate account ownership + outer candidate signature BEFORE any upstream call (passes A3)
     acct_row = _require_colab_account(repo, owner, account_id, allow_test_stub=True)
@@ -911,23 +922,8 @@ def adopt_external_runtime(
     if drive_error is not None:
         raise drive_error
 
-    verified_sample_at: float | None = None
-    baseline_balance: float | None = None
-    baseline_at: float | None = None
-    baseline_source: str | None = None
-    if mode == SSH:
-        verified_sample_at = native_admission.verify_live(repo, owner, account_id)
-        snap = ccu.snapshots(repo, owner).get(account_id) or {}
-        baseline_balance = snap.get("balance")
-        baseline_at = snap.get("sampled_at")
-        baseline_source = "google_balance" if baseline_balance is not None else None
-    else:
-        sampled = ccu.sample_and_record(repo, owner, account_id, "adopt_preflight")
-        snap = sampled or (ccu.snapshots(repo, owner).get(account_id) or {})
-        baseline_balance = snap.get("balance")
-        baseline_at = snap.get("sampled_at")
-        baseline_source = "google_balance" if baseline_balance is not None else None
-
+    # Both connection modes manage a billable Colab VM and need a live baseline.
+    verified_sample_at = native_admission.verify_live(repo, owner, account_id)
     CuGuardService(repo).check(owner, "colab", account_id)
 
     # 5. Lock-free upstream re-query of GET /tun/m/assignments & full HMAC matching
@@ -1003,6 +999,13 @@ def adopt_external_runtime(
         matched_row, canonical_spec, matched_nbh = matches[0]
         endpoint = str(matched_row["endpoint"])
 
+        dup_eps, dup_nbhs = duplicate_assignment_ids(fresh_assignments)
+        if endpoint in dup_eps or matched_nbh in dup_nbhs:
+            raise APIError("CANDIDATE_STALE", f"上游实例标识重复，请刷新后重新确认；{_NOT_ADOPTED_REMINDER}", 409)
+        target_digest = _compute_target_digest(
+            endpoint, canonical_spec, matched_nbh, _extract_created_id(matched_row)
+        )
+
         if canonical_spec.get("variant") != "VARIANT_GPU" or canonical_spec.get("accelerator") not in _SUPPORTED_NATIVE_GPUS:
             raise APIError("RUNTIME_NOT_GPU", f"目标实例非原生支持的 GPU 规格；{_NOT_ADOPTED_REMINDER}", 409)
         if not account_allows_allocation_spec(acct_row, canonical_spec):
@@ -1015,7 +1018,8 @@ def adopt_external_runtime(
         proxy_info = matched_row.get("runtimeProxyInfo") if isinstance(matched_row.get("runtimeProxyInfo"), Mapping) else {}
         raw_proxy_url = proxy_info.get("url")
         raw_proxy_token = proxy_info.get("token")
-        if not isinstance(raw_proxy_url, str) or not raw_proxy_url or not isinstance(raw_proxy_token, str) or not raw_proxy_token:
+        proxy_ttl = usable_proxy_ttl(proxy_info)
+        if proxy_ttl is None:
             raise APIError("RUNTIME_PROXY_UNAVAILABLE", f"目标实例缺少可用代理凭据；{_NOT_ADOPTED_REMINDER}", 409)
         proxy_url = raw_proxy_url.rstrip("/")
         try:
@@ -1027,8 +1031,7 @@ def adopt_external_runtime(
                 403,
             ) from exc
 
-        proxy_ttl = int(proxy_info.get("tokenExpiresInSeconds") or 3600)
-        proxy_expires_at = float(clock()) + max(60, proxy_ttl - 60)
+        proxy_expires_at = float(clock()) + max(0, proxy_ttl - 60)
 
         # 6. Lock-free read-only kernel idle preflight (GET /api/kernels, no redirects)
         preflight_client = http_client_factory() if http_client_factory else client
@@ -1064,9 +1067,7 @@ def adopt_external_runtime(
             else next((j for j in repo.list("jobs", owner) if j.get("idempotency_key") == idempotency_key), None)
         )
         if existing_in_lock is not None:
-            if existing_in_lock.get("native_request_hash") != req_hash or not is_external_adopted(existing_in_lock):
-                raise APIError("IDEMPOTENCY_CONFLICT", "幂等键参数冲突", 409)
-            return _adoption_response_from_job(existing_in_lock)
+            return replay(existing_in_lock)
 
         # Re-check account, CLI auth, Drive binding & CU balance sample under dispatch_lock
         acct_locked = _require_colab_account(repo, owner, account_id, allow_test_stub=True)
@@ -1097,11 +1098,7 @@ def adopt_external_runtime(
                 409,
             )
 
-        if mode == SSH and verified_sample_at is not None:
-            snap_locked = native_admission.recheck_live(repo, owner, account_id, verified_sample_at)
-            baseline_balance = snap_locked.get("balance", baseline_balance)
-            baseline_at = snap_locked.get("sampled_at", baseline_at)
-            baseline_source = "google_balance" if baseline_balance is not None else baseline_source
+        snap_locked = native_admission.recheck_live(repo, owner, account_id, verified_sample_at)
         CuGuardService(repo).check(owner, "colab", account_id)
 
         # Single atomic DB transaction writing job, instance, lease, CU session & audit event
@@ -1131,9 +1128,7 @@ def adopt_external_runtime(
                 )
                 if tx_dup is not None:
                     dup_dict = repo._row(tx_dup)
-                    if dup_dict.get("native_request_hash") != req_hash or not is_external_adopted(dup_dict):
-                        raise APIError("IDEMPOTENCY_CONFLICT", "幂等键参数冲突", 409)
-                    return _adoption_response_from_job(dup_dict)
+                    return replay(dup_dict)
 
                 # Re-check native slot conflicts (strictly no silent cancel / replace / standby reuse)
                 slot_conflict = _detect_native_slot_conflict(repo, owner, session=session)
@@ -1242,6 +1237,7 @@ def adopt_external_runtime(
                     "adopted_at_epoch": now_commit,
                     "adopted_endpoint_hint": ep_hint,
                     "native_request_hash": req_hash,
+                    "adoption_input_hash": input_hash,
                     "requested_spec": normalized_spec,
                     "initial_requested_spec": normalized_spec,
                     "runtime_spec_reported": canonical_spec,
@@ -1256,9 +1252,9 @@ def adopt_external_runtime(
                     "deadline_epoch": hard_deadline,
                     "native_session_deadline_epoch": hard_deadline,
                     "started_epoch": now_commit,
-                    "ccu_before": baseline_balance,
-                    "ccu_before_at": baseline_at,
-                    "ccu_before_source": baseline_source,
+                    "ccu_before": snap_locked["balance"],
+                    "ccu_before_at": snap_locked["sampled_at"],
+                    "ccu_before_source": "google_balance",
                     "estimated_units": None,
                     "allow_allocation_retry": False,
                     "idempotency_key": idempotency_key,
@@ -1327,6 +1323,7 @@ def adopt_external_runtime(
                     "drive_account_id": drive_account_id,
                     "native_drive_account_id": drive_account_id,
                     "adopted_endpoint_key": occ_key,
+                    "adopted_target_digest": target_digest,
                     "runtime_origin": RUNTIME_ORIGIN_EXTERNAL_ADOPTED,
                     "adopted_at": adopted_iso,
                     "adopted_at_epoch": now_commit,
@@ -1419,9 +1416,7 @@ def adopt_external_runtime(
                 else None
             )
             if existing_after is not None:
-                if existing_after.get("native_request_hash") != req_hash or not is_external_adopted(existing_after):
-                    raise APIError("IDEMPOTENCY_CONFLICT", "幂等键参数冲突", 409) from exc
-                return _adoption_response_from_job(existing_after)
+                return replay(existing_after)
             raise APIError(
                 "EXTERNAL_RUNTIME_ALREADY_ADOPTED",
                 f"该外部实例已被其他请求接管，请勿重复提交；{_NOT_ADOPTED_REMINDER}",

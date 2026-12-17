@@ -215,7 +215,7 @@ def invalidate_drive_caches(owner, *, store=None, account_id=None):
 
 def confirmed_unallocated_lease(data) -> bool:
     """True when allocation failed without leaving any remote runtime unconfirmed."""
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or data.get("runtime_origin") == "external_adopted":
         return False
     recon = data.get("allocation_reconciliation")
     if recon not in {"pre_post_unallocated", "explicit_provider_refusal"}:

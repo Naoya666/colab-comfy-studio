@@ -363,6 +363,8 @@ class SchedulerInstancesMixin:
         if not self._is_v020_job(job) or not job.get("instance_id"):
             return job
         lease = lease or {}
+        if job.get("runtime_origin") == "external_adopted" or lease.get("runtime_origin") == "external_adopted":
+            return job
         if lease.get("handle") or int(lease.get("create_attempts") or 0):
             return job
         instance = self._service_instance_for_job(job)

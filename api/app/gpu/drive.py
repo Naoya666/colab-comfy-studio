@@ -73,7 +73,14 @@ class DriveStorage:
         self.compute_account_id = self.job.get("account_id") if account_id is None else account_id
         if not self.store or not self.owner_id:
             raise DriveError("DriveStorage需要Repository和owner_id")
-        self.account_id = self._resolve_storage_account_id(raw_account_id)
+        if self.job.get("runtime_origin") == "external_adopted":
+            # Adoption has already resolved delegation. A second lookup could redirect
+            # bootstrap credentials and outputs after the user confirmed a different Drive.
+            self.account_id = self.job.get("native_drive_account_id")
+            if not self.account_id or self.account_id != raw_account_id:
+                raise DriveError("接管实例的 Drive 绑定缺失或不一致")
+        else:
+            self.account_id = self._resolve_storage_account_id(raw_account_id)
         resolved_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
         self.client = client or httpx.Client(timeout=resolved_timeout, follow_redirects=False, trust_env=False)
         self._owns_client = client is None

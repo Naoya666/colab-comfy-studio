@@ -659,9 +659,8 @@ class _borrow:
         pass
 
 
-def validate_common_native_options(repo, owner, body, key, *, connection_mode=None):
-    """Shared input validation for normal native start and external runtime adoption."""
-    cfg = GpuConfig.from_env()
+def validate_native_inputs(body, key):
+    """Normalize user input without reading deployment or connection configuration."""
     timeouts = {
         "retain_idle_minutes": settings.native_comfy_idle_minutes,
         "max_runtime_minutes": settings.native_comfy_max_runtime_minutes,
@@ -672,6 +671,16 @@ def validate_common_native_options(repo, owner, body, key, *, connection_mode=No
             raise APIError("NATIVE_INPUT", f"{field} 必须为正整数（分钟）", 422)
         timeouts[field] = value
     storage = model_storage(body, validate=True)
+    if not isinstance(key, str) or not key or len(key) > 200:
+        raise APIError("IDEMPOTENCY_REQUIRED", "必须提供固定幂等键", 422)
+    generation = body.get("plugin_generation")
+    if generation is not None and (not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation)):
+        raise APIError("NATIVE_INPUT", "plugin_generation 必须为历史清单的 64 位 SHA256", 422)
+    return timeouts, storage, generation
+
+
+def validate_native_configuration(repo, owner, *, connection_mode=None):
+    cfg = GpuConfig.from_env()
     ncfg = native_config.resolve(repo, owner, use_cache=False, file_reader=secret_file, connection_mode=connection_mode)
     if not cfg.real_enabled:
         raise APIError("NATIVE_DISABLED", "请先启用真实 GPU", 503)
@@ -689,12 +698,7 @@ def validate_common_native_options(repo, owner, body, key, *, connection_mode=No
     commit = ncfg.native_comfy_commit
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise APIError("NATIVE_CONFIG", "NATIVE_COMFY_COMMIT 必须锁定 40 位官方提交", 503)
-    if not isinstance(key, str) or not key or len(key) > 200:
-        raise APIError("IDEMPOTENCY_REQUIRED", "必须提供固定幂等键", 422)
-    generation = body.get("plugin_generation")
-    if generation is not None and (not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{64}", generation)):
-        raise APIError("NATIVE_INPUT", "plugin_generation 必须为历史清单的 64 位 SHA256", 422)
-    return cfg, timeouts, storage, commit, generation, ncfg.connection_mode
+    return cfg, commit, ncfg.connection_mode
 
 
 def build_native_snapshot(*, mode: str, commit: str, canonical_spec_key: dict, plugin_generation: str | None = None, runtime_origin: str | None = None) -> dict:
@@ -716,9 +720,8 @@ def build_native_snapshot(*, mode: str, commit: str, canonical_spec_key: dict, p
 
 
 def _validate_admit_request(repo, owner, body, key, *, connection_mode=None):
-    cfg, timeouts, storage, commit, _generation, mode = validate_common_native_options(
-        repo, owner, body, key, connection_mode=connection_mode
-    )
+    timeouts, storage, _generation = validate_native_inputs(body, key)
+    cfg, commit, mode = validate_native_configuration(repo, owner, connection_mode=connection_mode)
     raw_account = body.get("account_id")
     if raw_account is None or raw_account == "":
         account = None
@@ -870,6 +873,10 @@ def _admit_locked(
             account = live_inst.get("account_id")
             live = None  # Fall through to create an in-place retry bootstrap job claiming this standby card.
 
+    if body.get("instance_id") and (
+        standby_retry_instance is None or body["instance_id"] != standby_retry_instance["id"]
+    ):
+        raise APIError("INSTANCE_CONFLICT", "待命实例已变更或释放，请刷新状态后重新选择", 409)
     if running or live:
         source = running or repo.get("jobs", live.get("native_bootstrap_job_id") or live.get("owner_job_id"), owner)
         if api_key_id and source:
@@ -896,8 +903,6 @@ def _admit_locked(
         if any(field in body and storage[field] != model_storage(policy)[field] for field in storage):
             raise APIError("NATIVE_ACTIVE", "已有原生会话；请停止实例并重新启动以修改模型存储配置", 409)
         return source
-    if body.get("instance_id") and (standby_retry_instance is None or body.get("instance_id") != standby_retry_instance["id"]):
-        raise APIError("INSTANCE_CONFLICT", "原生 ComfyUI 仅使用独立原生实例，不复用其他域实例", 409)
     # Prevent double native VM allocation while an old native lease is still releasing/deleting
     # or while an L3 native recovery plan is actively dispatching/cancelling.
     all_leases = (
@@ -977,6 +982,18 @@ def _admit_locked(
     raw_max_attempts = body.get("max_allocation_attempts")
     if raw_max_attempts is not None and (type(raw_max_attempts) is not int or not (1 <= raw_max_attempts <= 60)):
         raise APIError("NATIVE_INPUT", "max_allocation_attempts 必须为 1–60 的整数", 422)
+    standby_origin = (
+        standby_retry_instance.get("runtime_origin")
+        if isinstance(standby_retry_instance, dict)
+        else None
+    )
+    is_adopted_standby = standby_origin == "external_adopted"
+    if is_adopted_standby:
+        pinned_drive = standby_retry_instance.get("native_drive_account_id")
+        if not pinned_drive or pinned_drive != require_drive_account(repo, owner, account):
+            raise APIError("INSTANCE_CONFLICT", "待命实例的 Drive 绑定已变更，请恢复原绑定或停止实例", 409)
+        if mode != standby_retry_instance.get("native_connection_mode"):
+            raise APIError("INSTANCE_CONFLICT", "待命实例的连接方式已变更，请恢复原配置或停止实例", 409)
     if cancel_recovery_plan:
         with repo.store.db_lock(), repo.store.Session.begin() as session:
             repo.store.begin_immediate(session)
@@ -994,12 +1011,6 @@ def _admit_locked(
     raw = {"kind": "native-comfy", **body}
     job, _ = repo.create_job(owner, raw, key)
     now_admit = time.time()
-    standby_origin = (
-        standby_retry_instance.get("runtime_origin")
-        if isinstance(standby_retry_instance, dict)
-        else None
-    )
-    is_adopted_standby = standby_origin == "external_adopted"
     new_hard_deadline = now_admit + timeouts["max_runtime_minutes"] * 60
     if is_adopted_standby and standby_retry_instance.get("hard_deadline_at") is not None:
         new_hard_deadline = min(new_hard_deadline, float(standby_retry_instance["hard_deadline_at"]))
@@ -1013,6 +1024,8 @@ def _admit_locked(
         **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
         **({"runtime_origin": standby_origin,
             "adopted_at": standby_retry_instance.get("adopted_at"),
+            "drive_account_id": pinned_drive,
+            "native_drive_account_id": pinned_drive,
             "adopted_endpoint_hint": standby_retry_instance.get("adopted_endpoint_hint"),
             "allow_allocation_retry": False} if is_adopted_standby else {}),
         "instance_pool": "native",
@@ -1070,6 +1083,14 @@ def runtime_secrets(repo, job):
     from .accounts import AccountService
     from .drive import DriveStorage
 
+    if job.get("runtime_origin") == "external_adopted":
+        from .account_health import require_drive_account
+
+        bound = repo.get("leases", job["lease_id"], job["owner_id"])
+        pinned = job.get("native_drive_account_id")
+        if not pinned or not bound or bound.get("native_drive_account_id") != pinned:
+            raise APIError("INSTANCE_CONFLICT", "接管实例的 Drive 绑定不一致", 409)
+        require_drive_account(repo, job["owner_id"], pinned, resolve=False)
     drive = DriveStorage(job, repo)
     try:
         cache = drive.model_cache()
@@ -1920,6 +1941,13 @@ def _drain_remote(
 _default_drain_remote = _drain_remote
 
 
+def native_sync_potentially_dirty(sync_state):
+    return isinstance(sync_state, dict) and (
+        any(int(sync_state.get(field) or 0) > 0 for field in ("pending_files", "in_flight_files", "errored_files"))
+        or sync_state.get("state") in {"syncing", "degraded", "error", "unknown"}
+    )
+
+
 def ensure_native_drained(
     repo,
     lease,
@@ -1948,27 +1976,25 @@ def ensure_native_drained(
     instance_id = fresh_lease.get("instance_id")
     instance = (repo.get("instances", instance_id, owner) or {}) if instance_id else {}
 
-    # Termination type 4: remote runtime already confirmed missing or never booted.
-    if (
-        remote_deleted
-        or fresh_lease.get("native_remote_deleted_verified_at")
-        or fresh_lease.get("native_bootstrap_failed")
-        or instance.get("native_bootstrap_failed")
-    ):
+    if remote_deleted or fresh_lease.get("native_remote_deleted_verified_at"):
         return "allow"
-    if not fresh_lease.get("native_ready") and not fresh_lease.get("native_draining"):
+    if not fresh_lease.get("native_ready"):
         sync_state = fresh_lease.get("native_drive_sync")
-        sync_potentially_dirty = bool(
-            isinstance(sync_state, dict)
-            and (
-                int(sync_state.get("pending_files") or 0) > 0
-                or int(sync_state.get("in_flight_files") or 0) > 0
-                or int(sync_state.get("errored_files") or 0) > 0
-                or sync_state.get("state") in {"syncing", "degraded", "error", "unknown"}
-            )
-        )
-        if not sync_potentially_dirty:
-            return "allow"
+        if not native_sync_potentially_dirty(sync_state):
+            if (
+                not fresh_lease.get("native_draining")
+                or fresh_lease.get("native_bootstrap_failed")
+                or instance.get("native_bootstrap_failed")
+            ):
+                return "allow"
+            if fresh_lease.get("runtime_origin") == "external_adopted" and not fresh_lease.get("kernel_id"):
+                # stop() sets native_draining even before the first execution is registered.
+                # Only skip the drain if we can prove bootstrap never ran on this lease.
+                boot_id = fresh_lease.get("native_bootstrap_job_id")
+                boot = repo.get("jobs", boot_id, owner) if boot_id else None
+                if (boot and boot.get("lease_id") == lease_id and not boot.get("execution_id")
+                        and not boot.get("native_standby_retry") and not sync_state):
+                    return "allow"
 
     # Already confirmed drained.
     if fresh_lease.get("native_sync_drained_at"):
@@ -2182,7 +2208,10 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
         return False
     if lease.get("force_stop") and lease.get("cu_fuse") != "hard_balance_floor":
         return False
-    if lease.get("cu_fuse") == "hard_balance_floor":
+    if lease.get("cu_fuse") == "hard_balance_floor" or (
+        lease.get("runtime_origin") == "external_adopted"
+        and lease.get("native_draining") and not lease.get("native_ready")
+    ):
         return ensure_native_drained(
             repo, lease, clock=clock, check_remote=check_remote, provider_factory=provider_factory
         ) != "allow"

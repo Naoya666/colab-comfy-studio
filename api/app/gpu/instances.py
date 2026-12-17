@@ -878,6 +878,17 @@ class InstanceService:
             if is_native_standby_retry:
                 from . import native as _native
 
+                if lease_data.get("runtime_origin") == "external_adopted":
+                    pinned = lease_data.get("native_drive_account_id")
+                    if (
+                        not pinned or pinned != job.get("native_drive_account_id")
+                        or pinned != job.get("drive_account_id")
+                        or pinned != (self._data(account).get("drive_account_id") or account.id)
+                        or job.get("runtime_origin") != "external_adopted"
+                        or not lease_data.get("tunnel_endpoint") or not handle
+                    ):
+                        raise InstanceConflict("接管实例的归属或 Drive 绑定已变更，禁止重试")
+
                 new_hard = (
                     float(job["hard_deadline_at"])
                     if job.get("hard_deadline_at") is not None
@@ -1114,6 +1125,8 @@ class InstanceService:
         account_data = self._data(account) if account is not None else {}
         account_alias = self._value(account_data, "alias", "label", default=None) if account is not None else None
         drive_account_id = self._value(account_data, "drive_account_id", default=None) or account_id
+        if job.get("runtime_origin") == "external_adopted":
+            drive_account_id = job.get("native_drive_account_id")
         try:
             job_row = self._find(session, "jobs", job["id"], job["owner_id"])
         except ValueError:
@@ -1717,6 +1730,30 @@ class InstanceService:
             )
             return self.public(self._dict(instance))
 
+    def quarantine_incomplete_adoption(self, lease):
+        """An adopted VM is billable even when its local handle has been lost."""
+        with self._admission(), self._tx() as session:
+            row = self._find(session, "leases", lease["id"], lease["owner_id"])
+            if not row or row.state == "deleted":
+                return False
+            data = self._data(row)
+            if (
+                data.get("runtime_origin") != "external_adopted"
+                or data.get("owner_job_id") != lease.get("owner_job_id")
+                or (data.get("handle") and data.get("tunnel_endpoint"))
+            ):
+                return False
+            patch = {
+                "state": "quarantined", "quarantine_reason": "adopted_binding_incomplete",
+                "remote_delete_unconfirmed": True, "cleanup_claim_token": None,
+                "last_error": "接管实例缺少归属信息，无法确认释放，请在 Colab 核对实例",
+            }
+            self._set(row, {**data, **patch}, state="quarantined", session=session)
+            instance = self._find(session, "instances", row.instance_id, row.owner_id)
+            if instance and instance.state != "deleted" and instance.data.get("lease_id") == row.id:
+                self._set(instance, {**instance.data, **patch}, state="quarantined", session=session)
+            return True
+
     def complete(self, job, success=True):
         from .colab import RUNTIME_MISSING
 
@@ -1829,6 +1866,21 @@ class InstanceService:
                 )
             else:
                 retain = (not hard_terminate) and (mode in {"retain", "smart"})
+
+            if pool == POOL_NATIVE and lease_data.get("runtime_origin") == "external_adopted" and not success:
+                # Only a failed bootstrap may enter standby. Cancellation, drain or a CU
+                # fuse must still release the VM even though no allocation was attempted.
+                retain = bool(
+                    retain and not hard_terminate and not lease_data.get("native_ready")
+                    and not lease_data.get("native_draining") and not job.get("cancel_requested")
+                    and job.get("requested_outcome") != "cancelled" and not lease_data.get("cu_fuse")
+                    and lease_data.get("handle") and lease_data.get("tunnel_endpoint")
+                )
+                if retain:
+                    data.update(native_bootstrap_failed=True, native_bootstrap_error=job.get("error_message"))
+                    self._set(lease, {**lease_data, "native_bootstrap_failed": True}, session=session)
+                else:
+                    mode = "save"
 
             prior_idle_deadline = data.get("idle_deadline_at")
             busy_renewed_this_job = (
@@ -2325,6 +2377,12 @@ class InstanceService:
                     if lease_row is not None and lease_row.state != "deleted":
                         ldata = self._data(lease_row)
                         if ldata.get("native_comfy") and not ldata.get("native_draining"):
+                            if ldata.get("runtime_origin") == "external_adopted" and not ldata.get("native_ready"):
+                                boot = self._find(session, "jobs", ldata.get("native_bootstrap_job_id"), owner)
+                                if boot and boot.state in {"preparing", "loading", "running", "uploading"} and (
+                                    boot.data.get("lease_id") == lease_id and boot.id == ldata.get("owner_job_id")
+                                ):
+                                    self._set(boot, {**boot.data, "cancel_requested": True}, session=session)
                             ldata.update(native_draining=True, last_seen=self.clock())
                             if ldata.get("native_drain_started_at") is None:
                                 ldata["native_drain_started_at"] = self.clock()

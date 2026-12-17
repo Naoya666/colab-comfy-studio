@@ -257,6 +257,7 @@ class Scheduler(
                 and not (is_reverse(job) and job["reverse_request"]["target_mode"] == "reuse_instance")
                 and not (is_caption(job) and (job.get("caption_request") or {}).get("target_mode") == "reuse_instance")
                 and not job.get("creation_fingerprint")
+                and job.get("runtime_origin") != "external_adopted"
                 and not (job.get("auto_select_account") is True and not job.get("account_id"))
                 and not retry_enabled
             ):
@@ -1084,8 +1085,14 @@ class Scheduler(
 
             if handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=job.get("claim_token")) == "quarantined":
                 return self._get("jobs", job["id"], job["owner_id"]) or job
-        # No provider create was attempted, so a lease without a handle cannot
-        # refer to an external runtime. Mark it reconciled without an API call.
+        # External VMs are already allocated even though create_attempts is zero.
+        if lease and lease.get("state") != "deleted" and lease.get("runtime_origin") == "external_adopted" and not (
+            lease.get("handle") and lease.get("tunnel_endpoint")
+        ):
+            if self._instance_call("quarantine_incomplete_adoption", lease):
+                return self._set_state(job, "failed", message, error_code=code, error_message=message,
+                                       runtime_deleted=False, remote_delete_unconfirmed=True)
+            return self._get("jobs", job["id"], job.get("owner_id")) or job
         if lease and not lease.get("handle") and not int(lease.get("create_attempts") or 0):
             self._update(
                 "leases", lease["id"], {"state": "deleted", "last_seen": self.clock()}, job.get("owner_id")
@@ -2240,6 +2247,14 @@ class Scheduler(
         lease = self._lease(job)
         from .credential_lifecycle import handle_lease_auth_failure
 
+        if lease and lease.get("state") != "deleted" and lease.get("runtime_origin") == "external_adopted" and not (
+            lease.get("handle") and lease.get("tunnel_endpoint")
+        ):
+            if self._instance_call("quarantine_incomplete_adoption", lease):
+                return self._set_state(job, "failed", "接管实例归属信息不完整，释放待确认",
+                                       error_code="external_adopted_lease_missing", runtime_deleted=False,
+                                       remote_delete_unconfirmed=True)
+            return job
         if lease and handle_lease_auth_failure(self.store, lease, self.clock(), claim_token=job.get("claim_token"), cleanup=True):
             return self._get("jobs", job["id"], job["owner_id"]) or job
         if is_reverse(job):
@@ -2378,7 +2393,10 @@ class Scheduler(
                 if deferred_alloc is not None:
                     return deferred_alloc
             return self._finish_cleanup(job, final_state, "GPU cleanup completed")
-        if lease.get("state") == "creating" and not lease.get("handle") and not lease.get("create_attempts"):
+        if (
+            lease.get("state") == "creating" and not lease.get("handle") and not lease.get("create_attempts")
+            and lease.get("runtime_origin") != "external_adopted"
+        ):
             lease = self._update("leases", lease["id"], {"state": "deleted", "last_seen": self.clock()}, job["owner_id"])
         if lease.get("state") == "deleted":
             job = self._close_unstarted_instance(job, lease)

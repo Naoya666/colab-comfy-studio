@@ -533,7 +533,7 @@ class GoogleColabProvider:
             raise ColabError("Colab API 返回无效 JSON", error_code="colab_invalid_response", category="upstream") from exc
 
     def _is_cli_tunnel(self, lease: dict | None = None) -> bool:
-        if isinstance(lease, dict) and lease.get("tunnel_endpoint"):
+        if isinstance(lease, dict) and (lease.get("tunnel_endpoint") or lease.get("runtime_origin") == "external_adopted"):
             return True
         try:
             cred = self.google._credential("colab", account_id=self.account_id)
@@ -1069,73 +1069,82 @@ class GoogleColabProvider:
         return self._json(response)
 
     def _verify_adopted_identity(self, lease: dict, matched: dict | None = None) -> None:
-        """Guard adopted external leases against account/subject/host/spec drift before any operation."""
         if lease.get("runtime_origin") != "external_adopted":
             return
-        if self.account_id and lease.get("account_id") and lease.get("account_id") != self.account_id:
-            raise ColabError(
-                "接管实例的算力账号绑定不一致，已停止操作",
-                error_code="adopted_account_mismatch",
-            )
-        expected_subject = lease.get("tunnel_auth_subject")
-        if expected_subject and self.store is not None and self.owner_id and self.account_id:
-            from .native_external_adoption import _account_auth_subject
+        from .native_external_adoption import (
+            _account_auth_subject,
+            _compute_target_digest,
+            _extract_created_id,
+            endpoint_occupancy_key,
+            usable_proxy_ttl,
+        )
+        from .native_ssh import proxy_host
+        from .specs import spec_key
 
-            current_subject = _account_auth_subject(self.store, self.owner_id, self.account_id)
-            if current_subject != expected_subject:
-                raise ColabError(
-                    "接管实例的 Google 授权主体已变更，已停止操作",
-                    error_code="adopted_auth_subject_mismatch",
-                )
+        if not self.account_id or self.account_id != lease.get("account_id") or self.owner_id != lease.get("owner_id"):
+            raise ColabError("接管实例的算力账号绑定不一致，已停止操作", error_code="adopted_account_mismatch")
+        endpoint = lease.get("tunnel_endpoint")
+        handle = lease.get("handle")
+        if (
+            not isinstance(endpoint, str) or not endpoint
+            or lease.get("adopted_endpoint_key") != endpoint_occupancy_key(endpoint)
+            or not isinstance(handle, dict) or handle.get("tunnel_endpoint") != endpoint
+            or any(
+                not lease.get(key) or handle.get(key) != lease.get(key)
+                for key in ("runtime_id", "request_id", "account_id", "owner_id", "owner_job_id")
+            )
+            or lease.get("state") == "deleted"
+        ):
+            raise ColabError("接管实例的租约绑定不完整或已改变", error_code="adopted_identity_mismatch")
+        if lease.get("tunnel_auth_subject") != _account_auth_subject(self.store, self.owner_id, self.account_id):
+            raise ColabError("接管实例的 Google 授权主体已变更，已停止操作", error_code="adopted_auth_subject_mismatch")
         if matched is None:
             return
-        expected_ep = lease.get("tunnel_endpoint")
-        if expected_ep and matched.get("endpoint") != expected_ep:
-            raise ColabError(
-                "接管实例的远端标识与记录不一致，已停止操作",
-                error_code="adopted_identity_mismatch",
-            )
-        expected_nbh = lease.get("tunnel_nbh")
-        actual_nbh = matched.get("nbh")
-        if expected_nbh and isinstance(actual_nbh, str) and actual_nbh and actual_nbh != expected_nbh:
-            raise ColabError(
-                "接管实例的远端会话标识与记录不一致，已停止操作",
-                error_code="adopted_identity_mismatch",
-            )
-        proxy = matched.get("runtimeProxyInfo") or {}
-        new_url = proxy.get("url")
-        if isinstance(new_url, str) and new_url:
-            from .native_ssh import proxy_host
+        try:
+            actual = spec_key(self._assignment_spec(matched))
+            recorded = spec_key(lease.get("selected_spec"))
+        except (ValueError, TypeError) as exc:
+            raise ColabError("无法确认接管实例的硬件规格", error_code="adopted_identity_mismatch") from exc
+        nbh = matched.get("nbh") or None
+        # Older leases only pinned endpoint, nbh and spec. Never infer a missing creation
+        # marker from a later assignment or silently replace an existing fingerprint.
+        if (
+            matched.get("endpoint") != endpoint or actual != recorded
+            or nbh != (lease.get("tunnel_nbh") or None)
+            or ("adopted_target_digest" in lease and lease["adopted_target_digest"] !=
+                _compute_target_digest(endpoint, actual, nbh, _extract_created_id(matched)))
+        ):
+            raise ColabError("接管实例的远端身份与记录不一致", error_code="adopted_identity_mismatch")
+        proxy = matched.get("runtimeProxyInfo")
+        if not isinstance(proxy, dict) or usable_proxy_ttl(proxy) is None:
+            raise ColabError("接管实例刷新代理凭据失败，禁止沿用旧 Token", error_code="adopted_proxy_refresh_failed")
+        try:
+            proxy_host(proxy["url"].rstrip("/"))
+        except (ValueError, TypeError) as exc:
+            raise ColabError("接管实例代理地址不受信任", error_code="untrusted_proxy_host") from exc
 
-            try:
-                proxy_host(new_url.rstrip("/"))
-            except (ValueError, TypeError) as exc:
-                raise ColabError(
-                    "接管实例代理地址不在受信任的 Colab 域名白名单内",
-                    error_code="untrusted_proxy_host",
-                ) from exc
-        recorded_spec = lease.get("selected_spec")
-        actual_spec = self._assignment_spec(matched)
-        if isinstance(recorded_spec, dict) and isinstance(actual_spec, dict):
-            from .specs import spec_key
-
-            try:
-                if spec_key(recorded_spec) != spec_key(actual_spec):
-                    raise ColabError(
-                        "接管实例的远端硬件规格与记录不一致，已停止操作",
-                        error_code="adopted_identity_mismatch",
-                    )
-            except ValueError:
-                pass
-
-    def _sync_tunnel_lease(self, lease: dict) -> dict | None:
+    def _matched_tunnel_assignment(self, lease: dict) -> dict | None:
         self._verify_adopted_identity(lease)
         endpoint = lease.get("tunnel_endpoint")
         assignments = self._tunnel_assignments()
         matched = next((a for a in assignments if a.get("endpoint") == endpoint), None) if endpoint else None
+        if lease.get("runtime_origin") == "external_adopted":
+            from .native_external_adoption import duplicate_assignment_ids
+
+            # Recheck even on absence: the OAuth binding may have changed during the request.
+            self._verify_adopted_identity(lease, matched)
+            dup_eps, dup_nbhs = duplicate_assignment_ids(assignments)
+            nbh = lease.get("tunnel_nbh")
+            if endpoint in dup_eps or nbh in dup_nbhs or (
+                matched is None and nbh and any(row.get("nbh") == nbh for row in assignments)
+            ):
+                raise ColabError("接管实例的远端标识不唯一或已迁移", error_code="adopted_identity_mismatch")
+        return matched
+
+    def _sync_tunnel_lease(self, lease: dict) -> dict | None:
+        matched = self._matched_tunnel_assignment(lease)
         if matched is None:
             return None
-        self._verify_adopted_identity(lease, matched)
         proxy = matched.get("runtimeProxyInfo") or {}
         patch: dict = {}
         if isinstance(proxy.get("url"), str) and proxy["url"]:
@@ -1143,13 +1152,16 @@ class GoogleColabProvider:
         if isinstance(proxy.get("token"), str) and proxy["token"]:
             patch["encrypted_proxy_token"] = encrypt_secret(proxy["token"])
             ttl = int(proxy.get("tokenExpiresInSeconds") or 3600)
-            patch["proxy_token_expires_at"] = time.time() + max(60, ttl - 60)
+            patch["proxy_token_expires_at"] = time.time() + max(0 if lease.get("runtime_origin") == "external_adopted" else 60, ttl - 60)
         if patch:
             lease = self.store.update("leases", lease["id"], patch, self.owner_id)
         return matched
 
     def _reconcile_tunnel_intent(self, lease):
         """Resolve a lost assign response with read-only GETs, never another POST."""
+        if lease.get("runtime_origin") == "external_adopted":
+            self._verify_adopted_identity(lease)
+            return lease
         if (
             not lease.get("tunnel_endpoint")
             and lease.get("tunnel_post_sent")
@@ -1231,13 +1243,7 @@ class GoogleColabProvider:
                     int(lease.get("create_attempts", 0)) > 0 and not lease.get("operation_done")
                 )
                 return {"ready": False, "deleted": not unknown, "allocation_unknown": unknown}
-            if reclaim_check:
-                self._verify_adopted_identity(lease)
-                matched = next((row for row in self._tunnel_assignments() if row["endpoint"] == endpoint), None)
-                if matched is not None:
-                    self._verify_adopted_identity(lease, matched)
-            else:
-                matched = self._sync_tunnel_lease(lease)
+            matched = self._matched_tunnel_assignment(lease) if reclaim_check else self._sync_tunnel_lease(lease)
             if matched is None:
                 return {"ready": False, "deleted": True}
             return {
@@ -1288,7 +1294,9 @@ class GoogleColabProvider:
     def connection_info(self, handle):
         lease = self._owned(handle)
         if self._is_cli_tunnel(lease):
-            self._sync_tunnel_lease(lease)
+            matched = self._sync_tunnel_lease(lease)
+            if matched is None and lease.get("runtime_origin") == "external_adopted":
+                raise ColabError("接管实例已不存在", error_code="adopted_runtime_missing")
             fresh = self.store.get("leases", lease["id"], self.owner_id) or lease
             url = fresh.get("proxy_url")
             enc_tok = fresh.get("encrypted_proxy_token")
@@ -1307,35 +1315,25 @@ class GoogleColabProvider:
 
     def _resolve_proxy_credentials(self, lease: dict, *, force_refresh: bool = False) -> tuple[str, str, dict]:
         is_adopted = lease.get("runtime_origin") == "external_adopted"
-        if is_adopted:
-            self._verify_adopted_identity(lease)
         url = lease.get("proxy_url")
         enc_tok = lease.get("encrypted_proxy_token")
         exp = float(lease.get("proxy_token_expires_at") or 0)
         if (
-            not force_refresh
+            not is_adopted and not force_refresh
             and isinstance(url, str)
             and url
             and isinstance(enc_tok, str)
             and enc_tok
             and (exp == 0 or exp > time.time() + 180)
         ):
-            if is_adopted:
-                from .native_ssh import proxy_host
-
-                try:
-                    proxy_host(url.rstrip("/"))
-                except (ValueError, TypeError) as exc:
-                    raise ColabError("接管实例代理地址不受信任", error_code="untrusted_proxy_host") from exc
             return url.rstrip("/"), decrypt_secret(enc_tok), {}
         if self._is_cli_tunnel(lease):
             endpoint = lease.get("tunnel_endpoint")
             if not isinstance(endpoint, str) or not endpoint:
                 raise ColabError("Colab 隧道缺少 endpoint")
-            matched = next((a for a in self._tunnel_assignments() if a.get("endpoint") == endpoint), None)
+            matched = self._matched_tunnel_assignment(lease)
             if matched is None:
                 raise ColabError("Colab 隧道运行时不存在")
-            self._verify_adopted_identity(lease, matched)
             proxy = matched.get("runtimeProxyInfo") or {}
             new_url = proxy.get("url")
             raw_tok = proxy.get("token")
@@ -1346,7 +1344,7 @@ class GoogleColabProvider:
             if isinstance(raw_tok, str) and raw_tok:
                 ttl = int(proxy.get("tokenExpiresInSeconds") or 3600)
                 patch["encrypted_proxy_token"] = encrypt_secret(raw_tok)
-                patch["proxy_token_expires_at"] = time.time() + max(60, ttl - 60)
+                patch["proxy_token_expires_at"] = time.time() + max(0 if is_adopted else 60, ttl - 60)
                 if not isinstance(url, str) or not url:
                     raise ColabError("Colab 隧道缺少代理地址")
                 return url.rstrip("/"), raw_tok, patch
@@ -1374,6 +1372,12 @@ class GoogleColabProvider:
     ) -> dict:
         """Send dual-layer Colab keep-alive without mutating DB state directly."""
         is_cli = self._is_cli_tunnel(lease)
+        # Validate before even the lightweight TFE heartbeat. Reuse this same snapshot
+        # for the Jupyter probe so a single heartbeat only requests one token.
+        adopted_proxy = (
+            self._resolve_proxy_credentials(lease)
+            if lease.get("runtime_origin") == "external_adopted" else None
+        )
         tfe_status = "skipped"
         if is_cli and isinstance(lease.get("tunnel_endpoint"), str) and lease["tunnel_endpoint"]:
             endpoint = lease["tunnel_endpoint"]
@@ -1437,7 +1441,7 @@ class GoogleColabProvider:
                 "lease_patch": lease_patch,
             }
         try:
-            proxy_url, proxy_token, patch = self._resolve_proxy_credentials(lease)
+            proxy_url, proxy_token, patch = adopted_proxy or self._resolve_proxy_credentials(lease)
             lease_patch.update(patch)
             for attempt in range(2):
                 auth_params = {"colab-runtime-proxy-token": proxy_token, "authuser": "0"}
@@ -1591,10 +1595,14 @@ class GoogleColabProvider:
                 return True
             unassign_get = self._tunnel_request("GET", f"/tun/m/unassign/{endpoint}")
             if unassign_get.status_code == 404:
+                if lease.get("runtime_origin") == "external_adopted":
+                    return self._matched_tunnel_assignment(lease) is None
                 return True
             xsrf = self._tunnel_json(unassign_get).get("token")
             if not isinstance(xsrf, str) or not xsrf:
                 raise ColabError("Colab 隧道释放缺少 XSRF 令牌")
+            if lease.get("runtime_origin") == "external_adopted" and self._matched_tunnel_assignment(lease) is None:
+                return True
             self._tunnel_request(
                 "POST",
                 f"/tun/m/unassign/{endpoint}",
