@@ -104,7 +104,14 @@ AI-Studio/<owner>/
 
 ## 6. 会话生命周期、保活与自动恢复
 
-设计草案（尚未上线）见[手动接管外部 Colab 实例](specs/NATIVE_COMFYUI_EXTERNAL_RUNTIME_ADOPTION.md)，包含从浏览器开卡到 Studio 完全接管的实施步骤和实机验收清单。
+### 手动接管外部 Colab 实例（`NATIVE_EXTERNAL_ADOPTION_ENABLED=1`）
+
+当无法通过 Studio 自动分配卡或希望复用自己在 Colab 网页里已连好的 GPU 时，可在 **「原生 ComfyUI → 接管外部实例」** 将同一 Google 算力账号下的空白外部 GPU 运行时交由 Studio 完全接管（不申请新卡，全程零 `/tun/m/assign` 请求）：
+
+1. **前置条件**：在 `.env` 开启 `NATIVE_EXTERNAL_ADOPTION_ENABLED=1` 并重启服务；算力账号已完成 **Colab CLI 授权**、绑定了可用的 **Google Drive 账号**、CU 余额高于底线且当前原生槽位无冲突任务。
+2. **开卡与发现**：在浏览器登录同一 Google 账号打开 Colab，新建**空白 Notebook** 并连接原生支持的 GPU（如 L4 / T4 / A100 / H100 / G4，不运行其他业务代码）；回到 Studio 选择该算力账号，点击 **「查找外部实例」**（只读查询，120 秒内有效，不默认预选、不后台轮询）。
+3. **单选与完全接管**：核对 GPU 型号、内存档位、endpoint 尾号与关联 Drive 工作区，手动点选目标行并确认 **「完全接管并启动」**。接管生效后建议关闭 Colab 网页标签页（**不要点击「断开连接并删除运行时」**），避免浏览器与 Studio 并发操作同一台 VM。
+4. **生命周期与安全边界**：Studio 在选中 VM 上创建独立内核（不借用浏览器内核）、建立 Native SSH、同步 Drive 工作区并启动 ComfyUI，页面卡片标记 **「外部接管 · 完全管理」**。后续同机重启、保活、凭据轮换、CU 计费与控费停机排空均按标准原生流程执行；启动失败支持原地重试或立即停止，**严禁**回落到自动新开卡、换号重抢或 L3 跨机恢复。详细设计与脱敏实机验收记录见 [手动接管外部 Colab 实例](specs/NATIVE_COMFYUI_EXTERNAL_RUNTIME_ADOPTION.md)。
 
 - **灵活超时控制与统一停机排空**：启动时可自定义任意正整数分钟的「空闲回收时间」（默认 `NATIVE_COMFY_IDLE_MINUTES=120`）与「会话上限时间」（默认 `NATIVE_COMFY_MAX_RUNTIME_MINUTES=720`）。回收判定综合检查 `/queue`、ComfyUI-Manager 安装队列、模型预热活动、Drive API 同步守护队列（`127.0.0.1:5573`）与持久目录写句柄；所有正常停止、闲置到期、CU 软熔断与域转移路径统一经 `ensure_native_drained()` 先止新写并保持通道在线完成 `/studio_native/sync/drain` 确认 0 待传 0 错误后才关闭 SSH 并释放 GPU，排空失败则 Fail-Closed 转入 `quarantined` 保护隔离。
 - **CU 熔断联动**：触及今日总上限（温和熔断）时会话进入排空模式等待既有队列与同步完成后平滑释放；触及账号余额底线（强制熔断）时执行有界快速排空后优先止损释放。
@@ -137,4 +144,5 @@ AI-Studio/<owner>/
 | `NATIVE_INPUT_HYDRATE_BOOT_MB` / `NATIVE_INPUT_HYDRATE_MAX_MB` | `512` / `2048` | 开机优先恢复 `input/` 的字节预算与后台补齐总容量硬上限（MiB） |
 | `NATIVE_COMFY_CACHE_GB` / `NATIVE_COMFY_CACHE_MAX_AGE_MINUTES` | `20` / `60` | 兼容保留字段（`drive_mount` 模式已下线并自动归一化为 `local`） |
 | `NATIVE_COMFY_MAX_UPLOAD_MB` | `2048` | 透传给 ComfyUI `--max-upload-size` |
+| `NATIVE_EXTERNAL_ADOPTION_ENABLED` | `0` | 原生 ComfyUI 手动接管外部浏览器开卡 Colab 运行时开关（`0` 关闭、`1` 启用；关闭后仅禁用新增发现与提交，已接管实例的查询/同步/停机仍可用） |
 | `NATIVE_FAST_SCAN` / `NATIVE_PARALLEL_RESTORE` / `NATIVE_USE_UV` / `NATIVE_FAST_CONTROL_PLANE` / `NATIVE_ENV_CACHE` / `NATIVE_BATCH_PLUGIN_PIP` / `NATIVE_PARALLEL_BOOTSTRAP` | `1` | 原生冷启动加速开关组，任意单项置 `0` 可独立回退 |
