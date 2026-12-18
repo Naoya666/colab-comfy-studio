@@ -6,9 +6,9 @@
 >
 > **起始代码基线**：`main @ 14f6e26`（Alembic 基线 `0019_native_external_adoption`）
 >
-> **计划数据库迁移**：`0020_drive_client_side_encryption`（如分阶段拆表则按序递增并在此回填）
+> **数据库迁移**：`0020_drive_client_encryption`（28 字符，适配 PostgreSQL `alembic_version.version_num VARCHAR(32)` 上限；如后续分阶段拆表则按序递增并在此回填）
 >
-> **当前状态**：`Phase 0 已全部完成（0a/0b/0c 全通过），就绪进入 Phase 1`（生产功能开关默认关闭；未通过取钥、灾难恢复及故障注入验收前不得开启生产写入）
+> **当前状态**：`Phase 0 已全部完成；Phase 1 进行中（Commit 1a 已完成，下一步 Commit 1b drive_vault.py）`（生产功能开关默认关闭；未通过取钥、灾难恢复及故障注入验收前不得开启生产写入）
 >
 > **最后更新**：2026-12-18
 
@@ -45,7 +45,7 @@ flowchart LR
 | 阶段 | 对应设计章节 | 迁移版本 | 核心交付摘要 | 实施状态 | 离线自动化验收 | 真机 / Canary 验收 | Commit / 更新日期 |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
 | **Phase 0** | §2.1 / §2.3 / §3 / §4.2 / §8 | — | `drive_crypto.py` 容器实现（复现 §3.5 向量）、`scripts/cgs_decrypt.py` 离线恢复工具、真实 Colab Jupyter `stdin` 保密输入 PoC | 已完成 | 已通过（60 passed） | 已通过（0c T4 真机） | `ab6e347` / `7ae2784` / 0c（2026-12-18） |
-| **Phase 1** | §4.1 / §4.3 / §9 | `0020` | Alembic `0020` 表结构、`drive_vault.py` 密钥环与 `.key` 备份确认、重认证与 `/api/drive/encryption/*` 配置 API、设置页骨架（默认关闭） | 待开始 | 待执行 | 不适用 | — |
+| **Phase 1** | §4.1 / §4.3 / §9 | `0020` | Alembic `0020` 表结构、`drive_vault.py` 密钥环与 `.key` 备份确认、重认证与 `/api/drive/encryption/*` 配置 API、设置页骨架（默认关闭） | 进行中（1a 已完成） | 1a 已通过（20 passed） | 不适用 | 1a（2026-12-18） |
 | **Phase 2** | §2 / §3.4 / §7 | `0020` | VPS 密文读头/元数据与缩略图缓存、206/416 Range、PNG/ZIP/归因/图床外发确认、离线工作区共存合并、存储治理与模型引用保护 | 待开始 | 待执行 | 待随 Phase 5 联调 | — |
 | **Phase 3** | §2.2 / §4.2 / §5 | `0020` | Colab 保密下发密钥、匿名管道 FD 隔离、watchdog 保活与失钥阻断、`sync-queue.db` 升级、加密/临时输入策略、密文续传与排空 | 待开始 | 待执行 | 待执行（SSH + CF 双通道） | — |
 | **Phase 4** | §6 / §9 | `0020` | 抽取原子元数据迁移公共事务、`encrypt`/`rekey`/`decrypt` 预检与 8 态迁移引擎、工作区锁续租、前端迁移面板与全检查点故障注入 | 待开始 | 待执行 | 待执行（故障注入 + SHA256 比对） | — |
@@ -129,7 +129,7 @@ uv run pytest -q tests/gpu/test_drive_crypto.py tests/test_cgs_decrypt_cli.py
 #### 目标与建议提交粒度
 - **目标**：建立按 `(owner_id, drive_account_id, native_drive_subdir)` 严格隔离的密钥环、备份确认闭环、持久化表结构和控制面配置/设置页，全程保持默认关闭。
 - **建议拆分提交（4 个 commit）**：
-  - **Commit 1a**：Alembic `0020_drive_client_side_encryption.py` + `api/app/db.py` 模型 + 升级/回滚与双库方言测试；
+  - **Commit 1a**：Alembic `0020_drive_client_encryption.py` + `api/app/db.py` 模型 + 升级/回滚与双库方言测试；
   - **Commit 1b**：`api/app/gpu/drive_vault.py` 密钥环存储与锁/原子落盘/备份导入导出 + 并发与损坏测试；
   - **Commit 1c**：重认证检查 + `api/app/drive_encryption_routes.py`（`/api/drive/encryption/*`）+ `api/app/main.py` 注册 + API 安全/权限测试；
   - **Commit 1d**：前端 `drive-encryption-api.ts`、`DriveEncryptionSettings.tsx`、`SettingsPage.tsx` 集成 + Web 契约/单测与构建验收。
@@ -137,24 +137,24 @@ uv run pytest -q tests/gpu/test_drive_crypto.py tests/test_cgs_decrypt_cli.py
 #### 涉及文件与关键改动点
 | 文件 | 改动内容 |
 | :--- | :--- |
-| `migrations/versions/0020_drive_client_side_encryption.py`（新增）、`api/app/db.py` | • 新增表 `drive_encryption_jobs`（含 `id, owner_id, account_id, subdir, direction, preview_id, idempotency_key, policy_version, target_key_id, scope_json, state, progress_json, lease_token, lease_until, created_at, updated_at`，作用域内 `idempotency_key` 唯一约束）；<br>• 新增表 `drive_encryption_items`（含 `id, job_id, category, old_file_id, source_version, source_parent_id, source_digest, new_file_id, target_version, target_path, plain_size, plain_sha256, target_digest, target_size, staged_path, upload_session_ref, confirmed_offset, checkpoint, state, error_code, updated_at`，任务内 `old_file_id` 唯一约束，且 `upload_session_ref` 使用 `encrypt_secret` 加密落库）；<br>• 新增表 `drive_workspace_entries`（按作用域保存逻辑路径、权威文件 ID、加密标记、密钥指纹、`supersedes` 旧版本及删除/冲突记录）；<br>• `settings` 沿用现有键值存储，保存作用域级非秘密配置（`enabled`、`input_sync_policy`、`policy_version`、密钥环引用与非秘密状态）；<br>• 同时兼容 SQLite 与 PostgreSQL，提供完整 `upgrade()` / `downgrade()`。 |
+| `migrations/versions/0020_drive_client_encryption.py`（新增）、`api/app/db.py` | • 新增表 `drive_encryption_jobs`（含 `id, owner_id, account_id, subdir, direction, preview_id, idempotency_key, policy_version, target_key_id, scope_json, state, progress_json, lease_token, lease_until, version, created_at, updated_at`，作用域内 `idempotency_key` 唯一约束）；<br>• 新增表 `drive_encryption_items`（含 `id, job_id, category, old_file_id, source_version, source_parent_id, source_digest, new_file_id, target_version, target_path, plain_size, plain_sha256, target_digest, target_size, staged_path, upload_session_ref, confirmed_offset, checkpoint, state, error_code, meta_json, created_at, updated_at`，任务内 `old_file_id` 唯一约束，且 `upload_session_ref` 使用 `encrypt_secret` 加密落库）；<br>• 新增表 `drive_workspace_entries`（按作用域保存逻辑路径、权威文件 ID、加密标记、密钥指纹、`supersedes` 旧版本及删除/冲突记录）；<br>• `settings` 沿用现有键值存储，保存作用域级非秘密配置（`enabled`、`input_sync_policy`、`policy_version`、密钥环引用与非秘密状态）；<br>• 同时兼容 SQLite 与 PostgreSQL（含 `--sql` 离线模式与 `VARCHAR(32)` 版本号约束），提供完整 `upgrade()` / `downgrade()`。 |
 | `api/app/gpu/drive_vault.py`（新增）、`api/app/config.py` | • 计算作用域摘要 `scope_digest = SHA256(compact_utf8_json([owner_id, drive_account_id, native_drive_subdir]))`；<br>• 管理 `${DATA_DIR}/vault/<scope_digest>/drive-vault.json`：目录 `0700`、文件 `0600`、拒绝父路径及目标符号链接、跨进程文件锁（复用 `api/app/filelocks.py`）、同目录临时文件写入 → `fsync` → `os.replace` → 目录 `fsync`；<br>• 密钥版本状态机：`pending`（刚生成未确认）→ `active`（仅一个活动版本）→ `decrypt_only`（轮换后历史版本）；允许废弃未激活的 `pending` 版本重新生成；缺失或 JSON/结构损坏时直接抛明确错误，**禁止自动重建覆盖**；<br>• 导出/导入独立 `.key`（`{"format": "CGS-VAULT-KEY-1", "key_id": "...", "key": "<unpadded base64url 32B>"}`）：严格解码长度校验、重算 `key_id` 核对、指纹同密钥异直接拒绝；导入不自动替换活动版本；<br>• 每版本独立记录 `backup_confirmed_at`，确认备份时要求提交完整备份文件内容并核对完整密钥与指纹，不得继承旧版本确认状态。 |
 | `api/app/studio_sessions.py` / `api/app/api_access.py` | • 为高敏感操作（密钥生成、导入、备份确认、切换加密/回滚确认）提供「本人近期重新认证」校验（例如校验会话近期认证时间戳或密码/OIDC 重认证窗口），并在 API 层统一强制执行。 |
 | `api/app/drive_encryption_routes.py`（新增）、`api/app/main.py` | • 注册 `/api/drive/encryption` 路由（Phase 1 先交付配置与密钥管理端点，迁移端点在 Phase 4 补齐）：<br>  - `GET /api/drive/encryption/status`（返回开关、输入策略、`policy_version`、活动与历史指纹、各版本备份确认状态、缺钥列表及活动任务摘要）；<br>  - `POST /api/drive/encryption/keys/generate`（近期重认证，生成 `pending` 版本并一次性返回 `.key` 备份附件，`Cache-Control: no-store`）；<br>  - `POST /api/drive/encryption/keys/import`（近期重认证，严格校验并导入历史/恢复密钥）；<br>  - `POST /api/drive/encryption/keys/confirm-backup`（近期重认证，绑定当前作用域与指定 `key_id` 完整回填校验）；<br>  - `PATCH /api/drive/encryption/config`（校验 `expected_policy_version`、目标活动版本已完成备份确认、无活跃会话/迁移/待续传任务、用户显式确认，原子更新 `enabled` / `input_sync_policy` / `active_key_id` 并递增 `policy_version`）；<br>• 所有写接口沿用项目 CSRF/请求保护，所有敏感响应加 `Cache-Control: no-store`，确保请求日志和审计不记录请求体。 |
 | `web/src/lib/drive-encryption-api.ts`（新增）、`web/src/components/DriveEncryptionSettings.tsx`（新增）、`web/src/pages/SettingsPage.tsx` | • 在「设置 → 存储与维护 → Google Drive」下（或独立子面板）增加客户端加密设置区：<br>  - 明确展示信任边界文案（“Google Drive 客户端加密，VPS 和运行中的可信 Colab 可解密”）；<br>  - 密钥生成 → 一次性下载 `.key` → 重新上传校验的备份确认向导（备份确认前禁用启用开关与迁移按钮）；<br>  - 主开关（默认关闭）、输入策略选择（`encrypted` 默认 / `ephemeral` 仅本次会话）、历史版本与导入恢复入口、离线恢复工具说明；<br>  - 严禁把明文密钥存入 `localStorage` / `sessionStorage` / URL。 |
-| `tests/gpu/test_drive_vault.py`、`tests/test_drive_encryption_api.py`、`tests/test_migrate_v2_db.py`、`web/tests/` | • 测试跨作用域拒绝、符号链接拒绝、文件权限 `0700`/`0600`、并发锁更新、损坏密钥环拒重建、指纹冲突拒绝、未确认备份拒绝激活、配置切换遇活跃会话/过期 `policy_version` 返回 409、重认证拦截、`Cache-Control: no-store`、Alembic `0019 → 0020 → 0019` 升降级。 |
+| `tests/gpu/test_drive_encryption_schema.py`、`tests/gpu/test_drive_vault.py`、`tests/test_drive_encryption_api.py`、`tests/test_migrate_v2_db.py`、`web/tests/` | • 测试跨作用域拒绝、符号链接拒绝、文件权限 `0700`/`0600`、并发锁更新、损坏密钥环拒重建、指纹冲突拒绝、未确认备份拒绝激活、配置切换遇活跃会话/过期 `policy_version` 返回 409、重认证拦截、`Cache-Control: no-store`、Alembic `0019 → 0020 → 0019` 升降级与双库方言。 |
 
 #### 自动化验证命令
 ```bash
 uv run ruff check api tests
-uv run pytest -q tests/gpu/test_drive_vault.py tests/test_drive_encryption_api.py tests/test_migrate_v2_db.py tests/gpu/test_repository_schema.py
+uv run pytest -q tests/gpu/test_drive_encryption_schema.py tests/gpu/test_drive_vault.py tests/test_drive_encryption_api.py tests/test_migrate_v2_db.py tests/gpu/test_repository_schema.py
 npm --prefix web run test:contract
 (cd web && node --test tests/*.test.mjs)
 npm --prefix web run build
 ```
 
 #### 退出门禁（Phase 1 Exit Criteria）
-- [ ] Alembic `0020` 在 SQLite 与 PostgreSQL 升级、回滚及幂等检查通过；
+- [x] Alembic `0020` 在 SQLite 与 PostgreSQL 升级、回滚及幂等检查通过；
 - [ ] 密钥环跨作用域完全隔离，损坏或缺失不自动重建，权限严格为 `0700`/`0600`；
 - [ ] 未完成完整备份回填确认的密钥无法被激活，无法开启加密；
 - [ ] 存在活跃会话或进行中迁移时，`PATCH /config` 切换开关/输入策略/轮换均返回 409 拦截；
@@ -357,6 +357,7 @@ npm --prefix web run build
 | 2026-12-18 | Phase 0c（Colab `stdin` PoC） | 本提交 | 新增零侵入探测脚本 `scripts/poc_colab_stdin_secret.py` 并在 `ssh bero` 真实 T4 GPU（`…9sidu8`）完成 5 项取钥/隔离/依赖/泄露验证并回填 §4 | `ruff check scripts/poc_colab_stdin_secret.py` 通过 | 真实 T4 全 5 项通过；实例已 `unassign`（HTTP 204，残留 0）；零 DB/Drive 写入 | 启动 Phase 0a（`drive_crypto.py` + 复现 §3.5 向量）与 Phase 0b（`scripts/cgs_decrypt.py`） |
 | 2026-12-18 | Phase 0a（`drive_crypto.py`） | `ab6e347` | 实现零框架依赖容器核心 `api/app/gpu/drive_crypto.py`（HKDF-SHA256、64B 头、流式分块加解密、两遍/不可回退流封装、严格 JSON/路径校验、WebP 缩略图、HTTP Range 206/416、`.key` 格式及旧 X25519 候选隔离）与 `tests/gpu/test_drive_crypto.py` | `ruff check api tests scripts/poc_colab_stdin_secret.py` 全绿；`pytest tests/gpu/test_drive_crypto.py` 52 passed（精确复现 §3.5 向量及 100 MiB 有界内存流式验解） | 不适用 | 进入 Phase 0b（`scripts/cgs_decrypt.py` + `tests/test_cgs_decrypt_cli.py`） |
 | 2026-12-18 | Phase 0b（`cgs_decrypt.py`） | `7ae2784` | 实现单文件独立离线恢复工具 `scripts/cgs_decrypt.py`（`inspect`/`verify`/`decrypt`、多 `--key-file`、禁命令行明文密钥、防覆盖/路径逃逸/符号链接、同名多份确定性后缀与 `cgs_restore_manifest.json`、损坏/缺钥/未知版本/旧 X25519/冲突分桶汇总及非零退出码）与 `tests/test_cgs_decrypt_cli.py`（脱离 `api/` 独立子进程验收） | `ruff check api tests scripts/cgs_decrypt.py scripts/poc_colab_stdin_secret.py` 全绿；`pytest tests/gpu/test_drive_crypto.py tests/test_cgs_decrypt_cli.py` 60 passed | 不适用 | Phase 0 退出门禁全部通过；提交 Phase 0 并进入 Phase 1（Alembic `0020` / `drive_vault.py` / 配置 API / 设置页） |
+| 2026-12-18 | Phase 1a（Alembic `0020` + ORM 模型） | 本提交 | 新增 `migrations/versions/0020_drive_client_encryption.py`（revision 28 字符，适配 PostgreSQL `VARCHAR(32)`，支持在线幂等与 `--sql` 离线模式）与 `api/app/db.py` 三张 ORM 表（`DriveEncryptionJobRow`、`DriveEncryptionItemRow`、`DriveWorkspaceEntryRow`）及 `tests/gpu/test_drive_encryption_schema.py` | `ruff check api tests migrations/versions/0020_drive_client_encryption.py` 全绿；`pytest tests/gpu/test_drive_encryption_schema.py tests/test_migrate_v2_db.py tests/gpu/test_repository_schema.py tests/test_worker_roles.py` 20 passed（含 SQLite 0019↔0020 升降级、ORM 1:1 校验、幂等索引修复、64 位字节与 `encrypt_secret` 往返、PostgreSQL `--sql` DDL 编译） | 不适用 | 进入 Commit 1b（`api/app/gpu/drive_vault.py` 密钥环与并发/损坏测试） |
 
 ---
 

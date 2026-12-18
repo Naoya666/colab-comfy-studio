@@ -15,7 +15,21 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import JSON, DateTime, Index, String, create_engine, event, select, text
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Index,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    event,
+    false,
+    select,
+    text,
+)
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -177,6 +191,128 @@ class DriveCleanupItemRow(CommonMixin, Base):
     job_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     __table_args__ = (
         Index("ix_drive_cleanup_items_job_state", "job_id", "state"),
+    )
+
+
+class DriveEncryptionJobRow(Base):
+    """Scoped client-side Drive encryption migration job (encrypt / rekey / decrypt)."""
+
+    __tablename__ = "drive_encryption_jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    account_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    subdir: Mapped[str] = mapped_column(String(256), nullable=False)
+    direction: Mapped[str] = mapped_column(String(32), nullable=False)
+    preview_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    policy_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    target_key_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scope_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    state: Mapped[str] = mapped_column(String(32), default="queued", server_default="queued", nullable=False)
+    progress_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index(
+            "uq_drive_enc_jobs_scope_idempotency",
+            "owner_id",
+            "account_id",
+            "subdir",
+            "idempotency_key",
+            unique=True,
+        ),
+        Index("ix_drive_enc_jobs_scope_state", "owner_id", "account_id", "subdir", "state"),
+        Index("ix_drive_enc_jobs_state_lease", "state", "lease_until"),
+        Index("ix_drive_enc_jobs_account_id", "account_id"),
+        Index("ix_drive_enc_jobs_preview_id", "preview_id"),
+        Index("ix_drive_enc_jobs_owner_created", "owner_id", "created_at"),
+    )
+
+
+class DriveEncryptionItemRow(Base):
+    """Per-file checkpoint state machine item for a Drive encryption migration job.
+
+    Note: ``upload_session_ref`` MUST store only ``encrypt_secret(...)`` ciphertext
+    and MUST NEVER be returned in any API response.
+    """
+
+    __tablename__ = "drive_encryption_items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    old_file_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    source_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_parent_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    source_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    new_file_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    target_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    target_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    plain_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    plain_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    target_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    staged_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    upload_session_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confirmed_offset: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0", nullable=False)
+    checkpoint: Mapped[str] = mapped_column(String(32), default="pending", server_default="pending", nullable=False)
+    state: Mapped[str] = mapped_column(String(32), default="pending", server_default="pending", nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    meta_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index("uq_drive_enc_items_job_old_file", "job_id", "old_file_id", unique=True),
+        Index("ix_drive_enc_items_job_state", "job_id", "state"),
+        Index("ix_drive_enc_items_old_file_id", "old_file_id"),
+        Index("ix_drive_enc_items_new_file_id", "new_file_id"),
+    )
+
+
+class DriveWorkspaceEntryRow(Base):
+    """Scoped logical-to-Drive mapping for encrypted & plaintext workspace files."""
+
+    __tablename__ = "drive_workspace_entries"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    account_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    subdir: Mapped[str] = mapped_column(String(256), nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    relpath: Mapped[str] = mapped_column(String(1024), nullable=False)
+    file_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    remote_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    remote_md5: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    plain_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    plain_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    encrypted: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    key_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    supersedes_file_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    supersedes_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    state: Mapped[str] = mapped_column(String(32), default="active", server_default="active", nullable=False)
+    conflict_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    meta_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index(
+            "uq_drive_ws_entries_scope_cat_path",
+            "owner_id",
+            "account_id",
+            "subdir",
+            "category",
+            "relpath",
+            unique=True,
+        ),
+        Index("ix_drive_ws_entries_scope_file", "owner_id", "account_id", "subdir", "file_id"),
+        Index("ix_drive_ws_entries_scope_state", "owner_id", "account_id", "subdir", "state"),
+        Index("ix_drive_ws_entries_scope_key_id", "owner_id", "account_id", "subdir", "key_id"),
     )
 
 
