@@ -1222,6 +1222,55 @@ export async function login(password: string): Promise<string> {
   sessionStorage.setItem(TOKEN_KEY, result.access_token);
   return result.access_token;
 }
+
+export async function reauthSession(password: string, timeoutMs = 10000): Promise<{ access_token: string; reauth_expires_in: number }> {
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  const token = sessionToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/auth/reauth`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password }),
+      credentials: 'include',
+      signal: controller.signal,
+    });
+  } catch (cause) {
+    if (controller.signal.aborted) throw new ApiError('重认证请求超时，请重试', 0, 'NETWORK_TIMEOUT');
+    throw cause;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+  const text = await response.text();
+  let body: unknown = undefined;
+  try { body = text ? JSON.parse(text) : undefined; } catch { body = text; }
+  if (!response.ok) {
+    const data = isRecord(body) ? body : {};
+    const error = isRecord(data.error) ? data.error : data;
+    throw new ApiError(
+      String(error.message || `重认证失败（${response.status}）`),
+      response.status,
+      String(error.code || 'REAUTH_FAILED'),
+      typeof data.request_id === 'string' ? data.request_id : undefined,
+      error.detail,
+    );
+  }
+  if (!isRecord(body) || typeof body.access_token !== 'string' || !body.access_token) {
+    throw new ApiError('重认证响应缺少有效会话令牌', response.status, 'REAUTH_INVALID_RESPONSE');
+  }
+  try {
+    sessionStorage.setItem(TOKEN_KEY, body.access_token);
+  } catch {
+    /* storage can be unavailable in private mode */
+  }
+  return {
+    access_token: body.access_token,
+    reauth_expires_in: typeof body.reauth_expires_in === 'number' ? body.reauth_expires_in : 300,
+  };
+}
 const LEGACY_TERMINAL_JOB_STATES = new Set([
   'completed', 'succeeded', 'failed', 'failed_final', 'cancelled', 'cancelled_local', 'blocked',
 ]);

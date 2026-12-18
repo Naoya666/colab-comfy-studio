@@ -14,6 +14,7 @@ import {
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
+import { DriveEncryptionSettings } from '../components/DriveEncryptionSettings';
 import { DriveStorageGovernance } from '../components/DriveStorageGovernance';
 import { LocalStorageGovernance } from '../components/LocalStorageGovernance';
 import type { GpuSettings, GpuSpecKey, GpuUsageOverview } from '../lib/gpu-api';
@@ -393,13 +394,21 @@ export function SettingsPanel({
                 />
               </div>
               {activeStorageTab === 'drive' ? (
-                <DriveStorageGovernance
-                  canEdit={canEditGuard}
-                  compact={!desktop}
-                  focus={storageFocus}
-                  onOpenAccounts={() => selectSection('accounts')}
-                  onOpenNativeWorkspace={onOpenNativeWorkspace}
-                />
+                <>
+                  <DriveStorageGovernance
+                    canEdit={canEditGuard}
+                    compact={!desktop}
+                    focus={storageFocus}
+                    onOpenAccounts={() => selectSection('accounts')}
+                    onOpenNativeWorkspace={onOpenNativeWorkspace}
+                  />
+                  <DriveEncryptionSettings
+                    canEdit={canEditGuard}
+                    compact={!desktop}
+                    accounts={activeAccounts}
+                    onOpenAccounts={() => selectSection('accounts')}
+                  />
+                </>
               ) : (
                 <LocalStorageGovernance
                   canEdit={canEditGuard}
