@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from .config import settings
 from .errors import APIError
-from .studio_sessions import read_studio_session
+from .studio_sessions import inspect_request_reauth, read_studio_session
 
 
 def envelope(data=None, error=None, request_id=None):
@@ -49,3 +49,37 @@ def own(st, kind, record_id, user):
 def admin(user):
     if user.get("role") != "admin":
         raise APIError("FORBIDDEN", "此操作需要管理员确认", 403)
+
+
+def require_recent_reauth(request: Request, user: dict | None = None) -> dict:
+    """Enforce recent interactive re-authentication for high-sensitivity key/rollback operations.
+
+    Rejects static ``STUDIO_API_TOKEN`` clients, cookie-only write requests, and stale sessions
+    outside ``settings.drive_encryption_reauth_max_age_seconds``.
+    """
+    resolved_user = user if user is not None else current_user(request)
+    admin(resolved_user)
+    if resolved_user.get("api_client"):
+        raise APIError(
+            "REAUTH_REQUIRED",
+            "此高敏感操作需要本人近期交互式重新认证，不支持静态 API Token",
+            403,
+            detail={"reauth_required": True, "auth_method": "api_token"},
+        )
+    info = inspect_request_reauth(
+        getattr(request.app.state, "store", None),
+        request.headers.get("Authorization", ""),
+        allow_cookie=False,
+    )
+    if not info["recent"]:
+        raise APIError(
+            "REAUTH_REQUIRED",
+            "为保护主密钥与加密配置，请先完成近期重新认证后再执行此操作",
+            403,
+            detail={
+                "reauth_required": True,
+                "max_age_seconds": info["max_age_seconds"],
+                "auth_method": info["auth_method"],
+            },
+        )
+    return info

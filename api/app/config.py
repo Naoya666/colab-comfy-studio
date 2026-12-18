@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     site_url: str = "http://localhost:8788"
     studio_password: str = ""
     studio_session_ttl_seconds: int = Field(default=43200, ge=300, le=2592000)
+    drive_encryption_reauth_max_age_seconds: int = Field(default=300, ge=30, le=3600)
     oidc_enabled: bool = False
     oidc_provider_name: str = "Authentik"
     oidc_issuer_url: str = ""

@@ -30,6 +30,7 @@ from .compute_routes import _require_account
 from .compute_routes import router as compute_router
 from .config import settings
 from .db import Store
+from .drive_encryption_routes import router as drive_encryption_router
 from .drive_storage_routes import router as drive_storage_router
 from .gpu.compute import GpuConfig, MockColabProvider
 from .gpu.google import GoogleAuthStateError, GoogleError
@@ -445,6 +446,53 @@ def login(body: Login, request: Request):
     return response
 
 
+@app.post("/api/auth/reauth")
+def reauth(body: Login, request: Request, user=Depends(current_user)):
+    admin(user)
+    if user.get("api_client"):
+        raise APIError("REAUTH_REQUIRED", "静态 API Token 不支持交互式密码重认证", 403)
+    if password_login_blocked():
+        raise APIError("PASSWORD_LOGIN_DISABLED", "已禁用密码登录，请通过单点登录重新认证", 403)
+    key = request.client.host if request.client else "unknown"
+    now_mono = time.monotonic()
+    cutoff = now_mono - 60
+    with _login_limits_lock:
+        if len(_login_limits) >= _MAX_LOGIN_LIMIT_KEYS:
+            stale_keys = [k for k, ts_list in _login_limits.items() if not ts_list or ts_list[-1] <= cutoff]
+            for stale in stale_keys:
+                _login_limits.pop(stale, None)
+            while len(_login_limits) >= _MAX_LOGIN_LIMIT_KEYS:
+                _login_limits.pop(next(iter(_login_limits)), None)
+        previous = [t for t in _login_limits.get(key, []) if t > cutoff]
+        if len(previous) >= 10:
+            _login_limits[key] = previous
+            raise APIError("RATE_LIMITED", "重认证尝试过于频繁，请稍后重试", 429)
+        previous.append(now_mono)
+        _login_limits[key] = previous
+    if not settings.studio_password or not secrets.compare_digest(body.password, settings.studio_password):
+        raise APIError("INVALID_CREDENTIALS", "密码不正确，重认证失败", 401)
+    token, ttl = issue_studio_session(get_store(request))
+    response = JSONResponse(
+        {
+            "access_token": token,
+            "token_type": "bearer",
+            "expires_in": ttl,
+            "reauth_expires_in": settings.drive_encryption_reauth_max_age_seconds,
+        },
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
+    response.set_cookie(
+        "studio_session",
+        token,
+        httponly=True,
+        secure=is_https_site(),
+        samesite="lax",
+        max_age=ttl,
+        path="/",
+    )
+    return response
+
+
 @app.post("/api/auth/logout")
 def logout(request: Request):
     cookie = request.cookies.get("studio_session", "")
@@ -796,6 +844,7 @@ app.include_router(reverse_router)
 app.include_router(reverse_hf_settings_router)
 app.include_router(oauth_config_router)
 app.include_router(model_library_router)
+app.include_router(drive_encryption_router)
 app.include_router(drive_storage_router)
 app.include_router(local_storage_router)
 app.include_router(telegram_router)

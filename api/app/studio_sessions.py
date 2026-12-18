@@ -90,15 +90,21 @@ def _check_session_record(
         return event is None
 
 
-def issue_studio_session(store: Store, *, identity: dict | None = None) -> tuple[str, int]:
+def issue_studio_session(
+    store: Store,
+    *,
+    identity: dict | None = None,
+    reauth_at: int | None = None,
+) -> tuple[str, int]:
     now = int(time.time())
     ttl = settings.studio_session_ttl_seconds
     if identity is not None:
         ttl = min(ttl, settings.oidc_session_max_age_seconds)
+    auth_ts = int(reauth_at) if reauth_at is not None else now
     claims: dict[str, object] = {
         "uid": "owner", "role": "admin", "purpose": "studio-session",
         "auth": "oidc" if identity is not None else "password", "jti": secrets.token_urlsafe(24),
-        "iat": now, "exp": now + ttl,
+        "iat": now, "reauth_at": auth_ts, "exp": now + ttl,
     }
     if identity is None:
         claims["pw"] = _password_digest()
@@ -187,3 +193,83 @@ def record_oidc_logout(store: Store, claims: dict) -> None:
     except IntegrityError:
         # Authentik may retry a previously delivered event.
         pass
+
+
+def session_auth_timestamp(payload: dict | None) -> int | None:
+    """Return the most recent interactive authentication timestamp for a Studio session."""
+    if not isinstance(payload, dict):
+        return None
+    for field in ("reauth_at", "iat"):
+        val = payload.get(field)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def check_recent_reauth(
+    payload: dict | None,
+    *,
+    max_age_seconds: int | None = None,
+    now: float | None = None,
+) -> tuple[bool, int]:
+    """Check whether ``payload`` was authenticated within the recent re-authentication window.
+
+    Returns ``(is_recent, remaining_seconds)``. Rejects missing timestamps, stale sessions,
+    and timestamps far in the future.
+    """
+    limit = int(
+        settings.drive_encryption_reauth_max_age_seconds
+        if max_age_seconds is None
+        else max_age_seconds
+    )
+    auth_ts = session_auth_timestamp(payload)
+    if auth_ts is None:
+        return False, 0
+    current = time.time() if now is None else float(now)
+    age = current - auth_ts
+    if age < -30 or age > limit:
+        return False, 0
+    remaining = max(0, int(limit - max(0.0, age)))
+    return True, remaining
+
+
+def inspect_request_reauth(
+    store: Store | None,
+    authorization: str,
+    *,
+    cookie_token: str = "",
+    allow_cookie: bool = False,
+    max_age_seconds: int | None = None,
+    now: float | None = None,
+) -> dict:
+    """Inspect interactive re-authentication state for status/UI display without raising."""
+    limit = int(
+        settings.drive_encryption_reauth_max_age_seconds
+        if max_age_seconds is None
+        else max_age_seconds
+    )
+    raw = authorization[7:] if authorization.startswith("Bearer ") else ""
+    if raw and settings.studio_api_token and secrets.compare_digest(raw, settings.studio_api_token):
+        return {
+            "recent": False,
+            "expires_in_seconds": 0,
+            "max_age_seconds": limit,
+            "auth_method": "api_token",
+        }
+    if not raw and allow_cookie:
+        raw = cookie_token
+    payload = read_studio_session(store, raw) if raw else None
+    if not payload:
+        return {
+            "recent": False,
+            "expires_in_seconds": 0,
+            "max_age_seconds": limit,
+            "auth_method": None,
+        }
+    recent, remaining = check_recent_reauth(payload, max_age_seconds=limit, now=now)
+    return {
+        "recent": recent,
+        "expires_in_seconds": remaining,
+        "max_age_seconds": limit,
+        "auth_method": str(payload.get("auth") or "password"),
+    }

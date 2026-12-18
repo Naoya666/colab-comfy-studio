@@ -8,7 +8,7 @@
 >
 > **数据库迁移**：`0020_drive_client_encryption`（28 字符，适配 PostgreSQL `alembic_version.version_num VARCHAR(32)` 上限；如后续分阶段拆表则按序递增并在此回填）
 >
-> **当前状态**：`Phase 0 已全部完成；Phase 1 进行中（Commit 1a/1b 已完成，下一步 Commit 1c 重认证与配置 API）`（生产功能开关默认关闭；未通过取钥、灾难恢复及故障注入验收前不得开启生产写入）
+> **当前状态**：`Phase 0 已全部完成；Phase 1 进行中（Commit 1a/1b/1c 已完成，下一步 Commit 1d 前端设置页）`（生产功能开关默认关闭；未通过取钥、灾难恢复及故障注入验收前不得开启生产写入）
 >
 > **最后更新**：2026-12-18
 
@@ -45,7 +45,7 @@ flowchart LR
 | 阶段 | 对应设计章节 | 迁移版本 | 核心交付摘要 | 实施状态 | 离线自动化验收 | 真机 / Canary 验收 | Commit / 更新日期 |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
 | **Phase 0** | §2.1 / §2.3 / §3 / §4.2 / §8 | — | `drive_crypto.py` 容器实现（复现 §3.5 向量）、`scripts/cgs_decrypt.py` 离线恢复工具、真实 Colab Jupyter `stdin` 保密输入 PoC | 已完成 | 已通过（60 passed） | 已通过（0c T4 真机） | `ab6e347` / `7ae2784` / 0c（2026-12-18） |
-| **Phase 1** | §4.1 / §4.3 / §9 | `0020` | Alembic `0020` 表结构、`drive_vault.py` 密钥环与 `.key` 备份确认、重认证与 `/api/drive/encryption/*` 配置 API、设置页骨架（默认关闭） | 进行中（1a/1b 已完成） | 1a+1b 已通过（74 passed） | 不适用 | `a65ab6e` / 1b（2026-12-18） |
+| **Phase 1** | §4.1 / §4.3 / §9 | `0020` | Alembic `0020` 表结构、`drive_vault.py` 密钥环与 `.key` 备份确认、重认证与 `/api/drive/encryption/*` 配置 API、设置页骨架（默认关闭） | 进行中（1a/1b/1c 已完成） | 1a–1c 已通过（46 passed） | 不适用 | `a65ab6e` / `58a1e91` / 1c（2026-12-18） |
 | **Phase 2** | §2 / §3.4 / §7 | `0020` | VPS 密文读头/元数据与缩略图缓存、206/416 Range、PNG/ZIP/归因/图床外发确认、离线工作区共存合并、存储治理与模型引用保护 | 待开始 | 待执行 | 待随 Phase 5 联调 | — |
 | **Phase 3** | §2.2 / §4.2 / §5 | `0020` | Colab 保密下发密钥、匿名管道 FD 隔离、watchdog 保活与失钥阻断、`sync-queue.db` 升级、加密/临时输入策略、密文续传与排空 | 待开始 | 待执行 | 待执行（SSH + CF 双通道） | — |
 | **Phase 4** | §6 / §9 | `0020` | 抽取原子元数据迁移公共事务、`encrypt`/`rekey`/`decrypt` 预检与 8 态迁移引擎、工作区锁续租、前端迁移面板与全检查点故障注入 | 待开始 | 待执行 | 待执行（故障注入 + SHA256 比对） | — |
@@ -157,7 +157,7 @@ npm --prefix web run build
 - [x] Alembic `0020` 在 SQLite 与 PostgreSQL 升级、回滚及幂等检查通过；
 - [x] 密钥环跨作用域完全隔离，损坏或缺失不自动重建，权限严格为 `0700`/`0600`；
 - [x] 未完成完整备份回填确认的密钥无法被激活，无法开启加密；
-- [ ] 存在活跃会话或进行中迁移时，`PATCH /config` 切换开关/输入策略/轮换均返回 409 拦截；
+- [x] 存在活跃会话或进行中迁移时，`PATCH /config` 切换开关/输入策略/轮换均返回 409 拦截；
 - [ ] 设置页构建与单测通过，功能开关默认关闭，不影响未启用用户任何操作。
 
 #### 回滚方案
@@ -358,7 +358,8 @@ npm --prefix web run build
 | 2026-12-18 | Phase 0a（`drive_crypto.py`） | `ab6e347` | 实现零框架依赖容器核心 `api/app/gpu/drive_crypto.py`（HKDF-SHA256、64B 头、流式分块加解密、两遍/不可回退流封装、严格 JSON/路径校验、WebP 缩略图、HTTP Range 206/416、`.key` 格式及旧 X25519 候选隔离）与 `tests/gpu/test_drive_crypto.py` | `ruff check api tests scripts/poc_colab_stdin_secret.py` 全绿；`pytest tests/gpu/test_drive_crypto.py` 52 passed（精确复现 §3.5 向量及 100 MiB 有界内存流式验解） | 不适用 | 进入 Phase 0b（`scripts/cgs_decrypt.py` + `tests/test_cgs_decrypt_cli.py`） |
 | 2026-12-18 | Phase 0b（`cgs_decrypt.py`） | `7ae2784` | 实现单文件独立离线恢复工具 `scripts/cgs_decrypt.py`（`inspect`/`verify`/`decrypt`、多 `--key-file`、禁命令行明文密钥、防覆盖/路径逃逸/符号链接、同名多份确定性后缀与 `cgs_restore_manifest.json`、损坏/缺钥/未知版本/旧 X25519/冲突分桶汇总及非零退出码）与 `tests/test_cgs_decrypt_cli.py`（脱离 `api/` 独立子进程验收） | `ruff check api tests scripts/cgs_decrypt.py scripts/poc_colab_stdin_secret.py` 全绿；`pytest tests/gpu/test_drive_crypto.py tests/test_cgs_decrypt_cli.py` 60 passed | 不适用 | Phase 0 退出门禁全部通过；提交 Phase 0 并进入 Phase 1（Alembic `0020` / `drive_vault.py` / 配置 API / 设置页） |
 | 2026-12-18 | Phase 1a（Alembic `0020` + ORM 模型） | `a65ab6e` | 新增 `migrations/versions/0020_drive_client_encryption.py`（revision 28 字符，适配 PostgreSQL `VARCHAR(32)`，支持在线幂等与 `--sql` 离线模式）与 `api/app/db.py` 三张 ORM 表（`DriveEncryptionJobRow`、`DriveEncryptionItemRow`、`DriveWorkspaceEntryRow`）及 `tests/gpu/test_drive_encryption_schema.py` | `ruff check api tests migrations/versions/0020_drive_client_encryption.py` 全绿；`pytest tests/gpu/test_drive_encryption_schema.py tests/test_migrate_v2_db.py tests/gpu/test_repository_schema.py tests/test_worker_roles.py` 20 passed（含 SQLite 0019↔0020 升降级、ORM 1:1 校验、幂等索引修复、64 位字节与 `encrypt_secret` 往返、PostgreSQL `--sql` DDL 编译） | 不适用 | 进入 Commit 1b（`api/app/gpu/drive_vault.py` 密钥环与并发/损坏测试） |
-| 2026-12-18 | Phase 1b（`drive_vault.py` 密钥环） | 本提交 | 新增 `api/app/gpu/drive_vault.py`（按 `(owner_id, drive_account_id, native_drive_subdir)` 严格隔离、`0700`/`0600` 与 `O_NOFOLLOW` 拒符号链接、跨进程 `file_lock` + 原子写 `fsync`/`os.replace`/目录 `fsync`、`pending→active→decrypt_only` 状态机与逐版本独立 `.key` 备份回填确认、损坏/缺失 fail-closed 拒重建、与 `ENCRYPTION_KEY` 完全独立）、`api/app/config.py` `resolved_drive_vault_dir` 配置及 `tests/gpu/test_drive_vault.py`（含多线程/多进程并发锁、跨作用域拷贝拒绝、12 类损坏密环及灾难恢复测试） | `ruff check api tests` 全绿；`pytest tests/gpu/test_drive_vault.py tests/gpu/test_drive_crypto.py tests/gpu/test_drive_encryption_schema.py tests/test_worker_roles.py` 74 passed | 不适用 | 进入 Commit 1c（近期重认证校验 + `/api/drive/encryption/*` 配置 API 与安全测试） |
+| 2026-12-18 | Phase 1b（`drive_vault.py` 密钥环） | `58a1e91` | 新增 `api/app/gpu/drive_vault.py`（按 `(owner_id, drive_account_id, native_drive_subdir)` 严格隔离、`0700`/`0600` 与 `O_NOFOLLOW` 拒符号链接、跨进程 `file_lock` + 原子写 `fsync`/`os.replace`/目录 `fsync`、`pending→active→decrypt_only` 状态机与逐版本独立 `.key` 备份回填确认、损坏/缺失 fail-closed 拒重建、与 `ENCRYPTION_KEY` 完全独立）、`api/app/config.py` `resolved_drive_vault_dir` 配置及 `tests/gpu/test_drive_vault.py`（含多线程/多进程并发锁、跨作用域拷贝拒绝、12 类损坏密环及灾难恢复测试） | `ruff check api tests` 全绿；`pytest tests/gpu/test_drive_vault.py tests/gpu/test_drive_crypto.py tests/gpu/test_drive_encryption_schema.py tests/test_worker_roles.py` 74 passed | 不适用 | 进入 Commit 1c（近期重认证校验 + `/api/drive/encryption/*` 配置 API 与安全测试） |
+| 2026-12-18 | Phase 1c（重认证 + `/api/drive/encryption/*` API） | 本提交 | 在 `studio_sessions.py`/`common.py`/`main.py`/`config.py` 增加本人近期交互式重认证校验（`reauth_at` 窗口、拒绝静态 `STUDIO_API_TOKEN` 与陈旧会话、新增 `POST /api/auth/reauth`）；新增无 FastAPI 依赖的 `api/app/gpu/drive_encryption_config.py` 与 `api/app/drive_encryption_routes.py`（`GET /status`、`POST /keys/generate`、`POST /keys/discard-pending`、`POST /keys/import`、`POST /keys/confirm-backup`、`PATCH /config`，全接口 `Cache-Control: no-store`、`expected_policy_version` 乐观锁与活跃实例/租约/任务/迁移/清理 409 拦截）及 `tests/test_drive_encryption_api.py` | `ruff check api tests` 全绿；`pytest tests/test_drive_encryption_api.py tests/gpu/test_drive_vault.py tests/gpu/test_drive_encryption_schema.py tests/test_oidc_auth.py tests/test_worker_roles.py` 46 passed | 不适用 | 进入 Commit 1d（前端 `drive-encryption-api.ts`、`DriveEncryptionSettings.tsx` 与 `SettingsPage.tsx` 集成） |
 
 ---
 
