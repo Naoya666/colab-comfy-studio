@@ -15,6 +15,7 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -100,6 +101,7 @@ WORKFLOW_SOURCES = {
     "comfy": ("workspace", "native-comfy", "user", "default", "workflows"),
     "warmup": ("workspace", "native-comfy", "warmup"),
 }
+_RESERVED_WORKFLOW_ROOT_SEGMENTS = frozenset({"_enc", "_enc_workflows"})
 MD5 = re.compile(r"[0-9a-fA-F]{32}")
 FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
@@ -198,10 +200,19 @@ def wrap_visual_workflow(workflow):
     raise ModelError("无法识别的工作流 JSON：需包含原生 nodes 数组或 API 节点图")
 
 
-def workflow_relpath(value, *, ensure_json_ext=False):
+def _canonical_workflow_collision_key(relpath: str) -> str:
+    return unicodedata.normalize("NFC", relpath).casefold()
+
+
+def workflow_relpath(value, *, ensure_json_ext=False, source=None):
+    _ = source
     if not isinstance(value, str):
         raise ModelError("工作流路径无效")
     cleaned = value.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) == "Cc" for ch in cleaned):
+        raise ModelError("工作流路径包含非法控制字符")
+    if cleaned.lower().endswith(".cgsenc"):
+        raise ModelError("工作流文件名不得使用受管加密后缀 .cgsenc")
     if ensure_json_ext and cleaned and not cleaned.lower().endswith(".json"):
         cleaned += ".json"
     try:
@@ -209,6 +220,8 @@ def workflow_relpath(value, *, ensure_json_ext=False):
     except ModelError:
         raise ModelError("工作流路径无效，不能包含绝对路径、特殊字符或目录穿越") from None
     parts = normalized.split("/")
+    if parts[0] in _RESERVED_WORKFLOW_ROOT_SEGMENTS:
+        raise ModelError(f"工作流路径不得占用受管加密保留目录：{parts[0]}")
     if (len(normalized) > 255 or any(part.startswith(".") or len(part) > 120 for part in parts)
             or not parts[-1].lower().endswith(".json") or len(parts[-1]) <= 5):
         raise ModelError("工作流文件名需以 .json 结尾且不能为隐藏文件")
@@ -3730,7 +3743,7 @@ class LocalModels:
         return current
 
     def _resolve_workflow_file(self, source, raw_path, *, ensure_json_ext=False, create_parents=False):
-        rel = workflow_relpath(raw_path, ensure_json_ext=ensure_json_ext)
+        rel = workflow_relpath(raw_path, ensure_json_ext=ensure_json_ext, source=source)
         sources = self._workflow_sources()
         base = self._workflow_base(source)
         expected_base = self.root.resolve() / "workspace" / Path(*sources[source])
@@ -3766,12 +3779,15 @@ class LocalModels:
                 continue
             for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
                 current_dir = Path(dirpath)
+                is_root = current_dir == base
                 dirnames[:] = sorted(
                     d for d in dirnames
-                    if not d.startswith(".") and not (current_dir / d).is_symlink()
+                    if not d.startswith(".")
+                    and not (is_root and d in _RESERVED_WORKFLOW_ROOT_SEGMENTS)
+                    and not (current_dir / d).is_symlink()
                 )
                 for fname in sorted(filenames):
-                    if fname.startswith(".") or not fname.lower().endswith(".json"):
+                    if fname.startswith(".") or fname.lower().endswith(".cgsenc") or not fname.lower().endswith(".json"):
                         continue
                     fpath = current_dir / fname
                     if fpath.is_symlink():
@@ -3779,7 +3795,7 @@ class LocalModels:
                     try:
                         stat = fpath.stat()
                         rel = fpath.relative_to(base).as_posix()
-                        workflow_relpath(rel)
+                        workflow_relpath(rel, source=source)
                     except (OSError, ValueError, ModelError):
                         continue
                     if not (0 < stat.st_size <= MAX_WORKFLOW_FILE_BYTES):
@@ -3814,6 +3830,35 @@ class LocalModels:
             raise ModelError("无法读取 Drive 工作流文件，请稍后重试") from None
         return wrap_visual_workflow(parsed)
 
+    def _find_canonical_workflow_collision(self, source: str, rel: str) -> str | None:
+        """Detect case-insensitive or Unicode NFC/NFD path collisions within ``source`` (§3.3)."""
+        base = self._workflow_base(source)
+        if not base.is_dir():
+            return None
+        target_key = _canonical_workflow_collision_key(rel)
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            current_dir = Path(dirpath)
+            is_root = current_dir == base
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".")
+                and not (is_root and d in _RESERVED_WORKFLOW_ROOT_SEGMENTS)
+                and not (current_dir / d).is_symlink()
+            )
+            for fname in filenames:
+                if fname.startswith(".") or not fname.lower().endswith(".json"):
+                    continue
+                fpath = current_dir / fname
+                if fpath.is_symlink():
+                    continue
+                try:
+                    existing_rel = fpath.relative_to(base).as_posix()
+                except ValueError:
+                    continue
+                if existing_rel != rel and _canonical_workflow_collision_key(existing_rel) == target_key:
+                    return existing_rel
+        return None
+
     def save_workflow(self, raw_name, workflow, *, overwrite=False):
         wrapped = wrap_visual_workflow(workflow)
         visual = wrapped.get("workflow")
@@ -3834,6 +3879,11 @@ class LocalModels:
             with (self.root / "workflow-save.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 rel, target = self._resolve_workflow_file(source, raw_name, ensure_json_ext=True, create_parents=True)
+                colliding = self._find_canonical_workflow_collision(source, rel)
+                if colliding is not None:
+                    raise WorkflowConflictError(
+                        f"工作流路径「{rel}」与已有路径「{colliding}」存在大小写或 Unicode 碰撞，请更换名称"
+                    )
                 if target.exists() and not overwrite:
                     raise WorkflowConflictError(f"同名工作流「{rel}」已存在，请确认覆盖或更换名称")
                 scratch = target.parent / f".studio-workflow-{uuid.uuid4().hex}.tmp"
@@ -3882,7 +3932,16 @@ class LocalModels:
         except OSError:
             raise ModelError("无法连接 Drive 同步服务删除工作流，请稍后重试") from None
         if resp is not None:
-            status_code, _ = resp
+            status_code, payload = resp
+            if status_code == 409:
+                msg = (
+                    str(payload.get("error") or payload.get("message") or "").strip()
+                    if isinstance(payload, dict)
+                    else ""
+                )
+                raise WorkflowConflictError(
+                    msg or f"工作流「{rel}」存在未处置的同路径旧版或冲突，无法删除，请先解决冲突"
+                )
             if not (200 <= status_code < 300):
                 raise ModelError("无法同步删除 Drive 工作流文件，请稍后重试")
             try:
@@ -4172,6 +4231,8 @@ def install(server, root, folder_paths, node_types):
             result = await asyncio.to_thread(local.delete_workflow, data.get("source"), data.get("path"))
         except WorkflowNotFoundError as exc:
             return web.json_response(model_problem(str(exc), code="NATIVE_WORKFLOW_NOT_FOUND"), status=404)
+        except WorkflowConflictError as exc:
+            return web.json_response(model_problem(str(exc), code="WORKFLOW_CONFLICT"), status=409)
         except (ModelError, KeyError, TypeError) as exc:
             return web.json_response(model_problem(str(exc)), status=422)
         return web.json_response(result)
@@ -4234,6 +4295,8 @@ def install(server, root, folder_paths, node_types):
                     local._protection_epoch += 1
         except WorkflowNotFoundError as exc:
             return web.json_response(model_problem(str(exc), code="NATIVE_WORKFLOW_NOT_FOUND"), status=404)
+        except WorkflowConflictError as exc:
+            return web.json_response(model_problem(str(exc), code="WORKFLOW_CONFLICT"), status=409)
         except (ModelError, KeyError, TypeError) as exc:
             return web.json_response(model_problem(str(exc)), status=422)
         return web.json_response({"id": ident}, status=202)

@@ -6,30 +6,45 @@ offline write lock mutually exclusive with native ComfyUI leases and startup adm
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import posixpath
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import partial
 from typing import Any
+from urllib.parse import quote
 
 from app.common import APIError
 
-from . import native
+from . import drive_crypto, drive_encryption_config, native
 from .drive import FOLDER_MIME, DriveError, DriveStorage
+from .drive_encrypted_reader import (
+    STATUS_MISSING_KEY,
+    DriveEncryptedReader,
+    EncryptedObjectUnavailableError,
+    EncryptedReaderError,
+    EncryptedReaderVaultError,
+    RemoteObjectMeta,
+    is_encrypted_drive_candidate,
+)
 from .drive_usage import (
     _bulk_list_app_entries,
     _find_owner_folder_readonly,
     invalidate_drive_usage_cache,
     resolve_owner_drive_account,
 )
+from .drive_vault import DriveVaultError, DriveVaultStore, VaultScope
 from .google import GoogleError
 from .native_drive_scope import (
     DEFAULT_NATIVE_DRIVE_SUBDIR,
@@ -68,11 +83,38 @@ _BUILTIN_VIRTUAL_NODES = frozenset(
 _BUILTIN_CNR_IDS = frozenset({"comfy-core"})
 
 _OVERVIEW_LOCK = threading.Lock()
-_OVERVIEW_CACHE: dict[tuple[str, str, int, str], tuple[float, dict[str, Any]]] = {}
+_OVERVIEW_CACHE: dict[tuple[str, str, int, str, str], tuple[float, dict[str, Any]]] = {}
 _HISTORY_CACHE_LOCK = threading.Lock()
 _HISTORY_JSON_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 _BG_REFRESH_LOCK = threading.Lock()
 _BG_REFRESH_INFLIGHT: set[tuple[str, str, int, str]] = set()
+
+_SOURCE_TO_CATEGORY: dict[str, str] = {
+    "comfy": "workflow",
+    "archived": "archived",
+    "warmup": "warmup",
+}
+_WORKFLOW_PLAIN_ROOTS: dict[str, tuple[str, ...]] = {
+    "comfy": ("user", "default", "workflows"),
+    "archived": ("workflows-archived",),
+    "warmup": ("warmup",),
+}
+_WORKFLOW_ENC_ROOTS: dict[str, tuple[str, ...]] = {
+    "comfy": ("user", "_enc_workflows"),
+    "archived": ("workflows-archived", "_enc"),
+    "warmup": ("warmup", "_enc"),
+}
+_WORKFLOW_ENC_PARENT_RELPATH: dict[str, str] = {
+    "comfy": "user/_enc_workflows",
+    "archived": "workflows-archived/_enc",
+    "warmup": "warmup/_enc",
+}
+_WORKFLOW_PLAIN_PARENT_RELPATH: dict[str, str] = {
+    "comfy": "user/default/workflows",
+    "archived": "workflows-archived",
+    "warmup": "warmup",
+}
+_RESERVED_WORKFLOW_ROOT_SEGMENTS = frozenset({"_enc", "_enc_workflows"})
 
 
 def _workspace_cache_key(
@@ -119,6 +161,7 @@ def _save_persisted_workspace_cache(
     keep_history: int,
     overview_payload: dict[str, Any],
     workflow_files: dict[str, dict[str, Any]],
+    vault_signature: str | None = None,
 ) -> None:
     key = _workspace_cache_key(owner_id, drive_account_id)
     trimmed_files = dict(list(workflow_files.items())[:MAX_PERSISTED_WORKFLOW_FILES])
@@ -129,6 +172,7 @@ def _save_persisted_workspace_cache(
         "updated_at": time.time(),
         "keep_history": int(keep_history),
         "invalidated": False,
+        "vault_signature": vault_signature,
         "workflow_files": trimmed_files,
         "overview_snapshot": overview_payload,
     }
@@ -341,15 +385,16 @@ def _iso_to_epoch(value: Any) -> float | None:
         return None
 
 
-def _validate_workflow_relpath(raw: Any) -> str:
+def _validate_workflow_relpath(raw: Any, *, source: str | None = None) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise APIError("WORKSPACE_INVALID_PATH", "工作流路径无效", 422)
     cleaned = raw.strip()
     if (
         cleaned.startswith("/")
+        or cleaned.endswith("/")
         or "\\" in cleaned
         or ":" in cleaned
-        or any(ord(c) < 32 or ord(c) == 127 for c in cleaned)
+        or any(ord(c) < 32 or ord(c) == 127 or unicodedata.category(c) == "Cc" for c in cleaned)
     ):
         raise APIError("WORKSPACE_INVALID_PATH", "工作流路径无效", 422)
     norm = posixpath.normpath(cleaned)
@@ -358,11 +403,29 @@ def _validate_workflow_relpath(raw: Any) -> str:
         len(norm) > 255
         or norm in {".", ".."}
         or norm.startswith("../")
-        or any(not p or p in {".", ".."} or p.startswith(".") or len(p) > 200 for p in parts)
+        or any(
+            not p
+            or p in {".", ".."}
+            or p.startswith(".")
+            or len(p) > 200
+            or len(p.encode("utf-8")) > 255
+            for p in parts
+        )
     ):
         raise APIError("WORKSPACE_INVALID_PATH", "工作流路径无效", 422)
+    if parts[0] in _RESERVED_WORKFLOW_ROOT_SEGMENTS:
+        raise APIError(
+            "WORKSPACE_RESERVED_PATH",
+            f"工作流路径不得占用受管加密保留目录：{parts[0]}",
+            422,
+        )
     if not norm.lower().endswith(".json"):
         raise APIError("WORKSPACE_INVALID_PATH", "仅支持 .json 工作流文件", 422)
+    if source is not None and source in _SOURCE_TO_CATEGORY:
+        try:
+            drive_crypto.validate_relpath(_SOURCE_TO_CATEGORY[source], norm)
+        except drive_crypto.FormatError as exc:
+            raise APIError("WORKSPACE_INVALID_PATH", f"工作流路径无效：{exc}", 422) from exc
     return norm
 
 
@@ -722,7 +785,7 @@ class _WorkspaceDrive:
             params: dict[str, str] = {
                 "q": f"'{self.storage._q(parent_id)}' in parents and trashed = false",
                 "pageSize": "1000",
-                "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime,parents)",
+                "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime,version,md5Checksum,appProperties,parents)",
             }
             if page_token:
                 params["pageToken"] = page_token
@@ -783,7 +846,11 @@ class _WorkspaceDrive:
         response = self.storage._request(
             "GET",
             self.storage.base_url + "/files",
-            params={"q": q, "pageSize": "20", "fields": "files(id,name,mimeType,size,modifiedTime,parents)"},
+            params={
+                "q": q,
+                "pageSize": "20",
+                "fields": "files(id,name,mimeType,size,modifiedTime,version,md5Checksum,appProperties,parents)",
+            },
         )
         payload = self.storage._ensure_ok(response, "文件查询")
         files = [item for item in (payload.get("files") or []) if isinstance(item, dict) and item.get("id")]
@@ -958,6 +1025,148 @@ class _WorkspaceDrive:
         if response.status_code in {200, 204, 404}:
             return
         raise DriveError(f"Drive 删除文件失败（HTTP {response.status_code}）")
+
+    def get_file_meta(self, file_id: str) -> dict[str, Any] | None:
+        response = self.storage._request(
+            "GET",
+            self.storage.base_url + f"/files/{quote(file_id, safe='')}",
+            params={
+                "fields": "id,name,mimeType,size,version,md5Checksum,modifiedTime,parents,trashed,appProperties",
+            },
+        )
+        if getattr(response, "status_code", None) == 404:
+            return None
+        payload = self.storage._ensure_ok(response, "文件元数据查询")
+        return payload if isinstance(payload, dict) else None
+
+    def create_encrypted_file(
+        self,
+        parent_id: str,
+        ciphertext: bytes,
+        *,
+        cat: str,
+        key_id: str,
+    ) -> dict[str, Any]:
+        """Create a new `<uuid>.cgsenc` object in a managed encrypted folder."""
+        self._assert_writable()
+        self._assert_parent_in_boundary(parent_id)
+        enc_name = drive_crypto.generate_encrypted_filename()
+        app_props = drive_crypto.build_drive_app_properties(cat, key_id)
+        boundary = "studio-ws-enc-" + uuid.uuid4().hex
+        meta_bytes = json.dumps(
+            {
+                "name": enc_name,
+                "parents": [parent_id],
+                "mimeType": drive_crypto.DRIVE_ENCRYPTED_MIME,
+                "appProperties": app_props,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        body = (
+            f"--{boundary}\r\n"
+            f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        ).encode("utf-8") + meta_bytes + (
+            f"\r\n--{boundary}\r\n"
+            f"Content-Type: {drive_crypto.DRIVE_ENCRYPTED_MIME}\r\n\r\n"
+        ).encode("utf-8") + ciphertext + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        response = self.storage._request(
+            "POST",
+            self.storage.upload_url + "/files",
+            params={
+                "uploadType": "multipart",
+                "fields": "id,name,mimeType,size,version,md5Checksum,modifiedTime,parents,appProperties",
+            },
+            content=body,
+            headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+            retryable=False,
+            before_attempt=self._write_guard,
+        )
+        created = self.storage._ensure_ok(response, f"创建加密工作流 {enc_name}")
+        file_id = created.get("id")
+        if not isinstance(file_id, str) or not file_id:
+            raise DriveError("Drive 创建加密工作流响应无效")
+        self._verified_files.add(file_id)
+        return created
+
+    def update_encrypted_file(
+        self,
+        file_id: str,
+        ciphertext: bytes,
+        *,
+        cat: str,
+        key_id: str,
+    ) -> dict[str, Any]:
+        """Atomically replace an existing `.cgsenc` object's ciphertext and appProperties."""
+        self._assert_writable()
+        self._assert_file_in_boundary(file_id)
+        app_props = drive_crypto.build_drive_app_properties(cat, key_id)
+        boundary = "studio-ws-enc-" + uuid.uuid4().hex
+        meta_bytes = json.dumps(
+            {
+                "mimeType": drive_crypto.DRIVE_ENCRYPTED_MIME,
+                "appProperties": app_props,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        body = (
+            f"--{boundary}\r\n"
+            f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        ).encode("utf-8") + meta_bytes + (
+            f"\r\n--{boundary}\r\n"
+            f"Content-Type: {drive_crypto.DRIVE_ENCRYPTED_MIME}\r\n\r\n"
+        ).encode("utf-8") + ciphertext + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        response = self.storage._request(
+            "PATCH",
+            self.storage.upload_url + f"/files/{quote(file_id, safe='')}",
+            params={
+                "uploadType": "multipart",
+                "fields": "id,name,mimeType,size,version,md5Checksum,modifiedTime,parents,appProperties",
+            },
+            content=body,
+            headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+            retryable=False,
+            before_attempt=self._write_guard,
+        )
+        updated = self.storage._ensure_ok(response, "更新加密工作流")
+        return updated if isinstance(updated, dict) else {"id": file_id}
+
+    def rename_file(
+        self,
+        file_id: str,
+        new_name: str,
+        *,
+        src_parent: str | None = None,
+        dst_parent: str | None = None,
+    ) -> dict[str, Any]:
+        self._assert_writable()
+        self._assert_file_in_boundary(file_id)
+        params: dict[str, str] = {
+            "fields": "id,name,mimeType,size,version,md5Checksum,modifiedTime,parents",
+        }
+        if src_parent and dst_parent and src_parent != dst_parent:
+            self._assert_parent_in_boundary(src_parent)
+            self._assert_parent_in_boundary(dst_parent)
+            params["addParents"] = dst_parent
+            params["removeParents"] = src_parent
+        response = self.storage._request(
+            "PATCH",
+            self.storage.base_url + f"/files/{quote(file_id, safe='')}",
+            params=params,
+            json_body={"name": new_name},
+            retryable=False,
+            before_attempt=self._write_guard,
+        )
+        updated = self.storage._ensure_ok(response, "重命名工作流文件")
+        return updated if isinstance(updated, dict) else {"id": file_id, "name": new_name}
+
+    def restore_rename(
+        self,
+        file_id: str,
+        old_name: str,
+        src_parent: str,
+        dst_parent: str,
+    ) -> None:
+        self.rename_file(file_id, old_name, src_parent=dst_parent, dst_parent=src_parent)
 
     def locate_workflow_file(self, root_folder_id: str, relpath: str) -> tuple[dict[str, Any], str] | None:
         parts = relpath.split("/")
@@ -1200,13 +1409,18 @@ def _tree_find_child(children_map: dict[str, list[dict[str, Any]]], parent_id: s
     return matches[0]
 
 
-def _tree_walk_json(children_map: dict[str, list[dict[str, Any]]], root_id: str | None) -> list[dict[str, Any]]:
+def _tree_walk_json(
+    children_map: dict[str, list[dict[str, Any]]],
+    root_id: str | None,
+    *,
+    skip_root_folders: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
     if not root_id:
         return []
     results: list[dict[str, Any]] = []
     seen_folders: set[str] = set()
 
-    def _walk(fid: str, prefix: str) -> None:
+    def _walk(fid: str, prefix: str, *, depth: int) -> None:
         if fid in seen_folders:
             return
         seen_folders.add(fid)
@@ -1218,7 +1432,9 @@ def _tree_walk_json(children_map: dict[str, list[dict[str, Any]]], root_id: str 
             if not iid or not name:
                 continue
             if mime == FOLDER_MIME:
-                _walk(iid, f"{prefix}{name}/")
+                if depth == 0 and name in skip_root_folders:
+                    continue
+                _walk(iid, f"{prefix}{name}/", depth=depth + 1)
             elif name.lower().endswith(".json"):
                 results.append(
                     {
@@ -1230,8 +1446,1330 @@ def _tree_walk_json(children_map: dict[str, list[dict[str, Any]]], root_id: str 
                     }
                 )
 
-    _walk(root_id, "")
+    _walk(root_id, "", depth=0)
     return results
+
+
+# ---------------------------------------------------------------------------
+# Unified Logical Workflow View & Client-Side Encryption Coexistence (§2.1-2.3, §5.4, §7)
+# ---------------------------------------------------------------------------
+
+
+def _get_workspace_encrypted_reader(vault: DriveVaultStore | None = None) -> DriveEncryptedReader:
+    return DriveEncryptedReader(vault=vault)
+
+
+def _workspace_vault_scope(
+    owner_id: str,
+    account_id: str | None,
+    subdir: str | None = None,
+) -> VaultScope:
+    normalized_acct = str(account_id).strip() if isinstance(account_id, str) and account_id.strip() else "default"
+    resolved_subdir = native_drive_subdir(subdir) if subdir is not None else native_drive_subdir()
+    return VaultScope(owner_id, normalized_acct, resolved_subdir)
+
+
+def _vault_cache_signature(
+    repo,
+    owner_id: str,
+    account_id: str | None,
+    subdir: str | None = None,
+) -> str:
+    """Compute a non-secret cache signature reflecting encryption config and vault key IDs."""
+    try:
+        scope = _workspace_vault_scope(owner_id, account_id, subdir)
+    except Exception:
+        return "invalid-scope"
+    cfg_sig: Any
+    try:
+        store = getattr(repo, "store", None)
+        if store is not None and hasattr(store, "get"):
+            cfg = drive_encryption_config.load_encryption_config(store, scope)
+            cfg_sig = {
+                "enabled": cfg["enabled"],
+                "policy_version": cfg["policy_version"],
+                "active_key_id": cfg["active_key_id"],
+            }
+        else:
+            cfg_sig = None
+    except Exception:
+        cfg_sig = "config_corrupt"
+    vault_sig: Any
+    try:
+        vault = DriveVaultStore()
+        if vault.vault_exists(scope):
+            st = vault.get_status(scope)
+            vault_sig = {
+                "active": st.active_key_id,
+                "keys": [(k.key_id, k.state, k.backup_confirmed) for k in st.keys],
+            }
+        else:
+            vault_sig = None
+    except Exception:
+        vault_sig = "vault_error"
+    return digest({"cfg": cfg_sig, "vault": vault_sig})[:16]
+
+
+def _load_workspace_encryption_config(repo, scope: VaultScope) -> dict[str, Any]:
+    """Fail-closed loader for scoped Drive encryption config."""
+    store = getattr(repo, "store", None)
+    if store is None or not hasattr(store, "get"):
+        return {
+            "enabled": False,
+            "input_sync_policy": drive_encryption_config.INPUT_SYNC_POLICY_ENCRYPTED,
+            "policy_version": 0,
+            "active_key_id": None,
+            "vault_initialized": False,
+            "ever_enabled": False,
+            "updated_at": None,
+        }
+    return drive_encryption_config.load_encryption_config(store, scope)
+
+
+def _require_active_workspace_key(
+    scope: VaultScope,
+    *,
+    vault: DriveVaultStore | None = None,
+) -> tuple[str, bytes]:
+    """Obtain the active confirmed master key for ``scope``, failing closed on any vault error."""
+    store = vault if vault is not None else DriveVaultStore()
+    try:
+        return store.get_active_key(scope)
+    except (DriveVaultError, drive_crypto.InvalidKeyError) as exc:
+        raise drive_encryption_config._translate_vault_error(exc) from exc
+
+
+def _seal_workflow_payload(
+    plain_bytes: bytes,
+    *,
+    mk: bytes,
+    cat: str,
+    relpath: str,
+    supersedes: dict[str, Any] | None = None,
+) -> tuple[bytes, drive_crypto.OpenedContainer]:
+    """Encrypt workflow JSON into a fresh .cgsenc v1 container (fresh FK/salt/nonce) and self-verify."""
+    drive_crypto.validate_relpath(cat, relpath)
+    extra_meta: dict[str, Any] = {
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if supersedes is not None:
+        extra_meta["supersedes"] = dict(supersedes)
+    ciphertext = drive_crypto.encrypt_bytes(
+        plain_bytes,
+        mk=mk,
+        cat=cat,
+        relpath=relpath,
+        mime="application/json",
+        thumb_webp=None,
+        extra_meta=extra_meta,
+    )
+    key_id = drive_crypto.key_id_hex(mk)
+    opened, verified_plain = drive_crypto.decrypt_bytes(ciphertext, {key_id: mk})
+    expected_sha = hashlib.sha256(plain_bytes).hexdigest()
+    if (
+        opened.metadata.cat != cat
+        or opened.metadata.relpath != relpath
+        or opened.metadata.plain_sha256 != expected_sha
+        or verified_plain != plain_bytes
+    ):
+        raise APIError("WORKSPACE_ENCRYPT_VERIFY_FAILED", "加密工作流容器自检失败，已中止上传", 500)
+    return ciphertext, opened
+
+
+def _build_supersedes_record(
+    scope: VaultScope,
+    cat: str,
+    plain: _PlainCandidate,
+    *,
+    plain_sha256: str | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "scope_digest": scope.digest,
+        "category": cat,
+        "relpath": plain.relpath,
+        "file_id": plain.file_id,
+        "remote_version": plain.remote_version,
+        "size": plain.size_bytes,
+    }
+    if plain.version is not None:
+        record["version"] = plain.version
+    if plain.md5_checksum is not None:
+        record["md5"] = plain.md5_checksum
+    if plain.modified_time is not None:
+        record["modified_time"] = plain.modified_time
+    if plain_sha256 is not None:
+        record["plain_sha256"] = plain_sha256
+    return record
+
+
+@dataclass
+class _PlainCandidate:
+    file_id: str
+    relpath: str
+    parent_id: str
+    name: str
+    size_bytes: int
+    modified_at: float | None
+    modified_time: str | None
+    version: str | None
+    md5_checksum: str | None
+    remote_version: str
+    raw: dict[str, Any]
+
+    @classmethod
+    def from_drive_item(cls, item: dict[str, Any], *, relpath: str, parent_id: str) -> _PlainCandidate:
+        rmeta = RemoteObjectMeta.from_drive_dict(item)
+        return cls(
+            file_id=rmeta.file_id,
+            relpath=relpath,
+            parent_id=parent_id,
+            name=str(item.get("name") or relpath.rsplit("/", 1)[-1]),
+            size_bytes=_int_or_zero(item.get("size")),
+            modified_at=_iso_to_epoch(item.get("modifiedTime")),
+            modified_time=rmeta.modified_time,
+            version=rmeta.version,
+            md5_checksum=rmeta.md5_checksum,
+            remote_version=rmeta.remote_version,
+            raw=item,
+        )
+
+
+@dataclass
+class _EncCandidate:
+    file_id: str
+    relpath: str
+    parent_id: str
+    parent_relpath: str
+    name: str
+    plain_size: int
+    plain_sha256: str
+    cipher_size: int
+    modified_at: float | None
+    modified_time: str | None
+    version: str | None
+    md5_checksum: str | None
+    remote_version: str
+    key_id: str
+    supersedes: dict[str, Any] | None
+    metadata_raw: dict[str, Any]
+    remote_meta: RemoteObjectMeta
+    raw: dict[str, Any]
+
+
+@dataclass
+class _LogicalWorkflowEntry:
+    source: str
+    category: str
+    relpath: str
+    file_id: str
+    parent_id: str
+    name: str
+    size_bytes: int
+    modified_at: float | None
+    modified_time: str | None
+    version: str | None
+    md5_checksum: str | None
+    remote_version: str
+    encrypted: bool
+    key_id: str | None
+    encryption_status: str
+    readable: bool
+    conflict: bool = False
+    conflict_reason: str | None = None
+    conflict_candidates: list[dict[str, Any]] = field(default_factory=list)
+    supersedes: dict[str, Any] | None = None
+    legacy_plaintext: _PlainCandidate | None = None
+    legacy_match_reason: str | None = None
+    duplicate_plains: list[_PlainCandidate] = field(default_factory=list)
+    plain_sha256: str | None = None
+    parent_relpath: str | None = None
+    remote_meta: RemoteObjectMeta | None = None
+
+
+@dataclass
+class _CategoryLogicalView:
+    source: str
+    category: str
+    entries: list[_LogicalWorkflowEntry] = field(default_factory=list)
+    by_path: dict[str, _LogicalWorkflowEntry] = field(default_factory=dict)
+    by_canonical: dict[str, _LogicalWorkflowEntry] = field(default_factory=dict)
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+    reserved_conflicts: list[dict[str, Any]] = field(default_factory=list)
+    isolated: list[dict[str, Any]] = field(default_factory=list)
+    plain_root_id: str | None = None
+    enc_root_id: str | None = None
+
+
+def _candidate_summary_dict(cand: _PlainCandidate | _EncCandidate) -> dict[str, Any]:
+    if isinstance(cand, _EncCandidate):
+        return {
+            "file_id": cand.file_id,
+            "path": cand.relpath,
+            "encrypted": True,
+            "key_id": cand.key_id,
+            "size_bytes": cand.plain_size,
+            "modified_at": cand.modified_at,
+            "remote_version": cand.remote_version,
+        }
+    return {
+        "file_id": cand.file_id,
+        "path": cand.relpath,
+        "encrypted": False,
+        "size_bytes": cand.size_bytes,
+        "modified_at": cand.modified_at,
+        "remote_version": cand.remote_version,
+    }
+
+
+def _verify_supersedes_match(
+    enc: _EncCandidate,
+    plain: _PlainCandidate,
+    *,
+    scope: VaultScope,
+    cat: str,
+    wdrive: _WorkspaceDrive,
+    plain_bytes_cache: dict[str, bytes],
+) -> bool:
+    """Strictly verify §5.4 supersedes proof (scope, category, relpath, file_id, version/md5/size/hash)."""
+    sup = enc.supersedes
+    if not isinstance(sup, dict):
+        return False
+    if sup.get("file_id") != plain.file_id:
+        return False
+    if sup.get("relpath") != plain.relpath:
+        return False
+    if sup.get("scope_digest") is not None and str(sup["scope_digest"]) != scope.digest:
+        return False
+    if sup.get("category") is not None and str(sup["category"]) != cat:
+        return False
+
+    has_anchor = False
+    if sup.get("version") is not None:
+        has_anchor = True
+        if plain.version is None or str(plain.version) != str(sup["version"]):
+            return False
+    if sup.get("md5") is not None:
+        has_anchor = True
+        if plain.md5_checksum is None or plain.md5_checksum.lower() != str(sup["md5"]).lower():
+            return False
+    if sup.get("remote_version") is not None and str(sup["remote_version"]) != "unversioned":
+        has_anchor = True
+        if plain.remote_version != str(sup["remote_version"]):
+            return False
+    if sup.get("size") is not None:
+        try:
+            expected_sz = int(sup["size"])
+        except (TypeError, ValueError):
+            return False
+        if plain.size_bytes != expected_sz:
+            return False
+    if sup.get("modified_time") is not None:
+        has_anchor = True
+        if plain.modified_time is None or str(plain.modified_time) != str(sup["modified_time"]):
+            return False
+
+    if not has_anchor:
+        sup_sha = sup.get("plain_sha256")
+        if isinstance(sup_sha, str) and _HEX64_RE.fullmatch(sup_sha.lower()):
+            raw = plain_bytes_cache.get(plain.file_id)
+            if raw is None:
+                try:
+                    raw = wdrive.download_bytes(
+                        plain.file_id,
+                        max_bytes=MAX_WORKFLOW_JSON_BYTES,
+                        known_size=plain.size_bytes or None,
+                    )
+                except Exception:
+                    return False
+                plain_bytes_cache[plain.file_id] = raw
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            return hmac.compare_digest(actual_sha, sup_sha.lower())
+        return False
+
+    return True
+
+
+def _verify_plaintext_matches_encrypted_content(
+    enc: _EncCandidate,
+    plain: _PlainCandidate,
+    *,
+    wdrive: _WorkspaceDrive,
+    plain_bytes_cache: dict[str, bytes],
+) -> bool:
+    """Return True iff plaintext bytes are byte-for-byte identical to encrypted container's plain_sha256."""
+    if plain.raw.get("size") not in (None, "") and plain.size_bytes != enc.plain_size:
+        return False
+    raw = plain_bytes_cache.get(plain.file_id)
+    if raw is None:
+        try:
+            raw = wdrive.download_bytes(
+                plain.file_id,
+                max_bytes=MAX_WORKFLOW_JSON_BYTES,
+                known_size=plain.size_bytes or None,
+            )
+        except Exception:
+            return False
+        plain_bytes_cache[plain.file_id] = raw
+    if len(raw) != enc.plain_size:
+        return False
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    return hmac.compare_digest(actual_sha, enc.plain_sha256)
+
+
+def _reverify_legacy_plaintext_before_trash(
+    entry: _LogicalWorkflowEntry,
+    *,
+    scope: VaultScope,
+    wdrive: _WorkspaceDrive,
+) -> _PlainCandidate:
+    """Re-fetch and re-verify a superseded/identical legacy plaintext file right before trashing it (§5.4)."""
+    plain = entry.legacy_plaintext
+    if plain is None:
+        raise APIError("WORKFLOW_CONFLICT", "未找到可校验的同路径旧明文副本", 409)
+    wdrive._assert_file_in_boundary(plain.file_id)
+    live_meta = wdrive.get_file_meta(plain.file_id)
+    if not live_meta or live_meta.get("trashed") is True:
+        raise APIError("WORKFLOW_CONFLICT", f"同路径旧明文副本「{entry.relpath}」状态已变化，请刷新后重试", 409)
+    live_parents = live_meta.get("parents") if isinstance(live_meta.get("parents"), list) else []
+    live_parent = str(live_parents[0]) if live_parents else plain.parent_id
+    live_plain = _PlainCandidate.from_drive_item(live_meta, relpath=plain.relpath, parent_id=live_parent)
+    if live_plain.name != plain.name or (plain.parent_id and live_parent != plain.parent_id):
+        raise APIError("WORKFLOW_CONFLICT", f"同路径旧明文副本「{entry.relpath}」位置或名称已变化，已拒绝移入回收站", 409)
+
+    enc_proxy = _EncCandidate(
+        file_id=entry.file_id,
+        relpath=entry.relpath,
+        parent_id=entry.parent_id,
+        parent_relpath=entry.parent_relpath or _WORKFLOW_ENC_PARENT_RELPATH[entry.source],
+        name=entry.name,
+        plain_size=entry.size_bytes,
+        plain_sha256=entry.plain_sha256 or "",
+        cipher_size=0,
+        modified_at=entry.modified_at,
+        modified_time=entry.modified_time,
+        version=entry.version,
+        md5_checksum=entry.md5_checksum,
+        remote_version=entry.remote_version,
+        key_id=entry.key_id or "",
+        supersedes=entry.supersedes,
+        metadata_raw={},
+        remote_meta=entry.remote_meta or RemoteObjectMeta(file_id=entry.file_id),
+        raw={},
+    )
+    plain_bytes_cache: dict[str, bytes] = {}
+    if _verify_supersedes_match(
+        enc_proxy,
+        live_plain,
+        scope=scope,
+        cat=entry.category,
+        wdrive=wdrive,
+        plain_bytes_cache=plain_bytes_cache,
+    ):
+        return live_plain
+    if enc_proxy.plain_sha256 and _verify_plaintext_matches_encrypted_content(
+        enc_proxy,
+        live_plain,
+        wdrive=wdrive,
+        plain_bytes_cache=plain_bytes_cache,
+    ):
+        return live_plain
+    raise APIError(
+        "WORKFLOW_CONFLICT",
+        f"同路径旧明文副本「{entry.relpath}」已在外部被修改，与当前密文替代关系不符，已阻止移入回收站",
+        409,
+    )
+
+
+def _collect_children_map_for_folder(
+    wdrive: _WorkspaceDrive,
+    root_id: str | None,
+    *,
+    skip_root_folders: frozenset[str] = frozenset(),
+) -> dict[str, list[dict[str, Any]]]:
+    """Targeted recursive folder listing used by single-category offline operations."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    if not root_id:
+        return out
+    seen: set[str] = set()
+
+    def _walk(fid: str, *, depth: int) -> None:
+        if fid in seen:
+            return
+        seen.add(fid)
+        children = wdrive.list_children(fid)
+        out[fid] = children
+        for item in children:
+            if item.get("mimeType") != FOLDER_MIME:
+                continue
+            cid = str(item.get("id") or "")
+            cname = str(item.get("name") or "")
+            if not cid or not cname:
+                continue
+            if depth == 0 and cname in skip_root_folders:
+                continue
+            _walk(cid, depth=depth + 1)
+
+    _walk(root_id, depth=0)
+    return out
+
+
+def _detect_reserved_dir_conflicts_in_children(
+    items: list[dict[str, Any]],
+    *,
+    source: str,
+    category: str,
+    parent_relpath: str,
+    reserved_names: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Report non-folder user files colliding with reserved managed encrypted directory names (§2.3)."""
+    conflicts: list[dict[str, Any]] = []
+    reserved_set = set(reserved_names)
+    for item in items:
+        name = str(item.get("name") or "")
+        if name not in reserved_set:
+            continue
+        if str(item.get("mimeType") or "") == FOLDER_MIME:
+            continue
+        fid = str(item.get("id") or "")
+        if not fid:
+            continue
+        conflicts.append(
+            {
+                "kind": "reserved_directory_collision",
+                "source": source,
+                "category": category,
+                "reserved_path": f"{parent_relpath}/{name}",
+                "file_id": fid,
+                "name": name,
+                "mime_type": item.get("mimeType"),
+                "size_bytes": _int_or_zero(item.get("size")),
+                "modified_at": _iso_to_epoch(item.get("modifiedTime")),
+                "reason": f"存在与受管加密保留目录同名的普通文件：{parent_relpath}/{name}",
+            }
+        )
+    return conflicts
+
+
+def build_workflow_logical_view(
+    wdrive: _WorkspaceDrive,
+    scope: VaultScope,
+    *,
+    source: str,
+    nc_fid: str | None,
+    children_map: dict[str, list[dict[str, Any]]] | None = None,
+    reader: DriveEncryptedReader | None = None,
+    vault: DriveVaultStore | None = None,
+) -> _CategoryLogicalView:
+    """Build the unified logical workflow view for one category (``comfy`` / ``archived`` / ``warmup``).
+
+    Discovers both plaintext `.json` files and managed `.cgsenc` encrypted files, isolates
+    unreadable/missing-key/corrupt/legacy objects, reports reserved directory name collisions,
+    and merges same-path plaintext + ciphertext strictly per §5.4.
+    """
+    if source not in _SOURCE_TO_CATEGORY:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "工作流来源无效，仅支持 comfy / archived / warmup", 422)
+    cat = _SOURCE_TO_CATEGORY[source]
+    view = _CategoryLogicalView(source=source, category=cat)
+    if not nc_fid:
+        return view
+
+    enc_reader = reader if reader is not None else _get_workspace_encrypted_reader(vault=vault)
+    plain_root_fid: str | None = None
+    enc_root_fid: str | None = None
+    local_children: dict[str, list[dict[str, Any]]] = {}
+
+    if children_map is not None:
+        local_children = children_map
+        if source == "comfy":
+            user_dir = _tree_find_child(children_map, nc_fid, "user", is_folder=True)
+            if user_dir:
+                view.reserved_conflicts.extend(
+                    _detect_reserved_dir_conflicts_in_children(
+                        children_map.get(user_dir["id"], []),
+                        source=source,
+                        category=cat,
+                        parent_relpath="user",
+                        reserved_names=("_enc_workflows", "_enc"),
+                    )
+                )
+                default_dir = _tree_find_child(children_map, user_dir["id"], "default", is_folder=True)
+                wf_dir = _tree_find_child(children_map, default_dir["id"], "workflows", is_folder=True) if default_dir else None
+                enc_dir = _tree_find_child(children_map, user_dir["id"], "_enc_workflows", is_folder=True)
+                plain_root_fid = wf_dir["id"] if wf_dir else None
+                enc_root_fid = enc_dir["id"] if enc_dir else None
+        elif source == "archived":
+            arch_dir = _tree_find_child(children_map, nc_fid, "workflows-archived", is_folder=True)
+            if arch_dir:
+                plain_root_fid = arch_dir["id"]
+                view.reserved_conflicts.extend(
+                    _detect_reserved_dir_conflicts_in_children(
+                        children_map.get(plain_root_fid, []),
+                        source=source,
+                        category=cat,
+                        parent_relpath="workflows-archived",
+                        reserved_names=("_enc",),
+                    )
+                )
+                enc_dir = _tree_find_child(children_map, plain_root_fid, "_enc", is_folder=True)
+                enc_root_fid = enc_dir["id"] if enc_dir else None
+        else:  # warmup
+            w_dir = _tree_find_child(children_map, nc_fid, "warmup", is_folder=True)
+            if w_dir:
+                plain_root_fid = w_dir["id"]
+                view.reserved_conflicts.extend(
+                    _detect_reserved_dir_conflicts_in_children(
+                        children_map.get(plain_root_fid, []),
+                        source=source,
+                        category=cat,
+                        parent_relpath="warmup",
+                        reserved_names=("_enc",),
+                    )
+                )
+                enc_dir = _tree_find_child(children_map, plain_root_fid, "_enc", is_folder=True)
+                enc_root_fid = enc_dir["id"] if enc_dir else None
+    else:
+        if source == "comfy":
+            user_fid = wdrive.find_child_folder(nc_fid, "user", create=False)
+            if user_fid:
+                user_children = wdrive.list_children(user_fid)
+                view.reserved_conflicts.extend(
+                    _detect_reserved_dir_conflicts_in_children(
+                        user_children,
+                        source=source,
+                        category=cat,
+                        parent_relpath="user",
+                        reserved_names=("_enc_workflows", "_enc"),
+                    )
+                )
+                default_fid = next(
+                    (
+                        str(c["id"])
+                        for c in user_children
+                        if c.get("name") == "default" and c.get("mimeType") == FOLDER_MIME and c.get("id")
+                    ),
+                    None,
+                )
+                enc_root_fid = next(
+                    (
+                        str(c["id"])
+                        for c in user_children
+                        if c.get("name") == "_enc_workflows" and c.get("mimeType") == FOLDER_MIME and c.get("id")
+                    ),
+                    None,
+                )
+                if default_fid:
+                    plain_root_fid = wdrive.find_child_folder(default_fid, "workflows", create=False)
+        elif source == "archived":
+            plain_root_fid = wdrive.find_child_folder(nc_fid, "workflows-archived", create=False)
+            if plain_root_fid:
+                root_children = wdrive.list_children(plain_root_fid)
+                local_children[plain_root_fid] = root_children
+                view.reserved_conflicts.extend(
+                    _detect_reserved_dir_conflicts_in_children(
+                        root_children,
+                        source=source,
+                        category=cat,
+                        parent_relpath="workflows-archived",
+                        reserved_names=("_enc",),
+                    )
+                )
+                enc_root_fid = next(
+                    (
+                        str(c["id"])
+                        for c in root_children
+                        if c.get("name") == "_enc" and c.get("mimeType") == FOLDER_MIME and c.get("id")
+                    ),
+                    None,
+                )
+        else:  # warmup
+            plain_root_fid = wdrive.find_child_folder(nc_fid, "warmup", create=False)
+            if plain_root_fid:
+                root_children = wdrive.list_children(plain_root_fid)
+                local_children[plain_root_fid] = root_children
+                view.reserved_conflicts.extend(
+                    _detect_reserved_dir_conflicts_in_children(
+                        root_children,
+                        source=source,
+                        category=cat,
+                        parent_relpath="warmup",
+                        reserved_names=("_enc",),
+                    )
+                )
+                enc_root_fid = next(
+                    (
+                        str(c["id"])
+                        for c in root_children
+                        if c.get("name") == "_enc" and c.get("mimeType") == FOLDER_MIME and c.get("id")
+                    ),
+                    None,
+                )
+
+        if plain_root_fid:
+            skip_root = frozenset({"_enc"}) if source in {"archived", "warmup"} else frozenset()
+            if plain_root_fid in local_children:
+                for item in local_children[plain_root_fid]:
+                    if item.get("mimeType") == FOLDER_MIME:
+                        cid = str(item.get("id") or "")
+                        cname = str(item.get("name") or "")
+                        if cid and cname and cname not in skip_root:
+                            local_children.update(_collect_children_map_for_folder(wdrive, cid))
+            else:
+                local_children.update(_collect_children_map_for_folder(wdrive, plain_root_fid, skip_root_folders=skip_root))
+        if enc_root_fid:
+            local_children.update(_collect_children_map_for_folder(wdrive, enc_root_fid))
+
+    view.plain_root_id = plain_root_fid
+    view.enc_root_id = enc_root_fid
+
+    plain_candidates: list[_PlainCandidate] = []
+    enc_raw_items: list[tuple[RemoteObjectMeta, dict[str, Any], str]] = []
+    seen_enc_ids: set[str] = set()
+
+    # 1. Walk plaintext tree (skipping reserved `_enc` root folder for archived/warmup),
+    # routing any stray encrypted candidates (`.cgsenc` / `cgs_enc` appProperties) to the encrypted reader.
+    if plain_root_fid:
+        plain_root_rel = _WORKFLOW_PLAIN_PARENT_RELPATH[source]
+        skip_root = frozenset({"_enc"}) if source in {"archived", "warmup"} else frozenset()
+        seen_folders: set[str] = set()
+
+        def _walk_plain(fid: str, prefix: str, *, depth: int) -> None:
+            if fid in seen_folders:
+                return
+            seen_folders.add(fid)
+            items = sorted(local_children.get(fid, ()), key=lambda x: str(x.get("name") or ""))
+            for item in items:
+                iid = str(item.get("id") or "")
+                name = str(item.get("name") or "")
+                mime = str(item.get("mimeType") or "")
+                if not iid or not name:
+                    continue
+                if mime == FOLDER_MIME:
+                    if depth == 0 and name in skip_root:
+                        continue
+                    _walk_plain(iid, f"{prefix}{name}/", depth=depth + 1)
+                    continue
+                parent_rel = f"{plain_root_rel}/{prefix.rstrip('/')}" if prefix else plain_root_rel
+                app_props = item.get("appProperties") if isinstance(item.get("appProperties"), dict) else None
+                if is_encrypted_drive_candidate(name=name, parent_relpath=parent_rel, app_properties=app_props):
+                    if iid not in seen_enc_ids:
+                        seen_enc_ids.add(iid)
+                        rmeta = RemoteObjectMeta.from_drive_dict(item, parent_relpath=parent_rel)
+                        enc_raw_items.append((rmeta, item, fid))
+                    continue
+                if name.lower().endswith(".json"):
+                    relpath = f"{prefix}{name}"
+                    plain_candidates.append(_PlainCandidate.from_drive_item(item, relpath=relpath, parent_id=fid))
+
+        _walk_plain(plain_root_fid, "", depth=0)
+
+    # 2. Walk managed encrypted directory (every non-folder item is an encrypted candidate).
+    if enc_root_fid:
+        enc_root_rel = _WORKFLOW_ENC_PARENT_RELPATH[source]
+        seen_enc_folders: set[str] = set()
+
+        def _walk_enc(fid: str, prefix: str) -> None:
+            if fid in seen_enc_folders:
+                return
+            seen_enc_folders.add(fid)
+            items = sorted(local_children.get(fid, ()), key=lambda x: str(x.get("name") or ""))
+            for item in items:
+                iid = str(item.get("id") or "")
+                name = str(item.get("name") or "")
+                mime = str(item.get("mimeType") or "")
+                if not iid or not name:
+                    continue
+                if mime == FOLDER_MIME:
+                    _walk_enc(iid, f"{prefix}{name}/")
+                    continue
+                if iid in seen_enc_ids:
+                    continue
+                seen_enc_ids.add(iid)
+                parent_rel = f"{enc_root_rel}/{prefix.rstrip('/')}" if prefix else enc_root_rel
+                rmeta = RemoteObjectMeta.from_drive_dict(item, parent_relpath=parent_rel)
+                enc_raw_items.append((rmeta, item, fid))
+
+        _walk_enc(enc_root_fid, "")
+
+    # 3. Inspect encrypted candidate headers concurrently (concurrency cap 4 via DriveEncryptedReader).
+    enc_candidates: list[_EncCandidate] = []
+    if enc_raw_items:
+        wdrive.prime_token()
+        header_results = enc_reader.inspect_headers_batch(
+            wdrive.storage,
+            scope,
+            [pair[0] for pair in enc_raw_items],
+            expected_category=cat,
+            use_cache=True,
+            verify_thumb_decode=False,
+        )
+        for (rmeta, raw_item, parent_fid), hres in zip(enc_raw_items, header_results, strict=True):
+            if hres.readable and hres.metadata is not None:
+                rel = hres.metadata.relpath
+                # Skip non-JSON valid encrypted files (e.g. warmup binding images) from JSON workflow view.
+                if not rel.lower().endswith(".json"):
+                    continue
+                # Ensure authenticated relpath does not occupy reserved workflow namespaces.
+                try:
+                    _validate_workflow_relpath(rel, source=source)
+                except APIError as exc:
+                    view.isolated.append(
+                        {
+                            "id": hres.file_id,
+                            "source": source,
+                            "category": cat,
+                            "name": raw_item.get("name"),
+                            "size_bytes": _int_or_zero(raw_item.get("size")),
+                            "modified_at": _iso_to_epoch(raw_item.get("modifiedTime")),
+                            "encrypted": True,
+                            "readable": False,
+                            "isolated": True,
+                            "encryption_status": "corrupt",
+                            "encryption_error": exc.message,
+                            "key_id": hres.key_id,
+                            "remote_version": hres.remote_version,
+                        }
+                    )
+                    continue
+                raw_sup = hres.metadata.raw.get("supersedes")
+                sup_dict = dict(raw_sup) if isinstance(raw_sup, dict) else None
+                enc_candidates.append(
+                    _EncCandidate(
+                        file_id=hres.file_id,
+                        relpath=rel,
+                        parent_id=parent_fid,
+                        parent_relpath=rmeta.parent_relpath or _WORKFLOW_ENC_PARENT_RELPATH[source],
+                        name=str(raw_item.get("name") or ""),
+                        plain_size=hres.metadata.plain_size,
+                        plain_sha256=hres.metadata.plain_sha256,
+                        cipher_size=_int_or_zero(raw_item.get("size")),
+                        modified_at=_iso_to_epoch(raw_item.get("modifiedTime")),
+                        modified_time=rmeta.modified_time,
+                        version=rmeta.version,
+                        md5_checksum=rmeta.md5_checksum,
+                        remote_version=hres.remote_version,
+                        key_id=str(hres.key_id or ""),
+                        supersedes=sup_dict,
+                        metadata_raw=dict(hres.metadata.raw),
+                        remote_meta=rmeta,
+                        raw=raw_item,
+                    )
+                )
+            else:
+                view.isolated.append(
+                    {
+                        "id": hres.file_id,
+                        "source": source,
+                        "category": cat,
+                        "name": raw_item.get("name"),
+                        "size_bytes": _int_or_zero(raw_item.get("size")),
+                        "modified_at": _iso_to_epoch(raw_item.get("modifiedTime")),
+                        "encrypted": True,
+                        "readable": False,
+                        "isolated": True,
+                        "encryption_status": hres.status,
+                        "encryption_error": hres.reason or f"加密工作流不可读（{hres.status}）",
+                        "key_id": hres.key_id,
+                        "remote_version": hres.remote_version,
+                    }
+                )
+
+    # 4. Group plaintext and readable encrypted candidates by canonical collision key (NFC + casefold)
+    # and apply §5.4 coexistence merge rules.
+    plain_by_key: dict[str, list[_PlainCandidate]] = {}
+    for pc in plain_candidates:
+        ckey = drive_crypto.canonical_collision_key(pc.relpath)
+        plain_by_key.setdefault(ckey, []).append(pc)
+    enc_by_key: dict[str, list[_EncCandidate]] = {}
+    for ec in enc_candidates:
+        ckey = drive_crypto.canonical_collision_key(ec.relpath)
+        enc_by_key.setdefault(ckey, []).append(ec)
+
+    plain_bytes_cache: dict[str, bytes] = {}
+    all_keys = sorted(set(plain_by_key) | set(enc_by_key))
+    for ckey in all_keys:
+        plains = plain_by_key.get(ckey, [])
+        encs = enc_by_key.get(ckey, [])
+        plains.sort(key=lambda p: (p.modified_at or 0.0, p.file_id), reverse=True)
+        encs.sort(key=lambda e: (e.modified_at or 0.0, e.file_id), reverse=True)
+
+        def _record_conflict(reason: str, message: str, primary_relpath: str, primary_id: str, primary_parent: str) -> None:
+            cand_summaries = [_candidate_summary_dict(c) for c in [*encs, *plains]]
+            conflict_doc = {
+                "kind": "workflow_merge_conflict",
+                "source": source,
+                "category": cat,
+                "path": primary_relpath,
+                "reason": reason,
+                "message": message,
+                "candidates": cand_summaries,
+            }
+            view.conflicts.append(conflict_doc)
+            entry = _LogicalWorkflowEntry(
+                source=source,
+                category=cat,
+                relpath=primary_relpath,
+                file_id=primary_id,
+                parent_id=primary_parent,
+                name=primary_relpath.rsplit("/", 1)[-1],
+                size_bytes=encs[0].plain_size if encs else plains[0].size_bytes,
+                modified_at=encs[0].modified_at if encs else plains[0].modified_at,
+                modified_time=encs[0].modified_time if encs else plains[0].modified_time,
+                version=encs[0].version if encs else plains[0].version,
+                md5_checksum=encs[0].md5_checksum if encs else plains[0].md5_checksum,
+                remote_version=encs[0].remote_version if encs else plains[0].remote_version,
+                encrypted=bool(encs),
+                key_id=encs[0].key_id if encs else None,
+                encryption_status="conflict",
+                readable=False,
+                conflict=True,
+                conflict_reason=reason,
+                conflict_candidates=cand_summaries,
+                supersedes=encs[0].supersedes if encs else None,
+            )
+            view.entries.append(entry)
+            view.by_path[entry.relpath] = entry
+            view.by_canonical[ckey] = entry
+
+        if not encs and len(plains) == 1:
+            p = plains[0]
+            entry = _LogicalWorkflowEntry(
+                source=source,
+                category=cat,
+                relpath=p.relpath,
+                file_id=p.file_id,
+                parent_id=p.parent_id,
+                name=p.name,
+                size_bytes=p.size_bytes,
+                modified_at=p.modified_at,
+                modified_time=p.modified_time,
+                version=p.version,
+                md5_checksum=p.md5_checksum,
+                remote_version=p.remote_version,
+                encrypted=False,
+                key_id=None,
+                encryption_status="plaintext",
+                readable=True,
+            )
+            view.entries.append(entry)
+            view.by_path[entry.relpath] = entry
+            view.by_canonical[ckey] = entry
+            continue
+
+        if not encs and len(plains) > 1:
+            distinct_paths = {p.relpath for p in plains}
+            if len(distinct_paths) > 1:
+                _record_conflict(
+                    "path_collision",
+                    f"工作流路径存在大小写或 Unicode 规范化碰撞：{' / '.join(sorted(distinct_paths))}",
+                    sorted(distinct_paths)[0],
+                    plains[0].file_id,
+                    plains[0].parent_id,
+                )
+            else:
+                # Backward-compatible handling for legacy same-folder duplicate plaintext files.
+                p = plains[0]
+                entry = _LogicalWorkflowEntry(
+                    source=source,
+                    category=cat,
+                    relpath=p.relpath,
+                    file_id=p.file_id,
+                    parent_id=p.parent_id,
+                    name=p.name,
+                    size_bytes=p.size_bytes,
+                    modified_at=p.modified_at,
+                    modified_time=p.modified_time,
+                    version=p.version,
+                    md5_checksum=p.md5_checksum,
+                    remote_version=p.remote_version,
+                    encrypted=False,
+                    key_id=None,
+                    encryption_status="plaintext",
+                    readable=True,
+                    duplicate_plains=plains[1:],
+                )
+                view.entries.append(entry)
+                view.by_path[entry.relpath] = entry
+                view.by_canonical[ckey] = entry
+            continue
+
+        if len(encs) == 1 and not plains:
+            e = encs[0]
+            entry = _LogicalWorkflowEntry(
+                source=source,
+                category=cat,
+                relpath=e.relpath,
+                file_id=e.file_id,
+                parent_id=e.parent_id,
+                name=e.name,
+                size_bytes=e.plain_size,
+                modified_at=e.modified_at,
+                modified_time=e.modified_time,
+                version=e.version,
+                md5_checksum=e.md5_checksum,
+                remote_version=e.remote_version,
+                encrypted=True,
+                key_id=e.key_id,
+                encryption_status="ok",
+                readable=True,
+                supersedes=e.supersedes,
+                plain_sha256=e.plain_sha256,
+                parent_relpath=e.parent_relpath,
+                remote_meta=e.remote_meta,
+            )
+            view.entries.append(entry)
+            view.by_path[entry.relpath] = entry
+            view.by_canonical[ckey] = entry
+            continue
+
+        if len(encs) > 1:
+            distinct_paths = {c.relpath for c in [*encs, *plains]}
+            reason = "path_collision" if len(distinct_paths) > 1 else "duplicate_encrypted"
+            _record_conflict(
+                reason,
+                f"同路径存在多个加密候选文件：{encs[0].relpath}",
+                encs[0].relpath,
+                encs[0].file_id,
+                encs[0].parent_id,
+            )
+            continue
+
+        if len(plains) > 1:
+            _record_conflict(
+                "multiple_candidates",
+                f"同路径存在多个明文候选与密文共存：{encs[0].relpath}",
+                encs[0].relpath,
+                encs[0].file_id,
+                encs[0].parent_id,
+            )
+            continue
+
+        # Exactly 1 encrypted candidate E and 1 plaintext candidate P at canonical key ckey.
+        e = encs[0]
+        p = plains[0]
+        if e.relpath != p.relpath:
+            _record_conflict(
+                "path_collision",
+                f"密文「{e.relpath}」与明文「{p.relpath}」存在大小写或 Unicode 路径碰撞",
+                e.relpath,
+                e.file_id,
+                e.parent_id,
+            )
+            continue
+
+        sup_ok = _verify_supersedes_match(
+            e,
+            p,
+            scope=scope,
+            cat=cat,
+            wdrive=wdrive,
+            plain_bytes_cache=plain_bytes_cache,
+        )
+        match_reason: str | None = "supersedes" if sup_ok else None
+        if not sup_ok:
+            if _verify_plaintext_matches_encrypted_content(
+                e,
+                p,
+                wdrive=wdrive,
+                plain_bytes_cache=plain_bytes_cache,
+            ):
+                match_reason = "identical_content"
+
+        if match_reason is not None:
+            entry = _LogicalWorkflowEntry(
+                source=source,
+                category=cat,
+                relpath=e.relpath,
+                file_id=e.file_id,
+                parent_id=e.parent_id,
+                name=e.name,
+                size_bytes=e.plain_size,
+                modified_at=e.modified_at,
+                modified_time=e.modified_time,
+                version=e.version,
+                md5_checksum=e.md5_checksum,
+                remote_version=e.remote_version,
+                encrypted=True,
+                key_id=e.key_id,
+                encryption_status="ok",
+                readable=True,
+                supersedes=e.supersedes,
+                legacy_plaintext=p,
+                legacy_match_reason=match_reason,
+                plain_sha256=e.plain_sha256,
+                parent_relpath=e.parent_relpath,
+                remote_meta=e.remote_meta,
+            )
+            view.entries.append(entry)
+            view.by_path[entry.relpath] = entry
+            view.by_canonical[ckey] = entry
+        else:
+            if isinstance(e.supersedes, dict):
+                reason = "superseded_source_modified"
+                msg = f"同路径旧明文「{e.relpath}」在外部被修改或与替代记录不符，需人工确认冲突"
+            else:
+                reason = "plaintext_ciphertext_conflict"
+                msg = f"同路径同时存在内容不同的明文与密文「{e.relpath}」且缺少有效替代记录"
+            _record_conflict(reason, msg, e.relpath, e.file_id, e.parent_id)
+
+    view.entries.sort(key=lambda item: item.relpath)
+    view.isolated.sort(key=lambda item: str(item.get("id") or ""))
+    view.conflicts.sort(key=lambda item: str(item.get("path") or ""))
+    view.reserved_conflicts.sort(key=lambda item: str(item.get("reserved_path") or ""))
+    return view
+
+
+def _sync_workspace_entries_db(
+    repo,
+    scope: VaultScope,
+    views: dict[str, _CategoryLogicalView],
+) -> None:
+    """Mirror scanned logical workflow state into ``drive_workspace_entries`` (best-effort DB mirror)."""
+    store = getattr(repo, "store", None)
+    if store is None or not hasattr(store, "Session") or not hasattr(store, "db_lock"):
+        return
+    try:
+        from sqlalchemy import select
+
+        from app.db import DriveWorkspaceEntryRow, utcnow
+    except Exception:
+        return
+
+    try:
+        with store.db_lock(), store.Session() as session:
+            now_dt = utcnow()
+            for source, view in views.items():
+                cat = _SOURCE_TO_CATEGORY[source]
+                existing_rows = session.scalars(
+                    select(DriveWorkspaceEntryRow).where(
+                        DriveWorkspaceEntryRow.owner_id == scope.owner_id,
+                        DriveWorkspaceEntryRow.account_id == scope.drive_account_id,
+                        DriveWorkspaceEntryRow.subdir == scope.native_drive_subdir,
+                        DriveWorkspaceEntryRow.category == cat,
+                    )
+                ).all()
+                by_rel = {row.relpath: row for row in existing_rows}
+                seen_rels: set[str] = set()
+
+                for entry in view.entries:
+                    seen_rels.add(entry.relpath)
+                    sup = entry.supersedes if isinstance(entry.supersedes, dict) else {}
+                    sup_fid = str(sup.get("file_id")) if sup.get("file_id") else None
+                    sup_ver = (
+                        str(sup.get("version") or sup.get("remote_version"))
+                        if (sup.get("version") or sup.get("remote_version"))
+                        else None
+                    )
+                    state = "conflict" if entry.conflict else "active"
+                    conflict_payload = (
+                        {
+                            "reason": entry.conflict_reason,
+                            "candidates": entry.conflict_candidates,
+                        }
+                        if entry.conflict
+                        else None
+                    )
+                    meta_payload: dict[str, Any] = {
+                        "encryption_status": entry.encryption_status,
+                        "has_legacy_plaintext": entry.legacy_plaintext is not None,
+                    }
+                    if entry.legacy_plaintext is not None:
+                        meta_payload["legacy_plaintext_file_id"] = entry.legacy_plaintext.file_id
+                        meta_payload["legacy_match_reason"] = entry.legacy_match_reason
+                    row = by_rel.get(entry.relpath)
+                    if row is None:
+                        row = DriveWorkspaceEntryRow(
+                            id=uuid.uuid4().hex,
+                            owner_id=scope.owner_id,
+                            account_id=scope.drive_account_id,
+                            subdir=scope.native_drive_subdir,
+                            category=cat,
+                            relpath=entry.relpath,
+                        )
+                        session.add(row)
+                    row.file_id = entry.file_id
+                    row.remote_version = entry.remote_version
+                    row.remote_md5 = entry.md5_checksum
+                    row.plain_size = entry.size_bytes
+                    row.plain_sha256 = entry.plain_sha256
+                    row.encrypted = entry.encrypted
+                    row.key_id = entry.key_id
+                    row.supersedes_file_id = sup_fid
+                    row.supersedes_version = sup_ver
+                    row.state = state
+                    row.conflict_json = conflict_payload
+                    row.deleted_at = None
+                    row.meta_json = meta_payload
+                    row.version = int(row.version or 0) + 1
+                    row.updated_at = now_dt
+
+                for iso in view.isolated:
+                    iso_fid = str(iso.get("id") or "")
+                    if not iso_fid:
+                        continue
+                    iso_rel = f"__isolated__/{iso_fid}"
+                    seen_rels.add(iso_rel)
+                    iso_status = str(iso.get("encryption_status") or "corrupt")
+                    row_state = STATUS_MISSING_KEY if iso_status == STATUS_MISSING_KEY else iso_status
+                    row = by_rel.get(iso_rel)
+                    if row is None:
+                        row = DriveWorkspaceEntryRow(
+                            id=uuid.uuid4().hex,
+                            owner_id=scope.owner_id,
+                            account_id=scope.drive_account_id,
+                            subdir=scope.native_drive_subdir,
+                            category=cat,
+                            relpath=iso_rel,
+                        )
+                        session.add(row)
+                    row.file_id = iso_fid
+                    row.remote_version = iso.get("remote_version")
+                    row.remote_md5 = None
+                    row.plain_size = None
+                    row.plain_sha256 = None
+                    row.encrypted = True
+                    row.key_id = iso.get("key_id")
+                    row.supersedes_file_id = None
+                    row.supersedes_version = None
+                    row.state = row_state
+                    row.conflict_json = {
+                        "status": iso_status,
+                        "reason": iso.get("encryption_error"),
+                    }
+                    row.deleted_at = None
+                    row.meta_json = {"isolated": True, "name": iso.get("name")}
+                    row.version = int(row.version or 0) + 1
+                    row.updated_at = now_dt
+
+                for rel, row in by_rel.items():
+                    if rel not in seen_rels and row.state != "deleted":
+                        row.state = "deleted"
+                        row.deleted_at = now_dt
+                        row.version = int(row.version or 0) + 1
+                        row.updated_at = now_dt
+            session.commit()
+    except Exception:
+        log.debug("Failed syncing drive_workspace_entries for scope=%s", scope.digest[:12], exc_info=True)
+
+
+def _mark_workspace_entry_deleted_db(
+    repo,
+    scope: VaultScope,
+    *,
+    category: str,
+    relpath: str,
+    file_id: str | None = None,
+) -> None:
+    store = getattr(repo, "store", None)
+    if store is None or not hasattr(store, "Session") or not hasattr(store, "db_lock"):
+        return
+    try:
+        from sqlalchemy import select
+
+        from app.db import DriveWorkspaceEntryRow, utcnow
+
+        with store.db_lock(), store.Session() as session:
+            now_dt = utcnow()
+            row = session.scalar(
+                select(DriveWorkspaceEntryRow).where(
+                    DriveWorkspaceEntryRow.owner_id == scope.owner_id,
+                    DriveWorkspaceEntryRow.account_id == scope.drive_account_id,
+                    DriveWorkspaceEntryRow.subdir == scope.native_drive_subdir,
+                    DriveWorkspaceEntryRow.category == category,
+                    DriveWorkspaceEntryRow.relpath == relpath,
+                )
+            )
+            if row is None:
+                row = DriveWorkspaceEntryRow(
+                    id=uuid.uuid4().hex,
+                    owner_id=scope.owner_id,
+                    account_id=scope.drive_account_id,
+                    subdir=scope.native_drive_subdir,
+                    category=category,
+                    relpath=relpath,
+                    file_id=file_id,
+                    encrypted=False,
+                    state="deleted",
+                    deleted_at=now_dt,
+                )
+                session.add(row)
+            else:
+                row.state = "deleted"
+                row.deleted_at = now_dt
+                row.conflict_json = None
+                row.version = int(row.version or 0) + 1
+                row.updated_at = now_dt
+            session.commit()
+    except Exception:
+        log.debug("Failed marking drive_workspace_entries deleted for %s:%s", category, relpath, exc_info=True)
+
+
+def _upsert_workspace_entry_db(
+    repo,
+    scope: VaultScope,
+    *,
+    category: str,
+    relpath: str,
+    file_id: str,
+    remote_version: str | None,
+    remote_md5: str | None,
+    plain_size: int | None,
+    plain_sha256: str | None,
+    encrypted: bool,
+    key_id: str | None,
+    supersedes: dict[str, Any] | None = None,
+) -> None:
+    store = getattr(repo, "store", None)
+    if store is None or not hasattr(store, "Session") or not hasattr(store, "db_lock"):
+        return
+    try:
+        from sqlalchemy import select
+
+        from app.db import DriveWorkspaceEntryRow, utcnow
+
+        with store.db_lock(), store.Session() as session:
+            now_dt = utcnow()
+            row = session.scalar(
+                select(DriveWorkspaceEntryRow).where(
+                    DriveWorkspaceEntryRow.owner_id == scope.owner_id,
+                    DriveWorkspaceEntryRow.account_id == scope.drive_account_id,
+                    DriveWorkspaceEntryRow.subdir == scope.native_drive_subdir,
+                    DriveWorkspaceEntryRow.category == category,
+                    DriveWorkspaceEntryRow.relpath == relpath,
+                )
+            )
+            if row is None:
+                row = DriveWorkspaceEntryRow(
+                    id=uuid.uuid4().hex,
+                    owner_id=scope.owner_id,
+                    account_id=scope.drive_account_id,
+                    subdir=scope.native_drive_subdir,
+                    category=category,
+                    relpath=relpath,
+                )
+                session.add(row)
+            sup = supersedes if isinstance(supersedes, dict) else {}
+            row.file_id = file_id
+            row.remote_version = remote_version
+            row.remote_md5 = remote_md5
+            row.plain_size = plain_size
+            row.plain_sha256 = plain_sha256
+            row.encrypted = encrypted
+            row.key_id = key_id
+            row.supersedes_file_id = str(sup.get("file_id")) if sup.get("file_id") else None
+            row.supersedes_version = (
+                str(sup.get("version") or sup.get("remote_version"))
+                if (sup.get("version") or sup.get("remote_version"))
+                else None
+            )
+            row.state = "active"
+            row.conflict_json = None
+            row.deleted_at = None
+            row.meta_json = {"encryption_status": "ok" if encrypted else "plaintext"}
+            row.version = int(row.version or 0) + 1
+            row.updated_at = now_dt
+            session.commit()
+    except Exception:
+        log.debug("Failed upserting drive_workspace_entries for %s:%s", category, relpath, exc_info=True)
 
 
 def _read_plugins_bundle(
@@ -1540,6 +3078,21 @@ def _studio_published_workflows(
     return []
 
 
+def _empty_workflow_encryption_summary() -> dict[str, Any]:
+    return {
+        "encrypted_count": 0,
+        "plaintext_count": 0,
+        "missing_key_count": 0,
+        "corrupt_count": 0,
+        "conflict_count": 0,
+        "reserved_conflict_count": 0,
+        "isolated_count": 0,
+        "legacy_plaintext_count": 0,
+        "missing_key_ids": [],
+        "analysis_incomplete": False,
+    }
+
+
 def _scan_drive_workflows(
     wdrive: _WorkspaceDrive,
     children_map: dict[str, list[dict[str, Any]]],
@@ -1552,43 +3105,116 @@ def _scan_drive_workflows(
     cached_files: dict[str, dict[str, Any]] | None = None,
     out_cache_files: dict[str, dict[str, Any]] | None = None,
     out_warmup_docs: dict[str, dict[str, Any]] | None = None,
-) -> dict[str, list[dict[str, Any]]]:
+    repo: Any = None,
+    account_id: str | None = None,
+    reader: DriveEncryptedReader | None = None,
+    vault: DriveVaultStore | None = None,
+) -> dict[str, Any]:
+    empty_result: dict[str, Any] = {
+        "active": [],
+        "archived": [],
+        "warmup": [],
+        "conflicts": [],
+        "reserved_conflicts": [],
+        "isolated": [],
+        "encryption_summary": _empty_workflow_encryption_summary(),
+    }
     if not native_comfy_fid:
-        return {"active": [], "archived": [], "warmup": []}
+        return empty_result
 
-    user_dir = _tree_find_child(children_map, native_comfy_fid, "user", is_folder=True)
-    default_dir = _tree_find_child(children_map, user_dir["id"], "default", is_folder=True) if user_dir else None
-    comfy_wf_dir = _tree_find_child(children_map, default_dir["id"], "workflows", is_folder=True) if default_dir else None
-    archived_dir = _tree_find_child(children_map, native_comfy_fid, "workflows-archived", is_folder=True)
-    warmup_dir = _tree_find_child(children_map, native_comfy_fid, "warmup", is_folder=True)
+    resolved_acct = account_id if account_id is not None else getattr(wdrive.storage, "account_id", None)
+    scope = _workspace_vault_scope(wdrive.owner_id, resolved_acct, wdrive.native_subdir)
+    enc_reader = reader if reader is not None else _get_workspace_encrypted_reader(vault=vault)
 
-    tasks: list[tuple[str, dict[str, Any]]] = []
-    for meta in _tree_walk_json(children_map, comfy_wf_dir["id"] if comfy_wf_dir else None):
-        tasks.append(("comfy", meta))
-    for meta in _tree_walk_json(children_map, archived_dir["id"] if archived_dir else None):
-        tasks.append(("archived", meta))
-    for meta in _tree_walk_json(children_map, warmup_dir["id"] if warmup_dir else None):
-        tasks.append(("warmup", meta))
+    views: dict[str, _CategoryLogicalView] = {}
+    for src in ("comfy", "archived", "warmup"):
+        views[src] = build_workflow_logical_view(
+            wdrive,
+            scope,
+            source=src,
+            nc_fid=native_comfy_fid,
+            children_map=children_map,
+            reader=enc_reader,
+            vault=vault,
+        )
 
-    if not tasks:
-        return {"active": [], "archived": [], "warmup": []}
+    if repo is not None:
+        _sync_workspace_entries_db(repo, scope, views)
+
+    all_conflicts = [c for src in ("comfy", "archived", "warmup") for c in views[src].conflicts]
+    all_reserved = [r for src in ("comfy", "archived", "warmup") for r in views[src].reserved_conflicts]
+    all_isolated = [i for src in ("comfy", "archived", "warmup") for i in views[src].isolated]
+
+    tasks: list[tuple[str, _LogicalWorkflowEntry]] = []
+    for src in ("comfy", "archived", "warmup"):
+        for entry in views[src].entries:
+            tasks.append((src, entry))
 
     plugin_sig = digest({"plugins": sorted(known_plugins), "node_map": telemetry_node_map})
     cache_lookup = cached_files if isinstance(cached_files, dict) else {}
 
-    cached_results: list[tuple[str, dict[str, Any]]] = []
-    miss_tasks: list[tuple[str, dict[str, Any]]] = []
+    buckets: dict[str, list[dict[str, Any]]] = {"active": [], "archived": [], "warmup": []}
+    miss_tasks: list[tuple[str, _LogicalWorkflowEntry]] = []
 
-    for source, meta in tasks:
-        fid = str(meta.get("id") or "")
+    def _entry_extra_fields(entry: _LogicalWorkflowEntry) -> dict[str, Any]:
+        extra: dict[str, Any] = {
+            "encrypted": entry.encrypted,
+            "encryption_status": entry.encryption_status,
+            "readable": entry.readable,
+            "remote_version": entry.remote_version,
+            "has_legacy_plaintext": entry.legacy_plaintext is not None,
+        }
+        if entry.key_id:
+            extra["key_id"] = entry.key_id
+        if entry.legacy_plaintext is not None:
+            extra["legacy_plaintext_file_id"] = entry.legacy_plaintext.file_id
+            extra["legacy_match_reason"] = entry.legacy_match_reason
+        if entry.supersedes is not None:
+            extra["supersedes"] = entry.supersedes
+        if entry.conflict:
+            extra["conflict"] = True
+            extra["conflict_reason"] = entry.conflict_reason
+            extra["conflict_candidates"] = entry.conflict_candidates
+        return extra
+
+    def _bucket_for(src: str) -> list[dict[str, Any]]:
+        if src == "comfy":
+            return buckets["active"]
+        if src == "archived":
+            return buckets["archived"]
+        return buckets["warmup"]
+
+    for source, entry in tasks:
+        if entry.conflict:
+            item = {
+                "id": entry.file_id,
+                "source": source,
+                "path": entry.relpath,
+                "size_bytes": entry.size_bytes,
+                "modified_at": entry.modified_at,
+                "node_count": 0,
+                "plugins": [],
+                "plugin_nodes": {},
+                "unresolved_nodes": [],
+                "parse_error": f"工作流存在明密文或路径冲突（{entry.conflict_reason}）",
+                **_entry_extra_fields(entry),
+            }
+            _bucket_for(source).append(item)
+            continue
+
+        fid = entry.file_id
         cached = cache_lookup.get(fid)
         if (
             isinstance(cached, dict)
             and cached.get("parse_error") is None
-            and meta.get("modified_at") is not None
-            and cached.get("modified_at") == meta.get("modified_at")
-            and cached.get("size_bytes") == meta.get("size_bytes")
+            and entry.modified_at is not None
+            and cached.get("modified_at") == entry.modified_at
+            and cached.get("size_bytes") == entry.size_bytes
             and cached.get("plugin_signature") == plugin_sig
+            and bool(cached.get("encrypted", False)) == entry.encrypted
+            and cached.get("key_id") == entry.key_id
+            and (cached.get("remote_version") is None or cached.get("remote_version") == entry.remote_version)
+            and (cached.get("path") is None or cached.get("path") == entry.relpath)
         ):
             fp = cached.get("fingerprint")
             wf_uuid = cached.get("workflow_uuid")
@@ -1596,9 +3222,9 @@ def _scan_drive_workflows(
             item = {
                 "id": fid,
                 "source": source,
-                "path": meta["path"],
-                "size_bytes": meta["size_bytes"],
-                "modified_at": meta["modified_at"],
+                "path": entry.relpath,
+                "size_bytes": entry.size_bytes,
+                "modified_at": entry.modified_at,
                 "node_count": int(cached.get("node_count") or 0),
                 "plugins": list(cached.get("plugins") or []),
                 "plugin_nodes": dict(cached.get("plugin_nodes") or {}),
@@ -1607,28 +3233,46 @@ def _scan_drive_workflows(
                 **({"workflow_uuid": wf_uuid} if isinstance(wf_uuid, str) and wf_uuid else {}),
                 **({"api_fingerprint": api_fp} if isinstance(api_fp, str) and api_fp else {}),
                 "parse_error": None,
+                **_entry_extra_fields(entry),
             }
-            cached_results.append((source, item))
+            _bucket_for(source).append(item)
             if out_cache_files is not None and len(out_cache_files) < MAX_PERSISTED_WORKFLOW_FILES:
                 out_cache_files[fid] = cached
         else:
-            miss_tasks.append((source, meta))
+            miss_tasks.append((source, entry))
 
-    def _inspect(pair: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    def _inspect(pair: tuple[str, _LogicalWorkflowEntry]) -> tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
         from app import native_api
 
         from .model_dependencies import _is_api_prompt_graph, _is_visual_workflow
         from .workflow_lint import extract_workflow_fingerprint
 
-        source, meta = pair
+        source, entry = pair
         parse_error: str | None = None
+        readable = entry.readable
+        enc_status = entry.encryption_status
         deps = {"node_count": 0, "plugins": [], "plugin_nodes": {}, "unresolved_nodes": []}
         fingerprint: dict[str, Any] | None = None
         workflow_uuid: str | None = None
         api_fingerprint: str | None = None
         warmup_api_doc: dict[str, Any] | None = None
         try:
-            doc = wdrive.download_json(meta["id"], max_bytes=MAX_WORKFLOW_JSON_BYTES, known_size=meta["size_bytes"])
+            if entry.encrypted:
+                _, raw_plain = enc_reader.read_decrypted_bytes(
+                    wdrive.storage,
+                    scope,
+                    entry.remote_meta or entry.file_id,
+                    max_bytes=MAX_WORKFLOW_JSON_BYTES,
+                    parent_relpath=entry.parent_relpath or _WORKFLOW_ENC_PARENT_RELPATH[source],
+                    expected_category=entry.category,
+                    use_cache=True,
+                )
+                try:
+                    doc = json.loads(raw_plain.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise ValueError("JSON 解析失败") from exc
+            else:
+                doc = wdrive.download_json(entry.file_id, max_bytes=MAX_WORKFLOW_JSON_BYTES, known_size=entry.size_bytes)
             deps = extract_workflow_dependencies(
                 doc,
                 telemetry_node_map=telemetry_node_map,
@@ -1649,6 +3293,14 @@ def _scan_drive_workflows(
                     api_fingerprint = native_api.workflow_switch_fingerprint(api_candidate)
                     if source == "warmup":
                         warmup_api_doc = api_candidate
+        except EncryptedObjectUnavailableError as exc:
+            readable = False
+            enc_status = exc.status
+            parse_error = f"加密工作流不可读（{exc.status}）：{exc.reason}"
+        except (EncryptedReaderError, drive_crypto.DriveCryptoError) as exc:
+            readable = False
+            enc_status = "corrupt"
+            parse_error = f"加密工作流验解失败：{exc}"
         except APIError as exc:
             parse_error = exc.message
         except (DriveError, GoogleError):
@@ -1657,12 +3309,16 @@ def _scan_drive_workflows(
             parse_error = "工作流 JSON 解析失败"
         except Exception:
             parse_error = "工作流 JSON 解析失败"
+
+        extra_fields = _entry_extra_fields(entry)
+        extra_fields["readable"] = readable
+        extra_fields["encryption_status"] = enc_status
         item = {
-            "id": meta["id"],
+            "id": entry.file_id,
             "source": source,
-            "path": meta["path"],
-            "size_bytes": meta["size_bytes"],
-            "modified_at": meta["modified_at"],
+            "path": entry.relpath,
+            "size_bytes": entry.size_bytes,
+            "modified_at": entry.modified_at,
             "node_count": deps["node_count"],
             "plugins": deps["plugins"],
             "plugin_nodes": deps["plugin_nodes"],
@@ -1671,11 +3327,16 @@ def _scan_drive_workflows(
             **({"workflow_uuid": workflow_uuid} if workflow_uuid else {}),
             **({"api_fingerprint": api_fingerprint} if api_fingerprint else {}),
             "parse_error": parse_error,
+            **extra_fields,
         }
         cache_entry = (
             {
-                "modified_at": meta["modified_at"],
-                "size_bytes": meta["size_bytes"],
+                "path": entry.relpath,
+                "modified_at": entry.modified_at,
+                "size_bytes": entry.size_bytes,
+                "remote_version": entry.remote_version,
+                "encrypted": entry.encrypted,
+                "key_id": entry.key_id,
                 "plugin_signature": plugin_sig,
                 "node_count": deps["node_count"],
                 "plugins": deps["plugins"],
@@ -1686,37 +3347,23 @@ def _scan_drive_workflows(
                 **({"api_fingerprint": api_fingerprint} if api_fingerprint else {}),
                 "parse_error": None,
             }
-            if parse_error is None and meta.get("modified_at") is not None
+            if parse_error is None and readable and entry.modified_at is not None
             else None
         )
         return source, item, cache_entry, warmup_api_doc
-
-    buckets: dict[str, list[dict[str, Any]]] = {"active": [], "archived": [], "warmup": []}
-    for source, item in cached_results:
-        if source == "comfy":
-            buckets["active"].append(item)
-        elif source == "archived":
-            buckets["archived"].append(item)
-        else:
-            buckets["warmup"].append(item)
 
     if miss_tasks:
         wdrive.prime_token()
         with ThreadPoolExecutor(max_workers=6) as pool:
             for source, item, cache_entry, warmup_api_doc in pool.map(_inspect, miss_tasks):
-                if source == "comfy":
-                    buckets["active"].append(item)
-                elif source == "archived":
-                    buckets["archived"].append(item)
-                else:
-                    buckets["warmup"].append(item)
-                    if warmup_api_doc is not None and out_warmup_docs is not None:
-                        out_warmup_docs[str(item["path"])] = {
-                            "file_id": item["id"],
-                            "modified_at": item.get("modified_at"),
-                            "size_bytes": item.get("size_bytes"),
-                            "api_graph": warmup_api_doc,
-                        }
+                _bucket_for(source).append(item)
+                if source == "warmup" and warmup_api_doc is not None and out_warmup_docs is not None:
+                    out_warmup_docs[str(item["path"])] = {
+                        "file_id": item["id"],
+                        "modified_at": item.get("modified_at"),
+                        "size_bytes": item.get("size_bytes"),
+                        "api_graph": warmup_api_doc,
+                    }
                 if (
                     cache_entry is not None
                     and out_cache_files is not None
@@ -1726,7 +3373,55 @@ def _scan_drive_workflows(
 
     for bucket in buckets.values():
         bucket.sort(key=lambda item: item["path"])
-    return buckets
+
+    all_items = [*buckets["active"], *buckets["archived"], *buckets["warmup"]]
+    missing_key_ids = sorted(
+        {
+            str(iso["key_id"])
+            for iso in all_isolated
+            if iso.get("encryption_status") == STATUS_MISSING_KEY and iso.get("key_id")
+        }
+        | {
+            str(it["key_id"])
+            for it in all_items
+            if it.get("encryption_status") == STATUS_MISSING_KEY and it.get("key_id")
+        }
+    )
+    missing_key_count = sum(
+        1 for iso in all_isolated if iso.get("encryption_status") == STATUS_MISSING_KEY
+    ) + sum(1 for it in all_items if it.get("encryption_status") == STATUS_MISSING_KEY)
+    corrupt_count = sum(
+        1 for iso in all_isolated if iso.get("encryption_status") != STATUS_MISSING_KEY
+    ) + sum(
+        1
+        for it in all_items
+        if it.get("encrypted") and not it.get("readable") and not it.get("conflict") and it.get("encryption_status") != STATUS_MISSING_KEY
+    )
+    any_parse_error = any(it.get("parse_error") is not None for it in all_items)
+    summary = {
+        "encrypted_count": sum(1 for it in all_items if it.get("encrypted") and it.get("readable")),
+        "plaintext_count": sum(1 for it in all_items if not it.get("encrypted") and it.get("readable")),
+        "missing_key_count": missing_key_count,
+        "corrupt_count": corrupt_count,
+        "conflict_count": len(all_conflicts),
+        "reserved_conflict_count": len(all_reserved),
+        "isolated_count": len(all_isolated),
+        "legacy_plaintext_count": sum(1 for it in all_items if it.get("has_legacy_plaintext")),
+        "missing_key_ids": missing_key_ids,
+        "analysis_incomplete": bool(
+            all_isolated or all_conflicts or all_reserved or any_parse_error or missing_key_count or corrupt_count
+        ),
+    }
+
+    return {
+        "active": buckets["active"],
+        "archived": buckets["archived"],
+        "warmup": buckets["warmup"],
+        "conflicts": all_conflicts,
+        "reserved_conflicts": all_reserved,
+        "isolated": all_isolated,
+        "encryption_summary": summary,
+    }
 
 
 def _build_overview_payload(
@@ -1798,6 +3493,8 @@ def _build_overview_payload(
         cached_files=cached_workflow_files,
         out_cache_files=out_workflow_files,
         out_warmup_docs=fresh_warmup_docs,
+        repo=repo,
+        account_id=account_id,
     )
     if fresh_warmup_docs:
         try:
@@ -1937,6 +3634,10 @@ def _build_overview_payload(
             "archived": wf_buckets["archived"],
             "warmup": wf_buckets["warmup"],
             "studio_published": studio_wfs,
+            "conflicts": wf_buckets.get("conflicts", []),
+            "reserved_conflicts": wf_buckets.get("reserved_conflicts", []),
+            "isolated": wf_buckets.get("isolated", []),
+            "encryption_summary": wf_buckets.get("encryption_summary", _empty_workflow_encryption_summary()),
         },
         "plugins": {
             "active": active_plugin_rows,
@@ -2001,14 +3702,24 @@ def get_workspace_overview(
                 "telemetry_gpu": None,
                 "telemetry_generation": None,
             },
-            "workflows": {"active": [], "archived": [], "warmup": [], "studio_published": []},
+            "workflows": {
+                "active": [],
+                "archived": [],
+                "warmup": [],
+                "studio_published": [],
+                "conflicts": [],
+                "reserved_conflicts": [],
+                "isolated": [],
+                "encryption_summary": _empty_workflow_encryption_summary(),
+            },
             "plugins": {"active": [], "disabled": [], "history": [], "total_active_archive_bytes": 0, "total_active_import_seconds": 0.0},
             "env_caches": {"oversized_threshold_bytes": ENV_CACHE_OVERSIZED_BYTES, "current_schema": CURRENT_ENV_CACHE_SCHEMA, "total_bytes": 0, "items": []},
             "orphan_objects": {"keep_history": keep, "total_objects_count": 0, "total_objects_bytes": 0, "protected_count": 0, "protected_bytes": 0, "orphan_count": 0, "orphan_bytes": 0, "items": []},
         }
 
     resolved_subdir = native_drive_subdir()
-    cache_key = (owner_id, str(resolved_account_id or "default"), keep, resolved_subdir)
+    vault_sig = _vault_cache_signature(repo, owner_id, resolved_account_id, resolved_subdir)
+    cache_key = (owner_id, str(resolved_account_id or "default"), keep, resolved_subdir, vault_sig)
     now = time.time()
     if not refresh and drive is None:
         with _OVERVIEW_LOCK:
@@ -2028,11 +3739,14 @@ def get_workspace_overview(
                 }
 
     persisted = _load_persisted_workspace_cache(repo, owner_id, resolved_account_id)
+    persisted_vault_sig = persisted.get("vault_signature") if isinstance(persisted, dict) else None
+    vault_sig_matches = persisted_vault_sig is None or persisted_vault_sig == vault_sig
     if (
         not refresh
         and drive is None
         and persisted is not None
         and not persisted.get("invalidated")
+        and vault_sig_matches
         and isinstance(persisted.get("overview_snapshot"), dict)
         and int(persisted.get("keep_history") or 0) == keep
     ):
@@ -2058,7 +3772,7 @@ def get_workspace_overview(
 
     cached_workflow_files = (
         persisted.get("workflow_files")
-        if isinstance(persisted, dict) and isinstance(persisted.get("workflow_files"), dict)
+        if isinstance(persisted, dict) and vault_sig_matches and isinstance(persisted.get("workflow_files"), dict)
         else None
     )
     next_workflow_files: dict[str, dict[str, Any]] = {}
@@ -2091,6 +3805,7 @@ def get_workspace_overview(
                 keep_history=keep,
                 overview_payload=payload,
                 workflow_files=next_workflow_files,
+                vault_signature=vault_sig,
             )
         enriched = native_workflow_prefs.enrich_workspace_overview(payload, repo, owner_id)
         return {
@@ -2828,6 +4543,69 @@ def apply_plugin_action(
                 storage.close()
 
 
+def _ensure_enc_root_folder(
+    wdrive: _WorkspaceDrive,
+    nc_fid: str,
+    source: str,
+    view: _CategoryLogicalView,
+) -> str:
+    """Create/locate the managed encrypted directory for ``source``, failing closed on reserved-name collision."""
+    expected_reserved = _WORKFLOW_ENC_PARENT_RELPATH[source]
+    for rc in view.reserved_conflicts:
+        if rc.get("reserved_path") == expected_reserved:
+            raise APIError(
+                "WORKFLOW_RESERVED_NAMESPACE_CONFLICT",
+                f"无法写入加密工作流：存在与保留目录同名的普通文件 {expected_reserved}，请先处理冲突",
+                409,
+            )
+    if view.enc_root_id:
+        return view.enc_root_id
+    enc_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_ENC_ROOTS[source], create=True)
+    assert enc_fid is not None
+    view.enc_root_id = enc_fid
+    return enc_fid
+
+
+def _read_entry_verified_plaintext_bytes(
+    entry: _LogicalWorkflowEntry,
+    *,
+    wdrive: _WorkspaceDrive,
+    scope: VaultScope,
+    enc_reader: DriveEncryptedReader,
+) -> bytes:
+    """Read and fully authenticate plaintext bytes of a logical workflow entry (encrypted or plaintext)."""
+    if entry.conflict:
+        raise APIError(
+            "WORKFLOW_CONFLICT",
+            f"工作流「{entry.relpath}」处于冲突状态（{entry.conflict_reason}），请先解决冲突",
+            409,
+        )
+    if not entry.encrypted:
+        return wdrive.download_bytes(
+            entry.file_id,
+            max_bytes=MAX_WORKFLOW_JSON_BYTES,
+            known_size=entry.size_bytes or None,
+        )
+    try:
+        _, raw_plain = enc_reader.read_decrypted_bytes(
+            wdrive.storage,
+            scope,
+            entry.remote_meta or entry.file_id,
+            max_bytes=MAX_WORKFLOW_JSON_BYTES,
+            parent_relpath=entry.parent_relpath or _WORKFLOW_ENC_PARENT_RELPATH[entry.source],
+            expected_category=entry.category,
+            use_cache=True,
+        )
+        return raw_plain
+    except EncryptedObjectUnavailableError as exc:
+        code = "WORKFLOW_MISSING_KEY" if exc.status == STATUS_MISSING_KEY else "WORKFLOW_ENCRYPTED_UNREADABLE"
+        raise APIError(code, f"加密工作流「{entry.relpath}」不可读（{exc.status}）：{exc.reason}", 409) from exc
+    except EncryptedReaderVaultError as exc:
+        raise APIError(exc.code, str(exc)[:240], 409) from exc
+    except (EncryptedReaderError, drive_crypto.DriveCryptoError) as exc:
+        raise APIError("WORKFLOW_ENCRYPTED_CORRUPT", f"加密工作流「{entry.relpath}」验解失败：{exc}", 409) from exc
+
+
 def apply_workflow_action(
     repo,
     owner_id: str,
@@ -2835,14 +4613,38 @@ def apply_workflow_action(
     action: str,
     items: list[dict[str, Any]],
     overwrite: bool = False,
+    trash_legacy: bool = False,
     also_plugins: dict[str, Any] | None = None,
     account_id: str | None = None,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    if action not in {"archive", "restore", "trash"}:
+    if action not in {"archive", "restore", "trash", "rename"}:
         raise APIError("WORKSPACE_INVALID_ACTION", "不支持的工作流操作类型", 422)
     if not isinstance(items, list) or not items:
         raise APIError("WORKSPACE_INVALID_INPUT", "请至少选择一个工作流", 422)
+
+    if action == "rename":
+        if also_plugins is not None:
+            raise APIError("WORKSPACE_INVALID_ACTION", "重命名操作不支持同时联动修改插件", 422)
+        if len(items) != 1 or not isinstance(items[0], dict):
+            raise APIError("WORKSPACE_INVALID_INPUT", "重命名操作每次仅支持单个工作流条目", 422)
+        item0 = items[0]
+        res = rename_workflow_offline(
+            repo,
+            owner_id,
+            source=str(item0.get("source") or ""),
+            path=str(item0.get("path") or ""),
+            new_path=str(item0.get("new_path") or ""),
+            overwrite=overwrite,
+            trash_legacy=trash_legacy,
+            account_id=account_id,
+            drive=drive,
+        )
+        return {
+            "action": "rename",
+            "processed": [res],
+            "plugins_result": None,
+        }
 
     validated: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -2850,13 +4652,13 @@ def apply_workflow_action(
         if not isinstance(item, dict):
             raise APIError("WORKSPACE_INVALID_INPUT", "工作流条目格式无效", 422)
         source = item.get("source")
-        relpath = _validate_workflow_relpath(item.get("path"))
         if action == "archive" and source != "comfy":
             raise APIError("WORKSPACE_INVALID_ACTION", "仅支持停用归档原生工作流目录中的文件", 422)
         if action == "restore" and source != "archived":
             raise APIError("WORKSPACE_INVALID_ACTION", "仅支持从已停用归档目录恢复工作流", 422)
         if action == "trash" and source not in {"comfy", "archived", "warmup"}:
             raise APIError("WORKSPACE_INVALID_ACTION", "仅支持删除 Drive 中的原生/归档/预热工作流", 422)
+        relpath = _validate_workflow_relpath(item.get("path"), source=str(source))
         pair = (str(source), relpath)
         if pair not in seen:
             seen.add(pair)
@@ -2885,63 +4687,217 @@ def apply_workflow_action(
             if not nc_fid:
                 raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 目录", 404)
 
+            scope = _workspace_vault_scope(owner_id, resolved_account_id, wdrive.native_subdir)
+            enc_config = _load_workspace_encryption_config(repo, scope)
+            enc_reader = _get_workspace_encrypted_reader()
+
+            views: dict[str, _CategoryLogicalView] = {
+                src: build_workflow_logical_view(
+                    wdrive,
+                    scope,
+                    source=src,
+                    nc_fid=nc_fid,
+                    reader=enc_reader,
+                )
+                for src in ("comfy", "archived", "warmup")
+            }
+
             source_roots: dict[str, str | None] = {
-                "comfy": wdrive.find_folder_path(nc_fid, ("user", "default", "workflows"), create=False),
-                "archived": wdrive.find_folder_path(nc_fid, ("workflows-archived",), create=False),
-                "warmup": wdrive.find_folder_path(nc_fid, ("warmup",), create=False),
+                "comfy": views["comfy"].plain_root_id,
+                "archived": views["archived"].plain_root_id,
+                "warmup": views["warmup"].plain_root_id,
             }
 
             processed: list[dict[str, Any]] = []
-            changes: list[tuple[dict[str, Any], str, str | None, tuple[str, ...], list[dict[str, Any]]]] = []
+            # Each change item is a dict describing either a trash, plaintext move, or encrypted reseal.
+            plan_ops: list[dict[str, Any]] = []
             deactivated_ids: set[str] = set()
             activated_ids: set[str] = set()
             trashed_canvas_without_counterpart: list[str] = []
             trashed_warmup_paths: set[str] = set()
+            active_key_pair: tuple[str, bytes] | None = None
+            db_deleted: list[tuple[str, str, str]] = []
+            db_upserted: list[dict[str, Any]] = []
+
+            def _get_active_key() -> tuple[str, bytes]:
+                nonlocal active_key_pair
+                if active_key_pair is None:
+                    active_key_pair = _require_active_workspace_key(scope)
+                return active_key_pair
+
+            def _check_legacy_for_removal(entry: _LogicalWorkflowEntry) -> list[str]:
+                extra_trash_ids: list[str] = []
+                if entry.legacy_plaintext is not None:
+                    if not trash_legacy:
+                        raise APIError(
+                            "WORKFLOW_LEGACY_PLAINTEXT_EXISTS",
+                            f"工作流「{entry.relpath}」在同路径下仍存在未处置的旧明文副本，请先解决或确认一并移入回收站，以免下次恢复时重新出现",
+                            409,
+                        )
+                    verified_plain = _reverify_legacy_plaintext_before_trash(entry, scope=scope, wdrive=wdrive)
+                    extra_trash_ids.append(verified_plain.file_id)
+                for dup in entry.duplicate_plains:
+                    extra_trash_ids.append(dup.file_id)
+                return extra_trash_ids
+
             for source, relpath in validated:
-                src_root = source_roots.get(source)
-                if not src_root:
+                src_view = views[source]
+                entry = src_view.by_path.get(relpath)
+                if entry is None:
+                    canon_hit = src_view.by_canonical.get(drive_crypto.canonical_collision_key(relpath))
+                    if canon_hit is not None and canon_hit.conflict:
+                        raise APIError(
+                            "WORKFLOW_CONFLICT",
+                            f"工作流「{relpath}」存在路径或明密文冲突（{canon_hit.conflict_reason}），请先解决冲突",
+                            409,
+                        )
                     raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
-                located = wdrive.locate_workflow_file(src_root, relpath)
-                if not located:
-                    raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
-                file_meta, src_parent = located
+                if entry.conflict:
+                    raise APIError(
+                        "WORKFLOW_CONFLICT",
+                        f"工作流「{relpath}」存在明密文或路径冲突（{entry.conflict_reason}），请先解决冲突后再操作",
+                        409,
+                    )
 
                 if action == "trash":
-                    changes.append((file_meta, src_parent, None, (), []))
-                    deactivated_ids.add(file_meta["id"])
-                    processed.append({"source": source, "path": relpath, "action": "trash"})
+                    extra_trash = _check_legacy_for_removal(entry)
+                    trash_ids = [entry.file_id, *extra_trash]
+                    plan_ops.append({"kind": "trash", "file_ids": trash_ids})
+                    deactivated_ids.update(trash_ids)
+                    db_deleted.append((entry.category, relpath, entry.file_id))
+                    processed.append(
+                        {
+                            "source": source,
+                            "path": relpath,
+                            "action": "trash",
+                            "encrypted": entry.encrypted,
+                            "trashed_legacy": bool(entry.legacy_plaintext is not None),
+                        }
+                    )
                     if source == "warmup":
                         trashed_warmup_paths.add(relpath)
                     elif source in {"comfy", "archived"}:
                         other_src = "archived" if source == "comfy" else "comfy"
-                        other_root = source_roots.get(other_src)
                         other_exists = bool(
-                            other_root
-                            and (other_src, relpath) not in seen
-                            and wdrive.locate_workflow_file(other_root, relpath) is not None
+                            (other_src, relpath) not in seen and relpath in views[other_src].by_path
                         )
                         if not other_exists:
                             trashed_canvas_without_counterpart.append(relpath)
                 else:
                     dst_key = "archived" if action == "archive" else "comfy"
-                    dst_root = source_roots[dst_key]
-                    parts = relpath.split("/")
-                    subdirs = tuple(parts[:-1])
-                    dst_parent = wdrive.find_folder_path(dst_root, subdirs, create=False) if dst_root else None
-                    existing = wdrive.find_files_by_name(dst_parent, parts[-1]) if dst_parent else []
-                    if existing and not overwrite:
+                    dst_cat = _SOURCE_TO_CATEGORY[dst_key]
+                    dst_view = views[dst_key]
+                    ckey = drive_crypto.canonical_collision_key(relpath)
+                    dst_canon = dst_view.by_canonical.get(ckey)
+                    if dst_canon is not None and dst_canon.relpath != relpath:
                         raise APIError(
-                            "WORKFLOW_CONFLICT",
-                            f"目标目录已存在同名工作流：{relpath}",
+                            "WORKFLOW_PATH_COLLISION",
+                            f"目标目录存在与「{relpath}」碰撞的路径「{dst_canon.relpath}」",
                             409,
                         )
-                    changes.append((file_meta, src_parent, dst_key, subdirs, existing))
-                    deactivated_ids.update(dup["id"] for dup in existing)
-                    if action == "archive":
-                        deactivated_ids.add(file_meta["id"])
+                    dst_existing = dst_view.by_path.get(relpath)
+                    dst_trash_ids: list[str] = []
+                    if dst_existing is not None:
+                        if dst_existing.conflict:
+                            raise APIError(
+                                "WORKFLOW_CONFLICT",
+                                f"目标目录工作流「{relpath}」处于冲突状态（{dst_existing.conflict_reason}），请先解决冲突",
+                                409,
+                            )
+                        if not overwrite:
+                            raise APIError(
+                                "WORKFLOW_CONFLICT",
+                                f"目标目录已存在同名工作流：{relpath}",
+                                409,
+                            )
+                        dst_trash_ids.append(dst_existing.file_id)
+                        dst_trash_ids.extend(_check_legacy_for_removal(dst_existing))
+
+                    src_legacy_trash_ids = _check_legacy_for_removal(entry)
+                    target_encrypted = bool(entry.encrypted) or bool(enc_config["enabled"])
+
+                    if target_encrypted:
+                        # §2.2 & §3.1 & §5.4: Archive/restore of encrypted files (or when encryption is enabled)
+                        # MUST remain encrypted and perform a full re-seal with fresh FK/salt/wrap_nonce.
+                        expected_reserved = _WORKFLOW_ENC_PARENT_RELPATH[dst_key]
+                        for rc in dst_view.reserved_conflicts:
+                            if rc.get("reserved_path") == expected_reserved:
+                                raise APIError(
+                                    "WORKFLOW_RESERVED_NAMESPACE_CONFLICT",
+                                    f"目标目录存在与受管加密保留目录同名的普通文件：{expected_reserved}",
+                                    409,
+                                )
+                        active_kid, active_mk = _get_active_key()
+                        plain_bytes = _read_entry_verified_plaintext_bytes(
+                            entry, wdrive=wdrive, scope=scope, enc_reader=enc_reader
+                        )
+                        ciphertext, opened = _seal_workflow_payload(
+                            plain_bytes,
+                            mk=active_mk,
+                            cat=dst_cat,
+                            relpath=relpath,
+                            supersedes=None,
+                        )
+                        plan_ops.append(
+                            {
+                                "kind": "reseal_move",
+                                "src_entry": entry,
+                                "dst_key": dst_key,
+                                "dst_cat": dst_cat,
+                                "relpath": relpath,
+                                "ciphertext": ciphertext,
+                                "opened": opened,
+                                "key_id": active_kid,
+                                "dst_trash_ids": dst_trash_ids,
+                                "src_trash_ids": [entry.file_id, *src_legacy_trash_ids],
+                            }
+                        )
+                        deactivated_ids.update(dst_trash_ids)
+                        if action == "archive":
+                            deactivated_ids.add(entry.file_id)
+                        else:
+                            activated_ids.add(entry.file_id)
+                        db_deleted.append((entry.category, relpath, entry.file_id))
+                        processed.append(
+                            {
+                                "source": source,
+                                "path": relpath,
+                                "action": action,
+                                "target_source": dst_key,
+                                "encrypted": True,
+                                "key_id": active_kid,
+                            }
+                        )
                     else:
-                        activated_ids.add(file_meta["id"])
-                    processed.append({"source": source, "path": relpath, "action": action, "target_source": dst_key})
+                        parts = relpath.split("/")
+                        subdirs = tuple(parts[:-1])
+                        plan_ops.append(
+                            {
+                                "kind": "plain_move",
+                                "src_entry": entry,
+                                "dst_key": dst_key,
+                                "dst_cat": dst_cat,
+                                "relpath": relpath,
+                                "subdirs": subdirs,
+                                "dst_trash_ids": dst_trash_ids,
+                                "src_extra_trash_ids": src_legacy_trash_ids,
+                            }
+                        )
+                        deactivated_ids.update(dst_trash_ids)
+                        if action == "archive":
+                            deactivated_ids.add(entry.file_id)
+                        else:
+                            activated_ids.add(entry.file_id)
+                        db_deleted.append((entry.category, relpath, entry.file_id))
+                        processed.append(
+                            {
+                                "source": source,
+                                "path": relpath,
+                                "action": action,
+                                "target_source": dst_key,
+                                "encrypted": False,
+                            }
+                        )
 
             # When trashing canvas workflows that have no remaining copy in active/archived,
             # also trash their exclusively-bound companion warmup API files in the same Drive transaction
@@ -2960,20 +4916,27 @@ def apply_workflow_action(
                 except Exception:
                     log.debug("Failed resolving companion warmup files for trash", exc_info=True)
                     companion_warmup_paths = []
-                warmup_root = source_roots.get("warmup")
+                warmup_view = views["warmup"]
                 for wpath in companion_warmup_paths:
                     if wpath in trashed_warmup_paths:
                         continue
                     trashed_warmup_paths.add(wpath)
-                    if warmup_root:
-                        wloc = wdrive.locate_workflow_file(warmup_root, wpath)
-                        if wloc:
-                            wmeta, wparent = wloc
-                            changes.append((wmeta, wparent, None, (), []))
-                            deactivated_ids.add(wmeta["id"])
-                            processed.append(
-                                {"source": "warmup", "path": wpath, "action": "trash", "companion": True}
-                            )
+                    wentry = warmup_view.by_path.get(wpath)
+                    if wentry is not None and not wentry.conflict:
+                        extra_wtrash = _check_legacy_for_removal(wentry)
+                        w_ids = [wentry.file_id, *extra_wtrash]
+                        plan_ops.append({"kind": "trash", "file_ids": w_ids})
+                        deactivated_ids.update(w_ids)
+                        db_deleted.append(("warmup", wpath, wentry.file_id))
+                        processed.append(
+                            {
+                                "source": "warmup",
+                                "path": wpath,
+                                "action": "trash",
+                                "companion": True,
+                                "encrypted": wentry.encrypted,
+                            }
+                        )
 
             plugin_result = None
             if plugin_paths:
@@ -2989,27 +4952,83 @@ def apply_workflow_action(
                     deactivated_workflow_ids=frozenset(deactivated_ids),
                     activated_workflow_ids=frozenset(activated_ids),
                 )
+            cache_ids_to_invalidate: set[str] = set()
             try:
                 with _drive_changes() as undo:
-                    for file_meta, src_parent, dst_key, subdirs, existing in changes:
-                        file_id = file_meta["id"]
-                        if dst_key is None:
-                            undo.append(partial(wdrive.trash_file, file_id, trashed=False))
-                            wdrive.trash_file(file_id)
-                            continue
-                        dst_root = source_roots[dst_key]
-                        if not dst_root:
-                            root_parts = ("workflows-archived",) if dst_key == "archived" else ("user", "default", "workflows")
-                            dst_root = wdrive.find_folder_path(nc_fid, root_parts, create=True)
-                            assert dst_root is not None
-                            source_roots[dst_key] = dst_root
-                        dst_parent = wdrive.find_folder_path(dst_root, subdirs, create=True)
-                        assert dst_parent is not None
-                        for dup in existing:
-                            undo.append(partial(wdrive.trash_file, dup["id"], trashed=False))
-                            wdrive.trash_file(dup["id"])
-                        undo.append(partial(wdrive.restore_move, file_id, file_meta["name"], src_parent, dst_parent))
-                        wdrive.move_file(file_id, src_parent, dst_parent)
+                    for op in plan_ops:
+                        kind = op["kind"]
+                        if kind == "trash":
+                            for fid in op["file_ids"]:
+                                undo.append(partial(wdrive.trash_file, fid, trashed=False))
+                                wdrive.trash_file(fid)
+                                cache_ids_to_invalidate.add(fid)
+                        elif kind == "reseal_move":
+                            dst_key = op["dst_key"]
+                            dst_enc_fid = _ensure_enc_root_folder(wdrive, nc_fid, dst_key, views[dst_key])
+                            for dup_id in op["dst_trash_ids"]:
+                                undo.append(partial(wdrive.trash_file, dup_id, trashed=False))
+                                wdrive.trash_file(dup_id)
+                                cache_ids_to_invalidate.add(dup_id)
+                            created = wdrive.create_encrypted_file(
+                                dst_enc_fid,
+                                op["ciphertext"],
+                                cat=op["dst_cat"],
+                                key_id=op["key_id"],
+                            )
+                            new_fid = str(created["id"])
+                            undo.append(partial(wdrive.trash_file, new_fid, trashed=True))
+                            for old_id in op["src_trash_ids"]:
+                                undo.append(partial(wdrive.trash_file, old_id, trashed=False))
+                                wdrive.trash_file(old_id)
+                                cache_ids_to_invalidate.add(old_id)
+                            rmeta = RemoteObjectMeta.from_drive_dict(created)
+                            opened = op["opened"]
+                            db_upserted.append(
+                                {
+                                    "category": op["dst_cat"],
+                                    "relpath": op["relpath"],
+                                    "file_id": new_fid,
+                                    "remote_version": rmeta.remote_version,
+                                    "remote_md5": rmeta.md5_checksum,
+                                    "plain_size": opened.metadata.plain_size,
+                                    "plain_sha256": opened.metadata.plain_sha256,
+                                    "encrypted": True,
+                                    "key_id": op["key_id"],
+                                }
+                            )
+                        else:  # plain_move
+                            src_entry = op["src_entry"]
+                            dst_key = op["dst_key"]
+                            dst_root = source_roots[dst_key]
+                            if not dst_root:
+                                dst_root = wdrive.find_folder_path(nc_fid, _WORKFLOW_PLAIN_ROOTS[dst_key], create=True)
+                                assert dst_root is not None
+                                source_roots[dst_key] = dst_root
+                            dst_parent = wdrive.find_folder_path(dst_root, op["subdirs"], create=True)
+                            assert dst_parent is not None
+                            for dup_id in op["dst_trash_ids"]:
+                                undo.append(partial(wdrive.trash_file, dup_id, trashed=False))
+                                wdrive.trash_file(dup_id)
+                            undo.append(
+                                partial(wdrive.restore_move, src_entry.file_id, src_entry.name, src_entry.parent_id, dst_parent)
+                            )
+                            wdrive.move_file(src_entry.file_id, src_entry.parent_id, dst_parent)
+                            for extra_id in op["src_extra_trash_ids"]:
+                                undo.append(partial(wdrive.trash_file, extra_id, trashed=False))
+                                wdrive.trash_file(extra_id)
+                            db_upserted.append(
+                                {
+                                    "category": op["dst_cat"],
+                                    "relpath": op["relpath"],
+                                    "file_id": src_entry.file_id,
+                                    "remote_version": src_entry.remote_version,
+                                    "remote_md5": src_entry.md5_checksum,
+                                    "plain_size": src_entry.size_bytes,
+                                    "plain_sha256": None,
+                                    "encrypted": False,
+                                    "key_id": None,
+                                }
+                            )
                     if plugin_paths:
                         plugin_result = _execute_plugin_mutation(
                             repo, owner_id, wdrive,
@@ -3018,8 +5037,18 @@ def apply_workflow_action(
                             write_lease=write_lease,
                         )
             finally:
+                for cid in cache_ids_to_invalidate:
+                    try:
+                        enc_reader._cache.invalidate(scope, cid)
+                    except Exception:
+                        pass
                 invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
+
+            for cat, rel, fid in db_deleted:
+                _mark_workspace_entry_deleted_db(repo, scope, category=cat, relpath=rel, file_id=fid)
+            for row_info in db_upserted:
+                _upsert_workspace_entry_db(repo, scope, **row_info)
 
             if action == "trash":
                 try:
@@ -3347,10 +5376,10 @@ def read_workflow_content(
     account_id: str | None = None,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    """Read a native ComfyUI workflow JSON directly from Google Drive (safe online or offline)."""
+    """Read a native ComfyUI workflow JSON directly from Google Drive (plaintext or .cgsenc encrypted)."""
     if source not in _WORKFLOW_SOURCE_ROOTS:
         raise APIError("WORKSPACE_INVALID_SOURCE", "工作流来源无效，仅支持 comfy / archived / warmup", 422)
-    relpath = _validate_workflow_relpath(path)
+    relpath = _validate_workflow_relpath(path, source=source)
     storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
     if storage is None:
         raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号", 503)
@@ -3360,20 +5389,96 @@ def read_workflow_content(
         nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=False) if owner_fid else None
         if not nc_fid:
             raise APIError("WORKSPACE_NOT_FOUND", "尚未在 Google Drive 中找到原生工作流目录", 404)
-        root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[source], create=False)
-        if not root_fid:
+
+        is_real_wdrive = hasattr(wdrive, "storage") and hasattr(wdrive, "list_children")
+        if not is_real_wdrive:
+            scope = _workspace_vault_scope(owner_id, resolved_account_id)
+            if _load_workspace_encryption_config(repo, scope)["enabled"]:
+                raise APIError("WORKSPACE_DRIVE_ERROR", "当前 Drive 客户端不支持读取加密工作区", 502)
+            root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[source], create=False)
+            if not root_fid:
+                raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
+            parts = relpath.split("/")
+            parent_fid = wdrive.find_folder_path(root_fid, tuple(parts[:-1]), create=False) if len(parts) > 1 else root_fid
+            if not parent_fid:
+                raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
+            matches = wdrive.find_files_by_name(parent_fid, parts[-1])
+            if not matches:
+                raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
+            file_meta = matches[0]
+            known_size = _int_or_zero(file_meta.get("size")) or None
+            try:
+                parsed = wdrive.download_json(file_meta["id"], known_size=known_size)
+            except ValueError as exc:
+                raise APIError("WORKFLOW_INVALID_JSON", f"工作流文件 JSON 解析失败：{exc}", 422) from exc
+            if not isinstance(parsed, dict):
+                raise APIError("WORKFLOW_INVALID_JSON", "工作流 JSON 根节点必须是对象", 422)
+            return {
+                "source": source,
+                "path": relpath,
+                "workflow": parsed,
+                "file_id": file_meta["id"],
+                "size_bytes": _int_or_zero(file_meta.get("size")),
+                "modified_at": _iso_to_epoch(file_meta.get("modifiedTime")),
+                "drive_account_id": resolved_account_id,
+                "source_origin": "drive",
+                "encrypted": False,
+            }
+
+        scope = _workspace_vault_scope(owner_id, resolved_account_id, wdrive.native_subdir)
+        enc_reader = _get_workspace_encrypted_reader()
+        view = build_workflow_logical_view(
+            wdrive,
+            scope,
+            source=source,
+            nc_fid=nc_fid,
+            reader=enc_reader,
+        )
+        entry = view.by_path.get(relpath)
+        if entry is None:
+            canon_hit = view.by_canonical.get(drive_crypto.canonical_collision_key(relpath))
+            if canon_hit is not None and canon_hit.conflict:
+                raise APIError(
+                    "WORKFLOW_CONFLICT",
+                    f"工作流「{relpath}」存在路径或明密文冲突（{canon_hit.conflict_reason}），请先解决冲突后再读取",
+                    409,
+                )
             raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
-        parts = relpath.split("/")
-        parent_fid = wdrive.find_folder_path(root_fid, tuple(parts[:-1]), create=False) if len(parts) > 1 else root_fid
-        if not parent_fid:
-            raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
-        matches = wdrive.find_files_by_name(parent_fid, parts[-1])
-        if not matches:
-            raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
-        file_meta = matches[0]
-        known_size = _int_or_zero(file_meta.get("size")) or None
+        if entry.conflict:
+            raise APIError(
+                "WORKFLOW_CONFLICT",
+                f"工作流「{relpath}」存在明密文或路径冲突（{entry.conflict_reason}），请先解决冲突后再读取",
+                409,
+            )
+
+        if entry.encrypted:
+            raw_plain = _read_entry_verified_plaintext_bytes(
+                entry, wdrive=wdrive, scope=scope, enc_reader=enc_reader
+            )
+            try:
+                parsed = json.loads(raw_plain.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise APIError("WORKFLOW_INVALID_JSON", f"工作流文件 JSON 解析失败：{exc}", 422) from exc
+            if not isinstance(parsed, dict):
+                raise APIError("WORKFLOW_INVALID_JSON", "工作流 JSON 根节点必须是对象", 422)
+            return {
+                "source": source,
+                "path": relpath,
+                "workflow": parsed,
+                "file_id": entry.file_id,
+                "size_bytes": len(raw_plain),
+                "modified_at": entry.modified_at,
+                "drive_account_id": resolved_account_id,
+                "source_origin": "drive",
+                "encrypted": True,
+                "key_id": entry.key_id,
+                "remote_version": entry.remote_version,
+                "has_legacy_plaintext": entry.legacy_plaintext is not None,
+                **({"supersedes": entry.supersedes} if entry.supersedes is not None else {}),
+            }
+
         try:
-            parsed = wdrive.download_json(file_meta["id"], known_size=known_size)
+            parsed = wdrive.download_json(entry.file_id, known_size=entry.size_bytes or None)
         except ValueError as exc:
             raise APIError("WORKFLOW_INVALID_JSON", f"工作流文件 JSON 解析失败：{exc}", 422) from exc
         if not isinstance(parsed, dict):
@@ -3382,11 +5487,14 @@ def read_workflow_content(
             "source": source,
             "path": relpath,
             "workflow": parsed,
-            "file_id": file_meta["id"],
-            "size_bytes": _int_or_zero(file_meta.get("size")),
-            "modified_at": _iso_to_epoch(file_meta.get("modifiedTime")),
+            "file_id": entry.file_id,
+            "size_bytes": entry.size_bytes,
+            "modified_at": entry.modified_at,
             "drive_account_id": resolved_account_id,
             "source_origin": "drive",
+            "encrypted": False,
+            "remote_version": entry.remote_version,
+            "has_legacy_plaintext": False,
         }
     except APIError:
         raise
@@ -3395,6 +5503,340 @@ def read_workflow_content(
     finally:
         if owns_storage:
             storage.close()
+
+
+def _write_workflow_offline_impl(
+    repo,
+    owner_id: str,
+    *,
+    source: str,
+    path: str,
+    workflow: dict[str, Any],
+    overwrite: bool,
+    require_exists: bool,
+    reason: str,
+    expected_version: str | None = None,
+    account_id: str | None = None,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    relpath = _validate_workflow_relpath(path, source=source)
+    if not isinstance(workflow, dict) or not workflow:
+        raise APIError("WORKFLOW_INVALID_JSON", "请提供有效的工作流 JSON 对象", 422)
+    try:
+        raw_bytes = json.dumps(workflow, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise APIError("WORKFLOW_INVALID_JSON", "工作流 JSON 包含非法数值（如 NaN / Infinity）", 422) from exc
+    encoded_size = len(raw_bytes)
+    max_import_bytes = min(MAX_WORKFLOW_JSON_BYTES, 16 * 1024 * 1024)
+    if encoded_size > max_import_bytes:
+        raise APIError("WORKSPACE_FILE_TOO_LARGE", f"工作流 JSON 超过 {max_import_bytes // (1024 * 1024)} MiB 大小上限", 413)
+
+    cat = _SOURCE_TO_CATEGORY[source]
+    with _offline_write_guard(repo, owner_id, reason=reason) as write_lease:
+        storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
+        if storage is None:
+            raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号", 503)
+        try:
+            wdrive = _WorkspaceDrive(storage, owner_id, write_guard=write_lease.ensure_held)
+            is_real_wdrive = hasattr(wdrive, "storage") and hasattr(wdrive, "list_children")
+            subdir_name = getattr(wdrive, "native_subdir", None)
+            scope = _workspace_vault_scope(owner_id, resolved_account_id, subdir_name)
+            enc_config = _load_workspace_encryption_config(repo, scope)
+
+            if not is_real_wdrive:
+                if enc_config["enabled"]:
+                    raise APIError("WORKSPACE_DRIVE_ERROR", "当前 Drive 客户端不支持写入加密工作区", 502)
+                owner_fid = wdrive.find_owner_folder(create=True)
+                assert owner_fid is not None
+                nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=True)
+                assert nc_fid is not None
+                root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[source], create=True)
+                assert root_fid is not None
+                parts = relpath.split("/")
+                parent_fid = (
+                    wdrive.find_folder_path(root_fid, tuple(parts[:-1]), create=True)
+                    if len(parts) > 1
+                    else root_fid
+                )
+                assert parent_fid is not None
+                existing_list = wdrive.find_files_by_name(parent_fid, parts[-1])
+                if require_exists and not existing_list:
+                    raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
+                if existing_list and not overwrite:
+                    raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
+                file_id = wdrive.write_json_inplace(parent_fid, parts[-1], workflow)
+                _cache_warmup_api_doc_best_effort(repo, owner_id, source, relpath, workflow, file_id, encoded_size, resolved_account_id)
+                invalidate_workspace_cache(owner_id, repo=repo)
+                invalidate_drive_usage_cache(owner_id)
+                return {
+                    "mode": "offline",
+                    "source": source,
+                    "path": relpath,
+                    "file_id": file_id,
+                    "size_bytes": encoded_size,
+                    "drive_account_id": resolved_account_id,
+                    "encrypted": False,
+                }
+
+            owner_fid = wdrive.find_owner_folder(create=not require_exists)
+            if not owner_fid:
+                raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 目录", 404)
+            nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=not require_exists)
+            if not nc_fid:
+                raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 目录", 404)
+
+            enc_reader = _get_workspace_encrypted_reader()
+            view = build_workflow_logical_view(
+                wdrive,
+                scope,
+                source=source,
+                nc_fid=nc_fid,
+                reader=enc_reader,
+            )
+
+            ckey = drive_crypto.canonical_collision_key(relpath)
+            canon_hit = view.by_canonical.get(ckey)
+            if canon_hit is not None and canon_hit.relpath != relpath:
+                raise APIError(
+                    "WORKFLOW_PATH_COLLISION",
+                    f"工作流路径「{relpath}」与已有工作流「{canon_hit.relpath}」存在大小写或 Unicode 碰撞",
+                    409,
+                )
+            existing = view.by_path.get(relpath)
+            if existing is not None and existing.conflict:
+                raise APIError(
+                    "WORKFLOW_CONFLICT",
+                    f"工作流「{relpath}」处于冲突状态（{existing.conflict_reason}），请先解决冲突后再修改",
+                    409,
+                )
+            if require_exists and existing is None:
+                raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
+            if existing is not None and not overwrite:
+                raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
+            if expected_version is not None and existing is not None:
+                exp = str(expected_version).strip()
+                if exp and exp not in {existing.remote_version, str(existing.version or "")}:
+                    raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」远端版本已变化，请刷新后重试", 409)
+
+            # §2.2 & §5.4: Encrypt if encryption is enabled OR if the existing logical file is already encrypted
+            # (never downgrade an encrypted file to plaintext even after encryption is disabled).
+            should_encrypt = bool(enc_config["enabled"]) or bool(existing is not None and existing.encrypted)
+            plain_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+            if should_encrypt:
+                active_key_id, active_mk = _require_active_workspace_key(scope)
+                supersedes_rec: dict[str, Any] | None = None
+                if existing is not None and existing.encrypted:
+                    # Re-verify remote version before PATCHing existing encrypted file.
+                    live_meta = wdrive.get_file_meta(existing.file_id)
+                    if not live_meta or live_meta.get("trashed") is True:
+                        raise APIError("WORKFLOW_CONFLICT", f"远端加密工作流「{relpath}」已不存在，请刷新后重试", 409)
+                    live_rmeta = RemoteObjectMeta.from_drive_dict(live_meta)
+                    if existing.remote_version != "unversioned" and live_rmeta.remote_version != existing.remote_version:
+                        raise APIError("WORKFLOW_CONFLICT", f"远端加密工作流「{relpath}」已在外部更新，请刷新后重试", 409)
+                    if expected_version is not None:
+                        exp = str(expected_version).strip()
+                        if exp and exp not in {live_rmeta.remote_version, str(live_rmeta.version or "")}:
+                            raise APIError("WORKFLOW_CONFLICT", f"远端加密工作流「{relpath}」版本不匹配，请刷新后重试", 409)
+                    # Preserve supersedes record across subsequent edits (§5.4).
+                    supersedes_rec = dict(existing.supersedes) if isinstance(existing.supersedes, dict) else None
+                    ciphertext, _opened = _seal_workflow_payload(
+                        raw_bytes,
+                        mk=active_mk,
+                        cat=cat,
+                        relpath=relpath,
+                        supersedes=supersedes_rec,
+                    )
+                    updated_meta = wdrive.update_encrypted_file(
+                        existing.file_id,
+                        ciphertext,
+                        cat=cat,
+                        key_id=active_key_id,
+                    )
+                    try:
+                        enc_reader._cache.invalidate(scope, existing.file_id)
+                    except Exception:
+                        pass
+                    file_id = existing.file_id
+                    final_rmeta = RemoteObjectMeta.from_drive_dict(updated_meta)
+                elif existing is not None and not existing.encrypted:
+                    # §5.4: First encrypted modification of a legacy plaintext file -> create new ciphertext
+                    # with authenticated supersedes record; leave legacy plaintext for explicit §6 cleanup.
+                    enc_root_fid = _ensure_enc_root_folder(wdrive, nc_fid, source, view)
+                    live_plain_meta = wdrive.get_file_meta(existing.file_id)
+                    if live_plain_meta and not live_plain_meta.get("trashed"):
+                        live_plain = _PlainCandidate.from_drive_item(
+                            live_plain_meta, relpath=existing.relpath, parent_id=existing.parent_id
+                        )
+                    else:
+                        live_plain = _PlainCandidate(
+                            file_id=existing.file_id,
+                            relpath=existing.relpath,
+                            parent_id=existing.parent_id,
+                            name=existing.name,
+                            size_bytes=existing.size_bytes,
+                            modified_at=existing.modified_at,
+                            modified_time=existing.modified_time,
+                            version=existing.version,
+                            md5_checksum=existing.md5_checksum,
+                            remote_version=existing.remote_version,
+                            raw={},
+                        )
+                    old_plain_sha: str | None = None
+                    try:
+                        old_bytes = wdrive.download_bytes(
+                            live_plain.file_id,
+                            max_bytes=MAX_WORKFLOW_JSON_BYTES,
+                            known_size=live_plain.size_bytes or None,
+                        )
+                        old_plain_sha = hashlib.sha256(old_bytes).hexdigest()
+                    except Exception:
+                        old_plain_sha = None
+                    supersedes_rec = _build_supersedes_record(scope, cat, live_plain, plain_sha256=old_plain_sha)
+                    ciphertext, _opened = _seal_workflow_payload(
+                        raw_bytes,
+                        mk=active_mk,
+                        cat=cat,
+                        relpath=relpath,
+                        supersedes=supersedes_rec,
+                    )
+                    created_meta = wdrive.create_encrypted_file(
+                        enc_root_fid,
+                        ciphertext,
+                        cat=cat,
+                        key_id=active_key_id,
+                    )
+                    file_id = str(created_meta["id"])
+                    final_rmeta = RemoteObjectMeta.from_drive_dict(created_meta)
+                else:
+                    # Brand-new encrypted workflow.
+                    enc_root_fid = _ensure_enc_root_folder(wdrive, nc_fid, source, view)
+                    ciphertext, _opened = _seal_workflow_payload(
+                        raw_bytes,
+                        mk=active_mk,
+                        cat=cat,
+                        relpath=relpath,
+                        supersedes=None,
+                    )
+                    created_meta = wdrive.create_encrypted_file(
+                        enc_root_fid,
+                        ciphertext,
+                        cat=cat,
+                        key_id=active_key_id,
+                    )
+                    file_id = str(created_meta["id"])
+                    final_rmeta = RemoteObjectMeta.from_drive_dict(created_meta)
+
+                _upsert_workspace_entry_db(
+                    repo,
+                    scope,
+                    category=cat,
+                    relpath=relpath,
+                    file_id=file_id,
+                    remote_version=final_rmeta.remote_version,
+                    remote_md5=final_rmeta.md5_checksum,
+                    plain_size=encoded_size,
+                    plain_sha256=plain_sha256,
+                    encrypted=True,
+                    key_id=active_key_id,
+                    supersedes=supersedes_rec,
+                )
+                _cache_warmup_api_doc_best_effort(repo, owner_id, source, relpath, workflow, file_id, encoded_size, resolved_account_id)
+                invalidate_workspace_cache(owner_id, repo=repo)
+                invalidate_drive_usage_cache(owner_id)
+                return {
+                    "mode": "offline",
+                    "source": source,
+                    "path": relpath,
+                    "file_id": file_id,
+                    "size_bytes": encoded_size,
+                    "drive_account_id": resolved_account_id,
+                    "encrypted": True,
+                    "key_id": active_key_id,
+                    "remote_version": final_rmeta.remote_version,
+                    **({"supersedes": supersedes_rec} if supersedes_rec is not None else {}),
+                }
+
+            # Plaintext write path (encryption disabled and existing file is not encrypted).
+            root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[source], create=True)
+            assert root_fid is not None
+            parts = relpath.split("/")
+            parent_fid = (
+                wdrive.find_folder_path(root_fid, tuple(parts[:-1]), create=True)
+                if len(parts) > 1
+                else root_fid
+            )
+            assert parent_fid is not None
+            file_id = wdrive.write_json_inplace(parent_fid, parts[-1], workflow)
+            _upsert_workspace_entry_db(
+                repo,
+                scope,
+                category=cat,
+                relpath=relpath,
+                file_id=file_id,
+                remote_version=None,
+                remote_md5=None,
+                plain_size=encoded_size,
+                plain_sha256=plain_sha256,
+                encrypted=False,
+                key_id=None,
+                supersedes=None,
+            )
+            _cache_warmup_api_doc_best_effort(repo, owner_id, source, relpath, workflow, file_id, encoded_size, resolved_account_id)
+            invalidate_workspace_cache(owner_id, repo=repo)
+            invalidate_drive_usage_cache(owner_id)
+            return {
+                "mode": "offline",
+                "source": source,
+                "path": relpath,
+                "file_id": file_id,
+                "size_bytes": encoded_size,
+                "drive_account_id": resolved_account_id,
+                "encrypted": False,
+            }
+        except APIError:
+            raise
+        except (DriveError, GoogleError) as exc:
+            raise APIError("WORKSPACE_DRIVE_ERROR", f"写入 Google Drive 工作流失败：{exc}", 502) from exc
+        finally:
+            if owns_storage:
+                storage.close()
+
+
+def _cache_warmup_api_doc_best_effort(
+    repo,
+    owner_id: str,
+    source: str,
+    relpath: str,
+    workflow: dict[str, Any],
+    file_id: str,
+    encoded_size: int,
+    resolved_account_id: str | None,
+) -> None:
+    if source != "warmup":
+        return
+    try:
+        from . import native_workflow_prefs
+        from .model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+
+        api_candidate = (
+            workflow
+            if _is_api_prompt_graph(workflow) and not _is_visual_workflow(workflow)
+            else (workflow.get("prompt") if isinstance(workflow.get("prompt"), dict) and _is_api_prompt_graph(workflow["prompt"]) else None)
+        )
+        if api_candidate is not None:
+            native_workflow_prefs.upsert_cached_api_doc(
+                repo,
+                owner_id,
+                relpath,
+                api_candidate,
+                file_id=file_id,
+                modified_at=time.time(),
+                size_bytes=encoded_size,
+                drive_account_id=resolved_account_id,
+            )
+    except Exception:
+        log.debug("Failed persisting imported warmup API doc to local cache", exc_info=True)
 
 
 def import_workflow_offline(
@@ -3411,77 +5853,309 @@ def import_workflow_offline(
     """Write a native ComfyUI workflow JSON directly to Google Drive while native runtime is offline."""
     if target not in {"comfy", "warmup"}:
         raise APIError("WORKSPACE_INVALID_SOURCE", "目标目录仅支持 comfy 或 warmup", 422)
-    relpath = _validate_workflow_relpath(path)
-    if not isinstance(workflow, dict) or not workflow:
-        raise APIError("WORKFLOW_INVALID_JSON", "请提供有效的工作流 JSON 对象", 422)
-    try:
-        encoded_size = len(json.dumps(workflow, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
-    except (TypeError, ValueError) as exc:
-        raise APIError("WORKFLOW_INVALID_JSON", "工作流 JSON 包含非法数值（如 NaN / Infinity）", 422) from exc
-    max_import_bytes = min(MAX_WORKFLOW_JSON_BYTES, 16 * 1024 * 1024)
-    if encoded_size > max_import_bytes:
-        raise APIError("WORKSPACE_FILE_TOO_LARGE", f"工作流 JSON 超过 {max_import_bytes // (1024 * 1024)} MiB 大小上限", 413)
+    return _write_workflow_offline_impl(
+        repo,
+        owner_id,
+        source=target,
+        path=path,
+        workflow=workflow,
+        overwrite=overwrite,
+        require_exists=False,
+        reason="workflows:import",
+        account_id=account_id,
+        drive=drive,
+    )
 
-    with _offline_write_guard(repo, owner_id, reason="workflows:import") as write_lease:
+
+def edit_workflow_offline(
+    repo,
+    owner_id: str,
+    *,
+    source: str,
+    path: str,
+    workflow: dict[str, Any],
+    expected_version: str | None = None,
+    account_id: str | None = None,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    """Edit an existing Drive workflow offline while preserving encryption state and supersedes metadata."""
+    if source not in _WORKFLOW_SOURCE_ROOTS:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "工作流来源无效，仅支持 comfy / archived / warmup", 422)
+    return _write_workflow_offline_impl(
+        repo,
+        owner_id,
+        source=source,
+        path=path,
+        workflow=workflow,
+        overwrite=True,
+        require_exists=True,
+        reason="workflows:edit",
+        expected_version=expected_version,
+        account_id=account_id,
+        drive=drive,
+    )
+
+
+def rename_workflow_offline(
+    repo,
+    owner_id: str,
+    *,
+    source: str,
+    path: str,
+    new_path: str,
+    overwrite: bool = False,
+    trash_legacy: bool = False,
+    account_id: str | None = None,
+    drive: DriveStorage | None = None,
+) -> dict[str, Any]:
+    """Rename/move a workflow within its category offline, re-sealing encrypted files and verifying legacy copies (§5.4)."""
+    if source not in _WORKFLOW_SOURCE_ROOTS:
+        raise APIError("WORKSPACE_INVALID_SOURCE", "工作流来源无效，仅支持 comfy / archived / warmup", 422)
+    old_rel = _validate_workflow_relpath(path, source=source)
+    new_rel = _validate_workflow_relpath(new_path, source=source)
+    if old_rel == new_rel:
+        raise APIError("WORKSPACE_INVALID_PATH", "新旧工作流路径相同，无需重命名", 422)
+
+    cat = _SOURCE_TO_CATEGORY[source]
+    with _offline_write_guard(repo, owner_id, reason="workflows:rename") as write_lease:
         storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
         if storage is None:
             raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号", 503)
         try:
             wdrive = _WorkspaceDrive(storage, owner_id, write_guard=write_lease.ensure_held)
-            owner_fid = wdrive.find_owner_folder(create=True)
-            assert owner_fid is not None
-            nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=True)
-            assert nc_fid is not None
-            root_fid = wdrive.find_folder_path(nc_fid, _WORKFLOW_SOURCE_ROOTS[target], create=True)
-            assert root_fid is not None
-            parts = relpath.split("/")
-            parent_fid = (
-                wdrive.find_folder_path(root_fid, tuple(parts[:-1]), create=True)
-                if len(parts) > 1
-                else root_fid
-            )
-            assert parent_fid is not None
-            existing = wdrive.find_files_by_name(parent_fid, parts[-1])
-            if existing and not overwrite:
-                raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
-            file_id = wdrive.write_json_inplace(parent_fid, parts[-1], workflow)
-            if target == "warmup":
-                try:
-                    from . import native_workflow_prefs
-                    from .model_dependencies import _is_api_prompt_graph, _is_visual_workflow
+            owner_fid = wdrive.find_owner_folder(create=False)
+            if not owner_fid:
+                raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 目录", 404)
+            nc_fid = wdrive.find_native_subdir_folder(owner_fid, create=False)
+            if not nc_fid:
+                raise APIError("WORKSPACE_NOT_FOUND", "Drive 中尚无原生 ComfyUI 目录", 404)
 
-                    api_candidate = (
-                        workflow
-                        if _is_api_prompt_graph(workflow) and not _is_visual_workflow(workflow)
-                        else (workflow.get("prompt") if isinstance(workflow.get("prompt"), dict) and _is_api_prompt_graph(workflow["prompt"]) else None)
+            scope = _workspace_vault_scope(owner_id, resolved_account_id, wdrive.native_subdir)
+            enc_config = _load_workspace_encryption_config(repo, scope)
+            enc_reader = _get_workspace_encrypted_reader()
+            view = build_workflow_logical_view(
+                wdrive,
+                scope,
+                source=source,
+                nc_fid=nc_fid,
+                reader=enc_reader,
+            )
+
+            old_entry = view.by_path.get(old_rel)
+            if old_entry is None:
+                raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{old_rel}", 404)
+            if old_entry.conflict:
+                raise APIError(
+                    "WORKFLOW_CONFLICT",
+                    f"工作流「{old_rel}」处于冲突状态（{old_entry.conflict_reason}），请先解决冲突后再重命名",
+                    409,
+                )
+
+            new_ckey = drive_crypto.canonical_collision_key(new_rel)
+            old_ckey = drive_crypto.canonical_collision_key(old_rel)
+            canon_hit = view.by_canonical.get(new_ckey)
+            if canon_hit is not None and new_ckey != old_ckey and canon_hit.relpath != new_rel:
+                raise APIError(
+                    "WORKFLOW_PATH_COLLISION",
+                    f"目标路径「{new_rel}」与已有路径「{canon_hit.relpath}」存在大小写或 Unicode 碰撞",
+                    409,
+                )
+
+            dst_existing = view.by_path.get(new_rel) if new_rel != old_rel else None
+            dst_trash_ids: list[str] = []
+            if dst_existing is not None:
+                if dst_existing.conflict:
+                    raise APIError(
+                        "WORKFLOW_CONFLICT",
+                        f"目标路径「{new_rel}」处于冲突状态（{dst_existing.conflict_reason}），无法覆盖",
+                        409,
                     )
-                    if api_candidate is not None:
-                        native_workflow_prefs.upsert_cached_api_doc(
-                            repo,
-                            owner_id,
-                            relpath,
-                            api_candidate,
-                            file_id=file_id,
-                            modified_at=time.time(),
-                            size_bytes=encoded_size,
-                            drive_account_id=resolved_account_id,
+                if not overwrite:
+                    raise APIError("WORKFLOW_CONFLICT", f"目标路径已存在同名工作流：{new_rel}", 409)
+                dst_trash_ids.append(dst_existing.file_id)
+                if dst_existing.legacy_plaintext is not None:
+                    if not trash_legacy:
+                        raise APIError(
+                            "WORKFLOW_LEGACY_PLAINTEXT_EXISTS",
+                            f"目标路径「{new_rel}」存在未处置的旧明文副本，请先解决或确认一并移入回收站",
+                            409,
                         )
-                except Exception:
-                    log.debug("Failed persisting imported warmup API doc to local cache", exc_info=True)
-            invalidate_workspace_cache(owner_id, repo=repo)
-            invalidate_drive_usage_cache(owner_id)
-            return {
-                "mode": "offline",
-                "source": target,
-                "path": relpath,
-                "file_id": file_id,
-                "size_bytes": encoded_size,
-                "drive_account_id": resolved_account_id,
-            }
+                    verified_dst_plain = _reverify_legacy_plaintext_before_trash(dst_existing, scope=scope, wdrive=wdrive)
+                    dst_trash_ids.append(verified_dst_plain.file_id)
+                for dup in dst_existing.duplicate_plains:
+                    dst_trash_ids.append(dup.file_id)
+
+            # §5.4: Before renaming, resolve any undisposed legacy plaintext copy at old_rel so it cannot reappear.
+            old_legacy_trash_ids: list[str] = []
+            if old_entry.legacy_plaintext is not None:
+                if not trash_legacy:
+                    raise APIError(
+                        "WORKFLOW_LEGACY_PLAINTEXT_EXISTS",
+                        f"工作流「{old_rel}」在同路径下仍存在未处置的旧明文副本，请先解决或确认一并移入回收站后再重命名",
+                        409,
+                    )
+                verified_old_plain = _reverify_legacy_plaintext_before_trash(old_entry, scope=scope, wdrive=wdrive)
+                old_legacy_trash_ids.append(verified_old_plain.file_id)
+            for dup in old_entry.duplicate_plains:
+                old_legacy_trash_ids.append(dup.file_id)
+
+            target_encrypted = bool(old_entry.encrypted) or bool(enc_config["enabled"])
+            cache_ids_to_invalidate: set[str] = set()
+
+            if target_encrypted:
+                # §2.2, §3.1, §5.4: Full re-seal with fresh FK/salt/wrap_nonce & updated relpath.
+                active_kid, active_mk = _require_active_workspace_key(scope)
+                plain_bytes = _read_entry_verified_plaintext_bytes(
+                    old_entry, wdrive=wdrive, scope=scope, enc_reader=enc_reader
+                )
+                ciphertext, opened = _seal_workflow_payload(
+                    plain_bytes,
+                    mk=active_mk,
+                    cat=cat,
+                    relpath=new_rel,
+                    supersedes=None,
+                )
+                try:
+                    with _drive_changes() as undo:
+                        enc_root_fid = _ensure_enc_root_folder(wdrive, nc_fid, source, view)
+                        for dup_id in dst_trash_ids:
+                            undo.append(partial(wdrive.trash_file, dup_id, trashed=False))
+                            wdrive.trash_file(dup_id)
+                            cache_ids_to_invalidate.add(dup_id)
+                        created = wdrive.create_encrypted_file(
+                            enc_root_fid,
+                            ciphertext,
+                            cat=cat,
+                            key_id=active_kid,
+                        )
+                        new_fid = str(created["id"])
+                        undo.append(partial(wdrive.trash_file, new_fid, trashed=True))
+                        for old_id in [old_entry.file_id, *old_legacy_trash_ids]:
+                            undo.append(partial(wdrive.trash_file, old_id, trashed=False))
+                            wdrive.trash_file(old_id)
+                            cache_ids_to_invalidate.add(old_id)
+                finally:
+                    for cid in cache_ids_to_invalidate:
+                        try:
+                            enc_reader._cache.invalidate(scope, cid)
+                        except Exception:
+                            pass
+                    invalidate_workspace_cache(owner_id, repo=repo)
+                    invalidate_drive_usage_cache(owner_id)
+
+                rmeta = RemoteObjectMeta.from_drive_dict(created)
+                _mark_workspace_entry_deleted_db(repo, scope, category=cat, relpath=old_rel, file_id=old_entry.file_id)
+                _upsert_workspace_entry_db(
+                    repo,
+                    scope,
+                    category=cat,
+                    relpath=new_rel,
+                    file_id=new_fid,
+                    remote_version=rmeta.remote_version,
+                    remote_md5=rmeta.md5_checksum,
+                    plain_size=opened.metadata.plain_size,
+                    plain_sha256=opened.metadata.plain_sha256,
+                    encrypted=True,
+                    key_id=active_kid,
+                    supersedes=None,
+                )
+                result: dict[str, Any] = {
+                    "action": "rename",
+                    "source": source,
+                    "old_path": old_rel,
+                    "path": new_rel,
+                    "file_id": new_fid,
+                    "size_bytes": opened.metadata.plain_size,
+                    "encrypted": True,
+                    "key_id": active_kid,
+                    "remote_version": rmeta.remote_version,
+                    "trashed_legacy": bool(old_entry.legacy_plaintext is not None),
+                    "drive_account_id": resolved_account_id,
+                }
+            else:
+                new_parts = new_rel.split("/")
+                try:
+                    with _drive_changes() as undo:
+                        plain_root = view.plain_root_id or wdrive.find_folder_path(
+                            nc_fid, _WORKFLOW_PLAIN_ROOTS[source], create=True
+                        )
+                        assert plain_root is not None
+                        dst_parent = (
+                            wdrive.find_folder_path(plain_root, tuple(new_parts[:-1]), create=True)
+                            if len(new_parts) > 1
+                            else plain_root
+                        )
+                        assert dst_parent is not None
+                        for dup_id in dst_trash_ids:
+                            undo.append(partial(wdrive.trash_file, dup_id, trashed=False))
+                            wdrive.trash_file(dup_id)
+                        undo.append(
+                            partial(
+                                wdrive.restore_rename,
+                                old_entry.file_id,
+                                old_entry.name,
+                                old_entry.parent_id,
+                                dst_parent,
+                            )
+                        )
+                        updated = wdrive.rename_file(
+                            old_entry.file_id,
+                            new_parts[-1],
+                            src_parent=old_entry.parent_id,
+                            dst_parent=dst_parent,
+                        )
+                        for extra_id in old_legacy_trash_ids:
+                            undo.append(partial(wdrive.trash_file, extra_id, trashed=False))
+                            wdrive.trash_file(extra_id)
+                finally:
+                    invalidate_workspace_cache(owner_id, repo=repo)
+                    invalidate_drive_usage_cache(owner_id)
+
+                rmeta = RemoteObjectMeta.from_drive_dict(updated) if isinstance(updated, dict) and updated.get("id") else None
+                _mark_workspace_entry_deleted_db(repo, scope, category=cat, relpath=old_rel, file_id=old_entry.file_id)
+                _upsert_workspace_entry_db(
+                    repo,
+                    scope,
+                    category=cat,
+                    relpath=new_rel,
+                    file_id=old_entry.file_id,
+                    remote_version=rmeta.remote_version if rmeta else old_entry.remote_version,
+                    remote_md5=rmeta.md5_checksum if rmeta else old_entry.md5_checksum,
+                    plain_size=old_entry.size_bytes,
+                    plain_sha256=None,
+                    encrypted=False,
+                    key_id=None,
+                    supersedes=None,
+                )
+                result = {
+                    "action": "rename",
+                    "source": source,
+                    "old_path": old_rel,
+                    "path": new_rel,
+                    "file_id": old_entry.file_id,
+                    "size_bytes": old_entry.size_bytes,
+                    "encrypted": False,
+                    "drive_account_id": resolved_account_id,
+                }
+
+            try:
+                from . import native_workflow_prefs
+
+                native_workflow_prefs.rename_workflow_prefs(
+                    repo,
+                    owner_id,
+                    source,
+                    old_rel,
+                    new_rel,
+                    drive_account_id=resolved_account_id,
+                )
+            except Exception:
+                log.debug("Failed migrating workflow prefs after rename %s -> %s", old_rel, new_rel, exc_info=True)
+            return result
         except APIError:
             raise
         except (DriveError, GoogleError) as exc:
-            raise APIError("WORKSPACE_DRIVE_ERROR", f"写入 Google Drive 工作流失败：{exc}", 502) from exc
+            raise APIError("WORKSPACE_DRIVE_ERROR", f"重命名工作流失败：{exc}", 502) from exc
         finally:
             if owns_storage:
                 storage.close()

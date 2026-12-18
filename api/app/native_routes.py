@@ -1612,22 +1612,28 @@ async def workspace_workflows_action(body: dict, request: Request, user=Depends(
     admin(user)
     if not isinstance(body, dict):
         raise APIError("WORKSPACE_INVALID_INPUT", "请求体格式无效", 422)
-    unknown = set(body) - {"action", "items", "overwrite", "also_plugins", "account_id"}
+    unknown = set(body) - {"action", "items", "overwrite", "trash_legacy", "also_plugins", "account_id"}
     if unknown:
         raise APIError("WORKSPACE_INVALID_INPUT", "包含不支持的参数字段", 422)
     overwrite = _require_bool(body, "overwrite", False)
+    trash_legacy = _require_bool(body, "trash_legacy", False)
     also_plugins = body.get("also_plugins")
     if isinstance(also_plugins, dict) and "force_in_use" in also_plugins and type(also_plugins["force_in_use"]) is not bool:
         raise APIError("WORKSPACE_INVALID_INPUT", "also_plugins.force_in_use 必须为布尔值", 422)
+    action_kwargs: dict[str, Any] = {
+        "action": str(body.get("action") or ""),
+        "items": body.get("items") or [],
+        "overwrite": overwrite,
+        "also_plugins": also_plugins,
+        "account_id": _optional_account_id(body),
+    }
+    if "trash_legacy" in body:
+        action_kwargs["trash_legacy"] = trash_legacy
     result = await asyncio.to_thread(
         native_workspace.apply_workflow_action,
         request.app.state.repo,
         user["id"],
-        action=str(body.get("action") or ""),
-        items=body.get("items") or [],
-        overwrite=overwrite,
-        also_plugins=also_plugins,
-        account_id=_optional_account_id(body),
+        **action_kwargs,
     )
     return ok(result, request)
 

@@ -913,8 +913,9 @@ def enrich_workspace_overview(
             enriched = _apply_pref_fields(row, pref)
             bpath = pref.get("bound_api_path")
             warmup_row = warmup_by_path.get(bpath) if bpath else None
+            warmup_readable = bool(warmup_row is not None and warmup_row.get("readable", True))
             cached_api = api_cache.get(bpath) if bpath else None
-            bound_exists = bool(bpath and (warmup_row is not None or cached_api is not None))
+            bound_exists = bool(bpath and (warmup_readable or cached_api is not None))
 
             # Drift check: canvas modified_at newer than bind time or recipe digest changed
             bound_stale = False
@@ -982,7 +983,7 @@ def enrich_workspace_overview(
             enriched = _apply_pref_fields(row, pref)
             cached_api = api_cache.get(path)
             enriched["bound_to_canvas_path"] = bound_to_canvas.get(path)
-            enriched["api_runnable"] = True
+            enriched["api_runnable"] = bool(row.get("readable", True))
             enriched["api_fingerprint"] = row.get("api_fingerprint") or (
                 cached_api.get("api_fingerprint") if isinstance(cached_api, dict) else None
             )
@@ -1446,6 +1447,63 @@ def remove_workflow_prefs(
     except Exception:
         log.debug("Failed removing workflow prefs for keys=%s", sorted(keys), exc_info=True)
     return removed["count"]
+
+
+def rename_workflow_prefs(
+    repo,
+    owner_id: str,
+    source: str,
+    old_path: str,
+    new_path: str,
+    *,
+    drive_account_id: str | None = None,
+) -> bool:
+    """Migrate persisted workflow preferences, API bindings, and local API cache across a rename."""
+    pref_source = "comfy" if source == "archived" else source
+    if pref_source not in {"comfy", "warmup"}:
+        return False
+    old_src, old_norm = validate_workflow_ref(pref_source, old_path)
+    new_src, new_norm = validate_workflow_ref(pref_source, new_path)
+    if old_norm == new_norm:
+        return False
+    old_key = workflow_key(old_src, old_norm)
+    new_key = workflow_key(new_src, new_norm)
+    changed = {"hit": False}
+
+    def _apply(doc: dict[str, Any]) -> None:
+        items = doc["items"]
+        if old_key in items:
+            items[new_key] = items.pop(old_key)
+            changed["hit"] = True
+        if pref_source == "warmup":
+            for key, item in items.items():
+                if key.startswith("comfy:") and isinstance(item, dict) and item.get("bound_api_path") == old_norm:
+                    item["bound_api_path"] = new_norm
+                    changed["hit"] = True
+
+    try:
+        _mutate_prefs(repo, owner_id, drive_account_id, _apply, timeout=1.5)
+    except Exception:
+        log.debug("Failed renaming workflow prefs %s -> %s", old_key, new_key, exc_info=True)
+
+    if pref_source == "warmup":
+        try:
+            cached = get_cached_api_doc(repo, owner_id, old_norm, drive_account_id=drive_account_id)
+            if isinstance(cached, dict) and isinstance(cached.get("api_graph"), dict):
+                upsert_cached_api_doc(
+                    repo,
+                    owner_id,
+                    new_norm,
+                    cached["api_graph"],
+                    file_id=cached.get("file_id"),
+                    modified_at=cached.get("modified_at"),
+                    size_bytes=cached.get("size_bytes"),
+                    drive_account_id=drive_account_id,
+                )
+            remove_cached_api_doc(repo, owner_id, old_norm, drive_account_id=drive_account_id)
+        except Exception:
+            log.debug("Failed migrating cached warmup API doc %s -> %s", old_norm, new_norm, exc_info=True)
+    return changed["hit"]
 
 
 def set_cover_if_empty(

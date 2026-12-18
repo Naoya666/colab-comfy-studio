@@ -868,8 +868,8 @@ class MockDriveV3:
             location = f"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id={sid}"
             return MockHTTPResponse(200, {"Location": location}, b"")
 
-        # Multipart upload (`POST /upload/drive/v3/files?uploadType=multipart`)
-        if method == "POST" and upload_type == "multipart":
+        # Multipart upload (`POST /upload/drive/v3/files?uploadType=multipart` or `PATCH /upload/drive/v3/files/{id}?uploadType=multipart`)
+        if method in {"POST", "PATCH"} and upload_type == "multipart":
             ct = hdrs.get("content-type", "")
             m = re.search(r"boundary=([^\s;]+)", ct)
             if not m:
@@ -881,6 +881,14 @@ class MockDriveV3:
             meta_raw = parts[0].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
             data_raw = parts[1].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
             meta = json.loads(meta_raw.decode("utf-8"))
+            if method == "PATCH" and path.startswith("/upload/drive/v3/files/"):
+                fid = unquote(path[len("/upload/drive/v3/files/"):])
+                return self._commit_uploaded_bytes(
+                    op="update",
+                    target_file_id=fid,
+                    metadata=meta,
+                    raw=data_raw,
+                )
             return self._commit_uploaded_bytes(
                 op="create",
                 target_file_id=meta.get("id"),
