@@ -21,6 +21,11 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite:///./data/studio.db"
     data_dir: Path = Path("./data")
+    drive_vault_dir: Path | None = None
+
+    @property
+    def resolved_drive_vault_dir(self) -> Path:
+        return self.drive_vault_dir if self.drive_vault_dir is not None else self.data_dir / "vault"
     site_url: str = "http://localhost:8788"
     studio_password: str = ""
     studio_session_ttl_seconds: int = Field(default=43200, ge=300, le=2592000)
