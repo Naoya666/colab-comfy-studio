@@ -682,24 +682,51 @@ def bind_and_resolve_attributions(
                 resolved[fid] = dict(existing)
                 continue
 
+            is_encrypted = bool(item.get("encrypted"))
+            if is_encrypted and not item.get("readable", True):
+                continue
+
             matched: dict[str, Any] | None = None
             bound_via: str | None = None
+            prop_prompt = ""
+            prop_lease = ""
 
-            # Compensating track: match Drive appProperties (`st_p`, or `st_l` + `st_rh`).
-            raw_props = item.get("app_properties") or item.get("appProperties")
-            app_props = raw_props if isinstance(raw_props, dict) else {}
-            prop_prompt = str(app_props.get("st_p") or "").strip()
-            prop_lease = normalize_short_lease_id(app_props.get("st_l"))
-            prop_rh = str(app_props.get("st_rh") or "").strip()
+            if is_encrypted:
+                # Encrypted objects NEVER rely on legacy Drive `st_*` appProperties compensation (§7).
+                # Prefer sync-completion `by_file_id` (checked above), then authenticated embedded `attribution`.
+                emb = item.get("embedded_attribution")
+                if isinstance(emb, dict):
+                    emb_wkey = _clean_workflow_key(emb.get("workflow_key"))
+                    emb_orig = str(emb.get("origin") or "").strip().lower()
+                    emb_api_key = _clean_text(emb.get("api_key_name"), 80)
+                    emb_prompt = _clean_text(emb.get("prompt_id"), 120)
+                    if emb_wkey or emb_orig in VALID_ORIGINS or emb_api_key:
+                        matched = {
+                            "workflow_key": emb_wkey,
+                            "workflow_title": _clean_text(emb.get("workflow_title"), 120),
+                            "origin": _clean_origin(emb_orig, "canvas"),
+                            "api_key_name": emb_api_key,
+                            "drive_account_id": _clean_text(drive_account_id, 80),
+                            **({"prompt_id": emb_prompt} if emb_prompt else {}),
+                            "recorded_at": now,
+                        }
+                        bound_via = "encrypted_embedded"
+            else:
+                # Compensating track for plaintext objects: match Drive appProperties (`st_p`, or `st_l` + `st_rh`).
+                raw_props = item.get("app_properties") or item.get("appProperties")
+                app_props = raw_props if isinstance(raw_props, dict) else {}
+                prop_prompt = str(app_props.get("st_p") or "").strip()
+                prop_lease = normalize_short_lease_id(app_props.get("st_l"))
+                prop_rh = str(app_props.get("st_rh") or "").strip()
 
-            if prop_prompt and isinstance(prompts.get(prop_prompt), dict):
-                matched = prompts[prop_prompt]
-                bound_via = "app_properties_prompt"
-            elif prop_lease and prop_rh:
-                cand = by_lrh.get(_lease_relhash_key(prop_lease, prop_rh))
-                if isinstance(cand, dict):
-                    matched = cand
-                    bound_via = "app_properties_lease"
+                if prop_prompt and isinstance(prompts.get(prop_prompt), dict):
+                    matched = prompts[prop_prompt]
+                    bound_via = "app_properties_prompt"
+                elif prop_lease and prop_rh:
+                    cand = by_lrh.get(_lease_relhash_key(prop_lease, prop_rh))
+                    if isinstance(cand, dict):
+                        matched = cand
+                        bound_via = "app_properties_lease"
 
             # Relpath fallback (strictly lease-safe when `st_l` is present on Drive item!).
             if matched is None:
@@ -1412,7 +1439,13 @@ def backfill_attributions_batch(
             doc = _load_attr_doc(repo.store, owner_id)
             existing_by_fid = dict(doc["by_file_id"])
 
-        png_items = [it for it in items if str(it.get("mime") or "").lower() == "image/png" and it.get("id")]
+        png_items = [
+            it
+            for it in items
+            if str(it.get("mime") or "").lower() == "image/png"
+            and it.get("id")
+            and bool(it.get("readable", True))
+        ]
 
         # First pass: let any ALREADY-attributed newest outputs fill missing workflow covers (zero network).
         assigned_workflows: list[dict[str, str]] = []
@@ -1485,13 +1518,40 @@ def backfill_attributions_batch(
         token = storage.google.access_token("drive")
         base_url = storage.base_url
 
+        def _probe_encrypted_png(target_storage, it: dict[str, Any]) -> dict[str, str]:
+            from . import native_outputs as _native_outputs
+
+            scope = _native_outputs.scope_for_output(
+                owner_id,
+                it.get("account_id") or resolved_acc or getattr(target_storage, "account_id", None),
+            )
+            remote_meta = _native_outputs.remote_meta_from_output_item(it)
+            sniffer = StreamingPngTextSniffer()
+            with _native_outputs._get_encrypted_reader().open_decrypted_stream(
+                target_storage,
+                scope,
+                remote_meta,
+                range_header=None,
+                expected_category="output",
+                use_cache=True,
+                verify_version=True,
+            ) as dec_stream:
+                for piece in dec_stream.iter_bytes():
+                    sniffer.feed(piece)
+                    if sniffer.done:
+                        break
+            return dict(sniffer.chunks) if sniffer.saw_signature else {}
+
         def _probe_one(it: dict[str, Any]) -> tuple[str, dict[str, str] | None, str | None]:
             fid = str(it["id"])
             fsize = int(it.get("size") or 0)
             try:
-                chunks = fetch_png_metadata_chunks_via_range(
-                    storage, fid, file_size=fsize, token=token,
-                )
+                if it.get("encrypted"):
+                    chunks = _probe_encrypted_png(storage, it)
+                else:
+                    chunks = fetch_png_metadata_chunks_via_range(
+                        storage, fid, file_size=fsize, token=token,
+                    )
                 return fid, chunks, None
             except Exception as exc:  # noqa: BLE001
                 return fid, None, str(exc)[:160]
@@ -1526,9 +1586,12 @@ def backfill_attributions_batch(
                 fid = str(it["id"])
                 fsize = int(it.get("size") or 0)
                 try:
-                    chunks = fetch_png_metadata_chunks_via_range(
-                        proxy_storage, fid, file_size=fsize, token=token,
-                    )
+                    if it.get("encrypted"):
+                        chunks = _probe_encrypted_png(proxy_storage, it)
+                    else:
+                        chunks = fetch_png_metadata_chunks_via_range(
+                            proxy_storage, fid, file_size=fsize, token=token,
+                        )
                     return fid, chunks, None
                 except Exception as exc:  # noqa: BLE001
                     return fid, None, str(exc)[:160]

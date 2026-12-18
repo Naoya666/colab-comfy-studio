@@ -21,11 +21,14 @@ from .batch_zip import (
     NATIVE_BATCH_ZIP_MAX_BYTES,
     NATIVE_BATCH_ZIP_MAX_ITEMS,
     STREAM_CHUNK_BYTES,
+    ZIP_STRIP_MAX_PIXELS,
     build_zip_archive_filename,
     create_download_ticket,
+    effective_zip_strip_max_bytes,
     load_download_ticket,
     open_zip_spool,
     spooled_file_streaming_response,
+    strip_image_metadata_bounded,
     unique_zip_entry_name,
     write_zip_bytes_entry,
 )
@@ -33,6 +36,11 @@ from .common import APIError, admin, current_user, get_store, ok
 from .config import settings
 from .db import utc_isoformat, utcnow
 from .gpu import native_outputs
+from .gpu.drive_encrypted_reader import (
+    RangeNotSatisfiableError,
+    detect_actual_media_mime,
+    is_inline_preview_mime,
+)
 from .image_metadata import (
     ImageMetadataStripError,
     clean_download_filename,
@@ -171,14 +179,25 @@ async def list_outputs(
 def _validate_native_batch_items(items: list[dict], *, strip_metadata: bool) -> tuple[int, int]:
     total_bytes = 0
     strippable_count = 0
+    strip_limit = effective_zip_strip_max_bytes()
     for item in items:
+        native_outputs.assert_readable_output_item(item)
         mime = str(item.get("mime") or "")
         size = int(item.get("size") or 0)
         strippable = is_strippable_image_mime(mime)
         if strippable:
             strippable_count += 1
-            if strip_metadata and size > settings.max_upload_bytes:
-                raise APIError("PAYLOAD_TOO_LARGE", "存在超过大小限制的图片，无法去除元数据后打包", 413)
+            if strip_metadata:
+                if size > strip_limit:
+                    raise APIError("PAYLOAD_TOO_LARGE", "存在超过大小限制的图片，无法去除元数据后打包", 413)
+                w = item.get("width")
+                h = item.get("height")
+                if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0 and (w * h) > ZIP_STRIP_MAX_PIXELS:
+                    raise APIError(
+                        "IMAGE_TOO_MANY_PIXELS",
+                        f"存在超过像素上限（{ZIP_STRIP_MAX_PIXELS:,} 像素）的图片，无法去除元数据后打包",
+                        413,
+                    )
         total_bytes += max(0, size)
         if total_bytes > NATIVE_BATCH_ZIP_MAX_BYTES:
             raise APIError(
@@ -300,16 +319,30 @@ async def download_native_batch_zip(
         try:
             token = storage.google.access_token("drive")
             base_url = storage.base_url
-            return items, token, base_url
-        finally:
+            return items, storage, owns, token, base_url
+        except BaseException:
             if owns and storage._owns_client:
                 storage.client.close()
+            raise
 
-    items, token, base_url = await asyncio.to_thread(_resolve_and_token)
-    _validate_native_batch_items(items, strip_metadata=strip_metadata)
+    items, storage, owns_storage, token, base_url = await asyncio.to_thread(_resolve_and_token)
+    try:
+        total_bytes, _strippable = _validate_native_batch_items(items, strip_metadata=strip_metadata)
+    except BaseException:
+        if owns_storage and storage._owns_client:
+            storage.client.close()
+        raise
 
+    strip_limit = effective_zip_strip_max_bytes()
     client, owns_client = _get_stream_client(request.app)
-    spool = open_zip_spool()
+    try:
+        spool = open_zip_spool(required_disk_bytes=total_bytes)
+    except BaseException:
+        if owns_client:
+            await client.aclose()
+        if owns_storage and storage._owns_client:
+            storage.client.close()
+        raise
     running_bytes = 0
     used_lower: set[str] = set()
     try:
@@ -326,6 +359,59 @@ async def download_native_batch_zip(
                     subfolder=str(item.get("subfolder") or ""),
                     fallback=fid,
                 )
+                if item.get("encrypted"):
+                    native_outputs.assert_readable_output_item(item)
+                    enc_scope = native_outputs.scope_for_output(
+                        user["id"],
+                        item.get("account_id") or getattr(storage, "account_id", None),
+                    )
+                    remote_meta = native_outputs.remote_meta_from_output_item(item)
+                    try:
+                        dec_stream = await native_outputs._get_encrypted_reader().open_decrypted_stream_async(
+                            storage,
+                            client,
+                            enc_scope,
+                            remote_meta,
+                            range_header=None,
+                            expected_category="output",
+                            use_cache=True,
+                            verify_version=True,
+                        )
+                    except Exception as exc:
+                        raise native_outputs.translate_encrypted_read_error(exc) from exc
+                    try:
+                        if strip_metadata and strippable:
+                            buf = bytearray()
+                            async for chunk in dec_stream.aiter_bytes():
+                                buf.extend(chunk)
+                                running_bytes += len(chunk)
+                                if len(buf) > strip_limit:
+                                    raise APIError("PAYLOAD_TOO_LARGE", "图片超过大小限制，无法去除元数据", 413)
+                                if running_bytes > NATIVE_BATCH_ZIP_MAX_BYTES:
+                                    raise APIError("PAYLOAD_TOO_LARGE", "所选原生作品总大小超过单次打包上限，请分批下载", 413)
+                            raw_img = bytes(buf)
+                            buf.clear()
+                            cleaned = await asyncio.to_thread(strip_image_metadata_bounded, raw_img, mime)
+                            del raw_img
+                            await asyncio.to_thread(write_zip_bytes_entry, zf, arcname, cleaned)
+                            del cleaned
+                        else:
+                            info = zipfile.ZipInfo(filename=arcname)
+                            info.compress_type = zipfile.ZIP_STORED
+                            with zf.open(info, "w") as dst:
+                                async for chunk in dec_stream.aiter_bytes():
+                                    running_bytes += len(chunk)
+                                    if running_bytes > NATIVE_BATCH_ZIP_MAX_BYTES:
+                                        raise APIError("PAYLOAD_TOO_LARGE", "所选原生作品总大小超过单次打包上限，请分批下载", 413)
+                                    await asyncio.to_thread(dst.write, chunk)
+                    except APIError:
+                        raise
+                    except Exception as exc:
+                        raise native_outputs.translate_encrypted_read_error(exc) from exc
+                    finally:
+                        await dec_stream.aclose()
+                    continue
+
                 url = f"{base_url}/files/{quote(fid, safe='')}?alt=media"
                 req = client.build_request(
                     "GET",
@@ -349,16 +435,13 @@ async def download_native_batch_zip(
                         async for chunk in upstream.aiter_bytes(STREAM_CHUNK_BYTES):
                             buf.extend(chunk)
                             running_bytes += len(chunk)
-                            if len(buf) > settings.max_upload_bytes:
+                            if len(buf) > strip_limit:
                                 raise APIError("PAYLOAD_TOO_LARGE", "图片超过大小限制，无法去除元数据", 413)
                             if running_bytes > NATIVE_BATCH_ZIP_MAX_BYTES:
                                 raise APIError("PAYLOAD_TOO_LARGE", "所选原生作品总大小超过单次打包上限，请分批下载", 413)
                         raw_img = bytes(buf)
                         buf.clear()
-                        try:
-                            cleaned = await asyncio.to_thread(strip_image_metadata, raw_img, mime)
-                        except ImageMetadataStripError as exc:
-                            raise APIError("IMAGE_METADATA_STRIP_FAILED", f"去除图片元数据失败：{exc}", 422) from exc
+                        cleaned = await asyncio.to_thread(strip_image_metadata_bounded, raw_img, mime)
                         del raw_img
                         await asyncio.to_thread(write_zip_bytes_entry, zf, arcname, cleaned)
                         del cleaned
@@ -381,6 +464,8 @@ async def download_native_batch_zip(
     finally:
         if owns_client:
             await client.aclose()
+        if owns_storage and storage._owns_client:
+            storage.client.close()
 
     return spooled_file_streaming_response(spool, filename=filename, media_type="application/zip")
 
@@ -417,6 +502,7 @@ def _upload_single_native_output_sync(
     drive_token: str | None = None,
 ) -> dict[str, Any]:
     file_id = str(item["id"])
+    native_outputs.assert_readable_output_item(item)
     with asset_mutation_lock(owner_id, f"native:{file_id}"):
         if native_outputs.get_native_output_imgbed(st, owner_id, file_id):
             raise APIError("IMGBED_ALREADY_UPLOADED", "该图片已上传到图床", 409)
@@ -438,15 +524,13 @@ def _upload_single_native_output_sync(
         raw_bytes = native_outputs.download_native_output_item_bytes(
             item,
             storage,
-            max_bytes=settings.max_upload_bytes,
+            max_bytes=effective_zip_strip_max_bytes() if mode == "stripped" else settings.max_upload_bytes,
             token=drive_token,
+            owner_id=owner_id,
         )
         filename = str(item.get("filename") or f"{file_id}.png")
         if mode == "stripped":
-            try:
-                content = strip_image_metadata(raw_bytes, mime)
-            except ImageMetadataStripError as exc:
-                raise APIError("IMAGE_METADATA_STRIP_FAILED", f"去除图片元数据失败：{exc}", 422) from exc
+            content = strip_image_metadata_bounded(raw_bytes, mime)
             upload_name = clean_download_filename(filename)
         else:
             content = raw_bytes
@@ -795,6 +879,7 @@ async def output_thumbnail(
         "Cache-Control": "private, no-cache",
         "ETag": etag,
         "Vary": "Cookie, Authorization",
+        "X-Content-Type-Options": "nosniff",
     }
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
@@ -843,6 +928,263 @@ async def output_preview(
         data,
         media_type=media_type,
         headers=headers,
+    )
+
+
+async def _serve_encrypted_output_content(
+    *,
+    request: Request,
+    repo,
+    owner_id: str,
+    file_id: str,
+    item: dict[str, Any],
+    storage,
+    owns_storage: bool,
+    download: bool,
+    strip_metadata: bool,
+):
+    """Stream-decrypt a Drive ``.cgsenc`` v1 output with 200/206/416, MIME verification & strip support."""
+    native_outputs.assert_readable_output_item(item)
+    item_acct = item.get("account_id")
+    storage_acct = getattr(storage, "account_id", None)
+    if item_acct and storage_acct and item_acct != storage_acct:
+        if owns_storage and storage._owns_client:
+            storage.client.close()
+        raise APIError("DRIVE_SCOPE_MISMATCH", "加密作品所属 Drive 账号与当前作用域不匹配", 403)
+
+    enc_scope = native_outputs.scope_for_output(owner_id, item_acct or storage_acct)
+    remote_meta = native_outputs.remote_meta_from_output_item(item)
+    client, owns_client = _get_stream_client(request.app)
+
+    def _close_storage_sync() -> None:
+        if owns_storage and storage._owns_client:
+            storage.client.close()
+
+    if strip_metadata:
+        try:
+            mime = str(item.get("mime") or "")
+            if not is_strippable_image_mime(mime):
+                raise APIError("STRIP_METADATA_UNSUPPORTED", "仅支持对图片去除元数据", 422)
+            strip_limit = effective_zip_strip_max_bytes()
+            declared_size = int(item.get("size") or 0)
+            if declared_size > strip_limit:
+                raise APIError("PAYLOAD_TOO_LARGE", "图片超过大小限制，无法去除元数据", 413)
+            safe_rev = re.sub(r"[^A-Za-z0-9_-]+", "", str(item.get("revision") or "v0"))[:32] or "v0"
+            clean_etag = f'W/"cgs-clean-{file_id[:24]}-{safe_rev}"'
+            clean_headers = {
+                "Cache-Control": "private, max-age=3600",
+                "ETag": clean_etag,
+                "Vary": "Cookie, Authorization",
+                "X-Content-Type-Options": "nosniff",
+            }
+            if _etag_matches(request.headers.get("if-none-match"), clean_etag):
+                return Response(status_code=304, headers=clean_headers)
+
+            try:
+                dec_stream = await native_outputs._get_encrypted_reader().open_decrypted_stream_async(
+                    storage,
+                    client,
+                    enc_scope,
+                    remote_meta,
+                    range_header=None,
+                    expected_category="output",
+                    use_cache=True,
+                    verify_version=True,
+                )
+            except Exception as exc:
+                raise native_outputs.translate_encrypted_read_error(exc) from exc
+
+            buf = bytearray()
+            try:
+                async for piece in dec_stream.aiter_bytes():
+                    buf.extend(piece)
+                    if len(buf) > strip_limit:
+                        raise APIError("PAYLOAD_TOO_LARGE", "图片超过大小限制，无法去除元数据", 413)
+            except APIError:
+                raise
+            except Exception as exc:
+                raise native_outputs.translate_encrypted_read_error(exc) from exc
+            finally:
+                await dec_stream.aclose()
+
+            raw_plain = bytes(buf)
+            buf.clear()
+            if str(dec_stream.mime).lower() == "image/png":
+                try:
+                    from .gpu import native_output_attribution
+
+                    await asyncio.to_thread(
+                        native_output_attribution.backfill_attribution_from_png_bytes,
+                        repo,
+                        owner_id,
+                        file_id,
+                        raw_plain,
+                        mime="image/png",
+                        drive_account_id=item_acct,
+                    )
+                except Exception:
+                    pass
+
+            cleaned = await asyncio.to_thread(strip_image_metadata_bounded, raw_plain, dec_stream.mime)
+            clean_name = clean_download_filename(dec_stream.filename)
+            clean_headers["Content-Disposition"] = content_disposition_header(
+                clean_name,
+                disposition="attachment" if download else "inline",
+            )
+            return Response(cleaned, media_type=dec_stream.mime, headers=clean_headers)
+        finally:
+            if owns_client:
+                await client.aclose()
+            _close_storage_sync()
+
+    range_header = request.headers.get("range")
+    try:
+        dec_stream = await native_outputs._get_encrypted_reader().open_decrypted_stream_async(
+            storage,
+            client,
+            enc_scope,
+            remote_meta,
+            range_header=range_header,
+            expected_category="output",
+            use_cache=True,
+            verify_version=True,
+        )
+    except RangeNotSatisfiableError as exc:
+        if owns_client:
+            await client.aclose()
+        _close_storage_sync()
+        return Response(
+            status_code=416,
+            headers={
+                "Content-Range": exc.content_range,
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, no-store",
+                "Vary": "Cookie, Authorization",
+            },
+        )
+    except Exception as exc:
+        if owns_client:
+            await client.aclose()
+        _close_storage_sync()
+        raise native_outputs.translate_encrypted_read_error(exc) from exc
+
+    if dec_stream.status_code == 200 and not range_header:
+        if _etag_matches(request.headers.get("if-none-match"), dec_stream.etag):
+            await dec_stream.aclose()
+            if owns_client:
+                await client.aclose()
+            _close_storage_sync()
+            return Response(
+                status_code=304,
+                headers={
+                    "Cache-Control": "private, max-age=3600",
+                    "ETag": dec_stream.etag,
+                    "Vary": "Cookie, Authorization",
+                },
+            )
+
+    disposition = "inline" if (not download and is_inline_preview_mime(dec_stream.mime)) else "attachment"
+    response_media_type = dec_stream.mime
+
+    aiter = dec_stream.aiter_bytes()
+    first_chunk: bytes | None = None
+    stream_exhausted = False
+    if disposition == "inline" and dec_stream.status_code == 200:
+        try:
+            first_chunk = await aiter.__anext__()
+        except StopAsyncIteration:
+            stream_exhausted = True
+        except Exception as exc:
+            await dec_stream.aclose()
+            if owns_client:
+                await client.aclose()
+            _close_storage_sync()
+            raise native_outputs.translate_encrypted_read_error(exc) from exc
+        if first_chunk is not None:
+            actual_mime = detect_actual_media_mime(first_chunk)
+            if actual_mime is None or not is_inline_preview_mime(actual_mime):
+                disposition = "attachment"
+                response_media_type = "application/octet-stream"
+
+    resp_headers: dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(dec_stream.content_length),
+        "ETag": dec_stream.etag,
+        "Cache-Control": "private, max-age=3600",
+        "Vary": "Cookie, Authorization",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": content_disposition_header(dec_stream.filename, disposition=disposition),
+    }
+    if dec_stream.content_range is not None:
+        resp_headers["Content-Range"] = dec_stream.content_range
+
+    sniffer = None
+    if dec_stream.status_code == 200 and str(dec_stream.mime).lower() == "image/png":
+        try:
+            from .gpu import native_output_attribution
+
+            if await asyncio.to_thread(native_output_attribution.needs_png_backfill, repo.store, owner_id, file_id):
+                sniffer = native_output_attribution.StreamingPngTextSniffer()
+        except Exception:
+            sniffer = None
+
+    closed = False
+    backfill_ran = False
+
+    async def close_resources():
+        nonlocal closed, backfill_ran
+        if not closed:
+            closed = True
+            try:
+                await dec_stream.aclose()
+            finally:
+                try:
+                    if owns_client:
+                        await client.aclose()
+                finally:
+                    _close_storage_sync()
+        if (
+            not backfill_ran
+            and sniffer is not None
+            and sniffer.saw_signature
+            and (sniffer.has_attribution_chunks or sniffer.done)
+        ):
+            backfill_ran = True
+            try:
+                from .gpu import native_output_attribution
+
+                await asyncio.to_thread(
+                    native_output_attribution.backfill_attribution_from_png_chunks,
+                    repo,
+                    owner_id,
+                    file_id,
+                    dict(sniffer.chunks),
+                    mime="image/png",
+                    drive_account_id=item_acct,
+                )
+            except Exception:
+                pass
+
+    async def body_stream():
+        try:
+            if first_chunk is not None:
+                if sniffer is not None:
+                    sniffer.feed(first_chunk)
+                yield first_chunk
+            if not stream_exhausted:
+                async for piece in aiter:
+                    if sniffer is not None:
+                        sniffer.feed(piece)
+                    yield piece
+        finally:
+            await close_resources()
+
+    return StreamingResponse(
+        body_stream(),
+        status_code=dec_stream.status_code,
+        media_type=response_media_type,
+        headers=resp_headers,
+        background=BackgroundTask(close_resources),
     )
 
 
@@ -920,6 +1262,18 @@ async def output_content(
     item, storage, owns = await asyncio.to_thread(
         native_outputs.resolve_output_item, repo, user["id"], file_id,
     )
+    if item.get("encrypted"):
+        return await _serve_encrypted_output_content(
+            request=request,
+            repo=repo,
+            owner_id=user["id"],
+            file_id=file_id,
+            item=item,
+            storage=storage,
+            owns_storage=owns,
+            download=download,
+            strip_metadata=strip_metadata,
+        )
     clean_headers: dict[str, str] = {}
     try:
         if strip_metadata:

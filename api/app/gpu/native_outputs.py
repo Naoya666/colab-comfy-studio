@@ -29,7 +29,46 @@ from app.presenters import public_asset
 from app.storage import save_asset
 
 from .drive import FOLDER_MIME, DriveError, DriveStorage
+from .drive_crypto import AuthenticationError, FormatError, IntegrityError
+from .drive_encrypted_reader import (
+    _GLOBAL_THUMB_DECODE_SEMAPHORE,
+    DriveEncryptedReader,
+    EncryptedObjectUnavailableError,
+    EncryptedReaderError,
+    EncryptedReaderVaultError,
+    HeaderReadResult,
+    RemoteObjectMeta,
+    RemoteVersionChangedError,
+    UpstreamRangeError,
+    detect_actual_media_mime,
+    is_encrypted_drive_candidate,
+)
+from .drive_encrypted_reader import (
+    STATUS_CATEGORY_CONFLICT as ENC_STATUS_CATEGORY_CONFLICT,
+)
+from .drive_encrypted_reader import (
+    STATUS_LEGACY_X25519 as ENC_STATUS_LEGACY_X25519,
+)
+from .drive_encrypted_reader import (
+    STATUS_MISSING_KEY as ENC_STATUS_MISSING_KEY,
+)
+from .drive_encrypted_reader import (
+    STATUS_OK as ENC_STATUS_OK,
+)
+from .drive_encrypted_reader import (
+    STATUS_PLAINTEXT as ENC_STATUS_PLAINTEXT,
+)
+from .drive_encrypted_reader import (
+    STATUS_PROPERTY_CONFLICT as ENC_STATUS_PROPERTY_CONFLICT,
+)
+from .drive_encrypted_reader import (
+    STATUS_UNSUPPORTED_VERSION as ENC_STATUS_UNSUPPORTED_VERSION,
+)
+from .drive_encrypted_reader import (
+    STATUS_VAULT_ERROR as ENC_STATUS_VAULT_ERROR,
+)
 from .drive_usage import invalidate_drive_usage_cache, resolve_owner_drive_account
+from .drive_vault import VaultScope
 from .google import GoogleError
 from .native_drive_scope import DEFAULT_NATIVE_DRIVE_SUBDIR, native_drive_subdir
 
@@ -73,7 +112,7 @@ SNAPSHOT_SCHEMA = 1
 SNAPSHOT_KIND = "native_outputs_index"
 
 _OUTPUT_ITEM_FIELDS = (
-    "id,name,mimeType,size,parents,md5Checksum,createdTime,modifiedTime,thumbnailLink,appProperties,"
+    "id,name,mimeType,size,version,parents,md5Checksum,createdTime,modifiedTime,thumbnailLink,appProperties,"
     "imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis)"
 )
 
@@ -666,6 +705,259 @@ def _find_output_folder(
     return drive._find_folder("output", native_folder)
 
 
+def _get_encrypted_reader() -> DriveEncryptedReader:
+    """Return a scoped VPS encrypted Drive reader (patchable in tests)."""
+    return DriveEncryptedReader()
+
+
+def scope_for_output(
+    owner_id: str,
+    account_id: str | None,
+    subdir: str | None = None,
+) -> VaultScope:
+    """Build the strict encryption ``VaultScope`` for a Native ComfyUI output owner/account/subdir."""
+    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
+    normalized_acct = str(account_id).strip() if account_id else "default"
+    return VaultScope(owner_id, normalized_acct or "default", resolved_subdir)
+
+
+def remote_meta_from_output_item(item: dict[str, Any]) -> RemoteObjectMeta:
+    """Reconstruct ``RemoteObjectMeta`` from an indexed encrypted output item."""
+    raw_props = item.get("remote_app_properties")
+    props = dict(raw_props) if isinstance(raw_props, dict) else {}
+    raw_size = item.get("remote_size")
+    size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
+    raw_version = item.get("drive_version")
+    version = str(raw_version).strip() if raw_version not in (None, "") else None
+    raw_md5 = item.get("remote_md5")
+    md5 = str(raw_md5).strip().lower() if isinstance(raw_md5, str) and raw_md5.strip() else None
+    return RemoteObjectMeta(
+        file_id=str(item["id"]),
+        name=str(item.get("remote_name") or item.get("filename") or ""),
+        parent_relpath=str(item.get("parent_relpath") or "") or None,
+        size=size,
+        version=version,
+        md5_checksum=md5,
+        modified_time=str(item.get("modified_at") or "") or None,
+        app_properties=props,
+    )
+
+
+def _api_error_for_encrypted_status(status: str, *, key_id: str | None = None, reason: str | None = None) -> APIError:
+    detail = f"：{reason}" if reason else ""
+    if status == ENC_STATUS_MISSING_KEY:
+        kid_text = f"（指纹 {key_id}）" if key_id else ""
+        return APIError("ENCRYPTED_KEY_MISSING", f"缺少解密密钥{kid_text}，请先在设置页导入对应密钥备份", 409)
+    if status == ENC_STATUS_LEGACY_X25519:
+        return APIError("ENCRYPTED_LEGACY_UNSUPPORTED", "检测到旧版 X25519 实验密文，已隔离且不支持当前版本读取", 422)
+    if status == ENC_STATUS_UNSUPPORTED_VERSION:
+        return APIError("ENCRYPTED_VERSION_UNSUPPORTED", f"不支持的加密容器版本{detail}", 422)
+    if status in {ENC_STATUS_PROPERTY_CONFLICT, ENC_STATUS_CATEGORY_CONFLICT}:
+        return APIError("ENCRYPTED_OBJECT_CONFLICT", f"加密对象属性或受管目录类别冲突，已隔离{detail}", 409)
+    if status == ENC_STATUS_VAULT_ERROR:
+        return APIError("VAULT_ERROR", f"密钥环异常，已阻断读取{detail}", 409)
+    return APIError("ENCRYPTED_OBJECT_CORRUPT", f"加密对象损坏或完整性校验失败，已隔离{detail}", 422)
+
+
+def translate_encrypted_read_error(exc: Exception) -> APIError:
+    """Translate encrypted Drive reader / crypto exceptions into fail-closed ``APIError``."""
+    if isinstance(exc, APIError):
+        return exc
+    if isinstance(exc, EncryptedObjectUnavailableError):
+        return _api_error_for_encrypted_status(exc.status, key_id=exc.key_id, reason=exc.reason)
+    if isinstance(exc, EncryptedReaderVaultError):
+        return APIError(exc.code or "VAULT_ERROR", f"密钥环校验失败，已阻断读取：{exc}", 409)
+    if isinstance(exc, RemoteVersionChangedError):
+        return APIError("DRIVE_VERSION_CHANGED", "云端加密文件在读取期间发生变化，请刷新后重试", 409, True)
+    if isinstance(exc, UpstreamRangeError):
+        status = exc.status_code if exc.status_code in {404, 410, 416} else 502
+        return APIError("DRIVE_STREAM_FAILED", f"读取 Drive 加密切片失败：{exc}", status, True)
+    if isinstance(exc, (AuthenticationError, FormatError, IntegrityError)):
+        return APIError("ENCRYPTED_OBJECT_CORRUPT", f"密文认证或完整性校验失败：{exc}", 422)
+    if isinstance(exc, EncryptedReaderError):
+        return APIError("ENCRYPTED_READ_FAILED", f"加密文件读取失败：{exc}", 502, True)
+    raise exc
+
+
+def assert_readable_output_item(item: dict[str, Any]) -> None:
+    """Fail closed if an encrypted output item is isolated (missing_key/corrupt/conflict/etc.)."""
+    if not item.get("encrypted"):
+        return
+    status = str(item.get("encrypted_status") or ENC_STATUS_OK)
+    if not item.get("readable", True) or status != ENC_STATUS_OK:
+        raise _api_error_for_encrypted_status(
+            status,
+            key_id=item.get("key_id"),
+            reason=item.get("encrypted_error"),
+        )
+
+
+def _build_encrypted_output_item(
+    entry: dict[str, Any],
+    result: HeaderReadResult,
+    account_id: str | None,
+    account_alias: str | None,
+    *,
+    parent_id: str | None,
+    parent_relpath: str,
+) -> dict[str, Any] | None:
+    fid = str(entry.get("id") or result.file_id or "")
+    remote_name = str(entry.get("name") or "")
+    if not fid:
+        return None
+    if result.status == ENC_STATUS_PLAINTEXT:
+        # Truly plaintext object that happened to be inspected.
+        plain_sub = parent_relpath[len("output/") :] if parent_relpath.startswith("output/") else ""
+        return _build_output_item(entry, plain_sub, account_id, account_alias, parent_id=parent_id)
+
+    resolved_parent = parent_id
+    if not resolved_parent:
+        parents = entry.get("parents")
+        if isinstance(parents, list):
+            resolved_parent = next((p for p in parents if isinstance(p, str) and p), None)
+    raw_app_props = entry.get("appProperties")
+    remote_props = dict(raw_app_props) if isinstance(raw_app_props, dict) else {}
+    remote_size = _int_or_none(entry.get("size"))
+    remote_md5 = entry.get("md5Checksum")
+    drive_version = str(entry["version"]).strip() if entry.get("version") not in (None, "") else None
+    modified = entry.get("modifiedTime") or entry.get("createdTime")
+    created = entry.get("createdTime")
+
+    if result.readable and result.metadata is not None:
+        meta = result.metadata
+        media_mime = _infer_media_mime(meta.filename, meta.mime)
+        if not media_mime:
+            # Non-media encrypted ancillary file (e.g. .txt/.json) is excluded from media gallery
+            # just like plaintext non-media files, while remaining accessible to migration/offline tools.
+            return None
+        if "/" in meta.relpath:
+            logical_sub, logical_name = meta.relpath.rsplit("/", 1)
+        else:
+            logical_sub, logical_name = "", meta.relpath
+        rev_token = hashlib.sha256(
+            f"enc:{result.remote_version}:{meta.plain_sha256}".encode("utf-8")
+        ).hexdigest()[:24]
+        width = _int_or_none(meta.raw.get("width"))
+        height = _int_or_none(meta.raw.get("height"))
+        embedded_attr = meta.raw.get("attribution") if isinstance(meta.raw.get("attribution"), dict) else None
+        item_doc: dict[str, Any] = {
+            "id": fid,
+            "filename": logical_name,
+            "subfolder": logical_sub,
+            "path": meta.relpath,
+            "mime": media_mime,
+            "size": meta.plain_size,
+            "width": width,
+            "height": height,
+            "md5": None,  # Never expose ciphertext MD5 as plaintext MD5
+            "plain_sha256": meta.plain_sha256,
+            "modified_at": meta.raw.get("modified_at") or modified,
+            "created_at": meta.raw.get("created_at") or created,
+            "thumbnail_link": None,  # NEVER use Drive native thumbnailLink for ciphertext
+            "revision": rev_token,
+            "thumbnail_url": f"/api/gpu/native/outputs/{quote(fid, safe='')}/thumbnail?v={quote(rev_token[:16], safe='')}",
+            "preview_url": _preview_url_for(fid, media_mime, rev_token),
+            "content_url": f"/api/gpu/native/outputs/{quote(fid, safe='')}/content",
+            "parent_id": resolved_parent,
+            "parent_relpath": parent_relpath,
+            "account_id": account_id,
+            "account_alias": account_alias,
+            "encrypted": True,
+            "readable": True,
+            "encrypted_status": ENC_STATUS_OK,
+            "key_id": result.key_id,
+            "has_thumb": result.has_thumb,
+            "remote_name": remote_name,
+            "remote_version": result.remote_version,
+            "remote_size": result.remote_size if result.remote_size is not None else remote_size,
+            "remote_md5": remote_md5,
+            "drive_version": drive_version,
+            "remote_app_properties": remote_props,
+        }
+        if embedded_attr:
+            item_doc["embedded_attribution"] = dict(embedded_attr)
+        return item_doc
+
+    # Isolated encrypted object (missing_key, corrupt, unsupported_version, legacy_x25519, conflict, vault_error):
+    # visible in gallery with explicit status/key_id/reason, strictly unreadable, never falls back to ciphertext.
+    return {
+        "id": fid,
+        "filename": remote_name or fid,
+        "subfolder": "",
+        "path": remote_name or fid,
+        "mime": "application/octet-stream",
+        "size": 0,
+        "width": None,
+        "height": None,
+        "md5": None,
+        "modified_at": modified,
+        "created_at": created,
+        "thumbnail_link": None,
+        "revision": f"iso-{result.status}",
+        "thumbnail_url": None,
+        "preview_url": None,
+        "content_url": None,
+        "parent_id": resolved_parent,
+        "parent_relpath": parent_relpath,
+        "account_id": account_id,
+        "account_alias": account_alias,
+        "encrypted": True,
+        "readable": False,
+        "encrypted_status": result.status,
+        "encrypted_error": result.reason,
+        "encrypted_error_code": result.error_code,
+        "key_id": result.key_id,
+        "has_thumb": False,
+        "remote_name": remote_name,
+        "remote_version": result.remote_version,
+        "remote_size": result.remote_size if result.remote_size is not None else remote_size,
+        "remote_md5": remote_md5,
+        "drive_version": drive_version,
+        "remote_app_properties": remote_props,
+    }
+
+
+def _resolve_encrypted_candidates(
+    drive: DriveStorage,
+    owner_id: str | None,
+    account_id: str | None,
+    account_alias: str | None,
+    candidates: list[tuple[dict[str, Any], str, str | None]],
+    *,
+    subdir: str | None = None,
+) -> list[dict[str, Any]]:
+    """Batch-inspect encrypted output candidates (bounded to cold-start concurrency 4) and build items."""
+    if not candidates:
+        return []
+    resolved_owner = owner_id or getattr(drive, "owner_id", None) or "default"
+    scope = scope_for_output(resolved_owner, account_id, subdir=subdir)
+    reader = _get_encrypted_reader()
+    remote_metas: list[RemoteObjectMeta] = []
+    for entry, parent_relpath, _parent_id in candidates:
+        remote_metas.append(RemoteObjectMeta.from_drive_dict(entry, parent_relpath=parent_relpath))
+
+    results = reader.inspect_headers_batch(
+        drive,
+        scope,
+        remote_metas,
+        expected_category="output",
+        use_cache=True,
+    )
+    built_items: list[dict[str, Any]] = []
+    for (entry, parent_relpath, parent_id), hdr_res in zip(candidates, results, strict=True):
+        item = _build_encrypted_output_item(
+            entry,
+            hdr_res,
+            account_id,
+            account_alias,
+            parent_id=parent_id,
+            parent_relpath=parent_relpath,
+        )
+        if item is not None:
+            built_items.append(item)
+    return built_items
+
+
 def _build_output_item(
     entry: dict[str, Any],
     subfolder: str,
@@ -779,12 +1071,14 @@ def _bulk_scan_output_tree(
         return [], None
 
     items: list[dict[str, Any]] = []
+    enc_candidates: list[tuple[dict[str, Any], str, str | None]] = []
     seen: set[str] = set()
     queue: deque[tuple[str, str, int]] = deque([(output_folder, "", 0)])
     visited_folders = 0
     while queue and visited_folders < MAX_OUTPUT_FOLDERS:
         folder_id, subfolder, depth = queue.popleft()
         visited_folders += 1
+        parent_relpath = f"output/{subfolder}" if subfolder else "output"
         for entry in children.get(folder_id, ()):
             fid = str(entry.get("id") or "")
             name = str(entry.get("name") or "")
@@ -795,10 +1089,29 @@ def _bulk_scan_output_tree(
                     next_sub = f"{subfolder}/{name}" if subfolder else name
                     queue.append((fid, next_sub, depth + 1))
                 continue
+            if is_encrypted_drive_candidate(
+                name=name,
+                parent_relpath=parent_relpath,
+                app_properties=entry.get("appProperties"),
+            ):
+                seen.add(fid)
+                enc_candidates.append((entry, parent_relpath, folder_id))
+                continue
             built = _build_output_item(entry, subfolder, account_id, account_alias, parent_id=folder_id)
             if built is not None:
                 seen.add(fid)
                 items.append(built)
+    if enc_candidates:
+        items.extend(
+            _resolve_encrypted_candidates(
+                drive,
+                getattr(drive, "owner_id", None),
+                account_id,
+                account_alias,
+                enc_candidates,
+                subdir=resolved_subdir,
+            )
+        )
     items.sort(key=lambda row: str(row.get("modified_at") or ""), reverse=True)
     return items[:MAX_OUTPUT_FILES], output_folder
 
@@ -833,6 +1146,8 @@ def _bfs_scan_folder_subtree(
     base_name: str = "output",
     base_parent: str | None = None,
     max_folders: int = MAX_OUTPUT_FOLDERS,
+    owner_id: str | None = None,
+    subdir: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Scan strictly inside `root_folder_id` and its descendants (never touches other Drive trees)."""
     folders: dict[str, dict[str, Any]] = {
@@ -844,6 +1159,7 @@ def _bfs_scan_folder_subtree(
         }
     }
     items: list[dict[str, Any]] = []
+    enc_candidates: list[tuple[dict[str, Any], str, str | None]] = []
     seen_files: set[str] = set()
     queue: deque[tuple[str, str, int]] = deque([(root_folder_id, base_subfolder, base_depth)])
     visited_folders = 0
@@ -852,6 +1168,7 @@ def _bfs_scan_folder_subtree(
     while queue and visited_folders < max_folders:
         folder_id, subfolder, depth = queue.popleft()
         visited_folders += 1
+        parent_relpath = f"output/{subfolder}" if subfolder else "output"
         page_token: str | None = None
         pages = 0
         while pages < MAX_SUBTREE_PAGES_PER_FOLDER:
@@ -887,6 +1204,14 @@ def _bfs_scan_folder_subtree(
                     continue
                 if fid in seen_files:
                     continue
+                if is_encrypted_drive_candidate(
+                    name=name,
+                    parent_relpath=parent_relpath,
+                    app_properties=entry.get("appProperties"),
+                ):
+                    seen_files.add(fid)
+                    enc_candidates.append((entry, parent_relpath, folder_id))
+                    continue
                 built = _build_output_item(entry, subfolder, account_id, account_alias, parent_id=folder_id)
                 if built is None:
                     continue
@@ -895,6 +1220,18 @@ def _bfs_scan_folder_subtree(
             page_token = payload.get("nextPageToken")
             if not page_token:
                 break
+
+    if enc_candidates:
+        items.extend(
+            _resolve_encrypted_candidates(
+                drive,
+                owner_id or getattr(drive, "owner_id", None),
+                account_id,
+                account_alias,
+                enc_candidates,
+                subdir=subdir,
+            )
+        )
 
     return items, folders
 
@@ -927,6 +1264,8 @@ def _scan_output_subtree(
         base_depth=0,
         base_name="output",
         base_parent=native_folder,
+        owner_id=owner_id,
+        subdir=resolved_subdir,
     )
     items.sort(key=lambda row: str(row.get("modified_at") or ""), reverse=True)
     return items[:MAX_OUTPUT_FILES], output_folder, folders, start_page_token
@@ -941,6 +1280,8 @@ def _incremental_sync_output_tree(
     items: list[dict[str, Any]],
     account_id: str | None,
     account_alias: str | None,
+    owner_id: str | None = None,
+    subdir: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, dict[str, dict[str, Any]], str] | None:
     """Apply Google Drive Changes API delta onto the cached `output/` subtree snapshot.
 
@@ -1085,7 +1426,9 @@ def _incremental_sync_output_tree(
             continue
         updated_row = dict(row)
         expected_sub = new_folders[pid]["subfolder"]
-        if updated_row.get("subfolder") != expected_sub:
+        if updated_row.get("encrypted"):
+            updated_row["parent_relpath"] = f"output/{expected_sub}" if expected_sub else "output"
+        elif updated_row.get("subfolder") != expected_sub:
             updated_row["subfolder"] = expected_sub
             fname = str(updated_row.get("filename") or "")
             updated_row["path"] = f"{expected_sub}/{fname}" if expected_sub else fname
@@ -1111,6 +1454,8 @@ def _incremental_sync_output_tree(
             base_name=fmeta["name"],
             base_parent=fmeta.get("parent"),
             max_folders=remaining_slots,
+            owner_id=owner_id,
+            subdir=subdir,
         )
         for sf_id, sf_meta in sub_folders.items():
             if len(new_folders) < MAX_OUTPUT_FOLDERS or sf_id in new_folders:
@@ -1119,6 +1464,7 @@ def _incremental_sync_output_tree(
             items_by_id[sub_item["id"]] = sub_item
 
     # Step D: Apply file-level creations, updates, moves, and deletions.
+    enc_delta_candidates: list[tuple[dict[str, Any], str, str | None]] = []
     for fid, ch in changes_by_id.items():
         if fid in new_folders:
             continue
@@ -1135,9 +1481,18 @@ def _incremental_sync_output_tree(
         parents = f.get("parents") if isinstance(f.get("parents"), list) else []
         matched_parent = next((p for p in parents if isinstance(p, str) and p in new_folders), None)
         if matched_parent is not None:
+            phys_sub = new_folders[matched_parent]["subfolder"]
+            parent_relpath = f"output/{phys_sub}" if phys_sub else "output"
+            if is_encrypted_drive_candidate(
+                name=str(f.get("name") or ""),
+                parent_relpath=parent_relpath,
+                app_properties=f.get("appProperties"),
+            ):
+                enc_delta_candidates.append((f, parent_relpath, matched_parent))
+                continue
             built = _build_output_item(
                 f,
-                new_folders[matched_parent]["subfolder"],
+                phys_sub,
                 account_id,
                 account_alias,
                 parent_id=matched_parent,
@@ -1148,6 +1503,23 @@ def _incremental_sync_output_tree(
                 had_deletions = True
         elif items_by_id.pop(fid, None) is not None:
             had_deletions = True
+
+    if enc_delta_candidates:
+        resolved_enc = _resolve_encrypted_candidates(
+            drive,
+            owner_id or getattr(drive, "owner_id", None),
+            account_id,
+            account_alias,
+            enc_delta_candidates,
+            subdir=subdir,
+        )
+        resolved_enc_ids = {row["id"] for row in resolved_enc}
+        for row in resolved_enc:
+            items_by_id[row["id"]] = row
+        for entry, _pr, _pid in enc_delta_candidates:
+            cid = str(entry.get("id") or "")
+            if cid and cid not in resolved_enc_ids and items_by_id.pop(cid, None) is not None:
+                had_deletions = True
 
     if had_deletions and len(items) >= MAX_OUTPUT_FILES:
         return None
@@ -1371,6 +1743,8 @@ def _scan_output_tree(
                     items=prev_items,
                     account_id=account_id,
                     account_alias=account_alias,
+                    owner_id=owner_id,
+                    subdir=resolved_subdir,
                 )
                 if delta is not None:
                     items, output_folder, folders, new_token = delta
@@ -1486,7 +1860,9 @@ def _public_output_item(
     attribution_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     attr = (attribution_map or {}).get(item["id"]) or {}
-    return {
+    is_encrypted = bool(item.get("encrypted"))
+    is_readable = bool(item.get("readable", True))
+    out: dict[str, Any] = {
         "id": item["id"],
         "filename": item["filename"],
         "subfolder": item["subfolder"],
@@ -1504,7 +1880,7 @@ def _public_output_item(
         "workflow_title": attr.get("workflow_title") or None,
         "origin": attr.get("origin") or None,
         "api_key_name": attr.get("api_key_name") or None,
-        "thumbnail_url": item["thumbnail_url"],
+        "thumbnail_url": item.get("thumbnail_url"),
         "preview_url": (
             item["preview_url"]
             if "preview_url" in item
@@ -1514,13 +1890,23 @@ def _public_output_item(
                 str(item.get("revision") or item.get("md5") or item.get("modified_at") or "0"),
             )
         ),
-        "content_url": item["content_url"],
+        "content_url": item.get("content_url"),
         "account_id": item.get("account_id"),
         "account_alias": item.get("account_alias"),
         "storage_state": item.get("storage_state") or "on_drive",
         "offloaded_at": item.get("offloaded_at"),
         "offload_upload_mode": item.get("offload_upload_mode"),
+        "encrypted": is_encrypted,
+        "readable": is_readable,
     }
+    if is_encrypted:
+        out["encrypted_status"] = item.get("encrypted_status") or ENC_STATUS_OK
+        out["key_id"] = item.get("key_id")
+        if item.get("encrypted_error"):
+            out["encrypted_error"] = item.get("encrypted_error")
+        if item.get("encrypted_error_code"):
+            out["encrypted_error_code"] = item.get("encrypted_error_code")
+    return out
 
 
 def format_native_output_item(store, owner_id: str, item: dict[str, Any]) -> dict[str, Any]:
@@ -2285,12 +2671,45 @@ def get_native_output_thumbnail(
             raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
         cached_item = _cached_item_for_account(owner_id, account_id, file_id, repo=repo, allow_stale=True)
         if cached_item is not None:
-            fast_file = _thumb_path(owner_id, file_id, str(cached_item.get("revision") or "0"))
-            if fast_file.is_file():
-                return fast_file.read_bytes(), "image/webp"
+            if cached_item.get("encrypted"):
+                assert_readable_output_item(cached_item)
+                enc_scope = scope_for_output(owner_id, account_id)
+                enc_ver = str(cached_item.get("remote_version") or "")
+                if enc_ver:
+                    cached_hdr = _get_encrypted_reader().cache.get(enc_scope, file_id, enc_ver, load_thumb=True)
+                    if cached_hdr is not None and cached_hdr.readable:
+                        if cached_hdr.has_thumb and cached_hdr.thumb_webp is not None:
+                            return cached_hdr.thumb_webp, "image/webp"
+                        from .drive_encrypted_reader import (
+                            ENCRYPTED_PLACEHOLDER_MIME,
+                            ENCRYPTED_PLACEHOLDER_SVG,
+                        )
+
+                        return ENCRYPTED_PLACEHOLDER_SVG, ENCRYPTED_PLACEHOLDER_MIME
+            else:
+                fast_file = _thumb_path(owner_id, file_id, str(cached_item.get("revision") or "0"))
+                if fast_file.is_file():
+                    return fast_file.read_bytes(), "image/webp"
 
     item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
     try:
+        if item.get("encrypted"):
+            assert_readable_output_item(item)
+            enc_scope = scope_for_output(owner_id, item.get("account_id") or storage.account_id)
+            remote_meta = remote_meta_from_output_item(item)
+            try:
+                thumb_res = _get_encrypted_reader().get_thumbnail(
+                    storage,
+                    enc_scope,
+                    remote_meta,
+                    expected_category="output",
+                    use_cache=True,
+                    allow_placeholder=True,
+                )
+            except Exception as exc:
+                raise translate_encrypted_read_error(exc) from exc
+            return thumb_res.data, thumb_res.media_type
+
         cache_file = _thumb_path(owner_id, file_id, str(item.get("revision") or "0"))
         if cache_file.is_file():
             return cache_file.read_bytes(), "image/webp"
@@ -2495,11 +2914,14 @@ def get_native_output_preview(
             raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
         cached_item = _cached_item_for_account(owner_id, account_id, file_id, repo=repo, allow_stale=True)
         if cached_item is not None:
+            if cached_item.get("encrypted"):
+                assert_readable_output_item(cached_item)
             cached_mime = str(cached_item.get("mime") or "").lower()
             if not cached_mime.startswith("image/") or cached_mime == "image/gif":
                 return {"kind": "fallback_content", "file_id": file_id}
             rev = str(cached_item.get("revision") or "0")
-            fast_file = _preview_path(owner_id, file_id, rev)
+            cache_rev = f"enc-preview-{rev}" if cached_item.get("encrypted") else rev
+            fast_file = _preview_path(owner_id, file_id, cache_rev)
             if fast_file.is_file():
                 _touch_cache_mtime(fast_file)
                 return {
@@ -2507,12 +2929,15 @@ def get_native_output_preview(
                     "data": fast_file.read_bytes(),
                     "media_type": "image/webp",
                     "file_id": file_id,
-                    "rev": _safe_revision_token(rev),
+                    "rev": _safe_revision_token(cache_rev),
                     "cached": True,
                 }
 
     item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
     try:
+        is_encrypted = bool(item.get("encrypted"))
+        if is_encrypted:
+            assert_readable_output_item(item)
         mime = str(item.get("mime") or "").lower()
         if not mime.startswith("image/") or mime == "image/gif":
             return {"kind": "fallback_content", "file_id": file_id}
@@ -2521,8 +2946,9 @@ def get_native_output_preview(
             return {"kind": "fallback_content", "file_id": file_id}
 
         rev = str(item.get("revision") or "0")
-        safe_rev = _safe_revision_token(rev)
-        cache_file = _preview_path(owner_id, file_id, rev)
+        cache_rev = f"enc-preview-{rev}" if is_encrypted else rev
+        safe_rev = _safe_revision_token(cache_rev)
+        cache_file = _preview_path(owner_id, file_id, cache_rev)
         if cache_file.is_file():
             _touch_cache_mtime(cache_file)
             return {
@@ -2551,11 +2977,17 @@ def get_native_output_preview(
                     item,
                     storage,
                     max_bytes=MAX_PREVIEW_SOURCE_BYTES,
+                    owner_id=owner_id,
                 )
             except APIError as exc:
                 if exc.code == "PAYLOAD_TOO_LARGE":
                     return {"kind": "fallback_content", "file_id": file_id}
                 raise
+
+            if is_encrypted:
+                actual_mime = detect_actual_media_mime(raw_bytes)
+                if actual_mime is None or not actual_mime.startswith("image/"):
+                    raise APIError("UNSUPPORTED_MEDIA", "加密作品实际内容类型与受支持的预览图片格式不匹配", 422)
 
             if mime == "image/png":
                 try:
@@ -2573,12 +3005,19 @@ def get_native_output_preview(
                     pass
 
             thumb_file = _thumb_path(owner_id, file_id, rev)
-            need_thumb = not thumb_file.is_file()
+            need_thumb = (not is_encrypted) and (not thumb_file.is_file())
             try:
-                hd_bytes, thumb_bytes = _encode_webp_hd_preview(
-                    raw_bytes,
-                    also_thumbnail=need_thumb,
-                )
+                if is_encrypted:
+                    with _GLOBAL_THUMB_DECODE_SEMAPHORE:
+                        hd_bytes, thumb_bytes = _encode_webp_hd_preview(
+                            raw_bytes,
+                            also_thumbnail=False,
+                        )
+                else:
+                    hd_bytes, thumb_bytes = _encode_webp_hd_preview(
+                        raw_bytes,
+                        also_thumbnail=need_thumb,
+                    )
             except Exception:  # noqa: BLE001
                 return {"kind": "fallback_content", "file_id": file_id}
 
@@ -2617,11 +3056,34 @@ def download_native_output_item_bytes(
     *,
     max_bytes: int | None = None,
     token: str | None = None,
+    owner_id: str | None = None,
 ) -> bytes:
     limit = max_bytes or settings.max_upload_bytes
     declared = int(item.get("size") or 0)
     if declared > limit:
         raise APIError("PAYLOAD_TOO_LARGE", "原生作品超过大小限制，无法读取", 413)
+    if item.get("encrypted"):
+        assert_readable_output_item(item)
+        resolved_owner = owner_id or getattr(storage, "owner_id", None)
+        if not resolved_owner:
+            raise APIError("ENCRYPTED_READ_FAILED", "缺少加密读取作用域所属用户", 500)
+        scope = scope_for_output(resolved_owner, item.get("account_id") or getattr(storage, "account_id", None))
+        remote_meta = remote_meta_from_output_item(item)
+        try:
+            _opened, raw_bytes = _get_encrypted_reader().read_decrypted_bytes(
+                storage,
+                scope,
+                remote_meta,
+                max_bytes=limit,
+                expected_category="output",
+                use_cache=True,
+                verify_version=True,
+            )
+            return raw_bytes
+        except ValueError as exc:
+            raise APIError("PAYLOAD_TOO_LARGE", "原生作品超过大小限制，无法读取", 413) from exc
+        except Exception as exc:
+            raise translate_encrypted_read_error(exc) from exc
     access_token = token or storage.google.access_token("drive")
     file_id = str(item["id"])
     url = f"{storage.base_url}/files/{quote(file_id, safe='')}?alt=media"
@@ -2700,7 +3162,7 @@ def download_native_output_bytes(
     item, storage, owns = resolve_output_item(repo, owner_id, resolved_id, drive=drive)
     effective_id = str(item.get("id") or resolved_id)
     try:
-        raw = download_native_output_item_bytes(item, storage, max_bytes=max_bytes)
+        raw = download_native_output_item_bytes(item, storage, max_bytes=max_bytes, owner_id=owner_id)
         if str(item.get("mime") or "") == "image/png":
             try:
                 from . import native_output_attribution
@@ -2764,13 +3226,22 @@ def _verify_output_parent_chain(
         response = storage._request(
             "GET",
             f"{storage.base_url}/files/{quote(current_id, safe='')}",
-            params={"fields": "name,parents,trashed,mimeType"},
+            params={"fields": "name,parents,trashed,mimeType,appProperties"},
         )
         if response.status_code == 404:
             break
         metadata = storage._ensure_ok(response, "原生作品目录验证")
         mime = metadata.get("mimeType") or ""
-        expected_type = _infer_media_mime(metadata.get("name") or "", mime) if depth == 0 else mime == FOLDER_MIME
+        if depth == 0:
+            expected_type = bool(
+                _infer_media_mime(metadata.get("name") or "", mime)
+                or is_encrypted_drive_candidate(
+                    name=metadata.get("name"),
+                    app_properties=metadata.get("appProperties"),
+                )
+            )
+        else:
+            expected_type = mime == FOLDER_MIME
         if metadata.get("trashed") or not expected_type:
             break
         parents = metadata.get("parents")
@@ -2850,6 +3321,12 @@ def trash_native_output(
             pass
         _clear_thumbs(owner_id, resolved_id)
         _clear_previews(owner_id, resolved_id)
+        if item.get("encrypted"):
+            try:
+                enc_scope = scope_for_output(owner_id, item.get("account_id") or storage.account_id)
+                _get_encrypted_reader().cache.invalidate_file(enc_scope, resolved_id)
+            except Exception:
+                pass
         _remove_item_from_cached_snapshot(
             repo.store,
             owner_id,
@@ -2949,6 +3426,8 @@ def extract_native_output_workflow(
     item, storage, owns = resolve_output_item(repo, owner_id, file_id, drive=drive)
     effective_id = str(item.get("id") or file_id)
     try:
+        if item.get("encrypted"):
+            assert_readable_output_item(item)
         mime = str(item.get("mime") or "")
         filename = str(item.get("filename") or "")
         if mime != "image/png" and not filename.lower().endswith(".png"):
@@ -2958,18 +3437,42 @@ def extract_native_output_workflow(
                 422,
             )
         file_size = int(item.get("size") or 0)
-        try:
-            chunks = native_output_attribution.fetch_png_metadata_chunks_via_range(
-                storage,
-                effective_id,
-                file_size=file_size,
-                require_workflow=True,
-            )
-        except APIError:
-            raise
-        except Exception as exc:
-            log.warning("Failed Range PNG metadata read for file_id=%s: %s", effective_id, exc)
-            raise APIError("DRIVE_READ_FAILED", "读取 PNG 元数据失败，请稍后重试", 502) from exc
+        if item.get("encrypted"):
+            enc_scope = scope_for_output(owner_id, item.get("account_id") or storage.account_id)
+            remote_meta = remote_meta_from_output_item(item)
+            sniffer = native_output_attribution.StreamingPngTextSniffer()
+            try:
+                with _get_encrypted_reader().open_decrypted_stream(
+                    storage,
+                    enc_scope,
+                    remote_meta,
+                    range_header=None,
+                    expected_category="output",
+                    use_cache=True,
+                    verify_version=True,
+                ) as dec_stream:
+                    for piece in dec_stream.iter_bytes():
+                        sniffer.feed(piece)
+                        if sniffer.done:
+                            break
+            except APIError:
+                raise
+            except Exception as exc:
+                raise translate_encrypted_read_error(exc) from exc
+            chunks = dict(sniffer.chunks) if sniffer.saw_signature else {}
+        else:
+            try:
+                chunks = native_output_attribution.fetch_png_metadata_chunks_via_range(
+                    storage,
+                    effective_id,
+                    file_size=file_size,
+                    require_workflow=True,
+                )
+            except APIError:
+                raise
+            except Exception as exc:
+                log.warning("Failed Range PNG metadata read for file_id=%s: %s", effective_id, exc)
+                raise APIError("DRIVE_READ_FAILED", "读取 PNG 元数据失败，请稍后重试", 502) from exc
 
         if chunks:
             try:
