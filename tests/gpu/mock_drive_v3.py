@@ -109,7 +109,10 @@ class MockDriveV3:
         refresh_token: str = "mock-refresh-token",
         initial_access_token: str = "mock-access-token-1",
         strict_chunk_alignment: bool = True,
-        quota_limit: int = 100 * 1024**3,
+        quota_limit: int | None = 100 * 1024**3,
+        max_upload_size: int = 5 * 1024**3,
+        permission_id: str = "perm-mock-user-1",
+        user_email: str = "mock-user@example.com",
     ) -> None:
         self._lock = threading.RLock()
         self.enforce_auth = enforce_auth
@@ -120,6 +123,10 @@ class MockDriveV3:
         self._token_seq = 1
         self.strict_chunk_alignment = strict_chunk_alignment
         self.quota_limit = quota_limit
+        self.max_upload_size = max_upload_size
+        self.permission_id = permission_id
+        self.user_email = user_email
+        self.incomplete_search_remaining = 0
 
         self._seq = 0
         self._pregen_seq = 0
@@ -177,9 +184,21 @@ class MockDriveV3:
     # ------------------------------------------------------------------
     # Test Setup / Inspection Helpers
     # ------------------------------------------------------------------
-    def mkdir(self, name: str, parent: str = "root", *, file_id: str | None = None) -> str:
+    def mkdir(
+        self,
+        name: str,
+        parent: str = "root",
+        *,
+        file_id: str | None = None,
+        allow_duplicate: bool = False,
+        shared: bool = False,
+        permissions: list[dict[str, Any]] | None = None,
+        owned_by_me: bool = True,
+        drive_id: str | None = None,
+        app_properties: dict[str, str] | None = None,
+    ) -> str:
         with self._lock:
-            if file_id is None:
+            if file_id is None and not allow_duplicate:
                 for fid, meta in self.files.items():
                     if (
                         not meta["trashed"]
@@ -190,7 +209,7 @@ class MockDriveV3:
                         return fid
             fid = file_id or self._next_id("fld")
             ts = self._next_timestamp()
-            self.files[fid] = {
+            node: dict[str, Any] = {
                 "id": fid,
                 "name": name,
                 "mimeType": FOLDER_MIME,
@@ -201,9 +220,20 @@ class MockDriveV3:
                 "modifiedTime": ts,
                 "trashed": False,
                 "explicitlyTrashed": False,
-                "ownedByMe": True,
+                "ownedByMe": owned_by_me,
+                "shared": shared,
+                "permissions": (
+                    list(permissions)
+                    if permissions is not None
+                    else [{"id": self.permission_id, "type": "user", "role": "owner"}]
+                ),
                 "capabilities": {"canTrash": True, "canDelete": True, "canUntrash": True},
             }
+            if drive_id:
+                node["driveId"] = drive_id
+            if app_properties is not None:
+                node["appProperties"] = dict(app_properties)
+            self.files[fid] = node
             self._record_change(fid)
             return fid
 
@@ -231,6 +261,7 @@ class MockDriveV3:
             fid = file_id or self._next_id("file")
             ts = modified or self._next_timestamp()
             md5 = hashlib.md5(raw).hexdigest()
+            sha256 = hashlib.sha256(raw).hexdigest()
             meta: dict[str, Any] = {
                 "id": fid,
                 "name": name,
@@ -239,13 +270,16 @@ class MockDriveV3:
                 "size": str(len(raw)),
                 "quotaBytesUsed": str(len(raw)),
                 "md5Checksum": md5,
+                "sha256Checksum": sha256,
                 "version": "1",
                 "createdTime": ts,
                 "modifiedTime": ts,
                 "trashed": trashed,
                 "explicitlyTrashed": explicitly_trashed or trashed,
                 "ownedByMe": True,
-                "capabilities": {"canTrash": True, "canDelete": True, "canUntrash": True},
+                "shared": False,
+                "permissions": [{"id": self.permission_id, "type": "user", "role": "owner"}],
+                "capabilities": {"canTrash": True, "canDelete": True, "canUntrash": True, "canDownload": True},
             }
             if app_properties is not None:
                 meta["appProperties"] = dict(app_properties)
@@ -565,6 +599,9 @@ class MockDriveV3:
             offset = int((qs.get("pageToken") or ["0"])[0])
             page = matches[offset : offset + page_size]
             payload: dict[str, Any] = {"kind": "drive#fileList", "files": page}
+            if self.incomplete_search_remaining > 0:
+                self.incomplete_search_remaining -= 1
+                payload["incompleteSearch"] = True
             if offset + page_size < len(matches):
                 payload["nextPageToken"] = str(offset + page_size)
             return self._json_response(200, payload)
@@ -934,17 +971,23 @@ class MockDriveV3:
     def _handle_about(self) -> MockHTTPResponse:
         usage = sum(int(m.get("quotaBytesUsed") or 0) for m in self.files.values())
         trash_usage = sum(int(m.get("quotaBytesUsed") or 0) for m in self.files.values() if m.get("trashed"))
-        return self._json_response(
-            200,
-            {
-                "storageQuota": {
-                    "limit": str(self.quota_limit),
-                    "usage": str(usage),
-                    "usageInDrive": str(usage),
-                    "usageInDriveTrash": str(trash_usage),
-                }
+        quota: dict[str, str] = {
+            "usage": str(usage),
+            "usageInDrive": str(usage),
+            "usageInDriveTrash": str(trash_usage),
+        }
+        if self.quota_limit is not None:
+            quota["limit"] = str(self.quota_limit)
+        payload: dict[str, Any] = {
+            "user": {
+                "permissionId": self.permission_id,
+                "emailAddress": self.user_email,
+                "displayName": self.user_email.split("@", 1)[0],
             },
-        )
+            "storageQuota": quota,
+            "maxUploadSize": str(self.max_upload_size),
+        }
+        return self._json_response(200, payload)
 
     # ------------------------------------------------------------------
     # Transport Adapters (httpx & stdlib urllib)
@@ -986,6 +1029,32 @@ class MockDriveV3:
             account_id=account_id,
             client=client,
             google=_MockGoogle(repo, owner_id, account_id=account_id, client=client),
+        )
+
+    def make_physical_drive_storage(
+        self,
+        repo: Any,
+        owner_id: str,
+        *,
+        account_id: str,
+        access_token: str | None = None,
+    ):
+        from app.gpu.drive import DriveStorage
+        from app.gpu.google import GoogleService
+
+        client = self.httpx_client()
+        tok = access_token or next(iter(self.valid_access_tokens), "mock-access-token-1")
+
+        class _MockPhysicalGoogle(GoogleService):
+            def access_token(self, purpose: str = "drive", **kwargs: Any) -> str:
+                return tok
+
+        return DriveStorage.for_physical_account(
+            repo,
+            owner_id,
+            account_id,
+            client=client,
+            google=_MockPhysicalGoogle(repo, owner_id, account_id=account_id, client=client, strict_physical=True),
         )
 
     def urlopen(self, req: urllib.request.Request | str, data: bytes | None = None, timeout: float | None = None):

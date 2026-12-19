@@ -60,20 +60,26 @@ class DriveStorage:
         timeout: float | httpx.Timeout = 20.0,
         max_retries: int = 3,
         sleeper=time.sleep,
+        _physical_account: bool = False,
     ):
         self.job = job if isinstance(job, dict) else {"id": str(job)}
         self.job_id = str(self.job.get("id") or self.job.get("job_id") or job)
         self.store = store
         self.owner_id = owner_id or self.job.get("owner_id")
+        self._physical_mode = bool(_physical_account)
         raw_account_id = (
             account_id
             if account_id is not None
             else (self.job.get("drive_account_id") or self.job.get("account_id"))
         )
-        self.compute_account_id = self.job.get("account_id") if account_id is None else account_id
+        self.compute_account_id = None if self._physical_mode else (self.job.get("account_id") if account_id is None else account_id)
         if not self.store or not self.owner_id:
             raise DriveError("DriveStorage需要Repository和owner_id")
-        if self.job.get("runtime_origin") == "external_adopted":
+        if self._physical_mode:
+            if not isinstance(raw_account_id, str) or not raw_account_id.strip():
+                raise DriveError("物理 DriveStorage 必须指定明确账号 ID")
+            self.account_id = raw_account_id.strip()
+        elif self.job.get("runtime_origin") == "external_adopted":
             # Adoption has already resolved delegation. A second lookup could redirect
             # bootstrap credentials and outputs after the user confirmed a different Drive.
             self.account_id = self.job.get("native_drive_account_id")
@@ -84,7 +90,13 @@ class DriveStorage:
         resolved_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
         self.client = client or httpx.Client(timeout=resolved_timeout, follow_redirects=False, trust_env=False)
         self._owns_client = client is None
-        self.google = google or GoogleService(store, self.owner_id, account_id=self.account_id, client=self.client)
+        self.google = google or GoogleService(
+            store,
+            self.owner_id,
+            account_id=self.account_id,
+            client=self.client,
+            strict_physical=self._physical_mode,
+        )
         self._injected_google = google is not None
         self.base_url = base_url.rstrip("/")
         self.upload_url = upload_url.rstrip("/")
@@ -93,8 +105,52 @@ class DriveStorage:
         self._owner_folder_id: str | None = None
         self._root_folder_id: str | None = None
 
+    @classmethod
+    def for_physical_account(
+        cls,
+        store,
+        owner_id: str,
+        account_id: str,
+        *,
+        job_id: str = "physical-drive",
+        client: httpx.Client | None = None,
+        google: GoogleService | None = None,
+        base_url: str = "https://www.googleapis.com/drive/v3",
+        upload_url: str = "https://www.googleapis.com/upload/drive/v3",
+        timeout: float | httpx.Timeout = 20.0,
+        max_retries: int = 3,
+        sleeper=time.sleep,
+    ) -> DriveStorage:
+        """Construct a ``DriveStorage`` pinned strictly to ``account_id``'s own physical Drive.
+
+        Verifies ownership, enabled/unarchived state, and healthy own Drive credential via
+        ``resolve_physical_drive_account``. Never follows compute delegation and never spoofs
+        ``external_adopted``.
+        """
+        from .drive_usage import resolve_physical_drive_account
+
+        resolved_id, _alias, _meta = resolve_physical_drive_account(store, owner_id, account_id)
+        return cls(
+            {"id": job_id, "owner_id": owner_id},
+            store,
+            owner_id,
+            account_id=resolved_id,
+            client=client,
+            google=google,
+            base_url=base_url,
+            upload_url=upload_url,
+            timeout=timeout,
+            max_retries=max_retries,
+            sleeper=sleeper,
+            _physical_account=True,
+        )
+
     def _access_token(self, *, failed_token=None):
-        if self.account_id and not self._injected_google:
+        if self._physical_mode and not self._injected_google:
+            from .drive_usage import resolve_physical_drive_account
+
+            resolve_physical_drive_account(self.store, self.owner_id, self.account_id)
+        elif self.account_id and not self._injected_google:
             account = self.store.get("accounts", self.account_id, self.owner_id)
             if account and (account.get("archived") or account.get("enabled") is False):
                 from .account_health import account_error
@@ -226,6 +282,8 @@ class DriveStorage:
 
     def _is_legacy_account(self) -> bool:
         """Whether this storage represents the pre-account default identity."""
+        if self._physical_mode:
+            return False
         return self.account_id is None or self.account_id == self._legacy_account_id()
 
     def _account_matches(self, row: dict) -> bool:

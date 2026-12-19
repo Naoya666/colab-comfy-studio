@@ -19,6 +19,7 @@ from app.common import APIError
 from app.config import settings
 from app.db import (
     DriveCleanupPreviewRow,
+    DriveOutputLocationRow,
     DriveWorkspaceEntryRow,
     NativeOffloadedOutputRow,
     NativeOutputRedirectRow,
@@ -223,6 +224,130 @@ def resolve_output_redirect(store, owner_id: str, file_id: str, *, max_hops: int
                 current = row.new_file_id
                 visited.add(current)
     return current
+
+
+def output_location_row_id(owner_id: str, file_id: str) -> str:
+    return hashlib.sha256(f"drive-output-location:{owner_id}:{file_id}".encode()).hexdigest()
+
+
+def resolve_output_redirect_target(
+    store_or_repo,
+    owner_id: str,
+    file_id: str,
+    *,
+    max_hops: int = 16,
+) -> dict[str, Any]:
+    """Resolve an owner-scoped output ID to its final file ID and physical Drive location.
+
+    Follows ``NativeOutputRedirectRow`` chains (detecting cycles and excessive depth), then
+    reconciles with ``DriveOutputLocationRow`` without guessing when account ownership is
+    missing or ambiguous.
+    """
+    owner = str(owner_id or "").strip()
+    requested = str(file_id or "").strip()
+    if not owner or not requested:
+        raise APIError("VALIDATION_ERROR", "owner_id 与 file_id 不能为空", 422)
+    store = _store_of(store_or_repo)
+    if not hasattr(store, "Session"):
+        return {
+            "requested_file_id": requested,
+            "file_id": requested,
+            "redirected": False,
+            "hops": 0,
+            "origin_account_id": None,
+            "target_account_id": None,
+            "subdir": None,
+            "migration_job_id": None,
+            "remote_version": None,
+            "location_known": False,
+        }
+
+    current = requested
+    visited: set[str] = {current}
+    hops = 0
+    origin_account_id: str | None = None
+    target_account_id: str | None = None
+    subdir: str | None = None
+    migration_job_id: str | None = None
+
+    with store.db_lock(), store.Session() as session:
+        while True:
+            row = session.scalar(
+                select(NativeOutputRedirectRow).where(
+                    NativeOutputRedirectRow.owner_id == owner,
+                    NativeOutputRedirectRow.old_file_id == current,
+                )
+            )
+            if row is None or not row.new_file_id:
+                break
+            next_id = str(row.new_file_id).strip()
+            if not next_id:
+                break
+            if next_id in visited:
+                raise APIError(
+                    "REDIRECT_CYCLE_DETECTED",
+                    f"检测到作品重定向环路（{requested} -> {next_id}），已拒绝猜测目标位置",
+                    409,
+                )
+            hops += 1
+            if hops > max_hops:
+                raise APIError(
+                    "REDIRECT_DEPTH_EXCEEDED",
+                    f"作品重定向链深度超过上限（{max_hops}），请先修复重定向记录",
+                    409,
+                )
+            rdata = row.data if isinstance(row.data, dict) else {}
+            if origin_account_id is None:
+                raw_origin = rdata.get("origin_account_id") or rdata.get("source_account_id")
+                if isinstance(raw_origin, str) and raw_origin.strip():
+                    origin_account_id = raw_origin.strip()
+            raw_target = rdata.get("target_account_id") or rdata.get("drive_account_id")
+            if isinstance(raw_target, str) and raw_target.strip():
+                target_account_id = raw_target.strip()
+            raw_subdir = rdata.get("subdir") or rdata.get("native_subdir")
+            if isinstance(raw_subdir, str) and raw_subdir.strip():
+                subdir = raw_subdir.strip()
+            raw_job = rdata.get("migration_job_id")
+            if isinstance(raw_job, str) and raw_job.strip():
+                migration_job_id = raw_job.strip()
+            visited.add(next_id)
+            current = next_id
+
+        loc_row = session.scalar(
+            select(DriveOutputLocationRow).where(
+                DriveOutputLocationRow.owner_id == owner,
+                DriveOutputLocationRow.file_id == current,
+            )
+        )
+        remote_version: str | None = None
+        if loc_row is not None:
+            loc_acct = str(loc_row.account_id or "").strip() or None
+            if target_account_id is not None and loc_acct is not None and target_account_id != loc_acct:
+                raise APIError(
+                    "REDIRECT_LOCATION_CONFLICT",
+                    f"作品 {current} 的重定向目标账号（{target_account_id}）与物理位置索引（{loc_acct}）冲突",
+                    409,
+                )
+            if target_account_id is None:
+                target_account_id = loc_acct
+            if subdir is None and loc_row.subdir:
+                subdir = str(loc_row.subdir)
+            if migration_job_id is None and loc_row.migration_job_id:
+                migration_job_id = str(loc_row.migration_job_id)
+            remote_version = loc_row.remote_version
+
+    return {
+        "requested_file_id": requested,
+        "file_id": current,
+        "redirected": hops > 0,
+        "hops": hops,
+        "origin_account_id": origin_account_id,
+        "target_account_id": target_account_id,
+        "subdir": subdir,
+        "migration_job_id": migration_job_id,
+        "remote_version": remote_version,
+        "location_known": target_account_id is not None,
+    }
 
 
 def list_offloaded_outputs(store, owner_id: str) -> list[dict[str, Any]]:
@@ -2091,6 +2216,696 @@ def migrate_output_references_atomic(
                         session.delete(off_row)
                         summary["offloaded_deleted"] = True
                         summary["changed"] = True
+
+    return summary
+
+
+def migrate_output_references_batch_in_session(
+    session,
+    owner_id: str,
+    *,
+    source_account_id: str,
+    target_account_id: str,
+    native_subdir: str | None = None,
+    file_id_map: dict[str, str] | None = None,
+    output_file_ids: set[str] | list[str] | None = None,
+    redirect_metadata: dict[str, Any] | None = None,
+    workflow_migrations: list[dict[str, Any]] | None = None,
+    workspace_entries: list[dict[str, Any]] | None = None,
+    migrated_output_locations: list[dict[str, Any]] | None = None,
+    retained_output_locations: list[dict[str, Any]] | None = None,
+    offloaded_file_ids: set[str] | list[str] | None = None,
+    delete_offloaded_row_ids: list[str] | None = None,
+    migration_job_id: str | None = None,
+    migrate_workflow_prefs: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Batch-migrate output/workflow/workspace/offloaded references inside a caller-owned DB session.
+
+    Strictly performs DB operations ONLY (no network I/O, no Vault writes, no internal commits,
+    no lock acquisition). Designed for ``execute_cross_account_cutover`` so the entire cutover
+    commits or rolls back as a single atomic database transaction.
+    """
+    owner = str(owner_id or "").strip()
+    src_acct = str(source_account_id or "").strip()
+    dst_acct = str(target_account_id or "").strip()
+    if not owner or not src_acct or not dst_acct:
+        raise ValueError("owner_id, source_account_id, and target_account_id must be non-empty strings")
+
+    resolved_subdir = str(native_subdir or native_drive_subdir()).strip()
+    ts_now = now or utcnow()
+    now_ts = round(ts_now.timestamp(), 3)
+
+    # Normalize old_file_id -> new_file_id map (only distinct non-empty pairs)
+    clean_id_map: dict[str, str] = {}
+    for raw_old, raw_new in (file_id_map or {}).items():
+        old_id = str(raw_old or "").strip()
+        new_id = str(raw_new or "").strip()
+        if not old_id or not new_id:
+            raise ValueError("file_id_map entries must have non-empty old and new file IDs")
+        if old_id != new_id:
+            clean_id_map[old_id] = new_id
+
+    output_id_set: set[str] = (
+        {str(fid).strip() for fid in output_file_ids if str(fid).strip()}
+        if output_file_ids is not None
+        else set(clean_id_map.keys())
+    )
+    extra_redir_meta = (
+        {str(k): v for k, v in redirect_metadata.items() if str(k) not in {"old_file_id", "new_file_id"}}
+        if isinstance(redirect_metadata, dict)
+        else {}
+    )
+    from . import native_workflow_prefs
+
+    summary: dict[str, Any] = {
+        "changed": False,
+        "redirects_created": 0,
+        "redirects_updated": 0,
+        "redirects_compressed": 0,
+        "redirects_deleted_cycle": 0,
+        "favorites_migrated": 0,
+        "imgbed_migrated": 0,
+        "attributions_migrated": 0,
+        "workflow_covers_updated": 0,
+        "workflow_prefs_migrated": 0,
+        "workflow_api_cache_migrated": 0,
+        "captured_canvas_api_migrated": 0,
+        "workspace_entries_upserted": 0,
+        "offloaded_migrated": 0,
+        "offloaded_deleted": 0,
+        "output_locations_upserted": 0,
+    }
+
+    # Pre-validate workspace entries before mutating anything
+    normalized_ws_entries: list[dict[str, Any]] = []
+    for entry in workspace_entries or []:
+        if not isinstance(entry, dict):
+            raise ValueError("workspace_entries elements must be dicts")
+        ws_cat = str(entry.get("category") or "").strip().lower()
+        ws_rel = str(entry.get("relpath") or "").strip()
+        if not ws_cat or not ws_rel:
+            raise ValueError("workspace_entries element requires non-empty category and relpath")
+        ws_acct = str(entry.get("account_id") or dst_acct).strip()
+        ws_subdir = str(entry.get("subdir") or resolved_subdir).strip()
+        ws_encrypted = bool(entry.get("encrypted", False))
+        normalized_ws_entries.append(
+            {
+                "account_id": ws_acct,
+                "subdir": ws_subdir,
+                "category": ws_cat,
+                "relpath": ws_rel,
+                "file_id": str(entry["file_id"]).strip() if entry.get("file_id") else None,
+                "remote_version": str(entry["remote_version"]) if entry.get("remote_version") is not None else None,
+                "remote_md5": str(entry["remote_md5"]) if entry.get("remote_md5") is not None else None,
+                "plain_size": int(entry["plain_size"]) if entry.get("plain_size") is not None else None,
+                "plain_sha256": str(entry["plain_sha256"]) if entry.get("plain_sha256") is not None else None,
+                "encrypted": ws_encrypted,
+                "key_id": str(entry["key_id"]) if entry.get("key_id") is not None else None,
+                "supersedes_file_id": str(entry["supersedes_file_id"]).strip() if entry.get("supersedes_file_id") else None,
+                "supersedes_version": str(entry["supersedes_version"]).strip() if entry.get("supersedes_version") else None,
+                "state": str(entry.get("state") or "active").strip() or "active",
+                "conflict_json": dict(entry["conflict_json"]) if isinstance(entry.get("conflict_json"), dict) else None,
+                "deleted_at": entry.get("deleted_at"),
+                "meta_json": (
+                    dict(entry["meta_json"])
+                    if isinstance(entry.get("meta_json"), dict)
+                    else {"encryption_status": "ok" if ws_encrypted else "plaintext"}
+                ),
+            }
+        )
+
+    # 1. Batch redirect insertion & A -> B -> C chain compression (preserving original source account)
+    # Build effective old_id -> new_id map including incoming compressed IDs for metadata rewrites
+    effective_old_to_new: dict[str, str] = dict(clean_id_map)
+    if clean_id_map:
+        all_owner_redirects = session.scalars(
+            select(NativeOutputRedirectRow).where(NativeOutputRedirectRow.owner_id == owner)
+        ).all()
+        by_old: dict[str, NativeOutputRedirectRow] = {r.old_file_id: r for r in all_owner_redirects}
+        by_new: dict[str, list[NativeOutputRedirectRow]] = {}
+        for r in all_owner_redirects:
+            by_new.setdefault(r.new_file_id, []).append(r)
+
+        new_targets_set = set(clean_id_map.values())
+        # Remove any stale outgoing redirect from a new target ID (prevents self-loops / cycles)
+        for new_fid in sorted(new_targets_set):
+            stale = by_old.pop(new_fid, None)
+            if stale is not None:
+                session.delete(stale)
+                summary["redirects_deleted_cycle"] += 1
+                summary["changed"] = True
+
+        for old_fid, new_fid in sorted(clean_id_map.items()):
+            if old_fid not in output_id_set:
+                continue
+            # Find all transitive incoming redirects pointing to old_fid
+            incoming_rows: list[NativeOutputRedirectRow] = []
+            seen: set[str] = {old_fid}
+            frontier: list[str] = [old_fid]
+            for _ in range(32):
+                if not frontier:
+                    break
+                next_frontier: list[str] = []
+                for fid in frontier:
+                    for r in by_new.get(fid, ()):
+                        if r.old_file_id not in seen and r.old_file_id in by_old:
+                            seen.add(r.old_file_id)
+                            incoming_rows.append(r)
+                            next_frontier.append(r.old_file_id)
+                frontier = next_frontier
+
+            for r in incoming_rows:
+                if r.old_file_id == new_fid:
+                    if r.old_file_id in by_old:
+                        by_old.pop(r.old_file_id, None)
+                        session.delete(r)
+                        summary["redirects_deleted_cycle"] += 1
+                        summary["changed"] = True
+                    continue
+                effective_old_to_new[r.old_file_id] = new_fid
+                prev_data = r.data if isinstance(r.data, dict) else {}
+                origin_acct = str(
+                    prev_data.get("origin_account_id")
+                    or prev_data.get("source_account_id")
+                    or src_acct
+                )
+                r.new_file_id = new_fid
+                r.state = "active"
+                r.data = {
+                    **prev_data,
+                    "old_file_id": r.old_file_id,
+                    "new_file_id": new_fid,
+                    "origin_account_id": origin_acct,
+                    "source_account_id": src_acct,
+                    "target_account_id": dst_acct,
+                    "subdir": resolved_subdir,
+                    "compressed_via": old_fid,
+                    **({"migration_job_id": migration_job_id} if migration_job_id else {}),
+                    **extra_redir_meta,
+                }
+                r.version += 1
+                r.updated_at = ts_now
+                summary["redirects_compressed"] += 1
+                summary["changed"] = True
+
+            existing = by_old.get(old_fid)
+            redir_data = {
+                "old_file_id": old_fid,
+                "new_file_id": new_fid,
+                "origin_account_id": (
+                    str((existing.data or {}).get("origin_account_id") or (existing.data or {}).get("source_account_id") or src_acct)
+                    if existing is not None and isinstance(existing.data, dict)
+                    else src_acct
+                ),
+                "source_account_id": src_acct,
+                "target_account_id": dst_acct,
+                "subdir": resolved_subdir,
+                **({"migration_job_id": migration_job_id} if migration_job_id else {}),
+                **extra_redir_meta,
+            }
+            if existing is None:
+                row = NativeOutputRedirectRow(
+                    id=redirect_row_id(owner, old_fid),
+                    owner_id=owner,
+                    old_file_id=old_fid,
+                    new_file_id=new_fid,
+                    state="active",
+                    data=redir_data,
+                    version=0,
+                    created_at=ts_now,
+                    updated_at=ts_now,
+                )
+                session.add(row)
+                by_old[old_fid] = row
+                summary["redirects_created"] += 1
+                summary["changed"] = True
+            else:
+                existing.new_file_id = new_fid
+                existing.state = "active"
+                existing.data = {**(existing.data if isinstance(existing.data, dict) else {}), **redir_data}
+                existing.version += 1
+                existing.updated_at = ts_now
+                summary["redirects_updated"] += 1
+                summary["changed"] = True
+
+    # 2. Favorites batch rewrite
+    if effective_old_to_new:
+        fav_key = native_outputs._favorites_key(owner)
+        fav_row = session.scalar(select(SettingRow).where(SettingRow.id == fav_key, SettingRow.owner_id == owner))
+        if fav_row is not None and isinstance(fav_row.data, dict):
+            raw_ids = fav_row.data.get("ids")
+            if isinstance(raw_ids, dict):
+                next_ids = dict(raw_ids)
+                migrated_fav = 0
+                for old_fid, new_fid in effective_old_to_new.items():
+                    if old_fid in next_ids:
+                        val = next_ids.pop(old_fid, False)
+                        if val:
+                            next_ids[new_fid] = True
+                            migrated_fav += 1
+                if next_ids != raw_ids:
+                    fav_row.data = {**fav_row.data, "ids": next_ids}
+                    fav_row.version += 1
+                    fav_row.updated_at = ts_now
+                    summary["favorites_migrated"] = migrated_fav
+                    summary["changed"] = True
+            elif isinstance(raw_ids, list):
+                next_set = {str(x) for x in raw_ids if isinstance(x, str)}
+                migrated_fav = 0
+                for old_fid, new_fid in effective_old_to_new.items():
+                    if old_fid in next_set:
+                        next_set.discard(old_fid)
+                        next_set.add(new_fid)
+                        migrated_fav += 1
+                if migrated_fav > 0:
+                    fav_row.data = {**fav_row.data, "ids": {fid: True for fid in sorted(next_set)}}
+                    fav_row.version += 1
+                    fav_row.updated_at = ts_now
+                    summary["favorites_migrated"] = migrated_fav
+                    summary["changed"] = True
+
+        # 3. ImgBed mapping batch rewrite
+        imgbed_key = native_outputs._imgbed_map_key(owner)
+        ib_row = session.scalar(select(SettingRow).where(SettingRow.id == imgbed_key, SettingRow.owner_id == owner))
+        if ib_row is not None and isinstance(ib_row.data, dict):
+            items = ib_row.data.get("items")
+            if isinstance(items, dict):
+                next_items = dict(items)
+                migrated_ib = 0
+                for old_fid, new_fid in effective_old_to_new.items():
+                    if old_fid in next_items:
+                        rec = next_items.pop(old_fid)
+                        if new_fid not in next_items and rec is not None:
+                            next_items[new_fid] = rec
+                        migrated_ib += 1
+                if next_items != items:
+                    ib_row.data = {**ib_row.data, "items": next_items}
+                    ib_row.version += 1
+                    ib_row.updated_at = ts_now
+                    summary["imgbed_migrated"] = migrated_ib
+                    summary["changed"] = True
+
+    # 4. Settings scan: attributions, covers, workflow prefs/API caches
+    cover_map = {f"native:{old_fid}": f"native:{new_fid}" for old_fid, new_fid in effective_old_to_new.items()}
+    wf_key_map: dict[str, str] = {}
+    wf_path_map: dict[tuple[str, str], str] = {}
+    for wm in workflow_migrations or []:
+        if not isinstance(wm, dict):
+            continue
+        raw_src = str(wm.get("source") or "comfy").strip().lower()
+        pref_source = "warmup" if raw_src == "warmup" else "comfy"
+        old_p = str(wm.get("old_path") or "").strip()
+        new_p = str(wm.get("new_path") or old_p).strip()
+        if old_p and new_p and old_p != new_p:
+            wf_key_map[native_workflow_prefs.workflow_key(pref_source, old_p)] = native_workflow_prefs.workflow_key(pref_source, new_p)
+            wf_path_map[(pref_source, old_p)] = new_p
+
+    owner_settings = session.scalars(select(SettingRow).where(SettingRow.owner_id == owner)).all()
+    settings_by_id = {str(r.id): r for r in owner_settings}
+
+    for srow in owner_settings:
+        sid = str(srow.id or "")
+        sdata = srow.data if isinstance(srow.data, dict) else {}
+
+        if sid.startswith("native-output-attribution"):
+            next_sdata = dict(sdata)
+            attr_changed = False
+            if effective_old_to_new:
+                by_fid = next_sdata.get("by_file_id")
+                if isinstance(by_fid, dict):
+                    next_by_fid = dict(by_fid)
+                    for old_fid, new_fid in effective_old_to_new.items():
+                        if old_fid in next_by_fid:
+                            rec = next_by_fid.pop(old_fid)
+                            if isinstance(rec, dict):
+                                rec = {**rec, "drive_account_id": dst_acct}
+                            existing_target = next_by_fid.get(new_fid)
+                            if new_fid not in next_by_fid or (
+                                not _has_rich_attribution(existing_target) and _has_rich_attribution(rec)
+                            ):
+                                next_by_fid[new_fid] = rec
+                            attr_changed = True
+                            summary["attributions_migrated"] += 1
+                    if attr_changed:
+                        next_sdata["by_file_id"] = next_by_fid
+
+                legacy_items = next_sdata.get("items")
+                if isinstance(legacy_items, dict):
+                    next_legacy = dict(legacy_items)
+                    leg_changed = False
+                    for old_fid, new_fid in effective_old_to_new.items():
+                        if old_fid in next_legacy:
+                            rec = next_legacy.pop(old_fid)
+                            if isinstance(rec, dict):
+                                rec = {**rec, "drive_account_id": dst_acct}
+                            if new_fid not in next_legacy and rec is not None:
+                                next_legacy[new_fid] = rec
+                            leg_changed = True
+                            summary["attributions_migrated"] += 1
+                    if leg_changed:
+                        next_sdata["items"] = next_legacy
+                        attr_changed = True
+
+            if wf_key_map:
+                for bucket_name in ("by_file_id", "by_relpath", "by_lease_relhash"):
+                    bucket = next_sdata.get(bucket_name)
+                    if not isinstance(bucket, dict):
+                        continue
+                    next_bucket = dict(bucket)
+                    b_changed = False
+                    for bk, bval in bucket.items():
+                        if not isinstance(bval, dict):
+                            continue
+                        new_wk = wf_key_map.get(str(bval.get("workflow_key") or ""))
+                        if not new_wk:
+                            continue
+                        rec_acc = bval.get("drive_account_id")
+                        if rec_acc and str(rec_acc) not in {src_acct, dst_acct}:
+                            continue
+                        next_bucket[bk] = {**bval, "workflow_key": new_wk, "drive_account_id": dst_acct}
+                        b_changed = True
+                    if b_changed:
+                        next_sdata[bucket_name] = next_bucket
+                        attr_changed = True
+
+            if attr_changed:
+                next_sdata["updated_at"] = now_ts
+                srow.data = next_sdata
+                srow.version += 1
+                srow.updated_at = ts_now
+                summary["changed"] = True
+
+        elif sid.startswith("native-workflow-prefs-") and cover_map:
+            items = sdata.get("items") if isinstance(sdata.get("items"), dict) else {}
+            row_changed = False
+            next_items: dict[str, Any] = {}
+            for k, val in items.items():
+                if isinstance(val, dict):
+                    vcopy = dict(val)
+                    cov = vcopy.get("cover_asset_id")
+                    if cov in cover_map:
+                        vcopy["cover_asset_id"] = cover_map[cov]
+                        summary["workflow_covers_updated"] += 1
+                        row_changed = True
+                    if isinstance(vcopy.get("presets"), list):
+                        new_presets = []
+                        for p in vcopy["presets"]:
+                            if isinstance(p, dict) and p.get("cover_asset_id") in cover_map:
+                                new_presets.append({**p, "cover_asset_id": cover_map[p["cover_asset_id"]]})
+                                summary["workflow_covers_updated"] += 1
+                                row_changed = True
+                            else:
+                                new_presets.append(p)
+                        vcopy["presets"] = new_presets
+                    next_items[k] = vcopy
+                else:
+                    next_items[k] = val
+            if row_changed:
+                srow.data = {**sdata, "items": next_items, "updated_at": now_ts}
+                srow.version += 1
+                srow.updated_at = ts_now
+                summary["changed"] = True
+
+    # 4b. Merge source account workflow prefs & API caches into target account without clobbering B's existing entries
+    if migrate_workflow_prefs and src_acct != dst_acct:
+        src_prefs_key = native_workflow_prefs.prefs_settings_key(owner, src_acct)
+        dst_prefs_key = native_workflow_prefs.prefs_settings_key(owner, dst_acct)
+        src_prefs_row = settings_by_id.get(src_prefs_key)
+        if src_prefs_row is not None and isinstance(src_prefs_row.data, dict):
+            src_items = src_prefs_row.data.get("items") if isinstance(src_prefs_row.data.get("items"), dict) else {}
+            src_cats = list(src_prefs_row.data.get("categories") or [])
+            dst_prefs_row = settings_by_id.get(dst_prefs_key)
+            dst_data = dict(dst_prefs_row.data) if (dst_prefs_row is not None and isinstance(dst_prefs_row.data, dict)) else {
+                "schema": native_workflow_prefs.SCHEMA_VERSION,
+                "drive_account_id": dst_acct,
+                "categories": [],
+                "items": {},
+            }
+            dst_items = dict(dst_data.get("items") or {})
+            dst_cats = list(dst_data.get("categories") or [])
+            seen_cats = {c.get("id") if isinstance(c, dict) else c for c in dst_cats}
+            for cat in src_cats:
+                cid = cat.get("id") if isinstance(cat, dict) else cat
+                if cid not in seen_cats:
+                    dst_cats.append(cat)
+                    seen_cats.add(cid)
+            for k, val in src_items.items():
+                target_k = wf_key_map.get(k, k)
+                vcopy = dict(val) if isinstance(val, dict) else val
+                if isinstance(vcopy, dict):
+                    cov = vcopy.get("cover_asset_id")
+                    if cov in cover_map:
+                        vcopy["cover_asset_id"] = cover_map[cov]
+                    bpath = vcopy.get("bound_api_path")
+                    if bpath and ("warmup", bpath) in wf_path_map:
+                        vcopy["bound_api_path"] = wf_path_map[("warmup", bpath)]
+                if target_k in dst_items and isinstance(dst_items[target_k], dict) and isinstance(vcopy, dict):
+                    dst_items[target_k] = _merge_workflow_pref_item(dst_items[target_k], vcopy)
+                else:
+                    dst_items[target_k] = vcopy
+                summary["workflow_prefs_migrated"] += 1
+            dst_data["drive_account_id"] = dst_acct
+            dst_data["categories"] = dst_cats
+            dst_data["items"] = dst_items
+            dst_data["updated_at"] = now_ts
+            if dst_prefs_row is None:
+                session.add(
+                    SettingRow(
+                        id=dst_prefs_key,
+                        owner_id=owner,
+                        data=dst_data,
+                        version=0,
+                        created_at=ts_now,
+                        updated_at=ts_now,
+                    )
+                )
+            else:
+                dst_prefs_row.data = dst_data
+                dst_prefs_row.version += 1
+                dst_prefs_row.updated_at = ts_now
+            summary["changed"] = True
+
+        # Merge API cache (rewriting file_ids to new B file_ids)
+        src_api_key = native_workflow_prefs.api_cache_key(owner, src_acct)
+        dst_api_key = native_workflow_prefs.api_cache_key(owner, dst_acct)
+        src_api_row = settings_by_id.get(src_api_key)
+        if src_api_row is not None and isinstance(src_api_row.data, dict):
+            src_api_items = src_api_row.data.get("items") if isinstance(src_api_row.data.get("items"), dict) else {}
+            dst_api_row = settings_by_id.get(dst_api_key)
+            dst_api_data = dict(dst_api_row.data) if (dst_api_row is not None and isinstance(dst_api_row.data, dict)) else {
+                "drive_account_id": dst_acct,
+                "items": {},
+            }
+            dst_api_items = dict(dst_api_data.get("items") or {})
+            for pkey, entry in src_api_items.items():
+                target_p = wf_path_map.get(("warmup", pkey), pkey)
+                if isinstance(entry, dict):
+                    ecopy = dict(entry)
+                    ecopy["path"] = target_p
+                    old_fid = str(ecopy.get("file_id") or "")
+                    if old_fid in effective_old_to_new:
+                        ecopy["file_id"] = effective_old_to_new[old_fid]
+                    if target_p not in dst_api_items:
+                        dst_api_items[target_p] = ecopy
+                        summary["workflow_api_cache_migrated"] += 1
+            if summary["workflow_api_cache_migrated"] > 0:
+                dst_api_data["drive_account_id"] = dst_acct
+                dst_api_data["items"] = dst_api_items
+                dst_api_data["updated_at"] = now_ts
+                if dst_api_row is None:
+                    session.add(
+                        SettingRow(
+                            id=dst_api_key,
+                            owner_id=owner,
+                            data=dst_api_data,
+                            version=0,
+                            created_at=ts_now,
+                            updated_at=ts_now,
+                        )
+                    )
+                else:
+                    dst_api_row.data = dst_api_data
+                    dst_api_row.version += 1
+                    dst_api_row.updated_at = ts_now
+                summary["changed"] = True
+
+        # Merge captured canvas API cache
+        src_cap_key = native_workflow_prefs.captured_api_cache_key(owner, src_acct)
+        dst_cap_key = native_workflow_prefs.captured_api_cache_key(owner, dst_acct)
+        src_cap_row = settings_by_id.get(src_cap_key)
+        if src_cap_row is not None and isinstance(src_cap_row.data, dict):
+            src_cap_items = src_cap_row.data.get("items") if isinstance(src_cap_row.data.get("items"), dict) else {}
+            dst_cap_row = settings_by_id.get(dst_cap_key)
+            dst_cap_data = dict(dst_cap_row.data) if (dst_cap_row is not None and isinstance(dst_cap_row.data, dict)) else {
+                "drive_account_id": dst_acct,
+                "items": {},
+            }
+            dst_cap_items = dict(dst_cap_data.get("items") or {})
+            for pkey, entry in src_cap_items.items():
+                target_p = wf_path_map.get(("comfy", pkey), pkey)
+                if isinstance(entry, dict) and target_p not in dst_cap_items:
+                    dst_cap_items[target_p] = {**entry, "canvas_path": target_p}
+                    summary["captured_canvas_api_migrated"] += 1
+            if summary["captured_canvas_api_migrated"] > 0:
+                dst_cap_data["drive_account_id"] = dst_acct
+                dst_cap_data["items"] = dst_cap_items
+                dst_cap_data["updated_at"] = now_ts
+                if dst_cap_row is None:
+                    session.add(
+                        SettingRow(
+                            id=dst_cap_key,
+                            owner_id=owner,
+                            data=dst_cap_data,
+                            version=0,
+                            created_at=ts_now,
+                            updated_at=ts_now,
+                        )
+                    )
+                else:
+                    dst_cap_row.data = dst_cap_data
+                    dst_cap_row.version += 1
+                    dst_cap_row.updated_at = ts_now
+                summary["changed"] = True
+
+    # 5. Batch DriveWorkspaceEntryRow upserts under target scope (A's rows remain untouched!)
+    for ws in normalized_ws_entries:
+        ws_row = session.scalar(
+            select(DriveWorkspaceEntryRow).where(
+                DriveWorkspaceEntryRow.owner_id == owner,
+                DriveWorkspaceEntryRow.account_id == ws["account_id"],
+                DriveWorkspaceEntryRow.subdir == ws["subdir"],
+                DriveWorkspaceEntryRow.category == ws["category"],
+                DriveWorkspaceEntryRow.relpath == ws["relpath"],
+            )
+        )
+        if ws_row is None:
+            session.add(
+                DriveWorkspaceEntryRow(
+                    id=uuid.uuid4().hex,
+                    owner_id=owner,
+                    account_id=ws["account_id"],
+                    subdir=ws["subdir"],
+                    category=ws["category"],
+                    relpath=ws["relpath"],
+                    file_id=ws["file_id"],
+                    remote_version=ws["remote_version"],
+                    remote_md5=ws["remote_md5"],
+                    plain_size=ws["plain_size"],
+                    plain_sha256=ws["plain_sha256"],
+                    encrypted=ws["encrypted"],
+                    key_id=ws["key_id"],
+                    supersedes_file_id=ws["supersedes_file_id"],
+                    supersedes_version=ws["supersedes_version"],
+                    state=ws["state"],
+                    conflict_json=ws["conflict_json"],
+                    deleted_at=ws["deleted_at"],
+                    meta_json=ws["meta_json"],
+                    version=0,
+                    created_at=ts_now,
+                    updated_at=ts_now,
+                )
+            )
+        else:
+            for col in (
+                "file_id",
+                "remote_version",
+                "remote_md5",
+                "plain_size",
+                "plain_sha256",
+                "encrypted",
+                "key_id",
+                "supersedes_file_id",
+                "supersedes_version",
+                "state",
+                "conflict_json",
+                "deleted_at",
+                "meta_json",
+            ):
+                setattr(ws_row, col, ws[col])
+            ws_row.version = int(ws_row.version or 0) + 1
+            ws_row.updated_at = ts_now
+        summary["workspace_entries_upserted"] += 1
+        summary["changed"] = True
+
+    # 6. Selected NativeOffloadedOutputRow account updates (never touches unselected rows!)
+    if offloaded_file_ids:
+        selected_off = {str(fid).strip() for fid in offloaded_file_ids if str(fid).strip()}
+        if selected_off:
+            off_rows = session.scalars(
+                select(NativeOffloadedOutputRow).where(
+                    NativeOffloadedOutputRow.owner_id == owner,
+                    NativeOffloadedOutputRow.file_id.in_(sorted(selected_off)),
+                )
+            ).all()
+            for off_row in off_rows:
+                if off_row.account_id not in {src_acct, None, ""}:
+                    continue
+                off_row.account_id = dst_acct
+                off_row.data = {**(off_row.data if isinstance(off_row.data, dict) else {}), "account_id": dst_acct}
+                off_row.version += 1
+                off_row.updated_at = ts_now
+                summary["offloaded_migrated"] += 1
+                summary["changed"] = True
+
+    for del_id in delete_offloaded_row_ids or []:
+        off_row = session.get(NativeOffloadedOutputRow, del_id)
+        if off_row is not None and off_row.owner_id == owner:
+            session.delete(off_row)
+            summary["offloaded_deleted"] += 1
+            summary["changed"] = True
+
+    # 7. Durable DriveOutputLocationRow upserts for both migrated B outputs and retained A outputs
+    all_locations: list[tuple[str, dict[str, Any]]] = []
+    for loc in migrated_output_locations or []:
+        all_locations.append((dst_acct, loc))
+    for loc in retained_output_locations or []:
+        all_locations.append((src_acct, loc))
+
+    for default_acct, loc in all_locations:
+        if not isinstance(loc, dict):
+            continue
+        fid = str(loc.get("file_id") or "").strip()
+        if not fid:
+            continue
+        acct = str(loc.get("account_id") or default_acct).strip()
+        loc_subdir = str(loc.get("subdir") or resolved_subdir).strip()
+        remote_ver = str(loc["remote_version"]) if loc.get("remote_version") is not None else None
+        loc_meta = dict(loc["meta_json"]) if isinstance(loc.get("meta_json"), dict) else {}
+        existing_loc = session.scalar(
+            select(DriveOutputLocationRow).where(
+                DriveOutputLocationRow.owner_id == owner,
+                DriveOutputLocationRow.file_id == fid,
+            )
+        )
+        if existing_loc is None:
+            session.add(
+                DriveOutputLocationRow(
+                    id=output_location_row_id(owner, fid),
+                    owner_id=owner,
+                    file_id=fid,
+                    account_id=acct,
+                    subdir=loc_subdir,
+                    remote_version=remote_ver,
+                    migration_job_id=migration_job_id,
+                    meta_json=loc_meta,
+                    version=0,
+                    created_at=ts_now,
+                    updated_at=ts_now,
+                )
+            )
+        else:
+            existing_loc.account_id = acct
+            existing_loc.subdir = loc_subdir
+            existing_loc.remote_version = remote_ver
+            if migration_job_id:
+                existing_loc.migration_job_id = migration_job_id
+            if loc_meta:
+                existing_loc.meta_json = {**(existing_loc.meta_json or {}), **loc_meta}
+            existing_loc.version += 1
+            existing_loc.updated_at = ts_now
+        summary["output_locations_upserted"] += 1
+        summary["changed"] = True
 
     return summary
 

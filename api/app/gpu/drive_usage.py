@@ -11,7 +11,7 @@ from typing import Any
 
 from app.common import APIError
 
-from .account_health import account_credential, account_error, is_drive_account_usable
+from .account_health import account_credential, account_error, credential_state, is_drive_account_usable
 from .accounts import AccountService
 from .drive import FOLDER_MIME, DriveError, DriveStorage
 from .google import GoogleError
@@ -400,6 +400,77 @@ def resolve_explicit_drive_account(
     if default_id is None and default_alias is None:
         return None, None, {"connected": False}
     return default_id, default_alias, {"recommended": True}
+
+
+def resolve_physical_drive_account(
+    repo,
+    owner_id: str,
+    account_id: str | None,
+) -> tuple[str, str, dict[str, Any]]:
+    """Strictly resolve a physical Drive storage account using ONLY its own Drive credentials.
+
+    Never follows ``drive_account_id`` delegation, never falls back to a recommended account,
+    never accepts anonymous/legacy ``default`` slots, and never borrows unscoped legacy credentials.
+    """
+    owner = str(owner_id or "").strip()
+    if not owner:
+        raise APIError("VALIDATION_ERROR", "owner_id 不能为空", 422)
+    if not isinstance(account_id, str) or not account_id.strip():
+        raise APIError("DRIVE_ACCOUNT_REQUIRED", "必须明确指定物理 Google Drive 账号 ID", 422)
+    requested_id = account_id.strip()
+    if requested_id == "default":
+        raise APIError("DRIVE_ACCOUNT_NOT_FOUND", "物理 Drive 访问禁止使用匿名 default 槽位，请指定具体账号 ID", 422)
+
+    raw_row = repo.get("accounts", requested_id, owner)
+    if raw_row is None:
+        raise APIError("DRIVE_ACCOUNT_NOT_FOUND", "指定的物理 Google Drive 账号不存在或不属于当前用户", 422)
+
+    if raw_row.get("archived"):
+        raise account_error("ACCOUNT_ARCHIVED")
+    if raw_row.get("enabled") is False or raw_row.get("disabled"):
+        raise account_error("ACCOUNT_DISABLED")
+
+    credentials = repo.list("credentials", owner)
+    own_cred = next(
+        (
+            row
+            for row in credentials
+            if row.get("purpose") == "drive"
+            and row.get("provider", "google") == "google"
+            and not row.get("revoked")
+            and row.get("account_id") == requested_id
+        ),
+        None,
+    )
+    state, subreason = credential_state("drive", own_cred)
+    if state != "healthy":
+        code = {
+            "client_misconfigured": "OAUTH_CLIENT_MISCONFIGURED",
+            "reauth_required": "DRIVE_ACCOUNT_REAUTH_REQUIRED",
+        }.get(state, "DRIVE_ACCOUNT_NOT_CONNECTED")
+        raise account_error(code)
+
+    delegated = raw_row.get("drive_account_id")
+    delegated_to = (
+        delegated.strip()
+        if isinstance(delegated, str) and delegated.strip() and delegated.strip() != requested_id
+        else None
+    )
+    oauth_config_id = str(
+        (own_cred or {}).get("oauth_config_id")
+        or (own_cred or {}).get("client_id")
+        or "default"
+    ).strip()
+    alias = str(raw_row.get("alias") or requested_id)
+    return requested_id, alias, {
+        "physical_account_id": requested_id,
+        "requested_account_id": requested_id,
+        "delegated_to": delegated_to,
+        "credential_id": (own_cred or {}).get("id"),
+        "oauth_config_id": oauth_config_id,
+        "auth_state": state,
+        "auth_subreason": subreason,
+    }
 
 
 def _pick_recommended_drive_account(

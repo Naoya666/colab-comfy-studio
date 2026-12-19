@@ -20,6 +20,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     String,
@@ -313,6 +314,283 @@ class DriveWorkspaceEntryRow(Base):
         Index("ix_drive_ws_entries_scope_file", "owner_id", "account_id", "subdir", "file_id"),
         Index("ix_drive_ws_entries_scope_state", "owner_id", "account_id", "subdir", "state"),
         Index("ix_drive_ws_entries_scope_key_id", "owner_id", "account_id", "subdir", "key_id"),
+    )
+
+
+class DriveAccountMigrationPreviewRow(Base):
+    """Immutable server-side preview snapshot for cross-account Google Drive migration."""
+
+    __tablename__ = "drive_account_migration_previews"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    snapshot_digest: Mapped[str] = mapped_column(String(128), nullable=False)
+    scope_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    options_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    report_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    state: Mapped[str] = mapped_column(String(32), default="ready", server_default="ready", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index("ix_drive_acct_mig_previews_owner_kind_created", "owner_id", "kind", "created_at"),
+        Index("ix_drive_acct_mig_previews_owner_expires", "owner_id", "expires_at"),
+        Index("ix_drive_acct_mig_previews_job_id", "job_id"),
+    )
+
+
+class DriveAccountMigrationJobRow(Base):
+    """Cross-account Google Drive migration job with lease epoch fencing and cutover commit proof."""
+
+    __tablename__ = "drive_account_migration_jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    preview_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_previews.id"), nullable=False
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_account_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    target_account_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    subdir: Mapped[str] = mapped_column(String(256), nullable=False)
+    source_identity_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    target_identity_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    topology_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    options_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    progress_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    key_prep_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    publish_guard_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    cutover_summary_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    cutover_committed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    validation_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    finalization_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    phase_mode: Mapped[str] = mapped_column(String(32), default="standard", server_default="standard", nullable=False)
+    paused_from_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    state: Mapped[str] = mapped_column(String(32), default="queued", server_default="queued", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    lease_epoch: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    lease_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index(
+            "uq_drive_acct_mig_jobs_owner_idempotency",
+            "owner_id",
+            "idempotency_key",
+            unique=True,
+        ),
+        Index("uq_drive_acct_mig_jobs_preview_id", "preview_id", unique=True),
+        Index("ix_drive_acct_mig_jobs_owner_state", "owner_id", "state"),
+        Index("ix_drive_acct_mig_jobs_state_lease", "state", "lease_until"),
+        Index("ix_drive_acct_mig_jobs_owner_created", "owner_id", "created_at"),
+    )
+
+
+class DriveAccountMigrationItemRow(Base):
+    """Per-file frozen manifest row written at preview time and progressed via checkpoints."""
+
+    __tablename__ = "drive_account_migration_items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    preview_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_previews.id"), nullable=False
+    )
+    job_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_jobs.id"), nullable=True
+    )
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    old_file_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    bucket: Mapped[str] = mapped_column(String(64), nullable=False)
+    category: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    group_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_parent_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    source_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_relpath: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_revision: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    source_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source_key_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_encrypted: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    target_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    new_file_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    target_parent_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    target_parent_chain_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    target_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    target_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    target_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    target_key_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    plain_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    plain_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    target_origin: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    effective_transport: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    checkpoint: Mapped[str] = mapped_column(String(32), default="pending", server_default="pending", nullable=False)
+    state: Mapped[str] = mapped_column(String(32), default="pending", server_default="pending", nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    cleanup_eligible: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    publish_evidence_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    trash_evidence_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    meta_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index("uq_drive_acct_mig_items_preview_old_file", "preview_id", "old_file_id", unique=True),
+        Index("ix_drive_acct_mig_items_job_bucket_ckpt", "job_id", "bucket", "checkpoint"),
+        Index("ix_drive_acct_mig_items_job_state", "job_id", "state"),
+        Index("ix_drive_acct_mig_items_old_file_id", "old_file_id"),
+        Index("ix_drive_acct_mig_items_new_file_id", "new_file_id"),
+    )
+
+
+class DriveAccountMigrationRefRow(Base):
+    """Business reference and dependency mapping row bound to a migration preview and job."""
+
+    __tablename__ = "drive_account_migration_refs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    preview_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_previews.id"), nullable=False
+    )
+    job_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_jobs.id"), nullable=True
+    )
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    item_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_items.id"), nullable=True
+    )
+    entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    role: Mapped[str] = mapped_column(String(64), nullable=False)
+    group_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    expected_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    mapping_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index(
+            "uq_drive_acct_mig_refs_preview_entity",
+            "preview_id",
+            "entity_type",
+            "entity_id",
+            "role",
+            unique=True,
+        ),
+        Index("ix_drive_acct_mig_refs_job_entity", "job_id", "entity_type"),
+        Index("ix_drive_acct_mig_refs_item_id", "item_id"),
+    )
+
+
+class DriveAccountMigrationAttemptRow(Base):
+    """Per-attempt upload session and staging ledger for idempotent Drive writes.
+
+    Note: ``upload_session_ref`` MUST store only ``encrypt_secret(...)`` ciphertext
+    and MUST NEVER be returned in any API response.
+    """
+
+    __tablename__ = "drive_account_migration_attempts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    item_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_items.id"), nullable=False
+    )
+    job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_jobs.id"), nullable=False
+    )
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    lease_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    new_file_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    target_digest: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    target_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    staged_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    upload_session_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confirmed_offset: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0", nullable=False)
+    state: Mapped[str] = mapped_column(String(32), default="active", server_default="active", nullable=False)
+    meta_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index("uq_drive_acct_mig_attempts_item_attempt", "item_id", "attempt", unique=True),
+        Index("ix_drive_acct_mig_attempts_job_state", "job_id", "state"),
+        Index("ix_drive_acct_mig_attempts_new_file_id", "new_file_id"),
+    )
+
+
+class DriveAccountMigrationGuardRow(Base):
+    """Owner-level cross-process mutex and restart-safe publish protection guard."""
+
+    __tablename__ = "drive_account_migration_guards"
+
+    owner_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    job_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_jobs.id"), nullable=False
+    )
+    source_account_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    target_account_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    subdir: Mapped[str] = mapped_column(String(256), nullable=False)
+    guard_phase: Mapped[str] = mapped_column(String(32), nullable=False)
+    publish_scope_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index("uq_drive_acct_mig_guards_job_id", "job_id", unique=True),
+    )
+
+
+class DriveAccountMigrationCommandRow(Base):
+    """Idempotency ledger for side-effecting cross-account migration commands."""
+
+    __tablename__ = "drive_account_migration_commands"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    job_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("drive_account_migration_jobs.id"), nullable=True
+    )
+    state: Mapped[str] = mapped_column(String(32), default="in_progress", server_default="in_progress", nullable=False)
+    result_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index(
+            "uq_drive_acct_mig_commands_owner_key",
+            "owner_id",
+            "idempotency_key",
+            unique=True,
+        ),
+        Index("ix_drive_acct_mig_commands_job_id", "job_id"),
+    )
+
+
+class DriveOutputLocationRow(Base):
+    """Durable physical-drive location index for both migrated and retained outputs."""
+
+    __tablename__ = "drive_output_locations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    file_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    account_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    subdir: Mapped[str] = mapped_column(String(256), nullable=False)
+    remote_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    migration_job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    meta_json: Mapped[dict | None] = mapped_column(JSON, default=dict, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+    __table_args__ = (
+        Index("uq_drive_output_locations_owner_file", "owner_id", "file_id", unique=True),
+        Index("ix_drive_output_locations_owner_acct_subdir", "owner_id", "account_id", "subdir"),
     )
 
 

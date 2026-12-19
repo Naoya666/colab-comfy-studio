@@ -30,6 +30,7 @@ from .compute_routes import _require_account
 from .compute_routes import router as compute_router
 from .config import settings
 from .db import Store
+from .drive_account_migration_routes import router as drive_account_migration_router
 from .drive_encryption_routes import router as drive_encryption_router
 from .drive_storage_routes import router as drive_storage_router
 from .gpu.compute import GpuConfig, MockColabProvider
@@ -844,6 +845,7 @@ app.include_router(reverse_router)
 app.include_router(reverse_hf_settings_router)
 app.include_router(oauth_config_router)
 app.include_router(model_library_router)
+app.include_router(drive_account_migration_router)
 app.include_router(drive_encryption_router)
 app.include_router(drive_storage_router)
 app.include_router(local_storage_router)

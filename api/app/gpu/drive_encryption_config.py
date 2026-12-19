@@ -286,6 +286,16 @@ def check_scope_idle(repo: Repository, scope: VaultScope) -> tuple[bool, str | N
                 "当前存在进行中的 Drive 存储清理任务，请待完成后再修改加密配置",
             )
 
+    from .drive_account_migration import get_active_migration_guard
+
+    acct_mig_guard = get_active_migration_guard(store, owner_id)
+    if acct_mig_guard is not None:
+        return (
+            False,
+            "ACCOUNT_MIGRATION_IN_PROGRESS",
+            f"当前存在未结束的跨账号 Drive 迁移作业（{acct_mig_guard['job_id']}，阶段：{acct_mig_guard['guard_phase']}），请先完成或取消后再修改加密配置",
+        )
+
     return True, None, None
 
 

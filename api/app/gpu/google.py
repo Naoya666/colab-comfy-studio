@@ -284,12 +284,16 @@ class GoogleService:
         client: httpx.Client | None = None,
         clock=_now,
         state_ttl_seconds: int = 600,
+        strict_physical: bool = False,
     ):
         self.store = store
         self.owner_id = owner_id
         # None is the legacy single-account slot. Explicit account ids never
         # fall back to that slot or to another account.
-        self.account_id = account_id
+        if strict_physical and (not isinstance(account_id, str) or not account_id.strip()):
+            raise GoogleOAuthError("物理 Drive 访问必须指定有效的本地账号 ID")
+        self.account_id = account_id.strip() if strict_physical and isinstance(account_id, str) else account_id
+        self.strict_physical = bool(strict_physical)
         self._client = client
         self._owns_client = False
         self.clock = clock
@@ -318,6 +322,8 @@ class GoogleService:
     def _account_matches(self, row: dict, account_id: str | None = None) -> bool:
         account = self.account_id if account_id is None else account_id
         row_account = row.get("account_id")
+        if self.strict_physical:
+            return isinstance(account, str) and bool(account) and row_account == account
         owner = row.get("owner_id") or self.owner_id
         legacy_default = owner and self._legacy_default_id(owner)
         if account is None:

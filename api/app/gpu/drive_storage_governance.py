@@ -1165,6 +1165,8 @@ def preview_cleanup(
     delete_mode: str = "trash",
     params: dict[str, Any] | None = None,
     drive: DriveStorage | None = None,
+    physical_account: bool = False,
+    migration_job_id: str | None = None,
 ) -> dict[str, Any]:
     """Build and persist a strongly-bound preview_id freezing account, root, action, mode, and exact candidates."""
     params = dict(params or {})
@@ -1173,7 +1175,29 @@ def preview_cleanup(
     if delete_mode not in VALID_DELETE_MODES:
         raise APIError("VALIDATION_ERROR", "delete_mode 必须为 trash 或 permanent", 422)
 
-    if drive is not None:
+    store = _store_of(repo)
+    owns_physical_drive = False
+    scoped_mig_job_id = str(migration_job_id or "").strip() or None
+    if scoped_mig_job_id is not None:
+        if action != "trash_delete":
+            raise APIError(
+                "TRASH_SCOPE_RESTRICTED",
+                "按迁移作业限域的永久删除仅允许使用 trash_delete，禁止 trash_empty 或其他动作",
+                409,
+            )
+        physical_account = True
+
+    if physical_account:
+        resolved_account_id, account_alias, _ = drive_usage.resolve_physical_drive_account(
+            repo, owner_id, account_id
+        )
+        if drive is not None:
+            if str(getattr(drive, "account_id", "") or "") != resolved_account_id:
+                raise APIError("PHYSICAL_ACCOUNT_CHANGED", "物理 Drive 客户端与目标源账号不匹配", 409)
+        else:
+            drive = DriveStorage.for_physical_account(repo, owner_id, resolved_account_id)
+            owns_physical_drive = True
+    elif drive is not None:
         resolved_account_id = drive.account_id
         account_alias = resolved_account_id or "默认 Drive 账号"
     else:
@@ -1183,13 +1207,38 @@ def preview_cleanup(
         if resolved_account_id is None and account_alias is None:
             raise APIError("DRIVE_ACCOUNT_NOT_CONNECTED", "尚未连接 Google Drive 账号", 409)
 
-    store = _store_of(repo)
+    from . import drive_account_migration
+
+    if scoped_mig_job_id is None:
+        drive_account_migration.assert_no_active_account_migration(
+            store, owner_id, account_id=resolved_account_id, operation="governance_cleanup"
+        )
+    else:
+        approved_mig_items = drive_account_migration.validate_migration_source_trash_candidates(
+            store,
+            owner_id,
+            job_id=scoped_mig_job_id,
+            requested_file_ids=params.get("file_ids"),
+        )
+        for item in approved_mig_items:
+            if item["source_account_id"] != resolved_account_id:
+                raise APIError(
+                    "TRASH_SCOPE_RESTRICTED",
+                    "请求清理的物理账号与迁移作业记录的源账号不一致，已拒绝",
+                    409,
+                )
+        params["file_ids"] = [item["old_file_id"] for item in approved_mig_items]
+
     _sweep_expired_previews(store, owner_id)
 
     candidates: list[dict[str, Any]] = []
     warnings: list[str] = []
     protected_skipped_count = 0
     extra_meta: dict[str, Any] = {}
+    if physical_account:
+        extra_meta["physical_account"] = True
+    if scoped_mig_job_id is not None:
+        extra_meta["migration_job_id"] = scoped_mig_job_id
     owner_folder_id: str | None = None
 
     resolved_subdir = native_drive_subdir()
@@ -1660,6 +1709,8 @@ def preview_cleanup(
         ],
         **extra_meta,
     }
+    if owns_physical_drive and drive is not None and getattr(drive, "_owns_client", False):
+        drive.client.close()
     return response_payload
 
 
@@ -2339,11 +2390,22 @@ def execute_cleanup(
                     raise APIError("PREVIEW_EXPIRED", "预演已过期（超过 10 分钟），请重新预演以核验最新状态", 409)
 
                 resolved_account_id = preview_row.account_id
+                pdata = dict(preview_row.data or {})
+                is_physical_preview = bool(pdata.get("physical_account"))
+                mig_job_id = pdata.get("migration_job_id")
+                if not mig_job_id:
+                    from . import drive_account_migration
+
+                    drive_account_migration.assert_no_active_account_migration(
+                        store, owner_id, account_id=resolved_account_id, operation="governance_cleanup"
+                    )
                 # Re-verify strict account usability before consuming preview (no silent fallback)
                 if drive is None and resolved_account_id:
-                    drive_usage.resolve_explicit_drive_account(repo, owner_id, resolved_account_id)
+                    if is_physical_preview:
+                        drive_usage.resolve_physical_drive_account(repo, owner_id, resolved_account_id)
+                    else:
+                        drive_usage.resolve_explicit_drive_account(repo, owner_id, resolved_account_id)
 
-                pdata = dict(preview_row.data or {})
                 action = str(pdata.get("action") or "")
                 delete_mode = str(pdata.get("delete_mode") or "trash")
                 candidates = list(pdata.get("candidates") or [])

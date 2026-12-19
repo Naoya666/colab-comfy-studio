@@ -129,6 +129,14 @@ class ModelLibrary:
                 if session_count > 0:
                     raise ModelError(f"已有 {session_count} 个活跃的原生 Fizgig 会话绑定当前 Drive，不能直接切换存储账号")
                 from .account_lifecycle import _find_active_drive_encryption_protections
+                from .drive_account_migration import assert_no_active_account_migration
+
+                try:
+                    assert_no_active_account_migration(
+                        self.repo.store, self.owner, account_id=resolved, operation="account_mutation"
+                    )
+                except Exception as exc:
+                    raise ModelError(getattr(exc, "message", str(exc))) from exc
 
                 old_acct = old.get("account_id") or AccountService.default_account_id(self.owner)
                 if old_acct:

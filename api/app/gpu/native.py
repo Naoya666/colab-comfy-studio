@@ -418,6 +418,14 @@ def workspace_offline_status(repo, owner: str = "owner", now: float | None = Non
     plan = recovery.active_plan(repo, owner, pool="native")
     if plan:
         return False, "当前原生 ComfyUI 正在自动恢复中（等待重新拉起实例），请等待恢复完成或先取消自动恢复后再执行离线修改"
+    if hasattr(repo, "store"):
+        from .drive_account_migration import get_active_migration_guard
+
+        acct_mig_guard = get_active_migration_guard(repo.store, owner)
+        if acct_mig_guard is not None and acct_mig_guard.get("guard_phase") != "paused":
+            return False, (
+                f"当前存在进行中的跨账号 Drive 迁移作业（{acct_mig_guard['job_id']}，阶段：{acct_mig_guard['guard_phase']}），禁止执行离线修改"
+            )
     return True, None
 
 

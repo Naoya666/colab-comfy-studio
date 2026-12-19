@@ -6,7 +6,14 @@ import time
 
 from sqlalchemy import func, select
 
-from app.db import DriveEncryptionJobRow, SettingRow, utc_isoformat, utcnow
+from app.db import (
+    DriveAccountMigrationGuardRow,
+    DriveCleanupJobRow,
+    DriveEncryptionJobRow,
+    SettingRow,
+    utc_isoformat,
+    utcnow,
+)
 from app.errors import APIError
 
 from .account_health import (
@@ -287,6 +294,22 @@ def _inventory(session, owner, account_id, accounts):
             "blocking": True,
             "block_reason": f"该 Drive 账号{'且'.join(enc_reasons)}，请先完成或取消迁移任务并关闭客户端加密后再归档、断开或切换账号",
         })
+    acct_mig_guard = session.get(DriveAccountMigrationGuardRow, owner)
+    if acct_mig_guard is not None and account_id in {
+        acct_mig_guard.source_account_id,
+        acct_mig_guard.target_account_id,
+    }:
+        bindings.append({
+            "kind": "drive_account_migration",
+            "label": "跨账号 Drive 迁移保护",
+            "storage": "drive_account_migration_guards",
+            "record_id": str(acct_mig_guard.job_id),
+            "purpose": "drive",
+            "guard_phase": str(acct_mig_guard.guard_phase),
+            "supports_auto_pool": False,
+            "blocking": True,
+            "block_reason": f"当前存在未结束的跨账号 Drive 迁移作业（{acct_mig_guard.job_id}，阶段：{acct_mig_guard.guard_phase}），禁止修改、切换或归档相关账号",
+        })
     dependents = [
         {"account_id": row.id, "alias": (row.data or {}).get("alias") or row.id}
         for row in accounts.values()
@@ -335,6 +358,13 @@ def protect_encryption_account_mutation(service, account_id: str) -> None:
     repo, owner = service.repo, service.owner_id
     with repo.store.db_lock(), repo.store.Session() as session:
         enc_subdirs, enc_jobs = _find_active_drive_encryption_protections(session, owner, account_id)
+        acct_mig_guard = session.get(DriveAccountMigrationGuardRow, owner)
+    if acct_mig_guard is not None:
+        raise APIError(
+            "ACCOUNT_MIGRATION_IN_PROGRESS",
+            f"当前存在未结束的跨账号 Drive 迁移作业（{acct_mig_guard.job_id}），禁止修改账号委托或停用相关账号",
+            409,
+        )
     if enc_subdirs or enc_jobs:
         parts: list[str] = []
         if enc_subdirs:
@@ -350,6 +380,9 @@ def protect_encryption_account_mutation(service, account_id: str) -> None:
 
 def _check_drive_encryption(inventory):
     for item in inventory["bindings"]:
+        if item["kind"] == "drive_account_migration" and item.get("blocking"):
+            reason = item.get("block_reason") or "当前存在未结束的跨账号 Drive 迁移作业，禁止修改或归档账号"
+            raise APIError("ACCOUNT_MIGRATION_IN_PROGRESS", reason, 409)
         if item["kind"] == "drive_encryption" and item.get("blocking"):
             reason = item.get("block_reason") or "该 Drive 账号存在活动客户端加密配置或迁移任务，禁止静默归档或切换"
             raise APIError("DRIVE_ENCRYPTION_ACCOUNT_IN_USE", reason, 409)
@@ -570,3 +603,236 @@ def change(service, account_id, action, body, key=None):
             if google.revoke_credential(data):
                 confirm_remote_revoke(repo, owner, ident, version, "archived_remote_confirmed")
     return result
+
+
+def validate_cross_account_cutover_in_tx(
+    session,
+    owner: str,
+    *,
+    source_account_id: str,
+    target_account_id: str,
+    subdir: str,
+    rebind_account_ids: list[str] | set[str] | None = None,
+    switch_default_storage: bool = False,
+    covered_model_ids: set[str] | None = None,
+    retained_model_ids: set[str] | None = None,
+    covered_dataset_ids: set[str] | None = None,
+    retained_dataset_ids: set[str] | None = None,
+    expected_default_storage_account_id: str | None = None,
+) -> dict:
+    """Migration-internal validation executed inside the single cross-account cutover transaction.
+
+    Normal account/storage mutation endpoints continue enforcing ``protect_encryption_account_mutation``
+    and ``_check_library``. Only ``execute_cross_account_cutover`` may invoke this validator,
+    which checks all encrypted subdirs, active jobs/instances/leases/cleanups, models, datasets,
+    training runs, Fizgig sessions, and delegation topology before any rebind or storage switch.
+    """
+    accounts = _accounts(session, owner)
+    src_row = accounts.get(source_account_id)
+    dst_row = accounts.get(target_account_id)
+    if src_row is None or dst_row is None:
+        raise APIError("DRIVE_ACCOUNT_NOT_FOUND", "源或目标 Google Drive 账号不存在", 409)
+    if source_account_id == target_account_id:
+        raise APIError("VALIDATION_ERROR", "源账号与目标账号不能相同", 422)
+
+    src_data = src_row.data or {}
+    dst_data = dst_row.data or {}
+    if src_data.get("archived") or src_data.get("enabled") is False or src_data.get("disabled"):
+        raise APIError("DEPENDENCY_BLOCKED", "源账号已停用或归档，无法执行切流", 409)
+    if dst_data.get("archived") or dst_data.get("enabled") is False or dst_data.get("disabled"):
+        raise APIError("DEPENDENCY_BLOCKED", "目标账号已停用或归档，无法执行切流", 409)
+    dst_delegated = str(dst_data.get("drive_account_id") or "").strip()
+    if dst_delegated and dst_delegated != target_account_id:
+        raise APIError(
+            "DEPENDENCY_BLOCKED",
+            "目标账号 B 已委托到其他 Drive 账号，禁止链式委托或环状绑定",
+            409,
+        )
+
+    # Active single-account encryption jobs on A or B must block cutover
+    for acct_id in (source_account_id, target_account_id):
+        enc_subdirs, enc_jobs = _find_active_drive_encryption_protections(session, owner, acct_id)
+        if enc_jobs:
+            raise APIError(
+                "DEPENDENCY_BLOCKED",
+                f"账号 {acct_id} 存在未结束的同账号加密迁移任务，禁止跨账号切流",
+                409,
+            )
+        if acct_id == source_account_id:
+            other_enc_subdirs = [sd for sd in enc_subdirs if sd != subdir]
+            if other_enc_subdirs and (source_account_id in (rebind_account_ids or ()) or switch_default_storage):
+                raise APIError(
+                    "DEPENDENCY_BLOCKED",
+                    f"源账号在当前目录之外仍有已启用客户端加密的子目录（{'、'.join(other_enc_subdirs)}），无法安全改绑或切换默认盘",
+                    409,
+                )
+
+    # Active Drive cleanup jobs on owner must block cutover
+    active_cleanup = session.scalar(
+        select(DriveCleanupJobRow)
+        .where(
+            DriveCleanupJobRow.owner_id == owner,
+            DriveCleanupJobRow.state.in_(("queued", "running", "reconciling", "needs_reconcile")),
+        )
+        .limit(1)
+    )
+    if active_cleanup is not None:
+        raise APIError("DEPENDENCY_BLOCKED", "存在进行中的存储治理清理任务，禁止切流", 409)
+
+    rebind_list = list(dict.fromkeys(str(aid).strip() for aid in (rebind_account_ids or []) if str(aid).strip()))
+    involved_accounts = set(rebind_list) | {source_account_id, target_account_id}
+
+    # Verify every account to be rebound is valid and currently points to A (or is A itself); never touch C!
+    for aid in rebind_list:
+        row = accounts.get(aid)
+        if row is None:
+            raise APIError("DEPENDENCY_BLOCKED", f"待改绑算力账号 {aid} 不存在", 409)
+        adata = row.data or {}
+        if adata.get("archived"):
+            raise APIError("DEPENDENCY_BLOCKED", f"待改绑算力账号 {aid} 已归档", 409)
+        if aid == target_account_id:
+            raise APIError("DEPENDENCY_BLOCKED", "目标账号 B 不能被改绑为委托指向自身", 409)
+        cur_deleg = str(adata.get("drive_account_id") or "").strip() or None
+        if aid == source_account_id:
+            if cur_deleg is not None and cur_deleg != source_account_id:
+                raise APIError(
+                    "DEPENDENCY_BLOCKED",
+                    f"源账号 A 当前已委托至 {cur_deleg}，与预演拓扑不符",
+                    409,
+                )
+        else:
+            if cur_deleg != source_account_id:
+                raise APIError(
+                    "DEPENDENCY_BLOCKED",
+                    f"算力账号 {aid} 当前委托指向 {cur_deleg or '自身'} 而非源账号 A，拒绝修改未确认拓扑",
+                    409,
+                )
+
+    # Check active instances and leases on involved accounts
+    active_inst = session.scalar(
+        select(GpuInstanceRow)
+        .where(
+            GpuInstanceRow.owner_id == owner,
+            GpuInstanceRow.account_id.in_(sorted(involved_accounts)),
+            GpuInstanceRow.state.not_in(("deleted", "released")),
+        )
+        .limit(1)
+    )
+    if active_inst is not None:
+        raise APIError("DEPENDENCY_BLOCKED", "存在活跃或未释放的 GPU 实例，禁止切流", 409)
+
+    active_lease = session.scalar(
+        select(GpuLeaseRow)
+        .where(
+            GpuLeaseRow.owner_id == owner,
+            GpuLeaseRow.account_id.in_(sorted(involved_accounts)),
+            GpuLeaseRow.state.not_in(("deleted", "released", "expired", "failed")),
+        )
+        .limit(1)
+    )
+    if active_lease is not None:
+        raise APIError("DEPENDENCY_BLOCKED", "存在活跃或未释放的计算租约，禁止切流", 409)
+
+    # Check default storage topology and uncovered models/datasets/training/Fizgig dependencies
+    storage_ident = hashlib.sha256(f"model-storage:{owner}".encode()).hexdigest()
+    storage_row = _owned(session, GpuFileRow, owner, storage_ident)
+    current_storage_id = ((storage_row.data or {}).get("account_id") if storage_row else None) or AccountService.default_account_id(owner)
+    if switch_default_storage:
+        if expected_default_storage_account_id is not None and current_storage_id != expected_default_storage_account_id:
+            raise APIError(
+                "DEPENDENCY_BLOCKED",
+                f"默认存储账号已变更为 {current_storage_id}，与预演值 {expected_default_storage_account_id} 不符",
+                409,
+            )
+        if current_storage_id != source_account_id:
+            raise APIError(
+                "DEPENDENCY_BLOCKED",
+                f"默认存储当前指向 {current_storage_id} 而非源账号 A，禁止静默修改第三账号默认存储",
+                409,
+            )
+
+    # Check models on A
+    covered_models = covered_model_ids or set()
+    retained_models = retained_model_ids or set()
+    all_models = session.scalars(select(ModelLibraryRow).where(ModelLibraryRow.owner_id == owner)).all()
+    uncovered_models = []
+    for mrow in all_models:
+        mdata = mrow.data or {}
+        m_acct = mdata.get("account_id") or mdata.get("drive_account_id") or current_storage_id
+        if m_acct == source_account_id and mrow.id not in covered_models and mrow.id not in retained_models:
+            uncovered_models.append(mrow.id)
+    if uncovered_models and (switch_default_storage or source_account_id in rebind_list):
+        raise APIError(
+            "DEPENDENCY_BLOCKED",
+            f"源账号仍有 {len(uncovered_models)} 项未覆盖的模型库索引，请先纳入迁移或显式保留后再切流",
+            409,
+        )
+
+    # Check active datasets on A
+    covered_ds = covered_dataset_ids or set()
+    retained_ds = retained_dataset_ids or set()
+    active_datasets = session.scalars(
+        select(TrainDatasetRow).where(
+            TrainDatasetRow.owner_id == owner,
+            TrainDatasetRow.state != "deleted",
+        )
+    ).all()
+    uncovered_datasets = [
+        ds.id
+        for ds in active_datasets
+        if ((ds.data or {}).get("drive_account_id") or current_storage_id) == source_account_id
+        and ds.id not in covered_ds
+        and ds.id not in retained_ds
+    ]
+    if uncovered_datasets and (switch_default_storage or source_account_id in rebind_list):
+        raise APIError(
+            "DEPENDENCY_BLOCKED",
+            f"源账号仍有 {len(uncovered_datasets)} 个未覆盖的炼丹数据集，请先纳入迁移或显式保留后再切流",
+            409,
+        )
+
+    # Check uncleaned train runs & active Fizgig sessions on A
+    uncleaned_runs = [
+        run.id
+        for run in session.scalars(
+            select(TrainRunRow).where(
+                TrainRunRow.owner_id == owner,
+                TrainRunRow.state != "deleted",
+            )
+        ).all()
+        if is_uncleaned_train_run_row(run)
+        and ((run.data or {}).get("drive_account_id") or current_storage_id) == source_account_id
+    ]
+    if uncleaned_runs and (switch_default_storage or source_account_id in rebind_list):
+        raise APIError(
+            "DEPENDENCY_BLOCKED",
+            f"源账号仍有 {len(uncleaned_runs)} 条未清理的炼丹记录，禁止切流",
+            409,
+        )
+
+    active_fizgig = [
+        sess.id
+        for sess in session.scalars(
+            select(FizgigSessionRow).where(
+                FizgigSessionRow.owner_id == owner,
+                FizgigSessionRow.state.in_(tuple(ACTIVE_FIZGIG_SESSION_STATES)),
+            )
+        ).all()
+        if ((sess.data or {}).get("drive_account_id") or current_storage_id) == source_account_id
+    ]
+    if active_fizgig:
+        raise APIError(
+            "DEPENDENCY_BLOCKED",
+            f"源账号仍有 {len(active_fizgig)} 个活跃的原生 Fizgig 会话，禁止切流",
+            409,
+        )
+
+    return {
+        "source_row": src_row,
+        "target_row": dst_row,
+        "accounts": accounts,
+        "storage_row": storage_row,
+        "storage_ident": storage_ident,
+        "current_storage_id": current_storage_id,
+        "rebind_account_ids": rebind_list,
+    }

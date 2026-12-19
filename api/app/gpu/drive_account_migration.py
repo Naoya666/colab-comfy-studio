@@ -1,0 +1,2638 @@
+"""Cross-account Google Drive migration foundation: physical identity, preview persistence,
+owner-level concurrency guards, lease epoch fencing, and single-transaction atomic cutover.
+
+Specification: ``docs/specs/GOOGLE_DRIVE_CROSS_ACCOUNT_MIGRATION.md``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+
+from app.config import settings as app_settings
+from app.db import (
+    DriveAccountMigrationCommandRow,
+    DriveAccountMigrationGuardRow,
+    DriveAccountMigrationItemRow,
+    DriveAccountMigrationJobRow,
+    DriveAccountMigrationPreviewRow,
+    DriveAccountMigrationRefRow,
+    SettingRow,
+    Store,
+    utc_isoformat,
+    utcnow,
+)
+from app.errors import APIError
+
+from . import account_lifecycle, drive_encryption_config, drive_outputs_governance, drive_usage
+from .accounts import AccountService
+from .credential_lifecycle import invalidate_drive_caches, patch_row
+from .drive import FOLDER_MIME, DriveError, DriveStorage
+from .drive_crypto import DRIVE_ENCRYPTED_EXT
+from .drive_encryption_migration import estimate_encrypted_container_size_conservative
+from .drive_vault import DriveVaultStore, VaultScope
+from .model_library import ModelLibrary
+from .native_drive_scope import native_drive_subdir
+from .repository import GpuFileRow, ModelLibraryRow, Repository
+from .train_repository import (
+    TrainDatasetItemRow,
+    TrainDatasetRow,
+)
+
+# ---------------------------------------------------------------------------
+# Phase Gating & Constants (§7, §8)
+# ---------------------------------------------------------------------------
+
+MIGRATION_STAGE_ENV = "DRIVE_ACCOUNT_MIGRATION_STAGE"
+DEFAULT_MIGRATION_STAGE = "phase0"
+STAGING_RESERVED_DIR = "_migration_staging"
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
+
+DEFAULT_PREVIEW_TTL_SECONDS = 900  # 15 minutes (§6.1)
+MIN_QUOTA_HEADROOM_BYTES = 256 * 1024 * 1024  # 256 MiB (§6.1)
+DEFAULT_MAX_ENUM_PAGES = 500
+DEFAULT_LEASE_TTL_SECONDS = 120
+
+VALID_ENCRYPTION_MODES = frozenset({"preserve", "encrypt_plaintext_only", "reencrypt_all"})
+VALID_TRANSPORTS = frozenset({"local", "colab_cpu"})
+VALID_SOURCE_DISPOSITIONS = frozenset({"keep", "trash_after_verify"})
+VALID_OUTPUTS_FILTERS = frozenset({"all", "favorites", "none"})
+VALID_MODELS_WITH_SOURCE_POLICIES = frozenset({"convert_to_remote_only", "copy_files", "skip"})
+
+ACTIVE_GUARD_PHASES = frozenset({"active", "paused", "publishing", "cutting_over", "validating", "repair_required"})
+PUBLISH_LOCKED_PHASES = frozenset({"publishing", "cutting_over", "validating", "repair_required"})
+PAUSED_BLOCKED_OPERATIONS = frozenset(
+    {"account_mutation", "encryption_config", "staging_cleanup", "governance_cleanup", "migration_start"}
+)
+
+TERMINAL_JOB_STATES = frozenset({"completed", "completed_with_errors", "cancelled", "failed", "copy_verified"})
+
+_STAGE_ORDER = {
+    "disabled": -1,
+    "phase0": 0,
+    "phase1a": 1,
+    "phase1b": 2,
+    "phase2": 3,
+    "phase3": 4,
+    "phase4": 5,
+}
+
+
+def current_migration_stage(override: str | None = None) -> str:
+    raw = (
+        override
+        if override is not None
+        else os.getenv(MIGRATION_STAGE_ENV, DEFAULT_MIGRATION_STAGE)
+    )
+    cleaned = str(raw or DEFAULT_MIGRATION_STAGE).strip().lower()
+    return cleaned if cleaned in _STAGE_ORDER else DEFAULT_MIGRATION_STAGE
+
+
+def get_migration_capabilities(stage: str | None = None) -> dict[str, Any]:
+    """Return active feature flags enforced simultaneously by HTTP routes and UI (§8)."""
+    resolved = current_migration_stage(stage)
+    level = _STAGE_ORDER.get(resolved, 0)
+    return {
+        "stage": resolved,
+        "preview_enabled": level >= 0,
+        "copy_enabled": level >= 1,
+        "copy_only_mode": level == 1,
+        "cutover_enabled": level >= 2,
+        "extended_assets_enabled": level >= 3,
+        "colab_cpu_enabled": level >= 4,
+        "source_trash_enabled": level >= 5,
+        "permanent_delete_enabled": level >= 5,
+    }
+
+
+def require_migration_capability(capability: str, *, stage: str | None = None) -> None:
+    caps = get_migration_capabilities(stage)
+    if not caps.get(capability, False):
+        raise APIError(
+            "MIGRATION_PHASE_DISABLED",
+            f"当前迁移阶段（{caps['stage']}）尚未开放能力「{capability}」，已拒绝执行",
+            403,
+        )
+
+
+def _store_of(store_or_repo) -> Store:
+    return getattr(store_or_repo, "store", store_or_repo)
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _sha256_json(value: Any) -> str:
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Persistent Owner-Level Concurrency Guard & Publish Protection (§4.2)
+# ---------------------------------------------------------------------------
+
+
+def get_active_migration_guard(store_or_repo, owner_id: str) -> dict[str, Any] | None:
+    """Return the active cross-account migration guard row for ``owner_id`` if present."""
+    owner = str(owner_id or "").strip()
+    if not owner:
+        return None
+    store = _store_of(store_or_repo)
+    if not hasattr(store, "Session"):
+        return None
+    with store.db_lock(), store.Session() as session:
+        row = session.get(DriveAccountMigrationGuardRow, owner)
+        if row is None:
+            return None
+        return {
+            "owner_id": row.owner_id,
+            "job_id": row.job_id,
+            "source_account_id": row.source_account_id,
+            "target_account_id": row.target_account_id,
+            "subdir": row.subdir,
+            "guard_phase": row.guard_phase,
+            "publish_scope": dict(row.publish_scope_json) if isinstance(row.publish_scope_json, dict) else None,
+            "version": int(row.version or 0),
+            "created_at": utc_isoformat(row.created_at),
+            "updated_at": utc_isoformat(row.updated_at),
+        }
+
+
+def assert_no_active_account_migration(
+    store_or_repo,
+    owner_id: str,
+    *,
+    account_id: str | None = None,
+    subdir: str | None = None,
+    operation: str = "write",
+) -> None:
+    """Enforce cross-account migration mutual exclusion at write entrypoints (§4.2).
+
+    - ``operation='credential_revoke'`` is NEVER blocked; revoking OAuth stops the migration instead.
+    - During ``paused`` (pre-publish): ordinary ``business_write`` may resume, while
+      account rebinding, encryption config/key changes, governance cleanup, and staging cleanup
+      remain blocked.
+    - During ``active`` / ``publishing`` / ``cutting_over`` / ``validating`` / ``repair_required``:
+      all conflicting writes are blocked.
+    """
+    if operation == "credential_revoke":
+        return
+    guard = get_active_migration_guard(store_or_repo, owner_id)
+    if guard is None:
+        return
+    phase = str(guard.get("guard_phase") or "active")
+    if phase == "paused":
+        if operation in PAUSED_BLOCKED_OPERATIONS:
+            raise APIError(
+                "ACCOUNT_MIGRATION_IN_PROGRESS",
+                f"当前存在暂停中的跨账号 Drive 迁移作业（{guard['job_id']}），禁止执行 {operation}",
+                409,
+            )
+        return
+    if account_id is not None:
+        acct = str(account_id).strip()
+        if acct and acct not in {guard["source_account_id"], guard["target_account_id"]}:
+            if operation not in {"account_mutation", "migration_start"}:
+                return
+    if subdir is not None and str(subdir).strip() and str(subdir).strip() != guard["subdir"]:
+        if operation not in {"account_mutation", "migration_start", "governance_cleanup"}:
+            return
+    raise APIError(
+        "ACCOUNT_MIGRATION_IN_PROGRESS",
+        f"当前存在进行中的跨账号 Drive 迁移作业（{guard['job_id']}，阶段：{phase}），请等待完成或取消后再操作",
+        409,
+    )
+
+
+def assert_target_not_publish_guarded(
+    store_or_repo,
+    owner_id: str,
+    account_id: str | None,
+    subdir: str | None = None,
+) -> None:
+    """Block business reads/writes on target B while restart-safe publish protection is active (§4.2)."""
+    guard = get_active_migration_guard(store_or_repo, owner_id)
+    if guard is None:
+        return
+    phase = str(guard.get("guard_phase") or "")
+    if phase not in PUBLISH_LOCKED_PHASES:
+        return
+    if account_id is not None and str(account_id).strip() != guard["target_account_id"]:
+        return
+    if subdir is not None and str(subdir).strip() != guard["subdir"]:
+        return
+    raise APIError(
+        "TARGET_PUBLISH_PROTECTED",
+        f"目标 Drive 账号正在执行迁移发布或验收保护（作业 {guard['job_id']}，阶段：{phase}），暂不可执行普通访问",
+        409,
+    )
+
+
+def acquire_migration_guard_in_tx(
+    session,
+    *,
+    owner_id: str,
+    job_id: str,
+    source_account_id: str,
+    target_account_id: str,
+    subdir: str,
+    guard_phase: str = "active",
+    publish_scope: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> DriveAccountMigrationGuardRow:
+    existing = session.get(DriveAccountMigrationGuardRow, owner_id)
+    if existing is not None:
+        raise APIError(
+            "MIGRATION_ALREADY_ACTIVE",
+            f"当前用户已有未结束的跨账号 Drive 迁移作业（{existing.job_id}），同一用户最多允许一个未结束作业",
+            409,
+        )
+    ts = now or utcnow()
+    row = DriveAccountMigrationGuardRow(
+        owner_id=owner_id,
+        job_id=job_id,
+        source_account_id=source_account_id,
+        target_account_id=target_account_id,
+        subdir=subdir,
+        guard_phase=guard_phase,
+        publish_scope_json=dict(publish_scope) if isinstance(publish_scope, dict) else None,
+        version=0,
+        created_at=ts,
+        updated_at=ts,
+    )
+    session.add(row)
+    return row
+
+
+def update_migration_guard_phase_in_tx(
+    session,
+    *,
+    owner_id: str,
+    job_id: str,
+    guard_phase: str,
+    publish_scope: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> DriveAccountMigrationGuardRow:
+    row = session.get(DriveAccountMigrationGuardRow, owner_id)
+    if row is None or row.job_id != job_id:
+        raise APIError("LEASE_LOST", "迁移作业持久化占位已丢失或不匹配，已停止推进", 409)
+    row.guard_phase = guard_phase
+    if publish_scope is not None:
+        row.publish_scope_json = dict(publish_scope)
+    row.version = int(row.version or 0) + 1
+    row.updated_at = now or utcnow()
+    return row
+
+
+def release_migration_guard_in_tx(session, *, owner_id: str, job_id: str) -> bool:
+    row = session.get(DriveAccountMigrationGuardRow, owner_id)
+    if row is None or row.job_id != job_id:
+        return False
+    session.delete(row)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Physical Drive Identity Binding & Complete Read-Only Enumeration (§1.2, §6.1)
+# ---------------------------------------------------------------------------
+
+_ENUM_FILE_FIELDS = (
+    "nextPageToken,incompleteSearch,"
+    "files(id,name,mimeType,size,quotaBytesUsed,parents,modifiedTime,version,headRevisionId,"
+    "md5Checksum,sha256Checksum,trashed,explicitlyTrashed,ownedByMe,shared,driveId,"
+    "permissions(id,type,role,emailAddress),capabilities(canDownload,canTrash,canDelete,canEdit),"
+    "appProperties)"
+)
+
+
+def _fetch_drive_about(storage: DriveStorage) -> dict[str, Any]:
+    try:
+        resp = storage._request(
+            "GET",
+            storage.base_url + "/about",
+            params={"fields": "user(permissionId,emailAddress,displayName),storageQuota,maxUploadSize"},
+        )
+    except Exception as exc:
+        raise APIError(
+            "PHYSICAL_ACCOUNT_CHANGED",
+            f"无法验证物理 Drive 账号身份（about.get 失败）：{str(exc)[:160]}",
+            409,
+        ) from exc
+    if resp.status_code in {401, 403}:
+        raise APIError(
+            "DRIVE_ACCOUNT_REAUTH_REQUIRED",
+            f"物理 Drive 账号凭据已失效或权限不足（HTTP {resp.status_code}）",
+            409,
+        )
+    if resp.status_code < 200 or resp.status_code >= 300:
+        raise APIError(
+            "IDENTITY_UNVERIFIABLE",
+            f"物理 Drive 账号身份核验失败（HTTP {resp.status_code}）",
+            502,
+            retryable=True,
+        )
+    try:
+        payload = storage._json(resp)
+    except DriveError as exc:
+        raise APIError("IDENTITY_UNVERIFIABLE", "Drive about.get 响应格式无效", 502) from exc
+    return payload
+
+
+def _parse_int_or_none(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(val)
+        return parsed if parsed >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_quota_info(about_payload: dict[str, Any]) -> dict[str, Any]:
+    quota = about_payload.get("storageQuota")
+    max_upload = _parse_int_or_none(about_payload.get("maxUploadSize"))
+    if not isinstance(quota, dict):
+        return {
+            "status": "unavailable",
+            "limit": None,
+            "usage": None,
+            "usage_in_drive": None,
+            "usage_in_drive_trash": None,
+            "free_bytes": None,
+            "max_upload_size": max_upload,
+            "org_shared_pool": False,
+        }
+    limit = _parse_int_or_none(quota.get("limit"))
+    usage = _parse_int_or_none(quota.get("usage"))
+    usage_in_drive = _parse_int_or_none(quota.get("usageInDrive"))
+    usage_in_trash = _parse_int_or_none(quota.get("usageInDriveTrash"))
+    org_pool = bool(quota.get("usageInDrive") is not None and quota.get("limit") is not None and quota.get("orgSharedPool"))
+    if limit is None and usage is not None:
+        return {
+            "status": "unlimited",
+            "limit": None,
+            "usage": usage,
+            "usage_in_drive": usage_in_drive,
+            "usage_in_drive_trash": usage_in_trash,
+            "free_bytes": None,
+            "max_upload_size": max_upload,
+            "org_shared_pool": org_pool,
+        }
+    if limit is not None and usage is not None:
+        return {
+            "status": "known",
+            "limit": limit,
+            "usage": usage,
+            "usage_in_drive": usage_in_drive,
+            "usage_in_drive_trash": usage_in_trash,
+            "free_bytes": max(0, limit - usage),
+            "max_upload_size": max_upload,
+            "org_shared_pool": org_pool,
+        }
+    return {
+        "status": "incomplete",
+        "limit": limit,
+        "usage": usage,
+        "usage_in_drive": usage_in_drive,
+        "usage_in_drive_trash": usage_in_trash,
+        "free_bytes": None,
+        "max_upload_size": max_upload,
+        "org_shared_pool": org_pool,
+    }
+
+
+def _has_external_sharing(meta: dict[str, Any], self_permission_id: str | None) -> bool:
+    if meta.get("shared") is True:
+        return True
+    perms = meta.get("permissions")
+    if isinstance(perms, list) and perms:
+        for perm in perms:
+            if not isinstance(perm, dict):
+                return True
+            pid = str(perm.get("id") or "").strip()
+            ptype = str(perm.get("type") or "").strip().lower()
+            prole = str(perm.get("role") or "").strip().lower()
+            if ptype in {"anyone", "domain"}:
+                return True
+            if self_permission_id and pid and pid != self_permission_id:
+                return True
+            if not self_permission_id and prole != "owner":
+                return True
+    return False
+
+
+def list_folder_children_complete(
+    storage: DriveStorage,
+    parent_id: str,
+    *,
+    include_trashed: bool = False,
+    name_filter: str | None = None,
+    folders_only: bool = False,
+    max_pages: int = DEFAULT_MAX_ENUM_PAGES,
+) -> list[dict[str, Any]]:
+    """Complete paginated enumeration under ``parent_id``; fails closed on ``incompleteSearch`` or truncation."""
+    clauses = [f"'{storage._q(parent_id)}' in parents"]
+    if not include_trashed:
+        clauses.append("trashed = false")
+    if folders_only:
+        clauses.append(f"mimeType = '{FOLDER_MIME}'")
+    if name_filter is not None:
+        clauses.append(f"name = '{storage._q(name_filter)}'")
+    q = " and ".join(clauses)
+
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    page_token: str | None = None
+    for _page in range(max_pages):
+        params: dict[str, str] = {
+            "q": q,
+            "pageSize": "1000",
+            "fields": _ENUM_FILE_FIELDS,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        try:
+            resp = storage._request("GET", storage.base_url + "/files", params=params)
+        except Exception as exc:
+            raise APIError(
+                "INCOMPLETE_ENUMERATION",
+                f"Drive 目录分页列举中断（parent={parent_id}）：{str(exc)[:140]}",
+                502,
+                retryable=True,
+            ) from exc
+        if resp.status_code in {401, 403}:
+            raise APIError(
+                "DRIVE_ACCOUNT_REAUTH_REQUIRED",
+                f"Drive 列举权限不足或凭据已失效（HTTP {resp.status_code}）",
+                409,
+            )
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise APIError(
+                "INCOMPLETE_ENUMERATION",
+                f"Drive 目录分页列举失败（HTTP {resp.status_code}）",
+                502,
+                retryable=True,
+            )
+        payload = storage._json(resp)
+        if payload.get("incompleteSearch") is True:
+            raise APIError(
+                "INCOMPLETE_ENUMERATION",
+                f"Drive API 返回 incompleteSearch=true（parent={parent_id}），禁止基于不完整清单继续",
+                409,
+            )
+        batch = payload.get("files")
+        if not isinstance(batch, list):
+            raise APIError("INCOMPLETE_ENUMERATION", "Drive 目录列举响应缺少 files 列表", 502)
+        for row in batch:
+            if not isinstance(row, dict):
+                continue
+            fid = str(row.get("id") or "").strip()
+            if fid and fid not in seen_ids:
+                seen_ids.add(fid)
+                items.append(row)
+        next_tok = payload.get("nextPageToken")
+        if not next_tok:
+            return items
+        if not isinstance(next_tok, str) or next_tok == page_token:
+            raise APIError("INCOMPLETE_ENUMERATION", "Drive 分页游标异常，无法证明列举完整", 502)
+        page_token = next_tok
+
+    raise APIError(
+        "INCOMPLETE_ENUMERATION",
+        f"Drive 目录分页超出安全上限（{max_pages} 页），已阻断以防截断",
+        409,
+    )
+
+
+def probe_physical_drive_identity(
+    storage: DriveStorage,
+    owner_id: str,
+    *,
+    subdir: str,
+    oauth_config_id: str | None = None,
+    is_target: bool = False,
+) -> dict[str, Any]:
+    """Strictly read-only probe of a physical Drive account's identity, quota, and Studio folder chain.
+
+    NEVER creates folders or writes to Drive (§1.2, §6.1).
+    """
+    about = _fetch_drive_about(storage)
+    user = about.get("user") if isinstance(about.get("user"), dict) else {}
+    permission_id = str(user.get("permissionId") or "").strip()
+    if not permission_id:
+        raise APIError(
+            "IDENTITY_UNVERIFIABLE",
+            "Drive about.get 未返回可验证的 Google 用户 permissionId，已阻断",
+            409,
+        )
+
+    quota = _parse_quota_info(about)
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    shared_folders: list[dict[str, Any]] = []
+
+    chain_names = ("AI-Studio", owner_id, subdir)
+    verified_folders: dict[str, str | None] = {
+        "ai_studio_id": None,
+        "owner_folder_id": None,
+        "subdir_folder_id": None,
+    }
+    key_names = ("ai_studio_id", "owner_folder_id", "subdir_folder_id")
+
+    parent_id = "root"
+    nearest_parent_id = "root"
+    missing_segments: list[str] = []
+
+    for idx, seg in enumerate(chain_names):
+        matches = list_folder_children_complete(
+            storage,
+            parent_id,
+            include_trashed=False,
+            name_filter=seg,
+            folders_only=False,
+        )
+        folder_matches = [m for m in matches if m.get("mimeType") == FOLDER_MIME]
+        non_folder_matches = [m for m in matches if m.get("mimeType") != FOLDER_MIME]
+
+        if non_folder_matches:
+            blockers.append(
+                {
+                    "code": "CONFLICTING_NON_FOLDER_ENTRY",
+                    "message": f"目录层级 {seg} 存在同名非目录项（共 {len(non_folder_matches)} 项），无法验证目录归属",
+                    "segment": seg,
+                    "parent_id": parent_id,
+                }
+            )
+            break
+
+        if len(folder_matches) > 1:
+            blockers.append(
+                {
+                    "code": "DUPLICATE_FOLDER_CONFLICT",
+                    "message": f"父目录 {parent_id} 下存在 {len(folder_matches)} 个同名目录「{seg}」，请先解决重名冲突",
+                    "segment": seg,
+                    "parent_id": parent_id,
+                    "folder_ids": [str(m.get("id") or "") for m in folder_matches],
+                }
+            )
+            break
+
+        if not folder_matches:
+            missing_segments = list(chain_names[idx:])
+            break
+
+        node = folder_matches[0]
+        fid = str(node.get("id") or "").strip()
+        if node.get("driveId"):
+            blockers.append(
+                {
+                    "code": "SHARED_DRIVE_UNSUPPORTED",
+                    "message": f"目录「{seg}」位于共享云端硬盘，不支持跨账号迁移",
+                    "segment": seg,
+                    "folder_id": fid,
+                }
+            )
+            break
+        if node.get("ownedByMe") is False:
+            blockers.append(
+                {
+                    "code": "OWNERSHIP_UNVERIFIABLE",
+                    "message": f"目录「{seg}」并非当前物理账号所有，已阻断",
+                    "segment": seg,
+                    "folder_id": fid,
+                }
+            )
+            break
+        if _has_external_sharing(node, permission_id):
+            entry = {"segment": seg, "folder_id": fid, "name": seg}
+            shared_folders.append(entry)
+            if is_target:
+                blockers.append(
+                    {
+                        "code": "SHARED_TARGET_BLOCKED",
+                        "message": f"目标账号目录「{seg}」存在共享权限，首版要求目标目录有效权限仅含目标账号自身",
+                        "segment": seg,
+                        "folder_id": fid,
+                    }
+                )
+            else:
+                warnings.append(
+                    {
+                        "code": "SOURCE_FOLDER_SHARED",
+                        "message": f"源账号目录「{seg}」存在既有共享权限，迁移不会复制或修改源端共享关系",
+                        "segment": seg,
+                        "folder_id": fid,
+                    }
+                )
+
+        verified_folders[key_names[idx]] = fid
+        nearest_parent_id = fid
+        parent_id = fid
+
+    return {
+        "account_id": str(storage.account_id),
+        "permission_id": permission_id,
+        "oauth_config_id": oauth_config_id or "default",
+        "subdir": subdir,
+        "quota": quota,
+        "folders": verified_folders,
+        "folder_status": "missing" if missing_segments else "verified",
+        "nearest_parent_id": nearest_parent_id,
+        "missing_segments": missing_segments,
+        "shared_folders": shared_folders,
+        "blockers": blockers,
+        "warnings": warnings,
+    }
+
+
+def verify_physical_identity_unchanged(
+    storage: DriveStorage,
+    expected_identity: dict[str, Any],
+) -> dict[str, Any]:
+    """Re-verify ``about.get`` against a frozen identity snapshot; fail closed if principal changed (T01)."""
+    expected_acct = str(expected_identity.get("account_id") or "").strip()
+    expected_pid = str(expected_identity.get("permission_id") or "").strip()
+    actual_acct = str(getattr(storage, "account_id", "") or "").strip()
+    if not expected_acct or not expected_pid or actual_acct != expected_acct:
+        raise APIError(
+            "PHYSICAL_ACCOUNT_CHANGED",
+            "物理存储客户端绑定的账号 ID 与预演快照不一致",
+            409,
+        )
+    about = _fetch_drive_about(storage)
+    user = about.get("user") if isinstance(about.get("user"), dict) else {}
+    actual_pid = str(user.get("permissionId") or "").strip()
+    if not actual_pid or actual_pid != expected_pid:
+        raise APIError(
+            "PHYSICAL_ACCOUNT_CHANGED",
+            "Google Drive 账号主体（permissionId）已变化或无法证明一致，已停止迁移",
+            409,
+        )
+    return {
+        "account_id": actual_acct,
+        "permission_id": actual_pid,
+        "quota": _parse_quota_info(about),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Eligibility & Read-Only Preview Engine (§2, §6.1, §7.1)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, Any]:
+    opts = dict(raw_options or {})
+    encryption_mode = str(opts.get("encryption_mode") or "preserve").strip().lower()
+    if encryption_mode not in VALID_ENCRYPTION_MODES:
+        raise APIError("VALIDATION_ERROR", f"无效的 encryption_mode：{encryption_mode}", 422)
+    transport = str(opts.get("transport") or "local").strip().lower()
+    if transport not in VALID_TRANSPORTS:
+        raise APIError("VALIDATION_ERROR", f"无效的 transport：{transport}", 422)
+    source_disposition = str(opts.get("source_disposition") or "keep").strip().lower()
+    if source_disposition not in VALID_SOURCE_DISPOSITIONS:
+        raise APIError("VALIDATION_ERROR", f"无效的 source_disposition：{source_disposition}", 422)
+
+    raw_scope = opts.get("include_scope") if isinstance(opts.get("include_scope"), dict) else {}
+    outputs_filter = str(raw_scope.get("outputs_filter") or opts.get("outputs_filter") or "all").strip().lower()
+    if outputs_filter not in VALID_OUTPUTS_FILTERS:
+        raise APIError("VALIDATION_ERROR", f"无效的 outputs_filter：{outputs_filter}", 422)
+    models_policy = str(
+        raw_scope.get("models_with_source_policy")
+        or opts.get("models_with_source_policy")
+        or "convert_to_remote_only"
+    ).strip().lower()
+    if models_policy not in VALID_MODELS_WITH_SOURCE_POLICIES:
+        raise APIError("VALIDATION_ERROR", f"无效的 models_with_source_policy：{models_policy}", 422)
+
+    rebind_source = opts.get("rebind_source_account_delegation", True)
+    if not isinstance(rebind_source, bool):
+        raise APIError("VALIDATION_ERROR", "rebind_source_account_delegation 必须为布尔值", 422)
+    switch_default_storage = opts.get("switch_default_storage", True)
+    if not isinstance(switch_default_storage, bool):
+        raise APIError("VALIDATION_ERROR", "switch_default_storage 必须为布尔值", 422)
+
+    raw_target_write_policy = opts.get("target_new_write_encryption")
+    if raw_target_write_policy is not None and not isinstance(raw_target_write_policy, bool):
+        raise APIError("VALIDATION_ERROR", "target_new_write_encryption 必须为布尔值或 null", 422)
+
+    raw_dataset_ids = raw_scope.get("dataset_ids", opts.get("dataset_ids"))
+    dataset_ids = (
+        sorted({str(did).strip() for did in raw_dataset_ids if isinstance(did, str) and did.strip()})
+        if isinstance(raw_dataset_ids, list)
+        else []
+    )
+
+    return {
+        "encryption_mode": encryption_mode,
+        "transport": transport,
+        "source_disposition": source_disposition,
+        "rebind_source_account_delegation": rebind_source,
+        "switch_default_storage": switch_default_storage,
+        "target_new_write_encryption": raw_target_write_policy,
+        "small_file_local_threshold_mb": max(0, int(opts.get("small_file_local_threshold_mb", 4))),
+        "include_scope": {
+            "native_workspace": True,  # Mandatory (§2.2)
+            "native_plugins": bool(raw_scope.get("native_plugins", True)),
+            "native_outputs": outputs_filter != "none",
+            "outputs_filter": outputs_filter,
+            "native_input": bool(raw_scope.get("native_input", False)),
+            "models_unlinked": bool(raw_scope.get("models_unlinked", True)),
+            "models_with_source_policy": models_policy,
+            "datasets": bool(raw_scope.get("datasets", False)),
+            "dataset_ids": dataset_ids,
+        },
+    }
+
+
+def _walk_subtree_files_readonly(
+    storage: DriveStorage,
+    root_folder_id: str,
+    *,
+    bucket: str,
+    category: str,
+    prefix: str,
+    self_permission_id: str | None,
+    max_depth: int = 12,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read-only recursive enumeration with duplicate-folder, shortcut, and sharing checks."""
+    files_out: list[dict[str, Any]] = []
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    stack: list[tuple[str, str, int]] = [(root_folder_id, prefix.strip("/"), 0)]
+    visited_folders: set[str] = {root_folder_id}
+
+    while stack:
+        folder_id, rel_prefix, depth = stack.pop()
+        if depth > max_depth:
+            blockers.append(
+                {
+                    "code": "MAX_DEPTH_EXCEEDED",
+                    "message": f"目录深度超过安全上限（{max_depth}）：{rel_prefix or bucket}",
+                    "path": rel_prefix,
+                }
+            )
+            continue
+        children = list_folder_children_complete(storage, folder_id, include_trashed=False)
+        folder_names: dict[str, list[str]] = {}
+        file_names: dict[str, list[str]] = {}
+        for child in children:
+            cid = str(child.get("id") or "").strip()
+            cname = str(child.get("name") or "").strip()
+            cmime = str(child.get("mimeType") or "")
+            if not cid or not cname:
+                continue
+            if cname == STAGING_RESERVED_DIR:
+                continue
+            child_rel = f"{rel_prefix}/{cname}" if rel_prefix else cname
+            if child.get("driveId"):
+                blockers.append(
+                    {
+                        "code": "SHARED_DRIVE_UNSUPPORTED",
+                        "message": f"对象「{child_rel}」位于共享云端硬盘，禁止自动迁移",
+                        "file_id": cid,
+                        "path": child_rel,
+                    }
+                )
+                continue
+            if cmime == SHORTCUT_MIME:
+                warnings.append(
+                    {
+                        "code": "SHORTCUT_EXCLUDED",
+                        "message": f"快捷方式「{child_rel}」已排除，不会自动跟随",
+                        "file_id": cid,
+                        "path": child_rel,
+                    }
+                )
+                continue
+            if cmime == FOLDER_MIME:
+                folder_names.setdefault(cname, []).append(cid)
+                if cid not in visited_folders:
+                    visited_folders.add(cid)
+                    stack.append((cid, child_rel, depth + 1))
+                continue
+            if cmime.startswith(GOOGLE_APPS_MIME_PREFIX):
+                warnings.append(
+                    {
+                        "code": "GOOGLE_NATIVE_DOC_EXCLUDED",
+                        "message": f"Google 原生文档「{child_rel}」已排除，不会自动转换",
+                        "file_id": cid,
+                        "path": child_rel,
+                    }
+                )
+                continue
+
+            file_names.setdefault(cname, []).append(cid)
+            if child.get("ownedByMe") is False:
+                blockers.append(
+                    {
+                        "code": "OWNERSHIP_UNVERIFIABLE",
+                        "message": f"文件「{child_rel}」非当前物理账号所有，无法验证归属",
+                        "file_id": cid,
+                        "path": child_rel,
+                    }
+                )
+                continue
+            if _has_external_sharing(child, self_permission_id):
+                warnings.append(
+                    {
+                        "code": "SOURCE_FILE_SHARED",
+                        "message": f"源文件「{child_rel}」存在既有共享权限，迁移不会修改或复制共享关系",
+                        "file_id": cid,
+                        "path": child_rel,
+                    }
+                )
+            app_props = child.get("appProperties") if isinstance(child.get("appProperties"), dict) else {}
+            is_enc = cname.lower().endswith(DRIVE_ENCRYPTED_EXT) or app_props.get("cgs_enc") == "1"
+            files_out.append(
+                {
+                    "old_file_id": cid,
+                    "bucket": bucket,
+                    "category": category,
+                    "source_parent_id": folder_id,
+                    "source_name": cname,
+                    "source_relpath": child_rel,
+                    "source_version": str(child.get("version") or "") or None,
+                    "source_revision": str(child.get("headRevisionId") or "") or None,
+                    "source_digest": str(child.get("sha256Checksum") or child.get("md5Checksum") or "") or None,
+                    "source_size": _parse_int_or_none(child.get("size")) or 0,
+                    "source_encrypted": is_enc,
+                    "source_key_id": str(app_props.get("cgs_kid") or "").strip() or None,
+                    "target_path": child_rel,
+                    "meta_json": {
+                        "mime_type": cmime,
+                        "md5": child.get("md5Checksum"),
+                        "sha256": child.get("sha256Checksum"),
+                        "can_download": (child.get("capabilities") or {}).get("canDownload", True),
+                        "can_trash": (child.get("capabilities") or {}).get("canTrash", True),
+                    },
+                }
+            )
+
+        for dup_name, dup_ids in folder_names.items():
+            if len(dup_ids) > 1:
+                blockers.append(
+                    {
+                        "code": "DUPLICATE_FOLDER_CONFLICT",
+                        "message": f"目录 {rel_prefix or bucket} 下存在 {len(dup_ids)} 个同名子目录「{dup_name}」",
+                        "folder_ids": dup_ids,
+                        "path": f"{rel_prefix}/{dup_name}" if rel_prefix else dup_name,
+                    }
+                )
+        for dup_name, dup_ids in file_names.items():
+            if len(dup_ids) > 1:
+                blockers.append(
+                    {
+                        "code": "DUPLICATE_FILE_CONFLICT",
+                        "message": f"目录 {rel_prefix or bucket} 下存在 {len(dup_ids)} 个同名文件「{dup_name}」",
+                        "file_ids": dup_ids,
+                        "path": f"{rel_prefix}/{dup_name}" if rel_prefix else dup_name,
+                    }
+                )
+
+    return files_out, blockers, warnings
+
+
+def get_migration_eligibility(
+    repo: Repository,
+    owner_id: str,
+    *,
+    subdir: str | None = None,
+    stage: str | None = None,
+) -> dict[str, Any]:
+    """Return physical Drive accounts, delegation topology, encryption status, and phase capabilities (§7.2)."""
+    resolved_subdir = native_drive_subdir(subdir)
+    svc = AccountService(repo, owner_id)
+    store = _store_of(repo)
+    accounts = svc.list()
+    credentials = repo.list("credentials", owner_id)
+
+    lib = ModelLibrary(repo, owner_id)
+    try:
+        default_storage_account_id = lib.storage_settings().get("account_id")
+    finally:
+        lib.close()
+    resolved_default_storage = (
+        svc.resolve_drive_account_id(default_storage_account_id)
+        if default_storage_account_id
+        else None
+    )
+
+    account_entries: list[dict[str, Any]] = []
+    for acct in accounts:
+        aid = str(acct.get("account_id") or "")
+        if not aid or acct.get("archived"):
+            continue
+        own_cred = next(
+            (
+                c
+                for c in credentials
+                if c.get("purpose") == "drive"
+                and c.get("provider", "google") == "google"
+                and not c.get("revoked")
+                and c.get("account_id") == aid
+            ),
+            None,
+        )
+        from .account_health import credential_state
+
+        own_state, own_subreason = credential_state("drive", own_cred)
+        own_usable = own_state == "healthy" and acct.get("enabled") is not False
+        delegated_to = acct.get("drive_account_id")
+        enc_cfg = drive_encryption_config.load_encryption_config(
+            store, VaultScope(owner_id, aid, resolved_subdir)
+        )
+        account_entries.append(
+            {
+                "account_id": aid,
+                "alias": acct.get("alias") or aid,
+                "enabled": acct.get("enabled", True) is not False,
+                "own_drive_connected": own_usable,
+                "own_drive_auth_state": own_state,
+                "own_drive_auth_subreason": own_subreason,
+                "compute_drive_delegated_to": delegated_to,
+                "is_independent_storage": not bool(delegated_to),
+                "is_default_storage": aid in {default_storage_account_id, resolved_default_storage},
+                "drive_dependents": list(acct.get("drive_dependents") or []),
+                "encryption": {
+                    "enabled": bool(enc_cfg.get("enabled")),
+                    "ever_enabled": bool(enc_cfg.get("ever_enabled")),
+                    "vault_initialized": bool(enc_cfg.get("vault_initialized")),
+                    "active_key_id": enc_cfg.get("active_key_id"),
+                    "input_sync_policy": enc_cfg.get("input_sync_policy"),
+                    "policy_version": int(enc_cfg.get("policy_version") or 0),
+                },
+                "can_be_source": own_usable,
+                "can_be_target": own_usable and not bool(delegated_to),
+                "colab_connected": bool(acct.get("colab_connected")),
+                "allow_allocation": bool(acct.get("allow_allocation")),
+            }
+        )
+
+    guard = get_active_migration_guard(store, owner_id)
+    return {
+        "subdir": resolved_subdir,
+        "capabilities": get_migration_capabilities(stage),
+        "default_storage_account_id": default_storage_account_id,
+        "resolved_default_storage_account_id": resolved_default_storage,
+        "active_guard": guard,
+        "accounts": account_entries,
+    }
+
+
+def sweep_expired_migration_previews(
+    store_or_repo,
+    owner_id: str | None = None,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Mark unconsumed expired previews as ``expired``."""
+    store = _store_of(store_or_repo)
+    current = now or utcnow()
+    swept = 0
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        stmt = select(DriveAccountMigrationPreviewRow).where(
+            DriveAccountMigrationPreviewRow.state == "ready",
+            DriveAccountMigrationPreviewRow.consumed_at.is_(None),
+            DriveAccountMigrationPreviewRow.expires_at <= current,
+        )
+        if owner_id is not None:
+            stmt = stmt.where(DriveAccountMigrationPreviewRow.owner_id == owner_id)
+        for row in session.scalars(stmt).all():
+            row.state = "expired"
+            row.updated_at = current
+            swept += 1
+    return swept
+
+
+def preview_account_migration(
+    repo: Repository,
+    owner_id: str,
+    *,
+    source_account_id: str,
+    target_account_id: str,
+    options: dict[str, Any] | None = None,
+    subdir: str | None = None,
+    source_storage: DriveStorage | None = None,
+    target_storage: DriveStorage | None = None,
+    vault: DriveVaultStore | None = None,
+    ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
+    stage: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only preview across physical accounts A and B with immutable DB snapshot persistence (§6.1).
+
+    - Never creates folders or writes to Drive on either A or B.
+    - Never issues an executable ``preview_id`` if any hard blocker is detected.
+    - Persists items and references into ``drive_account_migration_previews/items/refs`` on success.
+    """
+    require_migration_capability("preview_enabled", stage=stage)
+    store = _store_of(repo)
+    resolved_subdir = native_drive_subdir(subdir)
+    opts = _normalize_preview_options(options)
+    current = now or utcnow()
+
+    sweep_expired_migration_previews(store, owner_id, now=current)
+
+    src_id, src_alias, src_meta = drive_usage.resolve_physical_drive_account(repo, owner_id, source_account_id)
+    dst_id, dst_alias, dst_meta = drive_usage.resolve_physical_drive_account(repo, owner_id, target_account_id)
+
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    if src_id == dst_id:
+        blockers.append(
+            {
+                "code": "SAME_LOCAL_ACCOUNT",
+                "message": "源账号与目标账号不能为同一个本地账号",
+            }
+        )
+
+    # Target B must be an independent storage account (no chained delegation, §1.2)
+    if dst_meta.get("delegated_to"):
+        blockers.append(
+            {
+                "code": "TARGET_ACCOUNT_DELEGATED",
+                "message": f"目标账号 B 当前委托指向 {dst_meta['delegated_to']}，必须是独立存储账号，禁止链式委托",
+            }
+        )
+
+    # Check active cross-account migration guard
+    existing_guard = get_active_migration_guard(store, owner_id)
+    if existing_guard is not None:
+        blockers.append(
+            {
+                "code": "MIGRATION_ALREADY_ACTIVE",
+                "message": f"当前存在未结束的跨账号迁移作业（{existing_guard['job_id']}，阶段：{existing_guard['guard_phase']}）",
+            }
+        )
+
+    # Check idle preconditions on both scopes
+    src_scope = VaultScope(owner_id, src_id, resolved_subdir)
+    dst_scope = VaultScope(owner_id, dst_id, resolved_subdir)
+    for label, sc in (("源账号", src_scope), ("目标账号", dst_scope)):
+        idle, err_code, reason = drive_encryption_config.check_scope_idle(repo, sc)
+        if not idle:
+            blockers.append(
+                {
+                    "code": err_code or "DEPENDENCY_BLOCKED",
+                    "message": f"{label}存在并发活动冲突：{reason}",
+                }
+            )
+
+    # Transport phase gate warning/blocker
+    caps = get_migration_capabilities(stage)
+    if opts["transport"] == "colab_cpu" and not caps.get("colab_cpu_enabled"):
+        blockers.append(
+            {
+                "code": "MIGRATION_PHASE_DISABLED",
+                "message": "当前阶段尚未开放 Colab CPU 云端中转通道，请选择本机直传（local）",
+            }
+        )
+
+    owns_src = source_storage is None
+    owns_dst = target_storage is None
+    src_drive = source_storage or DriveStorage.for_physical_account(repo, owner_id, src_id)
+    dst_drive = target_storage or DriveStorage.for_physical_account(repo, owner_id, dst_id)
+
+    try:
+        if str(getattr(src_drive, "account_id", "")) != src_id:
+            raise APIError("PHYSICAL_ACCOUNT_CHANGED", "源 DriveStorage 账号绑定与物理源账号不匹配", 409)
+        if str(getattr(dst_drive, "account_id", "")) != dst_id:
+            raise APIError("PHYSICAL_ACCOUNT_CHANGED", "目标 DriveStorage 账号绑定与物理目标账号不匹配", 409)
+
+        src_identity = probe_physical_drive_identity(
+            src_drive,
+            owner_id,
+            subdir=resolved_subdir,
+            oauth_config_id=src_meta.get("oauth_config_id"),
+            is_target=False,
+        )
+        dst_identity = probe_physical_drive_identity(
+            dst_drive,
+            owner_id,
+            subdir=resolved_subdir,
+            oauth_config_id=dst_meta.get("oauth_config_id"),
+            is_target=True,
+        )
+
+        blockers.extend(src_identity["blockers"])
+        warnings.extend(src_identity["warnings"])
+        blockers.extend(dst_identity["blockers"])
+        warnings.extend(dst_identity["warnings"])
+
+        if src_identity["permission_id"] == dst_identity["permission_id"]:
+            blockers.append(
+                {
+                    "code": "SAME_GOOGLE_PRINCIPAL",
+                    "message": "源账号与目标账号授权指向同一个 Google 主体（permissionId 相同），已阻断跨账号迁移",
+                    "permission_id": src_identity["permission_id"],
+                }
+            )
+
+        # Inspect encryption configs & vaults read-only
+        src_enc = drive_encryption_config.load_encryption_config(store, src_scope)
+        dst_enc = drive_encryption_config.load_encryption_config(store, dst_scope)
+
+        vault_store = vault or DriveVaultStore()
+        src_key_ids: list[str] = []
+        dst_key_ids: list[str] = []
+        dst_active_confirmed = False
+        try:
+            if vault_store.exists(src_scope):
+                src_vmeta = vault_store.inspect(src_scope)
+                src_key_ids = [str(k.get("key_id")) for k in (src_vmeta.get("keys") or []) if k.get("key_id")]
+        except Exception as exc:
+            warnings.append({"code": "SOURCE_VAULT_INSPECT_WARN", "message": f"源端密钥环检查异常：{str(exc)[:120]}"})
+        try:
+            if vault_store.exists(dst_scope):
+                dst_vmeta = vault_store.inspect(dst_scope)
+                for k in dst_vmeta.get("keys") or []:
+                    kid = k.get("key_id")
+                    if kid:
+                        dst_key_ids.append(str(kid))
+                    if kid == dst_enc.get("active_key_id") and k.get("backup_confirmed") is True:
+                        dst_active_confirmed = True
+        except Exception as exc:
+            warnings.append({"code": "TARGET_VAULT_INSPECT_WARN", "message": f"目标端密钥环检查异常：{str(exc)[:120]}"})
+
+        enc_mode = opts["encryption_mode"]
+        if enc_mode in {"encrypt_plaintext_only", "reencrypt_all"}:
+            if not dst_enc.get("active_key_id") or not dst_active_confirmed:
+                blockers.append(
+                    {
+                        "code": "MISSING_KEY",
+                        "message": f"模式 {enc_mode} 要求目标账号 B 先通过独立加密设置生成并确认备份活动密钥",
+                    }
+                )
+        if enc_mode == "reencrypt_all":
+            if dst_enc.get("active_key_id") and dst_enc["active_key_id"] in set(src_key_ids):
+                blockers.append(
+                    {
+                        "code": "KEY_ISOLATION_VIOLATION",
+                        "message": "reencrypt_all 要求目标 B 活动密钥指纹不在源 A 密钥集合内",
+                    }
+                )
+        if enc_mode == "preserve" and src_enc.get("enabled") and opts["target_new_write_encryption"] is None:
+            warnings.append(
+                {
+                    "code": "TARGET_WRITE_POLICY_UNSPECIFIED",
+                    "message": "源账号已启用客户端加密；保留模式（preserve）下须明确选择目标 B 的新写入加密策略",
+                }
+            )
+
+        # Check target B for non-Studio _migration_staging directory conflict (§4.2)
+        dst_subdir_id = dst_identity["folders"].get("subdir_folder_id")
+        if dst_subdir_id:
+            staging_hits = list_folder_children_complete(
+                dst_drive, dst_subdir_id, include_trashed=False, name_filter=STAGING_RESERVED_DIR
+            )
+            for hit in staging_hits:
+                ap = hit.get("appProperties") if isinstance(hit.get("appProperties"), dict) else {}
+                if ap.get("studio_migration_staging") != "1":
+                    blockers.append(
+                        {
+                            "code": "RESERVED_STAGING_CONFLICT",
+                            "message": f"目标目录下存在非本系统创建的保留目录「{STAGING_RESERVED_DIR}」，已阻断",
+                            "folder_id": hit.get("id"),
+                        }
+                    )
+
+        # Enumerate source A managed files read-only
+        items_to_persist: list[dict[str, Any]] = []
+        refs_to_persist: list[dict[str, Any]] = []
+        unscanned_scopes: list[str] = []
+
+        src_subdir_id = src_identity["folders"].get("subdir_folder_id")
+        if src_subdir_id:
+            top_children = list_folder_children_complete(src_drive, src_subdir_id, include_trashed=False)
+            top_by_name: dict[str, list[dict[str, Any]]] = {}
+            for ch in top_children:
+                top_by_name.setdefault(str(ch.get("name") or ""), []).append(ch)
+            for name, group in top_by_name.items():
+                if len(group) > 1 and name in {"user", "warmup", "workflows-archived", "output", "input", "plugins"}:
+                    blockers.append(
+                        {
+                            "code": "DUPLICATE_FOLDER_CONFLICT",
+                            "message": f"源原生目录下存在 {len(group)} 个同名目录「{name}」",
+                            "folder_ids": [str(g.get("id") or "") for g in group],
+                        }
+                    )
+
+            scope_cfg = opts["include_scope"]
+            folder_plan: list[tuple[str, str, str]] = [
+                ("user", "native_workspace", "user"),
+                ("warmup", "native_workspace", "warmup"),
+                ("workflows-archived", "native_workspace", "archived"),
+            ]
+            if scope_cfg["native_plugins"]:
+                folder_plan.append(("plugins", "native_plugins", "plugin"))
+            if scope_cfg["native_outputs"]:
+                folder_plan.append(("output", "native_outputs", "output"))
+            if scope_cfg["native_input"]:
+                if src_enc.get("input_sync_policy") == drive_encryption_config.INPUT_SYNC_POLICY_EPHEMERAL:
+                    unscanned_scopes.append("native_input:ephemeral")
+                    warnings.append(
+                        {
+                            "code": "INPUT_EPHEMERAL_UNSCANNED",
+                            "message": "源账号输入同步策略为 ephemeral，未扫描历史 input/（不等同于零文件）",
+                        }
+                    )
+                else:
+                    folder_plan.append(("input", "native_input", "input"))
+
+            for folder_name, bucket_name, cat_name in folder_plan:
+                hits = [g for g in top_by_name.get(folder_name, []) if g.get("mimeType") == FOLDER_MIME]
+                if len(hits) == 1:
+                    f_list, f_blockers, f_warnings = _walk_subtree_files_readonly(
+                        src_drive,
+                        str(hits[0]["id"]),
+                        bucket=bucket_name,
+                        category=cat_name,
+                        prefix=folder_name,
+                        self_permission_id=src_identity["permission_id"],
+                    )
+                    items_to_persist.extend(f_list)
+                    blockers.extend(f_blockers)
+                    warnings.extend(f_warnings)
+
+        # Compute delegation topology & default storage snapshot (§1.2, §2.3)
+        all_accts = repo.list("accounts", owner_id)
+        delegated_to_source: list[str] = []
+        untouched_third_accounts: list[str] = []
+        for a in all_accts:
+            aid = str(a.get("account_id") or a.get("id") or "")
+            if not aid or a.get("archived"):
+                continue
+            deleg = str(a.get("drive_account_id") or "").strip() or None
+            if aid != src_id and deleg == src_id:
+                delegated_to_source.append(aid)
+            elif deleg and deleg not in {src_id, dst_id}:
+                untouched_third_accounts.append(aid)
+
+        rebind_account_ids = sorted(set(delegated_to_source + ([src_id] if opts["rebind_source_account_delegation"] else [])))
+
+        lib = ModelLibrary(repo, owner_id)
+        try:
+            cur_default_storage = lib.storage_settings().get("account_id")
+        finally:
+            lib.close()
+        will_switch_default_storage = bool(
+            opts["switch_default_storage"] and cur_default_storage in {src_id, None}
+        )
+
+        # Record delegation & default storage refs
+        for aid in rebind_account_ids:
+            refs_to_persist.append(
+                {
+                    "item_id": None,
+                    "entity_type": "account_delegation",
+                    "entity_id": aid,
+                    "role": "drive_account_id",
+                    "action": "rebind_delegation",
+                    "mapping_json": {"from": src_id, "to": dst_id},
+                }
+            )
+        if will_switch_default_storage:
+            refs_to_persist.append(
+                {
+                    "item_id": None,
+                    "entity_type": "default_storage",
+                    "entity_id": f"model-storage:{owner_id}",
+                    "role": "account_id",
+                    "action": "switch_default_storage",
+                    "mapping_json": {"from": cur_default_storage, "to": dst_id},
+                }
+            )
+
+        # Quota & staging peak budget checks (§6.1)
+        total_source_bytes = 0
+        estimated_target_bytes = 0
+        max_single_target_bytes = 0
+        for item in items_to_persist:
+            src_sz = int(item.get("source_size") or 0)
+            total_source_bytes += src_sz
+            will_seal = (
+                (enc_mode == "reencrypt_all" and item.get("category") in {"output", "workflow", "archived", "warmup", "input", "user"})
+                or (
+                    enc_mode == "encrypt_plaintext_only"
+                    and not item.get("source_encrypted")
+                    and item.get("category") in {"output", "workflow", "archived", "warmup", "input", "user"}
+                )
+            )
+            tgt_sz = estimate_encrypted_container_size_conservative(src_sz) if will_seal else src_sz
+            item["target_size"] = tgt_sz
+            item["effective_transport"] = opts["transport"]
+            estimated_target_bytes += tgt_sz
+            max_single_target_bytes = max(max_single_target_bytes, tgt_sz)
+
+        quota_headroom = max(MIN_QUOTA_HEADROOM_BYTES, int(estimated_target_bytes * 0.02))
+        required_target_bytes = estimated_target_bytes + quota_headroom
+        dst_quota = dst_identity["quota"]
+        if dst_quota["status"] in {"unavailable", "incomplete"}:
+            blockers.append(
+                {
+                    "code": "TARGET_QUOTA_UNVERIFIABLE",
+                    "message": "无法验证目标账号 B 的剩余存储配额，已暂停预演签发",
+                }
+            )
+        elif dst_quota["status"] == "known":
+            free_bytes = int(dst_quota.get("free_bytes") or 0)
+            if required_target_bytes > free_bytes:
+                blockers.append(
+                    {
+                        "code": "TARGET_QUOTA_EXCEEDED",
+                        "message": f"目标账号 B 可用空间不足（需要 {required_target_bytes} B，可用 {free_bytes} B）",
+                        "required_bytes": required_target_bytes,
+                        "free_bytes": free_bytes,
+                    }
+                )
+        max_upload_limit = dst_quota.get("max_upload_size")
+        if max_upload_limit is not None and max_single_target_bytes > max_upload_limit:
+            blockers.append(
+                {
+                    "code": "MAX_UPLOAD_SIZE_EXCEEDED",
+                    "message": f"存在单文件体积（{max_single_target_bytes} B）超过目标 Drive 上限（{max_upload_limit} B）",
+                }
+            )
+
+        # VPS staging disk check (source ciphertext + plaintext + target ciphertext + safety margin, §6.1)
+        staging_peak_bytes = max_single_target_bytes * 3 + (64 * 1024 * 1024)
+        staging_dir = app_settings.data_dir / "migration-staging"
+        try:
+            probe_path = staging_dir if staging_dir.exists() else app_settings.data_dir
+            probe_path.mkdir(parents=True, exist_ok=True)
+            disk_free = shutil.disk_usage(probe_path).free
+            if staging_peak_bytes > disk_free:
+                blockers.append(
+                    {
+                        "code": "INSUFFICIENT_STAGING_DISK",
+                        "message": f"本机暂存盘可用空间不足（预计峰值 {staging_peak_bytes} B，当前可用 {disk_free} B）",
+                        "staging_peak_bytes": staging_peak_bytes,
+                        "disk_free_bytes": disk_free,
+                    }
+                )
+        except OSError:
+            disk_free = None
+
+        topology_snapshot = {
+            "source_account_id": src_id,
+            "source_alias": src_alias,
+            "target_account_id": dst_id,
+            "target_alias": dst_alias,
+            "rebind_account_ids": rebind_account_ids,
+            "untouched_third_accounts": sorted(untouched_third_accounts),
+            "current_default_storage_account_id": cur_default_storage,
+            "will_switch_default_storage": will_switch_default_storage,
+        }
+        scope_snapshot = {
+            "owner_id": owner_id,
+            "subdir": resolved_subdir,
+            "source_identity": {
+                k: v for k, v in src_identity.items() if k not in {"blockers", "warnings"}
+            },
+            "target_identity": {
+                k: v for k, v in dst_identity.items() if k not in {"blockers", "warnings"}
+            },
+            "source_encryption": src_enc,
+            "target_encryption": dst_enc,
+            "source_key_ids": sorted(src_key_ids),
+            "target_key_ids": sorted(dst_key_ids),
+            "topology": topology_snapshot,
+            "unscanned_scopes": unscanned_scopes,
+        }
+
+        bucket_counts: dict[str, int] = {}
+        bucket_bytes: dict[str, int] = {}
+        for it in items_to_persist:
+            b = str(it["bucket"])
+            bucket_counts[b] = bucket_counts.get(b, 0) + 1
+            bucket_bytes[b] = bucket_bytes.get(b, 0) + int(it.get("source_size") or 0)
+
+        estimates = {
+            "total_files": len(items_to_persist),
+            "total_source_bytes": total_source_bytes,
+            "estimated_target_bytes": estimated_target_bytes,
+            "required_target_bytes_with_headroom": required_target_bytes,
+            "staging_peak_bytes": staging_peak_bytes,
+            "vps_disk_free_bytes": disk_free,
+            "estimated_download_bytes": total_source_bytes,
+            "estimated_upload_bytes": estimated_target_bytes,
+            "bucket_counts": bucket_counts,
+            "bucket_bytes": bucket_bytes,
+        }
+
+        # Hard blockers prevent issuing an executable preview_id (§6.1)
+        if blockers:
+            return {
+                "preview_id": None,
+                "can_proceed": False,
+                "expires_at": None,
+                "snapshot_digest": None,
+                "blockers": blockers,
+                "warnings": warnings,
+                "scope": scope_snapshot,
+                "options": opts,
+                "estimates": estimates,
+                "capabilities": caps,
+            }
+
+        # Compute immutable snapshot digest & persist atomically
+        digest_payload = {
+            "owner_id": owner_id,
+            "kind": "initial",
+            "scope": scope_snapshot,
+            "options": opts,
+            "items": [
+                {
+                    "old_file_id": it["old_file_id"],
+                    "bucket": it["bucket"],
+                    "source_parent_id": it["source_parent_id"],
+                    "source_version": it["source_version"],
+                    "source_revision": it["source_revision"],
+                    "source_digest": it["source_digest"],
+                    "source_size": it["source_size"],
+                    "target_path": it["target_path"],
+                }
+                for it in sorted(items_to_persist, key=lambda x: x["old_file_id"])
+            ],
+            "refs": sorted(
+                refs_to_persist,
+                key=lambda r: (r["entity_type"], r["entity_id"], r["role"]),
+            ),
+        }
+        snapshot_digest = _sha256_json(digest_payload)
+        preview_id = f"migprev-{uuid.uuid4().hex[:24]}"
+        expires_at = current + timedelta(seconds=max(60, int(ttl_seconds)))
+
+        report_doc = {
+            "warnings": warnings,
+            "estimates": estimates,
+            "topology": topology_snapshot,
+            "unscanned_scopes": unscanned_scopes,
+        }
+
+        with store.db_lock(), store.Session.begin() as session:
+            store.begin_immediate(session)
+            session.add(
+                DriveAccountMigrationPreviewRow(
+                    id=preview_id,
+                    owner_id=owner_id,
+                    kind="initial",
+                    job_id=None,
+                    expires_at=expires_at,
+                    consumed_at=None,
+                    snapshot_digest=snapshot_digest,
+                    scope_json=scope_snapshot,
+                    options_json=opts,
+                    report_json=report_doc,
+                    state="ready",
+                    created_at=current,
+                    updated_at=current,
+                )
+            )
+            for it in items_to_persist:
+                session.add(
+                    DriveAccountMigrationItemRow(
+                        id=uuid.uuid4().hex,
+                        preview_id=preview_id,
+                        job_id=None,
+                        owner_id=owner_id,
+                        old_file_id=it["old_file_id"],
+                        bucket=it["bucket"],
+                        category=it.get("category"),
+                        group_id=it.get("group_id"),
+                        source_parent_id=it.get("source_parent_id"),
+                        source_name=it.get("source_name"),
+                        source_relpath=it.get("source_relpath"),
+                        source_version=it.get("source_version"),
+                        source_revision=it.get("source_revision"),
+                        source_digest=it.get("source_digest"),
+                        source_size=it.get("source_size"),
+                        source_key_id=it.get("source_key_id"),
+                        source_encrypted=bool(it.get("source_encrypted")),
+                        target_path=it.get("target_path"),
+                        target_size=it.get("target_size"),
+                        effective_transport=it.get("effective_transport"),
+                        checkpoint="pending",
+                        state="pending",
+                        cleanup_eligible=False,
+                        meta_json=it.get("meta_json") or {},
+                        created_at=current,
+                        updated_at=current,
+                    )
+                )
+            for ref in refs_to_persist:
+                session.add(
+                    DriveAccountMigrationRefRow(
+                        id=uuid.uuid4().hex,
+                        preview_id=preview_id,
+                        job_id=None,
+                        owner_id=owner_id,
+                        item_id=ref.get("item_id"),
+                        entity_type=ref["entity_type"],
+                        entity_id=ref["entity_id"],
+                        role=ref["role"],
+                        group_id=ref.get("group_id"),
+                        expected_version=ref.get("expected_version"),
+                        action=ref["action"],
+                        mapping_json=ref.get("mapping_json") or {},
+                        created_at=current,
+                        updated_at=current,
+                    )
+                )
+
+        return {
+            "preview_id": preview_id,
+            "can_proceed": True,
+            "expires_at": utc_isoformat(expires_at),
+            "snapshot_digest": snapshot_digest,
+            "blockers": [],
+            "warnings": warnings,
+            "scope": scope_snapshot,
+            "options": opts,
+            "estimates": estimates,
+            "capabilities": caps,
+        }
+    finally:
+        if owns_src and getattr(src_drive, "_owns_client", False):
+            src_drive.client.close()
+        if owns_dst and getattr(dst_drive, "_owns_client", False):
+            dst_drive.client.close()
+
+
+# ---------------------------------------------------------------------------
+# Preview Consumption, Atomic Job Creation, Idempotency & Lease Fencing (T03)
+# ---------------------------------------------------------------------------
+
+
+def consume_preview_and_create_job(
+    store_or_repo,
+    owner_id: str,
+    *,
+    preview_id: str,
+    idempotency_key: str,
+    request_payload: dict[str, Any] | None = None,
+    phase_mode: str = "standard",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically check idempotency, consume an immutable preview, acquire owner guard, and create a job.
+
+    Order of checks (§7.2):
+    1. Caller identity/owner validation
+    2. Idempotency command ledger check (replay returns original result even if preview later expired)
+    3. Preview validity, expiry, and one-time consumption + owner-level guard acquisition
+    """
+    owner = str(owner_id or "").strip()
+    pid = str(preview_id or "").strip()
+    idem = str(idempotency_key or "").strip()
+    if not owner or not pid:
+        raise APIError("VALIDATION_ERROR", "owner_id 与 preview_id 不能为空", 422)
+    if not idem:
+        raise APIError("IDEMPOTENCY_KEY_REQUIRED", "创建迁移作业必须提供 Idempotency-Key", 422)
+
+    store = _store_of(store_or_repo)
+    current = now or utcnow()
+    canonical_req = {
+        "preview_id": pid,
+        "phase_mode": phase_mode,
+        "payload": dict(request_payload or {}),
+    }
+    req_hash = _sha256_json(canonical_req)
+
+    try:
+        with store.db_lock(), store.Session.begin() as session:
+            store.begin_immediate(session)
+
+            # 1. Check idempotency ledger BEFORE checking preview expiry (§7.2)
+            existing_cmd = session.scalar(
+                select(DriveAccountMigrationCommandRow).where(
+                    DriveAccountMigrationCommandRow.owner_id == owner,
+                    DriveAccountMigrationCommandRow.idempotency_key == idem,
+                ).with_for_update()
+            )
+            if existing_cmd is not None:
+                if existing_cmd.request_hash != req_hash:
+                    raise APIError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 已用于不同请求参数", 409)
+                if isinstance(existing_cmd.result_json, dict):
+                    return {**existing_cmd.result_json, "replayed": True}
+                return {"job_id": existing_cmd.job_id, "state": existing_cmd.state, "replayed": True}
+
+            # 2. Load & validate preview
+            prow = session.scalar(
+                select(DriveAccountMigrationPreviewRow).where(
+                    DriveAccountMigrationPreviewRow.id == pid,
+                    DriveAccountMigrationPreviewRow.owner_id == owner,
+                ).with_for_update()
+            )
+            if prow is None:
+                raise APIError("PREVIEW_NOT_FOUND", "迁移预演快照不存在或不属于当前用户", 404)
+            if prow.kind != "initial":
+                raise APIError("PREVIEW_KIND_MISMATCH", "只能使用初始迁移预演创建作业", 409)
+            if prow.consumed_at is not None or prow.state == "consumed":
+                raise APIError("PREVIEW_ALREADY_CONSUMED", "该预演快照已被消费，请重新预演", 409)
+            exp = _as_utc(prow.expires_at)
+            if exp is None or exp <= current or prow.state == "expired":
+                prow.state = "expired"
+                prow.updated_at = current
+                raise APIError("PREVIEW_EXPIRED", "预演快照已过期，请重新执行预演", 409)
+
+            scope_doc = prow.scope_json if isinstance(prow.scope_json, dict) else {}
+            topology = scope_doc.get("topology") if isinstance(scope_doc.get("topology"), dict) else {}
+            src_id = str(topology.get("source_account_id") or "").strip()
+            dst_id = str(topology.get("target_account_id") or "").strip()
+            subdir = str(scope_doc.get("subdir") or native_drive_subdir()).strip()
+            if not src_id or not dst_id:
+                raise APIError("PREVIEW_CORRUPT", "预演快照缺少源或目标物理账号信息", 409)
+
+            job_id = f"migjob-{uuid.uuid4().hex[:24]}"
+
+            # 3. Create job row & acquire cross-process owner guard (PK owner_id enforces <= 1 active job)
+            job = DriveAccountMigrationJobRow(
+                id=job_id,
+                owner_id=owner,
+                preview_id=pid,
+                idempotency_key=idem,
+                request_hash=req_hash,
+                source_account_id=src_id,
+                target_account_id=dst_id,
+                subdir=subdir,
+                source_identity_json=scope_doc.get("source_identity") or {},
+                target_identity_json=scope_doc.get("target_identity") or {},
+                topology_json=topology,
+                options_json=prow.options_json or {},
+                progress_json={"stage": "queued"},
+                key_prep_json={},
+                publish_guard_json={},
+                cutover_summary_json={},
+                cutover_committed_at=None,
+                validation_json={},
+                finalization_json={},
+                phase_mode=phase_mode,
+                state="queued",
+                version=0,
+                lease_epoch=0,
+                lease_token=None,
+                lease_until=None,
+                created_at=current,
+                updated_at=current,
+            )
+            session.add(job)
+            session.flush()
+
+            acquire_migration_guard_in_tx(
+                session,
+                owner_id=owner,
+                job_id=job_id,
+                source_account_id=src_id,
+                target_account_id=dst_id,
+                subdir=subdir,
+                guard_phase="active",
+                now=current,
+            )
+
+            # 4. Mark preview consumed & backfill job_id onto frozen items and refs
+            prow.consumed_at = current
+            prow.state = "consumed"
+            prow.job_id = job_id
+            prow.updated_at = current
+
+            for item_row in session.scalars(
+                select(DriveAccountMigrationItemRow).where(DriveAccountMigrationItemRow.preview_id == pid)
+            ).all():
+                item_row.job_id = job_id
+                item_row.updated_at = current
+
+            for ref_row in session.scalars(
+                select(DriveAccountMigrationRefRow).where(DriveAccountMigrationRefRow.preview_id == pid)
+            ).all():
+                ref_row.job_id = job_id
+                ref_row.updated_at = current
+
+            result_summary = public_migration_job(job)
+            session.add(
+                DriveAccountMigrationCommandRow(
+                    id=uuid.uuid4().hex,
+                    owner_id=owner,
+                    idempotency_key=idem,
+                    action="create_job",
+                    request_hash=req_hash,
+                    job_id=job_id,
+                    state="completed",
+                    result_json=result_summary,
+                    created_at=current,
+                    updated_at=current,
+                )
+            )
+            session.flush()
+            return {**result_summary, "replayed": False}
+    except IntegrityError as exc:
+        # Handle race condition between concurrent processes cleanly
+        with store.db_lock(), store.Session() as session:
+            existing_cmd = session.scalar(
+                select(DriveAccountMigrationCommandRow).where(
+                    DriveAccountMigrationCommandRow.owner_id == owner,
+                    DriveAccountMigrationCommandRow.idempotency_key == idem,
+                )
+            )
+            if existing_cmd is not None:
+                if existing_cmd.request_hash != req_hash:
+                    raise APIError("IDEMPOTENCY_CONFLICT", "相同 Idempotency-Key 已用于不同请求参数", 409) from exc
+                if isinstance(existing_cmd.result_json, dict):
+                    return {**existing_cmd.result_json, "replayed": True}
+            existing_guard = session.get(DriveAccountMigrationGuardRow, owner)
+            if existing_guard is not None:
+                raise APIError(
+                    "MIGRATION_ALREADY_ACTIVE",
+                    f"并发冲突：当前用户已有未结束的迁移作业（{existing_guard.job_id}）",
+                    409,
+                ) from exc
+        raise APIError("CONFLICT", "迁移作业创建发生并发冲突，请刷新后重试", 409) from exc
+
+
+def acquire_job_lease(
+    store_or_repo,
+    owner_id: str,
+    job_id: str,
+    *,
+    expected_states: tuple[str, ...] | set[str] | frozenset[str] = ("queued", "preparing", "running"),
+    ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Acquire or take over a job lease by incrementing ``lease_epoch`` and issuing a fresh token (§4.2)."""
+    store = _store_of(store_or_repo)
+    current = now or utcnow()
+    lease_until = current + timedelta(seconds=max(10, int(ttl_seconds)))
+    token = secrets.token_urlsafe(32)
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            ).with_for_update()
+        )
+        if job is None:
+            raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+        if job.state not in expected_states:
+            raise APIError(
+                "INVALID_JOB_STATE",
+                f"作业当前状态（{job.state}）不允许获取执行租约",
+                409,
+            )
+        existing_until = _as_utc(job.lease_until)
+        if job.lease_token and existing_until is not None and existing_until > current:
+            raise APIError(
+                "LEASE_HELD",
+                "迁移作业当前正由另一执行器持有有效租约",
+                409,
+            )
+        job.lease_epoch = int(job.lease_epoch or 0) + 1
+        job.lease_token = token
+        job.lease_until = lease_until
+        job.version = int(job.version or 0) + 1
+        job.updated_at = current
+        session.flush()
+        return {
+            "job_id": job.id,
+            "state": job.state,
+            "version": job.version,
+            "lease_epoch": job.lease_epoch,
+            "lease_token": token,
+            "lease_until": utc_isoformat(lease_until),
+        }
+
+
+def renew_job_lease(
+    store_or_repo,
+    owner_id: str,
+    job_id: str,
+    *,
+    lease_epoch: int,
+    lease_token: str,
+    ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Renew an active lease only if ``(lease_epoch, lease_token)`` still matches and has not expired."""
+    store = _store_of(store_or_repo)
+    current = now or utcnow()
+    lease_until = current + timedelta(seconds=max(10, int(ttl_seconds)))
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            ).with_for_update()
+        )
+        if job is None:
+            raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+        existing_until = _as_utc(job.lease_until)
+        if (
+            int(job.lease_epoch or 0) != int(lease_epoch)
+            or not job.lease_token
+            or not secrets.compare_digest(job.lease_token, str(lease_token or ""))
+            or existing_until is None
+            or existing_until <= current
+        ):
+            raise APIError("LEASE_LOST", "执行租约已失效或被新代次接管，必须停止外部请求", 409)
+        job.lease_until = lease_until
+        job.updated_at = current
+        session.flush()
+        return {
+            "job_id": job.id,
+            "version": job.version,
+            "lease_epoch": job.lease_epoch,
+            "lease_until": utc_isoformat(lease_until),
+        }
+
+
+def advance_job_state(
+    store_or_repo,
+    owner_id: str,
+    job_id: str,
+    *,
+    expected_state: str,
+    expected_version: int,
+    lease_epoch: int,
+    lease_token: str,
+    new_state: str,
+    guard_phase: str | None = None,
+    publish_scope: dict[str, Any] | None = None,
+    progress_patch: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Optimistically advance job state fenced by ``(state, version, lease_epoch, lease_token, lease_until)``."""
+    store = _store_of(store_or_repo)
+    current = now or utcnow()
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            ).with_for_update()
+        )
+        if job is None:
+            raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+        existing_until = _as_utc(job.lease_until)
+        if (
+            job.state != expected_state
+            or int(job.version or 0) != int(expected_version)
+            or int(job.lease_epoch or 0) != int(lease_epoch)
+            or not job.lease_token
+            or not secrets.compare_digest(job.lease_token, str(lease_token or ""))
+            or existing_until is None
+            or existing_until <= current
+        ):
+            raise APIError(
+                "LEASE_LOST",
+                "作业状态、版本或执行租约已变化，旧执行器禁止推进检查点",
+                409,
+            )
+        job.state = new_state
+        if new_state == "paused":
+            job.paused_from_state = expected_state
+        if isinstance(progress_patch, dict):
+            job.progress_json = {**(job.progress_json or {}), **progress_patch}
+        job.version = int(job.version or 0) + 1
+        job.updated_at = current
+        if guard_phase is not None:
+            update_migration_guard_phase_in_tx(
+                session,
+                owner_id=owner_id,
+                job_id=job_id,
+                guard_phase=guard_phase,
+                publish_scope=publish_scope,
+                now=current,
+            )
+        session.flush()
+        return public_migration_job(job)
+
+
+def detect_scope_drift_after_pause(
+    frozen_item_ids: set[str],
+    current_remote_ids: set[str],
+    *,
+    core_remote_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Enforce 'preview only shrinks, never expands' invariant (§1.3, §4.2, T03).
+
+    Newly added remote files are NEVER merged into an existing job. If any new core file
+    appeared since the preview was frozen, resuming/cutting over is blocked with ``SOURCE_DRIFTED``.
+    """
+    added_ids = sorted(current_remote_ids - frozen_item_ids)
+    removed_ids = sorted(frozen_item_ids - current_remote_ids)
+    added_core_ids = (
+        sorted((current_remote_ids & core_remote_ids) - frozen_item_ids)
+        if core_remote_ids is not None
+        else added_ids
+    )
+    blocked = bool(added_core_ids)
+    return {
+        "drifted": bool(added_ids or removed_ids),
+        "blocked": blocked,
+        "error_code": "SOURCE_DRIFTED" if blocked else None,
+        "added_file_ids": added_ids,
+        "added_core_file_ids": added_core_ids,
+        "removed_file_ids": removed_ids,
+        "requires_repreview": blocked,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Single-Transaction Cross-Account Cutover & Restart Reconciliation (§4.4, T06)
+# ---------------------------------------------------------------------------
+
+
+def execute_cross_account_cutover(
+    store_or_repo,
+    owner_id: str,
+    *,
+    job_id: str,
+    expected_version: int,
+    lease_epoch: int,
+    lease_token: str,
+    manifest_digest: str,
+    cutover_plan: dict[str, Any],
+    fault_hook: Callable[[str], None] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Commit all DB business references, target encryption config, delegations, and commit proof in ONE TX (§4.4).
+
+    Strictly forbidden inside this transaction:
+    - Any network I/O
+    - Any Vault file writes
+    - Any implicit-commit Repository calls
+
+    Any failed precondition, rowcount mismatch, or injected crash rolls back the entire transaction.
+    """
+    owner = str(owner_id or "").strip()
+    store = _store_of(store_or_repo)
+    current = now or utcnow()
+    now_iso = utc_isoformat(current)
+    plan = dict(cutover_plan or {})
+
+    def _maybe_fault(stage_name: str) -> None:
+        if fault_hook is not None:
+            fault_hook(stage_name)
+
+    with drive_outputs_governance._reference_migration_locks(store):
+        with store.db_lock(), store.Session.begin() as session:
+            store.begin_immediate(session)
+
+            # 1. Lock owner guard and job in deterministic order; validate state/version/lease/digest/uncommitted
+            guard = session.scalar(
+                select(DriveAccountMigrationGuardRow)
+                .where(DriveAccountMigrationGuardRow.owner_id == owner)
+                .with_for_update()
+            )
+            if guard is None or guard.job_id != job_id:
+                raise APIError("LEASE_LOST", "迁移占位记录缺失或不匹配，禁止提交切流", 409)
+
+            job = session.scalar(
+                select(DriveAccountMigrationJobRow)
+                .where(
+                    DriveAccountMigrationJobRow.id == job_id,
+                    DriveAccountMigrationJobRow.owner_id == owner,
+                )
+                .with_for_update()
+            )
+            if job is None:
+                raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+            if job.cutover_committed_at is not None:
+                raise APIError("CUTOVER_ALREADY_COMMITTED", "该迁移作业已完成切流提交，禁止重复切流", 409)
+            if job.state not in {"publishing", "cutting_over"}:
+                raise APIError("INVALID_JOB_STATE", f"作业状态 {job.state} 不允许执行切流事务", 409)
+            existing_until = _as_utc(job.lease_until)
+            if (
+                int(job.version or 0) != int(expected_version)
+                or int(job.lease_epoch or 0) != int(lease_epoch)
+                or not job.lease_token
+                or not secrets.compare_digest(job.lease_token, str(lease_token or ""))
+                or existing_until is None
+                or existing_until <= current
+            ):
+                raise APIError("LEASE_LOST", "切流事务前版本或执行租约校验失败", 409)
+
+            expected_manifest = str((job.publish_guard_json or {}).get("manifest_digest") or "").strip()
+            if expected_manifest and expected_manifest != str(manifest_digest or "").strip():
+                raise APIError("MANIFEST_DIGEST_MISMATCH", "发布清单摘要不匹配，已拒绝提交切流", 409)
+
+            src_acct = str(job.source_account_id)
+            dst_acct = str(job.target_account_id)
+            subdir = str(job.subdir)
+            src_scope = VaultScope(owner, src_acct, subdir)
+            dst_scope = VaultScope(owner, dst_acct, subdir)
+
+            # 2. Re-verify DB encryption policy versions, Vault prepared fingerprints, and migration-internal topology
+            src_cfg_id = drive_encryption_config.config_setting_id(src_scope)
+            dst_cfg_id = drive_encryption_config.config_setting_id(dst_scope)
+            src_cfg_row = session.scalar(
+                select(SettingRow).where(SettingRow.id == src_cfg_id, SettingRow.owner_id == owner).with_for_update()
+            )
+            dst_cfg_row = session.scalar(
+                select(SettingRow).where(SettingRow.id == dst_cfg_id, SettingRow.owner_id == owner).with_for_update()
+            )
+            cur_src_pv = int((src_cfg_row.data or {}).get("policy_version") or 0) if src_cfg_row else 0
+            cur_dst_pv = int((dst_cfg_row.data or {}).get("policy_version") or 0) if dst_cfg_row else 0
+
+            if "expected_source_policy_version" in plan and cur_src_pv != int(plan["expected_source_policy_version"]):
+                raise APIError("POLICY_VERSION_CONFLICT", "源账号加密策略版本已变化，已中止切流", 409)
+            if "expected_target_policy_version" in plan and cur_dst_pv != int(plan["expected_target_policy_version"]):
+                raise APIError("POLICY_VERSION_CONFLICT", "目标账号加密策略版本已变化，已中止切流", 409)
+
+            expected_vault_fps = plan.get("expected_prepared_vault_fingerprints")
+            if expected_vault_fps is not None:
+                key_prep = job.key_prep_json if isinstance(job.key_prep_json, dict) else {}
+                prepared_fps = set(str(k) for k in (key_prep.get("target_key_ids") or []))
+                if not key_prep.get("keys_ready") or not set(str(k) for k in expected_vault_fps).issubset(prepared_fps):
+                    raise APIError("MISSING_KEY", "目标 Vault 已准备密钥指纹快照校验未通过，禁止提交切流", 409)
+
+            model_updates = list(plan.get("model_updates") or [])
+            dataset_updates = list(plan.get("dataset_updates") or [])
+            covered_model_ids = {str(m["model_id"]) for m in model_updates if isinstance(m, dict) and m.get("model_id")}
+            retained_model_ids = {str(m) for m in (plan.get("retained_model_ids") or []) if m}
+            covered_dataset_ids = {str(d["dataset_id"]) for d in dataset_updates if isinstance(d, dict) and d.get("dataset_id")}
+            retained_dataset_ids = {str(d) for d in (plan.get("retained_dataset_ids") or []) if d}
+
+            rebind_ids = list(plan.get("rebind_account_ids") or [])
+            switch_default_storage = bool(plan.get("switch_default_storage", False))
+
+            topo = account_lifecycle.validate_cross_account_cutover_in_tx(
+                session,
+                owner,
+                source_account_id=src_acct,
+                target_account_id=dst_acct,
+                subdir=subdir,
+                rebind_account_ids=rebind_ids,
+                switch_default_storage=switch_default_storage,
+                covered_model_ids=covered_model_ids,
+                retained_model_ids=retained_model_ids,
+                covered_dataset_ids=covered_dataset_ids,
+                retained_dataset_ids=retained_dataset_ids,
+                expected_default_storage_account_id=plan.get("expected_default_storage_account_id"),
+            )
+            _maybe_fault("after_validation")
+
+            # 3. Write B encryption config in settings (A's encryption config & Vault remain completely untouched!)
+            target_enc_patch = plan.get("target_encryption_config")
+            if isinstance(target_enc_patch, dict):
+                prev_dst_data = dict(dst_cfg_row.data or {}) if dst_cfg_row is not None else {}
+                new_enabled = bool(target_enc_patch.get("enabled", prev_dst_data.get("enabled", False)))
+                new_policy = str(
+                    target_enc_patch.get("input_sync_policy")
+                    or prev_dst_data.get("input_sync_policy")
+                    or drive_encryption_config.INPUT_SYNC_POLICY_ENCRYPTED
+                )
+                if new_policy not in drive_encryption_config.VALID_INPUT_SYNC_POLICIES:
+                    raise APIError("VALIDATION_ERROR", f"无效的目标 input_sync_policy：{new_policy}", 422)
+                dst_enc_payload = {
+                    "kind": "drive_encryption_config",
+                    "scope": dst_scope.to_dict(),
+                    "scope_digest": dst_scope.digest,
+                    "enabled": new_enabled,
+                    "input_sync_policy": new_policy,
+                    "policy_version": cur_dst_pv + 1,
+                    "active_key_id": target_enc_patch.get("active_key_id", prev_dst_data.get("active_key_id")),
+                    "vault_initialized": bool(
+                        target_enc_patch.get("vault_initialized", prev_dst_data.get("vault_initialized", False))
+                    ),
+                    "ever_enabled": bool(
+                        prev_dst_data.get("ever_enabled")
+                        or target_enc_patch.get("ever_enabled")
+                        or new_enabled
+                    ),
+                    "updated_at": now_iso,
+                }
+                if dst_cfg_row is None:
+                    session.add(
+                        SettingRow(
+                            id=dst_cfg_id,
+                            owner_id=owner,
+                            data=dst_enc_payload,
+                            version=0,
+                            created_at=current,
+                            updated_at=current,
+                        )
+                    )
+                else:
+                    dst_cfg_row.data = dst_enc_payload
+                    dst_cfg_row.version = int(dst_cfg_row.version or 0) + 1
+                    dst_cfg_row.updated_at = current
+            _maybe_fault("after_target_encryption_config")
+
+            # 4. Batch rewrite outputs, redirects, ImgBed, workflow prefs/covers/caches, workspace entries, locations
+            ref_summary = drive_outputs_governance.migrate_output_references_batch_in_session(
+                session,
+                owner,
+                source_account_id=src_acct,
+                target_account_id=dst_acct,
+                native_subdir=subdir,
+                file_id_map=plan.get("file_id_map") or {},
+                output_file_ids=plan.get("output_file_ids"),
+                redirect_metadata=plan.get("redirect_metadata") or {"reason": "cross_account_migration"},
+                workflow_migrations=plan.get("workflow_migrations"),
+                workspace_entries=plan.get("workspace_entries"),
+                migrated_output_locations=plan.get("migrated_output_locations"),
+                retained_output_locations=plan.get("retained_output_locations"),
+                offloaded_file_ids=plan.get("offloaded_file_ids"),
+                migration_job_id=job_id,
+                migrate_workflow_prefs=bool(plan.get("migrate_workflow_prefs", True)),
+                now=current,
+            )
+            _maybe_fault("after_output_references")
+
+            # 4b. Batch update models (keeping stable model_id, verifying exact expected count)
+            models_updated = 0
+            for mspec in model_updates:
+                mid = str(mspec.get("model_id") or "").strip()
+                if not mid:
+                    raise APIError("VALIDATION_ERROR", "model_updates 项缺少 model_id", 422)
+                mrow = session.scalar(
+                    select(ModelLibraryRow)
+                    .where(ModelLibraryRow.id == mid, ModelLibraryRow.owner_id == owner)
+                    .with_for_update()
+                )
+                if mrow is None:
+                    raise APIError("DEPENDENCY_BLOCKED", f"待切流模型索引 {mid} 不存在，事务已回滚", 409)
+                mpatch = dict(mspec.get("patch") or {})
+                patch_row(mrow, mpatch, now=current)
+                models_updated += 1
+            if models_updated != len(model_updates):
+                raise APIError("CUTOVER_ROWCOUNT_MISMATCH", "模型索引更新行数不符，事务已回滚", 409)
+
+            # 4c. Batch update datasets & dataset items atomically
+            datasets_updated = 0
+            dataset_items_updated = 0
+            for dspec in dataset_updates:
+                did = str(dspec.get("dataset_id") or "").strip()
+                if not did:
+                    raise APIError("VALIDATION_ERROR", "dataset_updates 项缺少 dataset_id", 422)
+                drow = session.scalar(
+                    select(TrainDatasetRow)
+                    .where(TrainDatasetRow.id == did, TrainDatasetRow.owner_id == owner)
+                    .with_for_update()
+                )
+                if drow is None or drow.state == "deleted":
+                    raise APIError("DEPENDENCY_BLOCKED", f"待切流数据集 {did} 不存在或已删除，事务已回滚", 409)
+                dpatch = dict(dspec.get("patch") or {})
+                dpatch["drive_account_id"] = dst_acct
+                patch_row(drow, dpatch, now=current)
+                datasets_updated += 1
+
+                item_id_map = dspec.get("item_drive_file_map") if isinstance(dspec.get("item_drive_file_map"), dict) else {}
+                ds_items = session.scalars(
+                    select(TrainDatasetItemRow).where(
+                        TrainDatasetItemRow.owner_id == owner,
+                        TrainDatasetItemRow.dataset_id == did,
+                        TrainDatasetItemRow.state != "deleted",
+                    ).with_for_update()
+                ).all()
+                for ds_item in ds_items:
+                    if item_id_map and ds_item.id not in item_id_map:
+                        raise APIError(
+                            "DEPENDENCY_BLOCKED",
+                            f"数据集 {did} 成员 {ds_item.id} 缺失目标映射，禁止部分更新数据集",
+                            409,
+                        )
+                    ipatch: dict[str, Any] = {"drive_account_id": dst_acct}
+                    if ds_item.id in item_id_map:
+                        ipatch["drive_file_id"] = item_id_map[ds_item.id]
+                    patch_row(ds_item, ipatch, now=current)
+                    dataset_items_updated += 1
+            _maybe_fault("after_models_and_datasets")
+
+            # 5. Rebind ONLY confirmed delegations & default storage
+            accounts_map = topo["accounts"]
+            rebound_accounts: list[str] = []
+            for aid in topo["rebind_account_ids"]:
+                arow = accounts_map[aid]
+                patch_row(arow, {"drive_account_id": dst_acct}, now=current)
+                rebound_accounts.append(aid)
+
+            default_storage_switched = False
+            if switch_default_storage:
+                srow = topo["storage_row"]
+                if srow is None:
+                    srow = GpuFileRow(
+                        id=topo["storage_ident"],
+                        owner_id=owner,
+                        data={},
+                        version=0,
+                        created_at=current,
+                        updated_at=current,
+                    )
+                    session.add(srow)
+                patch_row(srow, {"kind": "model_library_storage", "account_id": dst_acct}, now=current)
+                default_storage_switched = True
+            _maybe_fault("after_rebind_before_commit")
+
+            # 6. Write cutover_committed_at, final summary, pending cache invalidation, transition to validating
+            final_mapping_digest = _sha256_json(
+                {
+                    "job_id": job_id,
+                    "manifest_digest": manifest_digest,
+                    "file_id_map": plan.get("file_id_map") or {},
+                    "rebound_accounts": sorted(rebound_accounts),
+                    "default_storage_switched": default_storage_switched,
+                    "models_updated": models_updated,
+                    "datasets_updated": datasets_updated,
+                }
+            )
+            cutover_summary = {
+                "committed_at": now_iso,
+                "manifest_digest": manifest_digest,
+                "final_mapping_digest": final_mapping_digest,
+                "source_account_id": src_acct,
+                "target_account_id": dst_acct,
+                "subdir": subdir,
+                "ref_summary": ref_summary,
+                "models_updated": models_updated,
+                "datasets_updated": datasets_updated,
+                "dataset_items_updated": dataset_items_updated,
+                "rebound_accounts": sorted(rebound_accounts),
+                "default_storage_switched": default_storage_switched,
+                "cache_invalidation_pending": True,
+                "cache_invalidation_accounts": [src_acct, dst_acct],
+            }
+            job.cutover_committed_at = current
+            job.cutover_summary_json = cutover_summary
+            job.state = "validating"
+            job.version = int(job.version or 0) + 1
+            job.updated_at = current
+
+            guard.guard_phase = "validating"
+            guard.version = int(guard.version or 0) + 1
+            guard.updated_at = current
+
+            session.flush()
+            _maybe_fault("before_commit")
+
+    # Post-commit: replayable cache invalidation (crash here leaves cutover_committed_at durable in DB!)
+    _maybe_fault("after_commit_before_cache_invalidation")
+    replay_post_cutover_cache_invalidation(store, owner, job_id)
+    return cutover_summary
+
+
+def replay_post_cutover_cache_invalidation(
+    store_or_repo,
+    owner_id: str,
+    job_id: str,
+) -> bool:
+    """Idempotently invalidate caches recorded in ``job.cutover_summary_json`` after DB commit (§4.5)."""
+    store = _store_of(store_or_repo)
+    with store.db_lock(), store.Session() as session:
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            )
+        )
+        if job is None or job.cutover_committed_at is None:
+            return False
+        summary = dict(job.cutover_summary_json or {})
+        accounts_to_clear = list(summary.get("cache_invalidation_accounts") or [job.source_account_id, job.target_account_id])
+        subdir = str(job.subdir or native_drive_subdir())
+
+    from . import native_outputs
+
+    for acct in accounts_to_clear:
+        invalidate_drive_caches(owner_id, store=store, account_id=acct)
+        native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=acct, subdir=subdir)
+        drive_usage.invalidate_drive_usage_cache(owner_id, acct, store=store)
+
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            ).with_for_update()
+        )
+        if job is not None and isinstance(job.cutover_summary_json, dict):
+            job.cutover_summary_json = {
+                **job.cutover_summary_json,
+                "cache_invalidation_pending": False,
+                "cache_invalidated_at": utc_isoformat(utcnow()),
+            }
+            job.updated_at = utcnow()
+    return True
+
+
+def reconcile_cutover_status_on_restart(
+    store_or_repo,
+    owner_id: str,
+    job_id: str,
+) -> dict[str, Any]:
+    """Read primary DB ``cutover_committed_at`` as sole source of truth after crash/restart (§4.1, T06).
+
+    - Committed (``cutover_committed_at is not None``): NEVER roll back; replay cache invalidation if pending
+      and remain in post-commit validation/repair path.
+    - Uncommitted (``cutover_committed_at is None``): maintain B publish protection guard and mark/report
+      uncommitted recovery path while A remains completely valid.
+    """
+    store = _store_of(store_or_repo)
+    with store.db_lock(), store.Session() as session:
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            )
+        )
+        if job is None:
+            raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+        guard = session.get(DriveAccountMigrationGuardRow, owner_id)
+        committed = job.cutover_committed_at is not None
+        summary = dict(job.cutover_summary_json or {})
+        cache_pending = bool(summary.get("cache_invalidation_pending"))
+        state = job.state
+        guard_phase = guard.guard_phase if guard is not None else None
+
+    if committed:
+        if cache_pending:
+            replay_post_cutover_cache_invalidation(store, owner_id, job_id)
+        return {
+            "job_id": job_id,
+            "committed": True,
+            "state": state,
+            "guard_phase": guard_phase,
+            "cache_invalidation_replayed": cache_pending,
+            "recommended_action": "continue_validation",
+            "can_rollback_publish": False,
+        }
+
+    return {
+        "job_id": job_id,
+        "committed": False,
+        "state": state,
+        "guard_phase": guard_phase,
+        "cache_invalidation_replayed": False,
+        "recommended_action": "reconcile_or_withdraw_publish" if state in {"publishing", "cutting_over"} else "resume_or_cancel",
+        "can_rollback_publish": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Job-Scoped Physical Cleanup Scope Validator (§6.4, T02)
+# ---------------------------------------------------------------------------
+
+
+def validate_migration_source_trash_candidates(
+    store_or_repo,
+    owner_id: str,
+    *,
+    job_id: str,
+    requested_file_ids: list[str] | None,
+) -> list[dict[str, Any]]:
+    """Validate strict job-scoped source trash/delete candidate intersection (§6.4, T02).
+
+    Rejects:
+    - Empty / non-list ``requested_file_ids``
+    - Unknown job, wrong owner, uncommitted cutover
+    - Any file ID belonging to target B, another job, another owner, ``metadata_only``,
+      ``reused``/non-eligible items, or any unrelated file in A's Drive/Trash.
+    """
+    owner = str(owner_id or "").strip()
+    jid = str(job_id or "").strip()
+    if not isinstance(requested_file_ids, list) or not requested_file_ids:
+        raise APIError("VALIDATION_ERROR", "必须提供非空的源端待清理文件 ID 白名单", 422)
+    cleaned_ids: list[str] = []
+    for raw in requested_file_ids:
+        if not isinstance(raw, str) or not raw.strip():
+            raise APIError("VALIDATION_ERROR", "文件 ID 列表包含空值或非法项", 422)
+        if raw.strip() not in cleaned_ids:
+            cleaned_ids.append(raw.strip())
+
+    store = _store_of(store_or_repo)
+    with store.db_lock(), store.Session() as session:
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == jid,
+                DriveAccountMigrationJobRow.owner_id == owner,
+            )
+        )
+        if job is None:
+            raise APIError("NOT_FOUND", "指定的迁移作业不存在或不属于当前用户", 404)
+        if job.cutover_committed_at is None:
+            raise APIError(
+                "TRASH_SCOPE_RESTRICTED",
+                "迁移作业尚未完成切流提交，禁止进入源端回收或永久删除流程",
+                409,
+            )
+
+        rows = session.scalars(
+            select(DriveAccountMigrationItemRow).where(
+                DriveAccountMigrationItemRow.job_id == jid,
+                DriveAccountMigrationItemRow.owner_id == owner,
+                DriveAccountMigrationItemRow.old_file_id.in_(cleaned_ids),
+            )
+        ).all()
+        by_old_id = {r.old_file_id: r for r in rows}
+
+        approved: list[dict[str, Any]] = []
+        rejected: list[str] = []
+        for fid in cleaned_ids:
+            item = by_old_id.get(fid)
+            if (
+                item is None
+                or not item.cleanup_eligible
+                or item.target_origin == "metadata_only"
+                or not item.new_file_id
+                or item.new_file_id == fid
+            ):
+                rejected.append(fid)
+                continue
+            approved.append(
+                {
+                    "item_id": item.id,
+                    "old_file_id": item.old_file_id,
+                    "new_file_id": item.new_file_id,
+                    "source_account_id": job.source_account_id,
+                    "target_account_id": job.target_account_id,
+                    "source_parent_id": item.source_parent_id,
+                    "source_version": item.source_version,
+                    "source_digest": item.source_digest,
+                    "target_origin": item.target_origin,
+                }
+            )
+
+        if rejected:
+            raise APIError(
+                "TRASH_SCOPE_RESTRICTED",
+                f"以下文件 ID 不属于本迁移作业可安全清理的源端白名单，已全部拒绝：{', '.join(rejected[:10])}",
+                409,
+            )
+        return approved
+
+
+# ---------------------------------------------------------------------------
+# Redacted Public Serializers (§7.2 — NEVER leak secrets, tokens, or paths)
+# ---------------------------------------------------------------------------
+
+
+def public_migration_job(row: DriveAccountMigrationJobRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "owner_id": row.owner_id,
+        "preview_id": row.preview_id,
+        "source_account_id": row.source_account_id,
+        "target_account_id": row.target_account_id,
+        "subdir": row.subdir,
+        "phase_mode": row.phase_mode,
+        "state": row.state,
+        "paused_from_state": row.paused_from_state,
+        "version": int(row.version or 0),
+        "lease_epoch": int(row.lease_epoch or 0),
+        "options": dict(row.options_json or {}),
+        "topology": dict(row.topology_json or {}),
+        "progress": dict(row.progress_json or {}),
+        "cutover_committed_at": utc_isoformat(row.cutover_committed_at),
+        "cutover_summary": dict(row.cutover_summary_json or {}),
+        "validation": dict(row.validation_json or {}),
+        "finalization": dict(row.finalization_json or {}),
+        "created_at": utc_isoformat(row.created_at),
+        "updated_at": utc_isoformat(row.updated_at),
+    }
+
+
+def public_migration_item(row: DriveAccountMigrationItemRow) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "preview_id": row.preview_id,
+        "job_id": row.job_id,
+        "old_file_id": row.old_file_id,
+        "bucket": row.bucket,
+        "category": row.category,
+        "group_id": row.group_id,
+        "source_relpath": row.source_relpath,
+        "source_size": row.source_size,
+        "source_encrypted": bool(row.source_encrypted),
+        "source_key_id": row.source_key_id,
+        "target_path": row.target_path,
+        "new_file_id": row.new_file_id,
+        "target_size": row.target_size,
+        "target_key_id": row.target_key_id,
+        "target_origin": row.target_origin,
+        "effective_transport": row.effective_transport,
+        "checkpoint": row.checkpoint,
+        "state": row.state,
+        "error_code": row.error_code,
+        "cleanup_eligible": bool(row.cleanup_eligible),
+        "created_at": utc_isoformat(row.created_at),
+        "updated_at": utc_isoformat(row.updated_at),
+    }
+
+
+def list_migration_jobs(
+    store_or_repo,
+    owner_id: str,
+    *,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    store = _store_of(store_or_repo)
+    safe_limit = max(1, min(int(limit), 100))
+    safe_offset = max(0, int(offset))
+    with store.db_lock(), store.Session() as session:
+        total = (
+            session.scalar(
+                select(func.count())
+                .select_from(DriveAccountMigrationJobRow)
+                .where(DriveAccountMigrationJobRow.owner_id == owner_id)
+            )
+            or 0
+        )
+        rows = session.scalars(
+            select(DriveAccountMigrationJobRow)
+            .where(DriveAccountMigrationJobRow.owner_id == owner_id)
+            .order_by(DriveAccountMigrationJobRow.created_at.desc())
+            .offset(safe_offset)
+            .limit(safe_limit)
+        ).all()
+        return {
+            "total": int(total),
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "items": [public_migration_job(r) for r in rows],
+        }
+
+
+def get_migration_job(store_or_repo, owner_id: str, job_id: str) -> dict[str, Any]:
+    store = _store_of(store_or_repo)
+    with store.db_lock(), store.Session() as session:
+        row = session.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            )
+        )
+        if row is None:
+            raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+        return public_migration_job(row)
+
+
+def list_migration_job_items(
+    store_or_repo,
+    owner_id: str,
+    job_id: str,
+    *,
+    bucket: str | None = None,
+    state: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    store = _store_of(store_or_repo)
+    safe_limit = max(1, min(int(limit), 500))
+    safe_offset = max(0, int(offset))
+    with store.db_lock(), store.Session() as session:
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow.id).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            )
+        )
+        if job is None:
+            raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+        conds = [
+            DriveAccountMigrationItemRow.job_id == job_id,
+            DriveAccountMigrationItemRow.owner_id == owner_id,
+        ]
+        if bucket:
+            conds.append(DriveAccountMigrationItemRow.bucket == bucket)
+        if state:
+            conds.append(DriveAccountMigrationItemRow.state == state)
+        total = (
+            session.scalar(select(func.count()).select_from(DriveAccountMigrationItemRow).where(*conds)) or 0
+        )
+        rows = session.scalars(
+            select(DriveAccountMigrationItemRow)
+            .where(*conds)
+            .order_by(DriveAccountMigrationItemRow.created_at.asc(), DriveAccountMigrationItemRow.id.asc())
+            .offset(safe_offset)
+            .limit(safe_limit)
+        ).all()
+        return {
+            "job_id": job_id,
+            "total": int(total),
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "items": [public_migration_item(r) for r in rows],
+        }
