@@ -1103,3 +1103,71 @@ def test_start_guards_expired_preview_policy_drift_active_session_and_concurrenc
         storage.client.close()
         store.engine.dispose()
 
+
+def test_real_drive_async_version_bump_with_stable_head_revision_id_and_real_rev_drift_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Phase 5a regression: real Google Drive v3 bumps `file.version` asynchronously after upload
+    and on read (`viewedByMeTime`) without modifying bytes or `headRevisionId`.
+
+    - When `headRevisionId` + checksums + size + parents + appProperties remain identical,
+      bare `version` increments MUST NOT trigger false `TARGET_VERSION_DRIFT_BEFORE_TRASH`
+      or `SOURCE_VERSION_CHANGED`.
+    - When `headRevisionId` actually changes (real external content overwrite), migration MUST
+      still fail closed and preserve the original file.
+    """
+    store, repo, vault, _ = _setup_env(tmp_path, monkeypatch)
+    _init_key_and_enable(repo, vault, enable=True)
+    mock_drive = MockDriveV3()
+    dirs = mock_drive.seed_native_layout(OWNER, subdir=SUBDIR)
+    storage = _make_storage(repo, mock_drive)
+    try:
+        fid_ok = mock_drive.put_file("async_bump_ok.png", dirs["output"], _make_png((20, 40, 60)), mime="image/png")
+        fid_rev_drift = mock_drive.put_file("real_rev_drift.png", dirs["output"], _make_png((80, 90, 100)), mime="image/png")
+        mock_drive.files[fid_ok]["headRevisionId"] = "rev-src-ok-1"
+        mock_drive.files[fid_rev_drift]["headRevisionId"] = "rev-src-drift-1"
+
+        prev = dem.create_migration_preview(
+            repo, OWNER, direction="encrypt", categories=["output"], account_id=ACCOUNT_ID, subdir=SUBDIR, drive=storage, vault=vault
+        )
+        job, _ = dem.start_migration_job(
+            repo,
+            OWNER,
+            preview_id=prev["preview_id"],
+            confirmed=True,
+            idempotency_key="idem-head-rev-phase5a",
+            account_id=ACCOUNT_ID,
+            subdir=SUBDIR,
+            vault=vault,
+        )
+
+        def _hook(stage: str, it: DriveEncryptionItemRow):
+            if it.old_file_id == fid_ok:
+                if stage == "after_uploaded" and it.new_file_id:
+                    mock_drive.files[it.new_file_id]["headRevisionId"] = "rev-tgt-ok-1"
+                if stage == "before_source_trashed":
+                    # Simulate Google Drive v3 async AV/index bump on both target and source
+                    mock_drive.files[it.new_file_id]["version"] = "2"
+                    mock_drive.files[fid_ok]["version"] = "3"
+            elif it.old_file_id == fid_rev_drift:
+                if stage == "after_uploaded" and it.new_file_id:
+                    mock_drive.files[it.new_file_id]["headRevisionId"] = "rev-tgt-drift-1"
+                if stage == "before_source_trashed":
+                    # Simulate a REAL content revision overwrite on target (headRevisionId changes!)
+                    mock_drive.files[it.new_file_id]["headRevisionId"] = "rev-tgt-drift-2"
+                    mock_drive.files[it.new_file_id]["version"] = "2"
+
+        res = dem.run_migration_job(
+            repo, job["id"], drive=storage, vault=vault, checkpoint_hook=_hook, disk_safety_margin_bytes=0
+        )
+        by_old = {it["old_file_id"]: it for it in res["items"]}
+        assert by_old[fid_ok]["state"] == "done"
+        assert mock_drive.files[fid_ok]["trashed"] is True
+        assert by_old[fid_rev_drift]["state"] == "conflict"
+        assert by_old[fid_rev_drift]["error_code"] == "TARGET_VERSION_DRIFT_BEFORE_TRASH"
+        assert mock_drive.files[fid_rev_drift]["trashed"] is False
+    finally:
+        storage.client.close()
+        store.engine.dispose()
+
+

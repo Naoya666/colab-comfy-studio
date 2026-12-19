@@ -1043,3 +1043,20 @@ def test_upsert_by_file_id_patches_landed_pregen_id_when_local_file_edited_befor
     assert res["_conflict"] is False
     assert mock_drive.get_bytes(pregen_id) == v2_bytes
     assert len(mock_drive.children(ids["workflows"])) == 1
+
+
+def test_canonical_remote_version_prefers_head_revision_id():
+    from app.gpu.native_drive_client import _canonical_remote_version, _remote_version_matches
+
+    meta_v1 = {"version": "1", "headRevisionId": "rev-1", "md5Checksum": "aaaa", "size": "123"}
+    meta_v2_async = {"version": "2", "headRevisionId": "rev-1", "md5Checksum": "aaaa", "size": "123"}
+    meta_v2_edit = {"version": "2", "headRevisionId": "rev-2", "md5Checksum": "aaaa", "size": "123"}
+
+    tok = _canonical_remote_version(meta_v1)
+    assert tok == "rev=rev-1|md5=aaaa|sz=123"
+    assert _remote_version_matches(meta_v2_async, tok) is True
+    assert _remote_version_matches(meta_v2_edit, tok) is False
+    # Legacy v= baseline upgrades cleanly when md5+size match
+    assert _remote_version_matches(meta_v2_async, "v=1|md5=aaaa|sz=123") is True
+    assert _remote_version_matches({"version": "2", "headRevisionId": "rev-2", "md5Checksum": "bbbb", "size": "123"}, "v=1|md5=aaaa|sz=123") is False
+

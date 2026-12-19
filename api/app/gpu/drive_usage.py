@@ -52,7 +52,7 @@ _ACTIVE_CATEGORY_KEYS: frozenset[str] = frozenset(key for key, _, _ in _ACTIVE_C
 
 _ACTIVE_FILE_FIELDS = (
     "nextPageToken,incompleteSearch,"
-    "files(id,name,mimeType,size,quotaBytesUsed,parents,modifiedTime,version,md5Checksum,appProperties,"
+    "files(id,name,mimeType,size,quotaBytesUsed,parents,modifiedTime,version,headRevisionId,md5Checksum,appProperties,"
     "ownedByMe,capabilities(canTrash,canDelete))"
 )
 _TRASH_FILE_FIELDS = (

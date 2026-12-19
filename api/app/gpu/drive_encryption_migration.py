@@ -156,7 +156,7 @@ _EXCLUDED_FILE_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 _EXCLUDED_FILE_SUFFIXES = (".tmp", ".part", ".partial", "-wal", "-shm", ".lock", ".crdownload")
 
 _DRIVE_FILE_FIELDS = (
-    "id,name,mimeType,size,md5Checksum,sha256Checksum,version,"
+    "id,name,mimeType,size,md5Checksum,sha256Checksum,version,headRevisionId,"
     "parents,trashed,explicitlyTrashed,appProperties,createdTime,modifiedTime"
 )
 _DRIVE_LIST_FIELDS = f"nextPageToken,files({_DRIVE_FILE_FIELDS})"
@@ -685,6 +685,7 @@ class _ScannedFile:
     created_time: str | None
     modified_time: str | None
     raw_meta: dict[str, Any]
+    head_revision_id: str | None = None
 
 
 @dataclass
@@ -878,6 +879,7 @@ def _enumerate_scope_tree(
                     md5=str(entry.get("md5Checksum")) if entry.get("md5Checksum") else None,
                     sha256=str(entry.get("sha256Checksum")) if entry.get("sha256Checksum") else None,
                     version=str(entry.get("version")) if entry.get("version") is not None else None,
+                    head_revision_id=str(entry.get("headRevisionId")).strip() if entry.get("headRevisionId") else None,
                     mime=emime,
                     app_properties={str(k): str(v) for k, v in app_props.items()},
                     created_time=str(entry.get("createdTime")) if entry.get("createdTime") else None,
@@ -1293,8 +1295,11 @@ def create_migration_preview(
                                 "category": pf.category,
                                 "old_file_id": pf.file_id,
                                 "source_version": pf.version,
+                                "source_head_revision_id": pf.head_revision_id,
+                                "source_name": pf.name,
                                 "source_parent_id": pf.parent_id,
                                 "source_digest": pf.md5,
+                                "source_sha256": pf.sha256,
                                 "source_size": pf.size,
                                 "relpath": norm_rel,
                                 "mime": pf.mime,
@@ -1317,8 +1322,11 @@ def create_migration_preview(
                         "category": pf.category,
                         "old_file_id": pf.file_id,
                         "source_version": pf.version,
+                        "source_head_revision_id": pf.head_revision_id,
+                        "source_name": pf.name,
                         "source_parent_id": pf.parent_id,
                         "source_digest": pf.md5,
+                        "source_sha256": pf.sha256,
                         "source_size": pf.size,
                         "relpath": norm_rel,
                         "mime": pf.mime,
@@ -1356,8 +1364,11 @@ def create_migration_preview(
                         "category": hres.metadata.cat,
                         "old_file_id": sf.file_id,
                         "source_version": sf.version,
+                        "source_head_revision_id": sf.head_revision_id,
+                        "source_name": sf.name,
                         "source_parent_id": sf.parent_id,
                         "source_digest": sf.md5,
+                        "source_sha256": sf.sha256,
                         "source_size": sf.size,
                         "source_key_id": hres.key_id,
                         "relpath": hres.metadata.relpath,
@@ -1429,8 +1440,11 @@ def create_migration_preview(
                         "category": cat,
                         "old_file_id": sf.file_id,
                         "source_version": sf.version,
+                        "source_head_revision_id": sf.head_revision_id,
+                        "source_name": sf.name,
                         "source_parent_id": sf.parent_id,
                         "source_digest": sf.md5,
+                        "source_sha256": sf.sha256,
                         "source_size": sf.size,
                         "source_key_id": hres.key_id,
                         "relpath": rel,
@@ -1898,6 +1912,9 @@ def start_migration_job(
                         "relpath": str(cand.get("relpath") or ""),
                         "mime": str(cand.get("mime") or "application/octet-stream"),
                         "source_size": int(cand.get("source_size") or 0),
+                        "source_head_revision_id": cand.get("source_head_revision_id"),
+                        "source_name": cand.get("source_name"),
+                        "source_sha256": cand.get("source_sha256"),
                         "source_key_id": cand.get("source_key_id"),
                         "estimated_extra_cloud_bytes": int(cand.get("estimated_extra_cloud_bytes") or 0),
                         "created_time": cand.get("created_time"),
@@ -2233,6 +2250,29 @@ def _mark_item_error(
         row.updated_at = utcnow()
 
 
+def _drive_content_revision_drifted(
+    expected_version: str | None,
+    expected_head_revision_id: str | None,
+    actual_meta: dict[str, Any],
+) -> bool:
+    """Return True if the remote Drive object's content revision changed.
+
+    On real Google Drive v3, ``file.version`` is incremented asynchronously by
+    background AV scanning, indexing, and ``viewedByMeTime`` updates on reads
+    even when bytes and user-visible metadata are untouched, whereas
+    ``headRevisionId`` only changes on actual content revisions. When both
+    snapshots carry ``headRevisionId``, compare it (paired with checksums, size,
+    name, parents, and appProperties); otherwise fall back to strict ``version``.
+    """
+    exp_rev = str(expected_head_revision_id or "").strip()
+    act_rev = str(actual_meta.get("headRevisionId") or "").strip()
+    if exp_rev and act_rev:
+        return act_rev != exp_rev
+    if expected_version is not None and actual_meta.get("version") is not None:
+        return str(actual_meta["version"]) != str(expected_version)
+    return False
+
+
 def _verify_source_unchanged(
     storage: DriveStorage,
     scope: VaultScope,
@@ -2241,7 +2281,7 @@ def _verify_source_unchanged(
     *,
     allow_trashed: bool = False,
 ) -> tuple[int, dict[str, Any] | None]:
-    """Fetch source metadata and verify scope + version/digest match."""
+    """Fetch source metadata and verify scope + revision/digest/name/parent match."""
     status, meta = _fetch_drive_file_meta(storage, item.old_file_id)
     if status == 404 or meta is None:
         return status, None
@@ -2258,12 +2298,23 @@ def _verify_source_unchanged(
         parents = meta.get("parents") or []
         if item.source_parent_id not in parents:
             raise _ItemConflictError("SOURCE_PARENT_CHANGED", "源文件所在目录已发生变化，已保留原件并标记冲突")
-    if item.source_version is not None and meta.get("version") is not None:
-        if str(meta["version"]) != str(item.source_version):
-            raise _ItemConflictError("SOURCE_VERSION_CHANGED", "源文件版本在迁移期间被外部修改，已保留原件并标记冲突")
+    item_meta = dict(item.meta_json or {})
+    expected_name = item_meta.get("source_name")
+    if isinstance(expected_name, str) and expected_name and meta.get("name") not in (None, expected_name):
+        raise _ItemConflictError("SOURCE_VERSION_CHANGED", "源文件名在迁移期间发生变化，已保留原件并标记冲突")
+    if _drive_content_revision_drifted(
+        item.source_version,
+        item_meta.get("source_head_revision_id"),
+        meta,
+    ):
+        raise _ItemConflictError("SOURCE_VERSION_CHANGED", "源文件版本在迁移期间被外部修改，已保留原件并标记冲突")
     if item.source_digest and meta.get("md5Checksum"):
         if str(meta["md5Checksum"]).lower() != str(item.source_digest).lower():
             raise _ItemConflictError("SOURCE_DIGEST_CHANGED", "源文件校验和在迁移期间发生变化，已保留原件并标记冲突")
+    expected_sha256 = item_meta.get("source_sha256")
+    if isinstance(expected_sha256, str) and expected_sha256 and meta.get("sha256Checksum"):
+        if str(meta["sha256Checksum"]).lower() != expected_sha256.lower():
+            raise _ItemConflictError("SOURCE_DIGEST_CHANGED", "源文件 SHA-256 在迁移期间发生变化，已保留原件并标记冲突")
     return status, meta
 
 
@@ -2502,11 +2553,30 @@ def _trash_source_file_strict(
             expected_ancestor_id=subdir_fid,
             allow_trashed=False,
         )
+        expected_parent_id = str(meta_dict.get("target_parent_id") or "")
+        if expected_parent_id and expected_parent_id not in (t_meta.get("parents") or []):
+            raise _ItemConflictError("TARGET_VERSION_DRIFT_BEFORE_TRASH", "目标文件父目录发生变化，已保留原件并标记冲突")
         if item.target_size is not None and int(t_meta.get("size") or -1) != int(item.target_size):
             raise _ItemConflictError("TARGET_SIZE_DRIFT_BEFORE_TRASH", "目标文件大小异常，已保留原件并标记冲突")
-        if item.target_version is not None and t_meta.get("version") is not None:
-            if str(t_meta["version"]) != str(item.target_version):
-                raise _ItemConflictError("TARGET_VERSION_DRIFT_BEFORE_TRASH", "目标文件版本漂移，已保留原件并标记冲突")
+        expected_target_sha = str(item.target_digest or "").strip().lower()
+        actual_target_sha = str(t_meta.get("sha256Checksum") or "").strip().lower()
+        if expected_target_sha and actual_target_sha and actual_target_sha != expected_target_sha:
+            raise _ItemConflictError("TARGET_VERSION_DRIFT_BEFORE_TRASH", "目标文件 SHA-256 漂移，已保留原件并标记冲突")
+        expected_target_md5 = str(meta_dict.get("target_remote_md5") or meta_dict.get("target_md5") or "").strip().lower()
+        actual_target_md5 = str(t_meta.get("md5Checksum") or "").strip().lower()
+        if expected_target_md5 and actual_target_md5 and actual_target_md5 != expected_target_md5:
+            raise _ItemConflictError("TARGET_VERSION_DRIFT_BEFORE_TRASH", "目标文件 MD5 漂移，已保留原件并标记冲突")
+        expected_target_props = meta_dict.get("target_expected_app_properties")
+        if isinstance(expected_target_props, dict):
+            actual_props = t_meta.get("appProperties") if isinstance(t_meta.get("appProperties"), dict) else {}
+            if actual_props != expected_target_props:
+                raise _ItemConflictError("TARGET_VERSION_DRIFT_BEFORE_TRASH", "目标文件属性漂移，已保留原件并标记冲突")
+        if _drive_content_revision_drifted(
+            item.target_version,
+            meta_dict.get("target_head_revision_id"),
+            t_meta,
+        ):
+            raise _ItemConflictError("TARGET_VERSION_DRIFT_BEFORE_TRASH", "目标文件版本漂移，已保留原件并标记冲突")
 
     # 2. Re-verify source object (404 is NOT success!)
     s_status, s_meta = _verify_source_unchanged(storage, scope, subdir_fid, item, allow_trashed=True)
@@ -2697,8 +2767,14 @@ def _advance_single_item(
                 )
                 if s_status_after == 404 or s_meta_after is None:
                     raise _ItemConflictError("SOURCE_MISSING_AFTER_READ", "源文件在下载期间消失")
-                if s_meta_after.get("version") != s_meta_before.get("version") or (
+                if _drive_content_revision_drifted(
+                    str(s_meta_before.get("version")) if s_meta_before.get("version") is not None else None,
+                    str(s_meta_before.get("headRevisionId")) if s_meta_before.get("headRevisionId") else None,
+                    s_meta_after,
+                ) or (
                     s_meta_after.get("md5Checksum") and s_meta_after["md5Checksum"].lower() != dl_md5.lower()
+                ) or (
+                    s_meta_after.get("sha256Checksum") and s_meta_after["sha256Checksum"].lower() != dl_sha256.lower()
                 ):
                     raise _ItemConflictError("SOURCE_MODIFIED_DURING_READ", "源文件在读取期间被修改，已标记冲突")
 
@@ -2971,6 +3047,12 @@ def _advance_single_item(
                 raise _ItemFailedError("VERIFY_HEADER_FAILED", f"云端密文头验解失败：{hres.status}")
 
         meta["target_remote_md5"] = remote_md5 or expected_md5
+        if t_meta.get("headRevisionId"):
+            meta["target_head_revision_id"] = str(t_meta["headRevisionId"]).strip()
+        if direction in {DIRECTION_ENCRYPT, DIRECTION_REKEY} and job.target_key_id:
+            meta["target_expected_app_properties"] = drive_crypto.build_drive_app_properties(
+                item.category, job.target_key_id
+            )
         item = _persist_item_fields(
             store,
             item.id,

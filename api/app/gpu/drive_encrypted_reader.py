@@ -121,7 +121,7 @@ CACHE_SCHEMA_VERSION = 1
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 _FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 _CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$", re.IGNORECASE)
-_REMOTE_META_FIELDS = "id,name,mimeType,size,version,md5Checksum,modifiedTime,parents,trashed,appProperties"
+_REMOTE_META_FIELDS = "id,name,mimeType,size,version,headRevisionId,md5Checksum,modifiedTime,parents,trashed,appProperties"
 
 INLINE_PREVIEW_MIMES = frozenset(
     {
@@ -247,6 +247,7 @@ class RemoteObjectMeta:
     trashed: bool = False
     mime_type: str | None = None
     parents: tuple[str, ...] = ()
+    head_revision_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.file_id, str) or not _FILE_ID_RE.fullmatch(self.file_id):
@@ -256,11 +257,14 @@ class RemoteObjectMeta:
 
     @property
     def remote_version(self) -> str:
-        """Canonical remote version token binding version, md5Checksum, size, and modifiedTime."""
+        """Canonical remote version token binding headRevisionId (preferred on Drive v3), md5Checksum, and size."""
+        rev = str(self.head_revision_id).strip() if self.head_revision_id not in (None, "") else ""
         ver = str(self.version).strip() if self.version not in (None, "") else ""
         md5 = str(self.md5_checksum).strip().lower() if self.md5_checksum else ""
         size_s = str(self.size) if self.size is not None else ""
         mtime = str(self.modified_time).strip() if self.modified_time else ""
+        if rev:
+            return f"rev={rev}|md5={md5}|sz={size_s}"
         if ver or md5:
             return f"v={ver}|md5={md5}|sz={size_s}"
         if mtime or size_s:
@@ -284,6 +288,8 @@ class RemoteObjectMeta:
                 raise UpstreamRangeError(f"Invalid Drive file size: {raw_size!r}") from exc
         raw_version = raw.get("version")
         version = str(raw_version).strip() if raw_version not in (None, "") else None
+        raw_head_rev = raw.get("headRevisionId") or raw.get("head_revision_id")
+        head_revision_id = str(raw_head_rev).strip() if isinstance(raw_head_rev, str) and raw_head_rev.strip() else None
         raw_md5 = raw.get("md5Checksum") or raw.get("md5_checksum")
         md5 = str(raw_md5).strip().lower() if isinstance(raw_md5, str) and raw_md5.strip() else None
         raw_mtime = raw.get("modifiedTime") or raw.get("modified_time")
@@ -304,6 +310,7 @@ class RemoteObjectMeta:
             trashed=bool(raw.get("trashed")),
             mime_type=str(raw["mimeType"]) if isinstance(raw.get("mimeType"), str) else None,
             parents=parents,
+            head_revision_id=head_revision_id,
         )
 
 
@@ -2687,6 +2694,25 @@ class DriveEncryptedReader:
         plan = compute_cipher_range(opened, byte_range)
         return plan, plan.cipher_start, plan.cipher_end
 
+    @staticmethod
+    def _meta_content_unchanged(original: RemoteObjectMeta, latest: RemoteObjectMeta) -> bool:
+        if latest.trashed:
+            return False
+        if latest.remote_version == original.remote_version:
+            return True
+        # Handle legacy/persisted snapshot without headRevisionId upgraded against live Drive metadata:
+        if (
+            not original.head_revision_id
+            and latest.head_revision_id
+            and original.md5_checksum
+            and latest.md5_checksum
+            and original.md5_checksum.lower() == latest.md5_checksum.lower()
+            and original.size is not None
+            and latest.size == original.size
+        ):
+            return True
+        return False
+
     def _assert_same_remote_version_sync(
         self,
         storage: Any,
@@ -2695,7 +2721,7 @@ class DriveEncryptedReader:
         if original.remote_version == "unversioned":
             return
         latest = self.fetch_remote_meta(storage, original.file_id, parent_relpath=original.parent_relpath)
-        if latest.remote_version != original.remote_version:
+        if not self._meta_content_unchanged(original, latest):
             raise RemoteVersionChangedError(
                 f"Remote version drifted during read: {original.remote_version} -> {latest.remote_version}"
             )
@@ -2714,7 +2740,7 @@ class DriveEncryptedReader:
             original.file_id,
             parent_relpath=original.parent_relpath,
         )
-        if latest.remote_version != original.remote_version:
+        if not self._meta_content_unchanged(original, latest):
             raise RemoteVersionChangedError(
                 f"Remote version drifted during read: {original.remote_version} -> {latest.remote_version}"
             )

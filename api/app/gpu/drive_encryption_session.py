@@ -96,7 +96,7 @@ RECOVERABLE_CATEGORIES = frozenset({"workflow", "warmup", "user", "input"})
 
 _SCAN_FILE_FIELDS = (
     "nextPageToken,incompleteSearch,"
-    "files(id,name,mimeType,size,version,md5Checksum,modifiedTime,parents,appProperties,trashed)"
+    "files(id,name,mimeType,size,version,headRevisionId,md5Checksum,modifiedTime,parents,appProperties,trashed)"
 )
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 

@@ -785,7 +785,7 @@ class _WorkspaceDrive:
             params: dict[str, str] = {
                 "q": f"'{self.storage._q(parent_id)}' in parents and trashed = false",
                 "pageSize": "1000",
-                "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime,version,md5Checksum,appProperties,parents)",
+                "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime,version,headRevisionId,md5Checksum,appProperties,parents)",
             }
             if page_token:
                 params["pageToken"] = page_token
@@ -849,7 +849,7 @@ class _WorkspaceDrive:
             params={
                 "q": q,
                 "pageSize": "20",
-                "fields": "files(id,name,mimeType,size,modifiedTime,version,md5Checksum,appProperties,parents)",
+                "fields": "files(id,name,mimeType,size,modifiedTime,version,headRevisionId,md5Checksum,appProperties,parents)",
             },
         )
         payload = self.storage._ensure_ok(response, "文件查询")
@@ -1031,7 +1031,7 @@ class _WorkspaceDrive:
             "GET",
             self.storage.base_url + f"/files/{quote(file_id, safe='')}",
             params={
-                "fields": "id,name,mimeType,size,version,md5Checksum,modifiedTime,parents,trashed,appProperties",
+                "fields": "id,name,mimeType,size,version,headRevisionId,md5Checksum,modifiedTime,parents,trashed,appProperties",
             },
         )
         if getattr(response, "status_code", None) == 404:
@@ -1074,7 +1074,7 @@ class _WorkspaceDrive:
             self.storage.upload_url + "/files",
             params={
                 "uploadType": "multipart",
-                "fields": "id,name,mimeType,size,version,md5Checksum,modifiedTime,parents,appProperties",
+                "fields": "id,name,mimeType,size,version,headRevisionId,md5Checksum,modifiedTime,parents,appProperties",
             },
             content=body,
             headers={"Content-Type": f"multipart/related; boundary={boundary}"},
@@ -1120,7 +1120,7 @@ class _WorkspaceDrive:
             self.storage.upload_url + f"/files/{quote(file_id, safe='')}",
             params={
                 "uploadType": "multipart",
-                "fields": "id,name,mimeType,size,version,md5Checksum,modifiedTime,parents,appProperties",
+                "fields": "id,name,mimeType,size,version,headRevisionId,md5Checksum,modifiedTime,parents,appProperties",
             },
             content=body,
             headers={"Content-Type": f"multipart/related; boundary={boundary}"},

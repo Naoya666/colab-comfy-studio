@@ -1151,3 +1151,54 @@ def test_rotated_decrypt_only_key_reads_historical_objects_and_ignores_pending(t
     assert res_v3.status == STATUS_MISSING_KEY
     assert res_v3.key_id == gen_v3.key_info.key_id
 
+
+def test_head_revision_id_stabilizes_remote_version_across_drive_version_bumps():
+    """Phase 5a regression: real Drive v3 `version` bumps with unchanged `headRevisionId` keep stable cache/read identity."""
+    m1 = RemoteObjectMeta.from_drive_dict(
+        {
+            "id": "file_rev_1",
+            "name": "a.cgsenc",
+            "size": "1024",
+            "version": "1",
+            "headRevisionId": "rev-abc",
+            "md5Checksum": "0123456789abcdef0123456789abcdef",
+        }
+    )
+    m2_async_bump = RemoteObjectMeta.from_drive_dict(
+        {
+            "id": "file_rev_1",
+            "name": "a.cgsenc",
+            "size": "1024",
+            "version": "2",
+            "headRevisionId": "rev-abc",
+            "md5Checksum": "0123456789abcdef0123456789abcdef",
+        }
+    )
+    m3_real_edit = RemoteObjectMeta.from_drive_dict(
+        {
+            "id": "file_rev_1",
+            "name": "a.cgsenc",
+            "size": "1024",
+            "version": "2",
+            "headRevisionId": "rev-xyz",
+            "md5Checksum": "0123456789abcdef0123456789abcdef",
+        }
+    )
+    m_legacy_snap = RemoteObjectMeta.from_drive_dict(
+        {
+            "id": "file_rev_1",
+            "name": "a.cgsenc",
+            "size": "1024",
+            "version": "1",
+            "md5Checksum": "0123456789abcdef0123456789abcdef",
+        }
+    )
+    assert m1.remote_version.startswith("rev=rev-abc|")
+    assert m1.remote_version == m2_async_bump.remote_version
+    assert m1.remote_version != m3_real_edit.remote_version
+    assert DriveEncryptedReader._meta_content_unchanged(m1, m2_async_bump) is True
+    assert DriveEncryptedReader._meta_content_unchanged(m1, m3_real_edit) is False
+    # Persisted snapshot without headRevisionId upgrades cleanly against live metadata with same md5+size
+    assert DriveEncryptedReader._meta_content_unchanged(m_legacy_snap, m2_async_bump) is True
+
+

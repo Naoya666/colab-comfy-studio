@@ -1740,18 +1740,23 @@ class MCPGPUExecutor:
             if bootstrap_deadline is not None:
                 if check_allowed is not None:
                     check_allowed()
-                return self._tool_value(self._execute_tunnel_code(
-                    tunnel_lease, code, bootstrap_deadline=bootstrap_deadline, check_allowed=check_allowed,
-                    stdin_delivery=stdin_delivery,
-                ))
+                tun_kwargs: dict[str, Any] = {
+                    "bootstrap_deadline": bootstrap_deadline,
+                    "check_allowed": check_allowed,
+                }
+                if stdin_delivery is not None:
+                    tun_kwargs["stdin_delivery"] = stdin_delivery
+                return self._tool_value(self._execute_tunnel_code(tunnel_lease, code, **tun_kwargs))
             fast_cp = env_flag("NATIVE_FAST_CONTROL_PLANE", True)
             for attempt in range(_NETWORK_ATTEMPTS):
                 if check_allowed is not None:
                     check_allowed()
                 try:
-                    return self._tool_value(
-                        self._execute_tunnel_code(tunnel_lease, code, stdin_delivery=stdin_delivery)
-                    )
+                    if stdin_delivery is not None:
+                        raw_exec = self._execute_tunnel_code(tunnel_lease, code, stdin_delivery=stdin_delivery)
+                    else:
+                        raw_exec = self._execute_tunnel_code(tunnel_lease, code)
+                    return self._tool_value(raw_exec)
                 except MCPTransient as exc:
                     if stdin_delivery is not None and (
                         stdin_delivery.deliveries > 0 or stdin_delivery.rejected_reasons

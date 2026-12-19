@@ -1792,12 +1792,15 @@ def run(root, payload, stages):
                 (comfy / "custom_nodes").mkdir(exist_ok=True)
                 data = prepare_local_workspace(comfy, ROOT, subdir)
                 if auth_path is not None:
+                    hydrate_kwargs = {"local_min_free_gb": local_min_free_gb}
+                    if key_holder is not None:
+                        hydrate_kwargs["key_holder"] = key_holder
                     if boot_pool is not None:
                         hydrate_future = boot_pool.submit(
-                            hydrate_workspace, ROOT, worker, local_min_free_gb=local_min_free_gb, key_holder=key_holder
+                            hydrate_workspace, ROOT, worker, **hydrate_kwargs
                         )
                     else:
-                        hydrate_workspace(ROOT, worker, local_min_free_gb=local_min_free_gb, key_holder=key_holder)
+                        hydrate_workspace(ROOT, worker, **hydrate_kwargs)
                 extra = ROOT / "extra_model_paths.yaml"
                 local_config = ROOT / "local-model-config.json"
                 extra.unlink(missing_ok=True)
@@ -1922,8 +1925,11 @@ def run(root, payload, stages):
                 sync_meta: dict = {}
                 with ExitStack() as startup:
                     startup.callback(lambda: shutil.rmtree(ROOT / "enc-staging", ignore_errors=True))
+                    sync_kwargs = {"local_min_free_gb": local_min_free_gb}
+                    if key_holder is not None:
+                        sync_kwargs["key_holder"] = key_holder
                     sync_proc, sync_meta = start_drive_sync(
-                        ROOT, worker, secret, local_min_free_gb=local_min_free_gb, key_holder=key_holder
+                        ROOT, worker, secret, **sync_kwargs
                     )
                     if sync_proc is not None:
                         startup.callback(_stop_startup_process, sync_proc)

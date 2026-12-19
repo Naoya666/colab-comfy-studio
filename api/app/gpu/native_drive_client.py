@@ -63,7 +63,7 @@ DEFAULT_MAX_RETRIES = 4
 DEFAULT_HTTPX_DOWNLOAD_MIN_BYTES = 16 * 1024 * 1024
 
 MAX_APP_PROPERTY_BYTES = 124
-_DEFAULT_FILE_FIELDS = "id,name,parents,size,md5Checksum,modifiedTime,version,mimeType,trashed,appProperties"
+_DEFAULT_FILE_FIELDS = "id,name,parents,size,md5Checksum,modifiedTime,version,headRevisionId,mimeType,trashed,appProperties"
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 _SUBDIR_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -399,6 +399,7 @@ def _parse_retry_after(headers: dict[str, str]) -> float | None:
 
 def _canonical_remote_version(meta: dict[str, Any]) -> str:
     """Compute canonical version token matching ``drive_encrypted_reader.RemoteObjectMeta.remote_version``."""
+    rev = str(meta.get("headRevisionId") or "").strip()
     ver = str(meta.get("version")).strip() if meta.get("version") not in (None, "") else ""
     md5 = str(meta.get("md5Checksum") or "").strip().lower()
     raw_sz = meta.get("size")
@@ -409,6 +410,8 @@ def _canonical_remote_version(meta: dict[str, Any]) -> str:
         except (TypeError, ValueError):
             size_s = str(raw_sz).strip()
     mtime = str(meta.get("modifiedTime") or "").strip()
+    if rev:
+        return f"rev={rev}|md5={md5}|sz={size_s}"
     if ver or md5:
         return f"v={ver}|md5={md5}|sz={size_s}"
     if mtime or size_s:
@@ -422,8 +425,23 @@ def _remote_version_matches(remote_meta: dict[str, Any], expected_version: str |
     exp = str(expected_version).strip()
     if not exp:
         return True
-    if exp.startswith(("v=", "mt=")):
-        return _canonical_remote_version(remote_meta) == exp
+    if exp.startswith(("rev=", "v=", "mt=")):
+        cur = _canonical_remote_version(remote_meta)
+        if cur == exp:
+            return True
+        # Legacy v= baseline compared against live headRevisionId metadata: match on md5+size if both present.
+        if exp.startswith("v=") and cur.startswith("rev="):
+            parts = dict(p.split("=", 1) for p in exp.split("|") if "=" in p)
+            exp_md5 = (parts.get("md5") or "").lower()
+            exp_sz = parts.get("sz") or ""
+            act_md5 = str(remote_meta.get("md5Checksum") or "").strip().lower()
+            act_sz = str(remote_meta.get("size") or "").strip()
+            if exp_md5 and act_md5 and exp_md5 == act_md5 and (not exp_sz or exp_sz == act_sz):
+                return True
+        return False
+    actual_rev = str(remote_meta.get("headRevisionId") or "").strip()
+    if actual_rev and exp == actual_rev:
+        return True
     actual_ver = remote_meta.get("version")
     if actual_ver in (None, ""):
         return True

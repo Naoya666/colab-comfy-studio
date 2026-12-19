@@ -112,7 +112,7 @@ SNAPSHOT_SCHEMA = 1
 SNAPSHOT_KIND = "native_outputs_index"
 
 _OUTPUT_ITEM_FIELDS = (
-    "id,name,mimeType,size,version,parents,md5Checksum,createdTime,modifiedTime,thumbnailLink,appProperties,"
+    "id,name,mimeType,size,version,headRevisionId,parents,md5Checksum,createdTime,modifiedTime,thumbnailLink,appProperties,"
     "imageMediaMetadata(width,height),videoMediaMetadata(width,height,durationMillis)"
 )
 
@@ -729,6 +729,8 @@ def remote_meta_from_output_item(item: dict[str, Any]) -> RemoteObjectMeta:
     size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
     raw_version = item.get("drive_version")
     version = str(raw_version).strip() if raw_version not in (None, "") else None
+    raw_head_rev = item.get("drive_head_revision_id")
+    head_revision_id = str(raw_head_rev).strip() if isinstance(raw_head_rev, str) and raw_head_rev.strip() else None
     raw_md5 = item.get("remote_md5")
     md5 = str(raw_md5).strip().lower() if isinstance(raw_md5, str) and raw_md5.strip() else None
     return RemoteObjectMeta(
@@ -737,6 +739,7 @@ def remote_meta_from_output_item(item: dict[str, Any]) -> RemoteObjectMeta:
         parent_relpath=str(item.get("parent_relpath") or "") or None,
         size=size,
         version=version,
+        head_revision_id=head_revision_id,
         md5_checksum=md5,
         modified_time=str(item.get("modified_at") or "") or None,
         app_properties=props,
@@ -820,6 +823,7 @@ def _build_encrypted_output_item(
     remote_size = _int_or_none(entry.get("size"))
     remote_md5 = entry.get("md5Checksum")
     drive_version = str(entry["version"]).strip() if entry.get("version") not in (None, "") else None
+    drive_head_revision_id = str(entry["headRevisionId"]).strip() if entry.get("headRevisionId") else None
     modified = entry.get("modifiedTime") or entry.get("createdTime")
     created = entry.get("createdTime")
 
@@ -872,6 +876,7 @@ def _build_encrypted_output_item(
             "remote_size": result.remote_size if result.remote_size is not None else remote_size,
             "remote_md5": remote_md5,
             "drive_version": drive_version,
+            "drive_head_revision_id": drive_head_revision_id,
             "remote_app_properties": remote_props,
         }
         if embedded_attr:
