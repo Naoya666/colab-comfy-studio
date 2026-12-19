@@ -10,7 +10,9 @@ from __future__ import annotations
 import base64
 import contextlib
 import csv
+import ctypes
 import errno
+import gc
 import hashlib
 import http.client
 import importlib
@@ -878,7 +880,15 @@ def _run(
         raise WorkerError("internal command must be an argument list")
     try:
         return subprocess.run(
-            args, cwd=cwd, timeout=timeout, check=True, shell=False, capture_output=capture, text=True, env=env
+            args,
+            cwd=cwd,
+            timeout=timeout,
+            check=True,
+            shell=False,
+            close_fds=True,
+            capture_output=capture,
+            text=True,
+            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         raise WorkerError("controlled command timed out") from exc
@@ -4381,7 +4391,7 @@ def _sync_queue_db_has_pending_jobs(native_root: Path) -> tuple[bool, str | None
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
             row = conn.execute(
-                "SELECT COUNT(*) FROM upload_jobs WHERE state IN ('pending', 'id_allocated', 'uploading', 'verifying', 'failed')"
+                "SELECT COUNT(*) FROM upload_jobs WHERE state IN ('pending', 'id_allocated', 'staged', 'uploading', 'verifying', 'failed', 'paused_review')"
             ).fetchone()
             pending = int(row[0]) if row else 0
             if pending > 0:
@@ -4514,6 +4524,8 @@ def verify_vm_purity(
         "gpu_alive_ok": True,
         "site_snapshot_ok": False,
         "user_site_ok": True,
+        "workspace_clean_ok": True,
+        "key_holders_stopped_ok": True,
         "errors": [],
     }
     if check_mounts:
@@ -4528,6 +4540,37 @@ def verify_vm_purity(
             report["ports_ok"] = False
             report["busy_ports"] = busy_ports
             report["errors"].append("ports_in_use:" + ",".join(str(p) for p in busy_ports))
+        # Ensure no key-holding processes (watchdog / sync daemon) remain alive before VM reuse (§4.2).
+        base_str = str(base_root.resolve())
+        lingering_holders = _scan_matching_pids(
+            lambda _p, cmd, cwd: (
+                (any("native_drive_sync.py" in arg for arg in cmd) and "serve" in cmd)
+                or any("watchdog.py" in arg and ("native" in arg or base_str in arg) for arg in cmd)
+            )
+            and (cwd.startswith(base_str) or any(base_str in arg or "/content/ai-studio/native" in arg for arg in cmd))
+        )
+        if lingering_holders:
+            report["key_holders_stopped_ok"] = False
+            report["lingering_key_holder_pids"] = [pid for pid, _ in lingering_holders]
+            report["errors"].append(
+                "key_holders_still_alive:" + ",".join(str(pid) for pid, _ in lingering_holders)
+            )
+    # Verify local workspace (including ephemeral inputs), encrypted staging, and drive secrets are removed (§2.2, §4.2).
+    native_base = base_root / "native"
+    leftover_paths: list[str] = []
+    for rel_label, candidate in (
+        ("native/workspace", native_base / "workspace"),
+        ("native/enc-staging", native_base / "enc-staging"),
+        ("enc-staging", base_root / "enc-staging"),
+        ("native/drive-auth.json", native_base / "drive-auth.json"),
+        ("native/drive-encryption-policy.json", native_base / "drive-encryption-policy.json"),
+    ):
+        if candidate.exists() or candidate.is_symlink():
+            leftover_paths.append(rel_label)
+    if leftover_paths:
+        report["workspace_clean_ok"] = False
+        report["leftover_sensitive_paths"] = leftover_paths
+        report["errors"].append("workspace_cleanup_incomplete:" + ",".join(leftover_paths))
     if check_gpu and not allow_mock_gpu:
         t_gpu0 = time.monotonic()
         pids = (
@@ -4587,6 +4630,8 @@ def verify_vm_purity(
         and report["gpu_alive_ok"]
         and report["site_snapshot_ok"]
         and report["user_site_ok"]
+        and report["workspace_clean_ok"]
+        and report["key_holders_stopped_ok"]
     )
     return report
 
@@ -4656,7 +4701,17 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
 
             # 1c) Local loopback sync & queue re-check BEFORE stopping ComfyUI or Drive sync daemon!
             workspace_dir = native_root / "workspace"
+            keys_lost_marker = native_root / "sync-keys-lost.json"
             sync_expected = not clean_native_only
+            if keys_lost_marker.is_file():
+                has_pending_db, db_reason = _sync_queue_db_has_pending_jobs(native_root)
+                if _native_open_writes(workspace_dir) or has_pending_db or (not clean_native_only and _check_port_free(sync_port)):
+                    return _fail(
+                        "native_unsynced_data",
+                        f"检测到加密会话全部持钥进程已丢失且存在未确认同步数据（{db_reason or 'drive_encryption_keys_lost'}），已中止清理并保留本地工作区",
+                        state="aborted_unsynced",
+                        report={"reason": db_reason or "drive_encryption_keys_lost"},
+                    )
             if clean_native_only:
                 if _native_open_writes(workspace_dir):
                     return _fail(
@@ -4764,6 +4819,23 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
                 )
             steps_log.append("stopped_drive_sync")
 
+        elif from_pool == "native" and native_bootstrap_failed:
+            # Failed bootstrap may still leave lingering key-holding processes or pending queue items.
+            has_pending_db, db_reason = _sync_queue_db_has_pending_jobs(native_root)
+            if has_pending_db:
+                return _fail(
+                    "native_unsynced_data",
+                    f"原生启动失败清理前检测到同步队列存在未完成上传任务（{db_reason}），已中止清理以保护数据",
+                    state="aborted_unsynced",
+                    report={"reason": db_reason},
+                )
+            for pid, sid in _scan_matching_pids(
+                lambda _p, cmd, _c: any("watchdog.py" in arg and "native" in arg for arg in cmd)
+                or (any("native_drive_sync.py" in arg for arg in cmd) and "serve" in cmd)
+            ):
+                _stop_pid_verified(pid, sid, grace_seconds=5.0)
+            steps_log.append("stopped_failed_native_key_holders")
+
         elif from_pool == "creation":
             svc_root = studio_root / "comfy-services"
             if svc_root.is_dir():
@@ -4828,9 +4900,12 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
             )
         steps_log.append("verified_no_mounts")
 
-        # Strict removal of old domain directories, weights, credentials, venvs, and ~/.local user packages
+        # Strict removal of old domain directories, weights, credentials, encrypted staging, venvs, and ~/.local user packages
         if native_root.exists() or native_root.is_symlink():
             _remove(native_root)
+        enc_staging_root = studio_root / "enc-staging"
+        if enc_staging_root.exists() or enc_staging_root.is_symlink():
+            _remove(enc_staging_root)
         if not clean_native_only:
             for target_name in ("comfy-services", ".warm"):
                 target_path = studio_root / target_name
@@ -4863,8 +4938,22 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
             gpu_drain_timeout=_GPU_COMPUTE_DRAIN_TIMEOUT_SECONDS,
         )
         if not purity.get("ok"):
-            err_code = "mount_still_active" if not purity.get("mounts_ok") else (
-                "global_site_polluted" if not purity.get("site_snapshot_ok") or not purity.get("user_site_ok") else "teardown_purity_failed"
+            err_code = (
+                "mount_still_active"
+                if not purity.get("mounts_ok")
+                else (
+                    "key_holder_still_alive"
+                    if not purity.get("key_holders_stopped_ok", True)
+                    else (
+                        "workspace_cleanup_unverified"
+                        if not purity.get("workspace_clean_ok", True)
+                        else (
+                            "global_site_polluted"
+                            if not purity.get("site_snapshot_ok") or not purity.get("user_site_ok")
+                            else "teardown_purity_failed"
+                        )
+                    )
+                )
             )
             return _fail(
                 err_code,
@@ -4888,20 +4977,63 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
         return _fail("teardown_exception", _safe_error(exc))
 
 
+def harden_key_holding_process() -> dict[str, Any]:
+    """Disable core dumps and Linux ptrace/memory dumpability for key-holding processes (§4.2).
+
+    Fails closed on Linux if ``prctl(PR_SET_DUMPABLE, 0)`` or ``RLIMIT_CORE=(0, 0)`` cannot be enforced.
+    """
+    info: dict[str, Any] = {"platform": sys.platform}
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            pr_get_dumpable = 3
+            pr_set_dumpable = 4
+            rc = int(libc.prctl(pr_set_dumpable, 0, 0, 0, 0))
+            if rc != 0:
+                err = ctypes.get_errno()
+                raise WorkerError(f"prctl(PR_SET_DUMPABLE, 0) failed with errno={err}")
+            after = int(libc.prctl(pr_get_dumpable, 0, 0, 0, 0))
+            if after != 0:
+                raise WorkerError(f"PR_GET_DUMPABLE remained non-zero ({after})")
+            info["dumpable"] = after
+        except WorkerError:
+            raise
+        except Exception as exc:
+            raise WorkerError(f"failed to enforce PR_SET_DUMPABLE=0: {type(exc).__name__}") from exc
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+        if soft != 0 or hard != 0:
+            raise WorkerError(f"RLIMIT_CORE remained non-zero ({soft}, {hard})")
+        info["rlimit_core"] = [soft, hard]
+    except ImportError:
+        pass
+    except WorkerError:
+        raise
+    except Exception as exc:
+        raise WorkerError(f"failed to enforce RLIMIT_CORE=0: {type(exc).__name__}") from exc
+    return info
+
+
 class _DriveEncryptionKeyHolder:
     """In-memory holder for confidential Drive encryption keys received over an anonymous pipe FD.
 
     Redacts all raw key material in ``__repr__`` / ``__str__`` so logs and tracebacks never leak keys.
+    Provides dedicated one-shot anonymous pipe delivery (``pass_fds`` + ``close_fds=True``) for
+    authorized child processes (hydrate, sync daemon, watchdog) without ever touching disk or env.
     """
 
     def __init__(self, metadata: dict[str, Any], keys: dict[str, bytes]) -> None:
         self.metadata = dict(metadata)
         self._keys = dict(keys)
+        self._cleared = False
 
     def __repr__(self) -> str:
         return (
             f"_DriveEncryptionKeyHolder(scope_digest={self.metadata.get('scope_digest')!r}, "
-            f"key_count={len(self._keys)}, keys='<redacted>')"
+            f"key_count={len(self._keys)}, cleared={self._cleared!r}, keys='<redacted>')"
         )
 
     __str__ = __repr__
@@ -4913,8 +5045,97 @@ class _DriveEncryptionKeyHolder:
     def get_key(self, key_id: str) -> bytes | None:
         return self._keys.get(key_id)
 
+    def to_pipe_bytes(self) -> bytes:
+        """Serialize held key bundle strictly on-demand for child anonymous pipe handoff."""
+        if self._cleared or not self._keys:
+            raise WorkerError("drive encryption key holder is empty or already cleared")
+        encoded_keys = {
+            kid: base64.urlsafe_b64encode(self._keys[kid]).decode("ascii").rstrip("=")
+            for kid in sorted(self._keys.keys())
+        }
+        payload = {
+            **self.metadata,
+            "format": _DRIVE_ENCRYPTION_KEY_BUNDLE_FORMAT,
+            "protocol_version": DRIVE_ENCRYPTION_PROTOCOL_VERSION,
+            "keys": encoded_keys,
+        }
+        return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("utf-8")
+
+    def spawn_with_keys_pipe(
+        self,
+        args_builder: Callable[[int], list[str]],
+        *,
+        popen_kwargs: dict[str, Any] | None = None,
+        popen_fn: Callable[..., subprocess.Popen] = subprocess.Popen,
+    ) -> subprocess.Popen:
+        """Spawn an authorized child passing ONLY a dedicated anonymous pipe read FD (``close_fds=True``)."""
+        wire = self.to_pipe_bytes()
+        kr, kw = os.pipe()
+        kwargs = dict(popen_kwargs or {})
+        existing_pass = tuple(kwargs.pop("pass_fds", ()) or ())
+        kwargs["pass_fds"] = (*existing_pass, kr)
+        kwargs["close_fds"] = True
+        kwargs["shell"] = False
+        try:
+            args = args_builder(kr)
+            proc = popen_fn(args, **kwargs)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(kr)
+            with contextlib.suppress(OSError):
+                os.close(kw)
+            del wire
+            gc.collect()
+            raise
+        os.close(kr)
+        try:
+            with os.fdopen(kw, "wb") as kf:
+                kf.write(wire)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            raise
+        finally:
+            del wire
+            gc.collect()
+        return proc
+
+    def run_with_keys_pipe(
+        self,
+        args_builder: Callable[[int], list[str]],
+        *,
+        timeout: float,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
+        """Synchronously run an authorized key-holding child (e.g. hydrate) via dedicated anonymous pipe."""
+        proc = self.spawn_with_keys_pipe(
+            args_builder,
+            popen_kwargs={
+                "cwd": cwd,
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+            },
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            with contextlib.suppress(Exception):
+                proc.kill()
+                proc.communicate(timeout=5)
+            raise WorkerError("controlled encrypted command timed out") from exc
+        if proc.returncode != 0:
+            tail = ((stderr or "") + (stdout or "")).strip()[-600:]
+            raise WorkerError(f"controlled encrypted command failed (rc={proc.returncode}): {tail}")
+        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
     def clear(self) -> None:
         self._keys.clear()
+        self._cleared = True
+        gc.collect()
 
 
 def _parse_drive_keys_bundle(raw_bytes: bytes, enc_policy: dict[str, Any] | None) -> _DriveEncryptionKeyHolder:
@@ -5015,6 +5236,8 @@ def main(argv: list[str] | None = None) -> int:
     key_holder: _DriveEncryptionKeyHolder | None = None
     try:
         if drive_keys_fd is not None:
+            # Harden process (disable core dumps & ptrace memory dumpability) BEFORE reading any key bytes!
+            harden_key_holding_process()
             # Read immediately and close the anonymous pipe FD even if later steps fail.
             with os.fdopen(drive_keys_fd, "rb") as key_pipe:
                 raw_drive_keys = key_pipe.read()

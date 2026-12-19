@@ -1836,6 +1836,64 @@ def _quarantine_native_lease(repo, lease, reason: str, *, clock=time.time) -> No
                 )
 
 
+def recover_or_quarantine_lost_keys(
+    repo,
+    lease: dict,
+    *,
+    executor_factory=None,
+    clock=time.time,
+) -> str:
+    """Handle all-key-holders-lost on an encrypted native lease (§4.2).
+
+    Attempts control-plane re-authentication & confidential stdin key re-delivery via
+    ``MCPGPUExecutor.rekey_native_sync``. On ANY failure, preserves pending unsynced local data
+    and transitions the lease/instance into fail-closed ``quarantined`` state (never falls back
+    to plaintext and never deletes the VM).
+    """
+    if not isinstance(lease, dict) or not lease.get("id") or not lease.get("native_comfy"):
+        return "ignored"
+    owner = lease["owner_id"]
+    lease_id = lease["id"]
+    fresh_lease = repo.get("leases", lease_id, owner) or lease
+    if fresh_lease.get("state") in {"deleted", "quarantined"}:
+        return str(fresh_lease.get("state"))
+
+    job_id = fresh_lease.get("native_bootstrap_job_id") or fresh_lease.get("owner_job_id")
+    job = repo.get("jobs", job_id, owner) if job_id else None
+    handle = fresh_lease.get("handle")
+    if not isinstance(job, dict) or not isinstance(handle, dict):
+        _quarantine_native_lease(repo, fresh_lease, "drive_encryption_keys_lost:missing_job_or_handle", clock=clock)
+        return "quarantined"
+
+    rekey_handle = {
+        **handle,
+        "owner_id": owner,
+        "job_id": job["id"],
+        "owner_job_id": fresh_lease.get("owner_job_id") or job["id"],
+    }
+    executor = None
+    owns_executor = False
+    try:
+        if executor_factory is not None:
+            executor = executor_factory(job)
+        else:
+            from .mcp import MCPGPUExecutor
+
+            executor = MCPGPUExecutor(repo, owner, account_id=fresh_lease.get("account_id"))
+            owns_executor = True
+        executor.rekey_native_sync(rekey_handle, job, fresh_lease)
+        repo.event(job["id"], owner, "drive_encryption_rekeyed", "加密同步持钥进程丢失，已通过控制面重新鉴权并恢复密钥")
+        return "recovered"
+    except Exception as exc:
+        err_tag = type(exc).__name__
+        log.warning("native_drive_encryption_rekey_failed lease=%s err=%s", lease_id, err_tag)
+        _quarantine_native_lease(repo, fresh_lease, f"drive_encryption_keys_lost:{err_tag}", clock=clock)
+        return "quarantined"
+    finally:
+        if owns_executor and executor is not None and getattr(executor, "_owns_client", False):
+            executor.client.close()
+
+
 def sync_output_completions(repo, lease, *, client=None, completions: list[dict] | None = None) -> int:
     """Pull confirmed output upload completions from VM sync daemon and bind `by_file_id` attribution."""
     if not lease or not lease.get("native_comfy"):

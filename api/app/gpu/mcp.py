@@ -458,6 +458,202 @@ print(_json.dumps(_result, separators=(",", ":")))
 """
 
 
+def build_rekey_sync_code(
+    execution_id: str,
+    *,
+    lease_id: str,
+    policy_dict: dict[str, Any],
+    key_delivery_prompt: str,
+    lease_deadline_epoch: float | None = None,
+) -> str:
+    """Return trusted fixed code for control-plane re-authentication & key re-delivery after key loss (§4.2).
+
+    Never embeds raw master keys; receives keys strictly via single-use Jupyter stdin (``password=True``)
+    inside a local scope and hands them to sync daemon + watchdog over dedicated anonymous pipes.
+    """
+    from .colab import STDIN_SECRET_PROMPT_PREFIX
+    from .drive_encryption_session import DRIVE_ENCRYPTION_PROTOCOL_VERSION
+
+    execution_id = _uuid4(execution_id)
+    if not isinstance(lease_id, str) or not lease_id.strip():
+        raise MCPError("重新取钥缺少合法的 lease_id")
+    if not isinstance(policy_dict, dict) or policy_dict.get("protocol_version") != DRIVE_ENCRYPTION_PROTOCOL_VERSION:
+        raise MCPError("重新取钥策略协议版本无效")
+    if not isinstance(key_delivery_prompt, str) or not key_delivery_prompt.startswith(
+        f"{STDIN_SECRET_PROMPT_PREFIX}:"
+    ):
+        raise MCPError("重新取钥缺少合法的一次性 stdin 挑战")
+
+    expected_meta = {
+        "lease_id": lease_id.strip(),
+        "scope_digest": str(policy_dict.get("scope_digest") or ""),
+        "policy_version": int(policy_dict.get("policy_version") or 0),
+        "deadline_epoch": float(lease_deadline_epoch) if lease_deadline_epoch is not None else None,
+    }
+    meta_b64 = _b64_json(expected_meta)
+    return f"""# Colab GPU Studio fixed trusted rekey recovery; no master key is embedded.
+import base64 as _base64
+import json as _json
+
+def _cgs_rekey_native():
+    import contextlib as _contextlib
+    import gc as _gc
+    import getpass as _getpass
+    import os as _os
+    from pathlib import Path as _Path
+    import signal as _signal
+    import subprocess as _subprocess
+    import sys as _sys
+    import time as _time
+    from urllib.request import Request as _Request, urlopen as _urlopen
+
+    _exec_id = {execution_id!r}
+    _meta = _json.loads(_base64.b64decode({meta_b64!r}))
+    _root = _Path("/content/ai-studio/native")
+    _result = {{"execution_id": _exec_id, "rekeyed": False}}
+
+    def _fail(_code, _msg):
+        _result.update({{"rekeyed": False, "error_code": _code, "error_message": _msg}})
+        return _result
+
+    _lease_file = _root / "restart-lease"
+    if not _lease_file.is_file() or _lease_file.read_text(encoding="utf-8").strip() != _meta["lease_id"]:
+        return _fail("rekey_lease_mismatch", "远端实例租约标识与控制面不匹配，拒绝重新取钥")
+    _pol_file = _root / "drive-encryption-policy.json"
+    if not _pol_file.is_file():
+        return _fail("rekey_policy_missing", "远端实例缺少加密策略文件，拒绝重新取钥")
+    _pol = _json.loads(_pol_file.read_text(encoding="utf-8"))
+    if (
+        not isinstance(_pol, dict)
+        or _pol.get("scope_digest") != _meta["scope_digest"]
+        or int(_pol.get("policy_version") or -1) != _meta["policy_version"]
+    ):
+        return _fail("rekey_policy_mismatch", "远端实例加密策略版本或作用域不匹配，拒绝重新取钥")
+
+    _state_path = _root / "state.json"
+    _state = _json.loads(_state_path.read_text(encoding="utf-8")) if _state_path.is_file() else {{}}
+    _sync_args = _state.get("sync_args") or [
+        _sys.executable, str(_root / "native_drive_sync.py"), "serve", "--root", str(_root)
+    ]
+    if isinstance(_sync_args, list) and _sync_args and str(_sync_args[0]).endswith(".py"):
+        _sync_args = [_sys.executable, *_sync_args]
+    _sync_addr = str(_state.get("sync_addr") or "127.0.0.1:5573")
+
+    _key_raw = _getpass.getpass({key_delivery_prompt!r})
+    if not isinstance(_key_raw, str) or not _key_raw:
+        _key_raw = None
+        return _fail("rekey_delivery_empty", "重新取钥通道未返回有效密钥包")
+    _key_bytes = _key_raw.encode("utf-8")
+    del _key_raw
+
+    def _spawn_pipe(_args_builder, _log_path):
+        _kr, _kw = _os.pipe()
+        _lf = _log_path.open("ab")
+        try:
+            _p = _subprocess.Popen(
+                _args_builder(_kr),
+                stdin=_subprocess.DEVNULL,
+                stdout=_lf,
+                stderr=_subprocess.STDOUT,
+                pass_fds=(_kr,),
+                close_fds=True,
+                shell=False,
+                start_new_session=True,
+            )
+        except Exception:
+            with _contextlib.suppress(OSError):
+                _os.close(_kw)
+            raise
+        finally:
+            _os.close(_kr)
+            _lf.close()
+        with _os.fdopen(_kw, "wb") as _kf:
+            _kf.write(_key_bytes)
+        return _p
+
+    def _proc_sid(_pid):
+        try:
+            return (_Path("/proc") / str(_pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+        except Exception:
+            return None
+
+    def _sync_ok():
+        _tok = (_root / "sync-token").read_text().strip() if (_root / "sync-token").is_file() else ""
+        _hdr = {{"Authorization": f"Bearer {{_tok}}"}} if _tok else {{}}
+        try:
+            with _urlopen(_Request(f"http://{{_sync_addr}}/status", headers=_hdr), timeout=2.0) as _r:
+                return 200 <= getattr(_r, "status", 200) < 300
+        except Exception:
+            return False
+
+    try:
+        # Stop stale keyless watchdog before launching fresh key-holding watchdog
+        _old_wd = _state.get("watchdog_pid")
+        if isinstance(_old_wd, int) and _old_wd > 0:
+            with _contextlib.suppress(OSError):
+                _os.kill(_old_wd, _signal.SIGTERM)
+
+        _sync_pid = _state.get("sync_pid")
+        if not _sync_ok():
+            _sp = _spawn_pipe(lambda _fd: [*_sync_args, "--drive-keys-fd", str(_fd)], _root / "sync.log")
+            _deadline = _time.monotonic() + 20.0
+            _ready = False
+            while _time.monotonic() < _deadline:
+                if _sp.poll() is not None:
+                    break
+                if _sync_ok():
+                    _ready = True
+                    break
+                _time.sleep(0.2)
+            if not _ready:
+                with _contextlib.suppress(Exception):
+                    _sp.terminate()
+                return _fail("rekey_sync_start_failed", "重新取钥后 Drive 同步守护未能就绪")
+            _sync_pid = _sp.pid
+            _state["sync_pid"] = _sync_pid
+            _ssid = _proc_sid(_sync_pid)
+            if _ssid is not None:
+                _state["sync_start_id"] = _ssid
+
+        _wd_args = [_sys.executable, str(_root / "watchdog.py"), "--lease-id", _meta["lease_id"]]
+        if _meta.get("deadline_epoch") is not None:
+            _wd_args.extend(["--lease-deadline", str(_meta["deadline_epoch"])])
+        _wp = _spawn_pipe(lambda _fd: [*_wd_args, "--drive-keys-fd", str(_fd)], _root / "watchdog.log")
+        _state["watchdog_pid"] = _wp.pid
+        _wsid = _proc_sid(_wp.pid)
+        if _wsid is not None:
+            _state["watchdog_start_id"] = _wsid
+    finally:
+        del _key_bytes
+        _gc.collect()
+
+    _tmp_state = _state_path.with_name(_state_path.name + ".tmp")
+    _tmp_state.write_text(_json.dumps(_state), encoding="utf-8")
+    _tmp_state.replace(_state_path)
+    with _contextlib.suppress(OSError):
+        (_root / "sync-keys-lost.json").unlink(missing_ok=True)
+    _heal_path = _root / "self-heal-status.json"
+    if _heal_path.is_file():
+        with _contextlib.suppress(OSError, ValueError):
+            _hd = _json.loads(_heal_path.read_text(encoding="utf-8"))
+            if isinstance(_hd, dict):
+                _hd["key_loss_blocked"] = False
+                _hd["unrecoverable"] = False
+                _hd["last_component"] = "drive_sync_rekeyed"
+                _hd["last_event_at"] = _time.time()
+                _htmp = _heal_path.with_name(_heal_path.name + ".tmp")
+                _htmp.write_text(_json.dumps(_hd), encoding="utf-8")
+                _htmp.replace(_heal_path)
+    _result.update({{"rekeyed": True, "sync_pid": _state.get("sync_pid"), "watchdog_pid": _state.get("watchdog_pid")}})
+    return _result
+
+_cgs_rk_out = _cgs_rekey_native()
+del _cgs_rekey_native
+print(_json.dumps(_cgs_rk_out, separators=(",", ":")))
+del _cgs_rk_out
+"""
+
+
 def _reverse_vm_code(execution_id, expression):
     execution_id = _uuid4(execution_id)
     source = Path(__file__).with_name("reverse_vm.py").read_text(encoding="utf-8")
@@ -1812,6 +2008,120 @@ class MCPGPUExecutor:
             "idempotent": bool(isinstance(result, dict) and result.get("existing")),
             "remote": result if isinstance(result, dict) else {},
         }
+
+    def rekey_native_sync(
+        self,
+        handle: dict,
+        job: dict,
+        lease: dict,
+    ) -> dict:
+        """Re-authenticate an active encrypted native lease and re-deliver keys via Jupyter stdin (§4.2).
+
+        Fail-closed if the lease is external_adopted, lacks a tunnel stdin channel, policy drifted,
+        vault is unhealthy, or stdin secret delivery is rejected.
+        """
+        from .colab import (
+            StdinSecretDelivery,
+            StdinSecretDeliveryError,
+            build_stdin_secret_challenge,
+        )
+        from .drive import DriveStorage
+        from .drive_encryption_session import (
+            DriveEncryptionSessionError,
+            prepare_session_encryption,
+        )
+        from .native import resolve_lease_drive_account_id
+
+        if not isinstance(lease, dict) or not lease.get("id"):
+            raise MCPError("重新取钥缺少有效的租约记录")
+        if lease.get("state") in {"deleted", "quarantined"}:
+            raise MCPError("租约已终止或处于隔离状态，禁止重新取钥")
+        tunnel_lease = self._tunnel_lease(handle)
+        if tunnel_lease is None:
+            raise MCPError("当前后端不支持受控 Jupyter stdin 保密取钥通道，无法重新取钥")
+        if tunnel_lease.get("id") != lease.get("id"):
+            raise MCPError("重新取钥租约绑定不一致")
+
+        frozen_policy = lease.get("drive_encryption_policy")
+        if not isinstance(frozen_policy, dict) or not frozen_policy.get("requires_key_delivery"):
+            raise MCPError("当前租约未冻结有效的加密策略，拒绝重新取钥")
+
+        drive_account_id = (
+            frozen_policy.get("drive_account_id")
+            or resolve_lease_drive_account_id(self.store, self.owner_id, lease, job)
+        )
+        try:
+            session_bundle = prepare_session_encryption(
+                self.store,
+                job,
+                lease=lease,
+                drive_account_id=drive_account_id,
+                owner_folder_id=frozen_policy.get("owner_folder_id"),
+                subdir=frozen_policy.get("native_drive_subdir"),
+                drive_factory=lambda: DriveStorage(job, self.store),
+                has_confidential_channel=True,
+            )
+        except DriveEncryptionSessionError as exc:
+            raise MCPError(exc.message) from exc
+
+        if not session_bundle.requires_key_delivery:
+            raise MCPError("当前作用域不再需要密钥交付，拒绝重新取钥")
+        if (
+            session_bundle.policy.scope_digest != frozen_policy.get("scope_digest")
+            or session_bundle.policy.policy_version != int(frozen_policy.get("policy_version") or -1)
+        ):
+            raise MCPError("加密配置版本或作用域在会话期间发生漂移，拒绝重新取钥")
+
+        execution_id = str(uuid.uuid4())
+        session = self._session(handle, job["id"])
+        try:
+            prompt = build_stdin_secret_challenge(lease_id=lease["id"], execution_id=execution_id)
+            wire_json = session_bundle.to_wire_json()
+            stdin_delivery = StdinSecretDelivery(
+                lease_id=lease["id"],
+                execution_id=execution_id,
+                expected_prompt=prompt,
+                secret_payload=wire_json,
+                secret_needles=session_bundle.secret_needles(),
+            )
+        except (DriveEncryptionSessionError, StdinSecretDeliveryError) as exc:
+            raise MCPError(str(exc)) from exc
+
+        code = build_rekey_sync_code(
+            execution_id,
+            lease_id=lease["id"],
+            policy_dict=session_bundle.policy.to_payload_dict(),
+            key_delivery_prompt=prompt,
+            lease_deadline_epoch=lease.get("deadline_epoch"),
+        )
+        if session_bundle.contains_secret_material(code):
+            stdin_delivery.clear()
+            raise MCPError("安全自检失败：重新取钥代码包含敏感密钥字节，已中止")
+
+        try:
+            result = self._exec_code_on_handle(
+                handle,
+                session,
+                execution_id,
+                code,
+                stdin_delivery=stdin_delivery,
+            )
+        finally:
+            stdin_delivery.clear()
+
+        if not isinstance(result, dict) or result.get("execution_id") not in {None, execution_id}:
+            raise MCPError("重新取钥返回的执行 ID 不匹配")
+        if result.get("error_code"):
+            raise MCPError(
+                f"重新取钥失败（{result.get('error_code')}）：{str(result.get('error_message') or '')[:240]}"
+            )
+        try:
+            stdin_delivery.verify_completed({"started": bool(result.get("rekeyed"))})
+        except StdinSecretDeliveryError as exc:
+            raise MCPError(str(exc)) from exc
+        if result.get("rekeyed") is not True:
+            raise MCPError("远端未能确认重新取钥成功")
+        return result
 
     def poll(self, handle: dict, job: dict) -> dict:
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):

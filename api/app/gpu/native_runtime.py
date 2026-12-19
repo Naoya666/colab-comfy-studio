@@ -192,6 +192,13 @@ def probe(check_plugins=True):
             nodes = Path(read(config)["comfy"]) / "custom_nodes"
             if status.get("durable") is False or status.get("backup_failed") or pending.get("source") != digest(inventory(nodes)):
                 return {**metrics, "busy": True, "busy_reason": "plugins"}
+        if (root / "sync-keys-lost.json").is_file():
+            return {
+                **metrics,
+                "drive_sync": {"ok": False, "last_error": "drive_encryption_keys_lost", "keys_lost": True},
+                "busy": True,
+                "busy_reason": "drive_keys_lost",
+            }
         try:
             sync_raw = _sync_control("GET", "/status", timeout=5.0, root=root)
         except Exception:
@@ -254,6 +261,7 @@ async def state(request):
                     "last_component": heal_data.get("last_component"),
                     "in_progress": bool(heal_data.get("in_progress")),
                     "unrecoverable": bool(heal_data.get("unrecoverable")),
+                    "key_loss_blocked": bool(heal_data.get("key_loss_blocked") or (ROOT / "sync-keys-lost.json").is_file()),
                     "slow_warnings": heal_data.get("slow_warnings") or {},
                 }
         except Exception:
@@ -486,8 +494,14 @@ NODE_CLASS_MAPPINGS = {}
 '''
 
 
-WATCHDOG = r"""import json
+WATCHDOG = r"""import base64
+import contextlib
+import ctypes
+import gc
+import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -502,6 +516,155 @@ TUNNEL_MAX_RESTARTS = 5
 SYNC_MAX_RESTARTS = 3
 COMFY_MAX_RESTARTS = 3
 BACKOFF_STEPS = (5.0, 15.0, 30.0)
+DRIVE_ENCRYPTION_PROTOCOL_VERSION = 1
+_KEY_BUNDLE_FORMAT = "CGS-SESSION-KEYS-V1"
+_KEY_ID_PREFIX = b"CGSENC/v1/key-id"
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def harden_key_holding_process() -> dict:
+    info = {"platform": sys.platform}
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        rc = int(libc.prctl(4, 0, 0, 0, 0))
+        if rc != 0:
+            raise RuntimeError(f"prctl(PR_SET_DUMPABLE, 0) failed errno={ctypes.get_errno()}")
+        after = int(libc.prctl(3, 0, 0, 0, 0))
+        if after != 0:
+            raise RuntimeError(f"PR_GET_DUMPABLE remained {after}")
+        info["dumpable"] = after
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+        if soft != 0 or hard != 0:
+            raise RuntimeError(f"RLIMIT_CORE remained {(soft, hard)}")
+        info["rlimit_core"] = [soft, hard]
+    except ImportError:
+        pass
+    return info
+
+
+class _WatchdogKeyStore:
+    '''Lease-bounded in-memory encryption key store for watchdog sync restarts (§4.2).'''
+
+    def __init__(self, metadata: dict, keys: dict, *, lease_id: str | None = None, deadline_epoch: float | None = None):
+        self.metadata = dict(metadata)
+        self._keys = dict(keys)
+        self.lease_id = str(lease_id or metadata.get("lease_id") or "").strip()
+        self.deadline_epoch = float(deadline_epoch) if deadline_epoch is not None else None
+        self._cleared = False
+
+    def __repr__(self) -> str:
+        return (
+            f"_WatchdogKeyStore(lease_id={self.lease_id!r}, key_count={len(self._keys)}, "
+            f"cleared={self._cleared!r}, keys='<redacted>')"
+        )
+
+    __str__ = __repr__
+
+    def is_valid_for_lease(self, root: Path, now: float) -> tuple[bool, str | None]:
+        if self._cleared or not self._keys:
+            return False, "keys_empty"
+        if self.deadline_epoch is not None and now >= self.deadline_epoch:
+            return False, "lease_expired"
+        lease_file = root / "restart-lease"
+        if lease_file.is_file():
+            try:
+                active_lease = lease_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                active_lease = ""
+            if active_lease and self.lease_id and active_lease != self.lease_id:
+                return False, "lease_changed"
+        return True, None
+
+    def to_pipe_bytes(self) -> bytes:
+        if self._cleared or not self._keys:
+            raise RuntimeError("watchdog key store is empty")
+        encoded = {
+            kid: base64.urlsafe_b64encode(self._keys[kid]).decode("ascii").rstrip("=")
+            for kid in sorted(self._keys.keys())
+        }
+        payload = {
+            **self.metadata,
+            "format": _KEY_BUNDLE_FORMAT,
+            "protocol_version": DRIVE_ENCRYPTION_PROTOCOL_VERSION,
+            "keys": encoded,
+        }
+        return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("utf-8")
+
+    def clear(self) -> None:
+        self._keys.clear()
+        self._cleared = True
+        gc.collect()
+
+
+def load_watchdog_key_store_from_fd(
+    fd: int,
+    *,
+    lease_id: str | None = None,
+    deadline_epoch: float | None = None,
+) -> _WatchdogKeyStore:
+    harden_key_holding_process()
+    with os.fdopen(fd, "rb") as kf:
+        raw = kf.read()
+    bundle = json.loads(raw.decode("utf-8"))
+    del raw
+    if not isinstance(bundle, dict) or bundle.get("format") != _KEY_BUNDLE_FORMAT:
+        raise RuntimeError("invalid watchdog key bundle format")
+    if bundle.get("protocol_version") != DRIVE_ENCRYPTION_PROTOCOL_VERSION:
+        raise RuntimeError("unsupported watchdog key bundle protocol_version")
+    raw_keys = bundle.get("keys")
+    if not isinstance(raw_keys, dict) or not raw_keys:
+        raise RuntimeError("watchdog key bundle has no keys")
+    parsed: dict[str, bytes] = {}
+    for kid, enc in raw_keys.items():
+        if not isinstance(kid, str) or not _HEX32_RE.fullmatch(kid) or not isinstance(enc, str) or "=" in enc:
+            raise RuntimeError("invalid key entry in watchdog bundle")
+        padded = enc + ("=" * ((4 - len(enc) % 4) % 4))
+        mk = base64.urlsafe_b64decode(padded.encode("ascii"))
+        if len(mk) != 32 or hashlib.sha256(_KEY_ID_PREFIX + mk).digest()[:16].hex() != kid:
+            raise RuntimeError("key fingerprint mismatch in watchdog bundle")
+        parsed[kid] = mk
+    meta = {k: v for k, v in bundle.items() if k != "keys"}
+    return _WatchdogKeyStore(meta, parsed, lease_id=lease_id, deadline_epoch=deadline_epoch)
+
+
+def _spawn_sync_with_keys(sync_args: list, key_store: _WatchdogKeyStore, output, popen_fn):
+    wire = key_store.to_pipe_bytes()
+    kr, kw = os.pipe()
+    try:
+        args = [*sync_args, "--drive-keys-fd", str(kr)]
+        proc = popen_fn(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            pass_fds=(kr,),
+            close_fds=True,
+            start_new_session=True,
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(kr)
+        with contextlib.suppress(OSError):
+            os.close(kw)
+        del wire
+        gc.collect()
+        raise
+    os.close(kr)
+    try:
+        with os.fdopen(kw, "wb") as kf:
+            kf.write(wire)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            proc.terminate()
+        raise
+    finally:
+        del wire
+        gc.collect()
+    return proc
 
 
 def _atomic_json(path: Path, payload: dict) -> None:
@@ -602,6 +765,7 @@ def _load_status(root: Path) -> dict:
         "last_component": None,
         "in_progress": False,
         "unrecoverable": False,
+        "key_loss_blocked": False,
         "slow_warnings": {},
         "history": {"comfy": [], "sync": [], "tunnel": []},
     }
@@ -640,11 +804,19 @@ def heal_cycle(
     popen_fn=subprocess.Popen,
     run_fn=subprocess.run,
     http_ok_fn=_http_ok,
+    key_store: _WatchdogKeyStore | None = None,
 ) -> dict:
     now = float(clock())
     state_path = root / "state.json"
     state = _read_json(state_path)
     status = _load_status(root)
+    if key_store is not None and not key_store._cleared:
+        valid_lease, invalid_reason = key_store.is_valid_for_lease(root, now)
+        if not valid_lease:
+            key_store.clear()
+            status["keys_cleared_reason"] = invalid_reason
+            status["last_event_at"] = now
+            _save_status(root, status)
     if not state:
         return status
 
@@ -664,7 +836,7 @@ def heal_cycle(
                 tunnel = popen_fn(
                     [binary, "tunnel", "--no-autoupdate", "--protocol", "http2",
                      "--metrics", "127.0.0.1:20241", "run", "--token-file", str(root / "tunnel.token")],
-                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                    stdout=log, stderr=subprocess.STDOUT, close_fds=True, start_new_session=True,
                 )
             state["tunnel_pid"] = tunnel.pid
             new_sid = proc_start_id(tunnel.pid, proc_root=proc_root)
@@ -695,54 +867,92 @@ def heal_cycle(
                 status["slow_warnings"].pop("sync", None)
                 status_dirty = True
         else:
-            recent = _prune(status["history"]["sync"], now)
-            status["history"]["sync"] = recent
-            if len(recent) >= SYNC_MAX_RESTARTS:
-                if not status.get("unrecoverable"):
+            enc_policy = _read_json(root / "drive-encryption-policy.json")
+            requires_keys = bool(enc_policy.get("requires_key_delivery"))
+            if requires_keys:
+                valid_keys = False
+                loss_reason = "all_key_holders_lost"
+                if key_store is not None:
+                    valid_keys, bad_reason = key_store.is_valid_for_lease(root, now)
+                    if not valid_keys:
+                        key_store.clear()
+                        loss_reason = bad_reason or "all_key_holders_lost"
+                if not valid_keys:
+                    # Fail-closed (§4.2): NEVER restart encrypted sync in plaintext when keys are lost!
+                    _atomic_json(
+                        root / "sync-keys-lost.json",
+                        {
+                            "lease_id": enc_policy.get("lease_id"),
+                            "scope_digest": enc_policy.get("scope_digest"),
+                            "policy_version": enc_policy.get("policy_version"),
+                            "at": now,
+                            "reason": loss_reason,
+                        },
+                    )
+                    status["key_loss_blocked"] = True
                     status["unrecoverable"] = True
                     status["last_event_at"] = now
-                    status["last_component"] = "drive_sync"
+                    status["last_component"] = "drive_sync_keys_lost"
                     status_dirty = True
+                    recent = None
+                else:
+                    recent = _prune(status["history"]["sync"], now)
             else:
-                delay = BACKOFF_STEPS[min(len(recent), len(BACKOFF_STEPS) - 1)]
-                status["in_progress"] = True
-                _save_status(root, status)
-                try:
-                    sleep_fn(delay)
-                    with (root / "sync.log").open("ab") as output:
-                        proc = popen_fn(
-                            sync_args, stdin=subprocess.DEVNULL, stdout=output,
-                            stderr=subprocess.STDOUT, start_new_session=True,
-                        )
-                    deadline = time.monotonic() + 30.0
-                    ready = False
-                    while time.monotonic() < deadline:
-                        if callable(getattr(proc, "poll", None)) and proc.poll() is not None:
-                            break
-                        if _sync_status_ok(root, sync_addr, http_ok_fn, timeout=2.0):
-                            ready = True
-                            break
-                        sleep_fn(0.2)
-                    recent.append(float(clock()))
-                    status["last_event_at"] = float(clock())
-                    status["last_component"] = "drive_sync"
-                    if ready:
-                        state["sync_pid"] = proc.pid
-                        new_sid = proc_start_id(proc.pid, proc_root=proc_root)
-                        if new_sid is not None:
-                            state["sync_start_id"] = new_sid
-                        status["sync_restarts"] = int(status.get("sync_restarts") or 0) + 1
-                        status["slow_warnings"].pop("sync", None)
-                        state_dirty = True
-                    elif callable(getattr(proc, "poll", None)) and proc.poll() is None:
-                        try:
-                            proc.terminate()
-                        except Exception:
-                            pass
-                    status_dirty = True
-                finally:
-                    status["in_progress"] = False
+                recent = _prune(status["history"]["sync"], now)
+            if recent is not None:
+                status["history"]["sync"] = recent
+                if len(recent) >= SYNC_MAX_RESTARTS:
+                    if not status.get("unrecoverable"):
+                        status["unrecoverable"] = True
+                        status["last_event_at"] = now
+                        status["last_component"] = "drive_sync"
+                        status_dirty = True
+                else:
+                    delay = BACKOFF_STEPS[min(len(recent), len(BACKOFF_STEPS) - 1)]
+                    status["in_progress"] = True
                     _save_status(root, status)
+                    try:
+                        sleep_fn(delay)
+                        with (root / "sync.log").open("ab") as output:
+                            if requires_keys and key_store is not None:
+                                proc = _spawn_sync_with_keys(sync_args, key_store, output, popen_fn)
+                            else:
+                                proc = popen_fn(
+                                    sync_args, stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, close_fds=True, start_new_session=True,
+                                )
+                        deadline = time.monotonic() + 30.0
+                        ready = False
+                        while time.monotonic() < deadline:
+                            if callable(getattr(proc, "poll", None)) and proc.poll() is not None:
+                                break
+                            if _sync_status_ok(root, sync_addr, http_ok_fn, timeout=2.0):
+                                ready = True
+                                break
+                            sleep_fn(0.2)
+                        recent.append(float(clock()))
+                        status["last_event_at"] = float(clock())
+                        status["last_component"] = "drive_sync"
+                        if ready:
+                            state["sync_pid"] = proc.pid
+                            new_sid = proc_start_id(proc.pid, proc_root=proc_root)
+                            if new_sid is not None:
+                                state["sync_start_id"] = new_sid
+                            status["sync_restarts"] = int(status.get("sync_restarts") or 0) + 1
+                            status["key_loss_blocked"] = False
+                            status["slow_warnings"].pop("sync", None)
+                            with contextlib.suppress(OSError):
+                                (root / "sync-keys-lost.json").unlink(missing_ok=True)
+                            state_dirty = True
+                        elif callable(getattr(proc, "poll", None)) and proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                        status_dirty = True
+                    finally:
+                        status["in_progress"] = False
+                        _save_status(root, status)
 
     # 3. ComfyUI supervision (L2, anti-false-kill: only when PID dead/Z & not planned reboot)
     def _adopt_comfy_runtime() -> bool:
@@ -816,7 +1026,7 @@ def heal_cycle(
                             log_offset = log.tell()
                             proc = popen_fn(
                                 comfy_args, cwd=comfy_cwd, env=comfy_env, stdout=log,
-                                stderr=subprocess.STDOUT, start_new_session=True,
+                                stderr=subprocess.STDOUT, close_fds=True, start_new_session=True,
                             )
                         deadline = time.monotonic() + 300.0
                         ready = False
@@ -858,7 +1068,7 @@ def heal_cycle(
 
 def check_idle_unassign(root: Path, namespace: dict, *, clock=time.time, sleep_fn=time.sleep, unassign_fn=None) -> bool:
     status = _load_status(root)
-    if status.get("in_progress") or is_reboot_active(root, float(clock())):
+    if status.get("in_progress") or status.get("key_loss_blocked") or (root / "sync-keys-lost.json").is_file() or is_reboot_active(root, float(clock())):
         return False
     heartbeat = float((root / "heartbeat").read_text())
     if float(clock()) - heartbeat < 1200:
@@ -885,23 +1095,52 @@ def check_idle_unassign(root: Path, namespace: dict, *, clock=time.time, sleep_f
     return True
 
 
-def main_loop():
+def main_loop(argv: list | None = None):
+    args = list(sys.argv[1:] if argv is None else argv)
     root = ROOT
+    keys_fd: int | None = None
+    lease_id: str | None = None
+    lease_deadline: float | None = None
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag == "--drive-keys-fd" and i + 1 < len(args):
+            keys_fd = int(args[i + 1])
+            i += 2
+        elif flag == "--lease-id" and i + 1 < len(args):
+            lease_id = args[i + 1]
+            i += 2
+        elif flag == "--lease-deadline" and i + 1 < len(args):
+            lease_deadline = float(args[i + 1])
+            i += 2
+        elif flag == "--root" and i + 1 < len(args):
+            root = Path(args[i + 1])
+            i += 2
+        else:
+            i += 1
+    key_store = None
+    if keys_fd is not None:
+        key_store = load_watchdog_key_store_from_fd(keys_fd, lease_id=lease_id, deadline_epoch=lease_deadline)
+        keys_fd = None
     source = (root / "probe.py").read_text()
     namespace = {}
     exec(compile(source, "native_probe", "exec"), namespace)
-    while True:
-        time.sleep(15)
-        try:
-            heal_cycle(root)
-        except Exception:
-            pass
-        try:
-            if check_idle_unassign(root, namespace):
-                break
-        except Exception:
-            # Unknown state must not interrupt generation or lose pending Drive writes.
-            continue
+    try:
+        while True:
+            time.sleep(15)
+            try:
+                heal_cycle(root, key_store=key_store)
+            except Exception:
+                pass
+            try:
+                if check_idle_unassign(root, namespace):
+                    break
+            except Exception:
+                # Unknown state must not interrupt generation or lose pending Drive writes.
+                continue
+    finally:
+        if key_store is not None:
+            key_store.clear()
 
 
 if __name__ == "__main__":
@@ -1015,24 +1254,71 @@ def ensure_sync_token(root: Path) -> str:
     return token
 
 
-def hydrate_workspace(root: Path, worker, *, local_min_free_gb: int = 20) -> None:
+_NON_SECRET_ENC_POLICY_FIELDS = (
+    "protocol_version",
+    "scope_digest",
+    "owner_id",
+    "drive_account_id",
+    "native_drive_subdir",
+    "owner_folder_id",
+    "lease_id",
+    "enabled",
+    "ever_enabled",
+    "input_sync_policy",
+    "policy_version",
+    "active_key_id",
+    "required_key_ids",
+    "delivered_key_ids",
+    "requires_key_delivery",
+)
+
+
+def _write_drive_encryption_policy(
+    root: Path,
+    enc_policy: dict | None,
+    *,
+    lease_deadline_epoch: float | None = None,
+) -> Path | None:
+    """Persist strictly non-secret Drive encryption policy metadata (mode 0600) for sync/watchdog/teardown."""
+    policy_path = root / "drive-encryption-policy.json"
+    if not isinstance(enc_policy, dict):
+        policy_path.unlink(missing_ok=True)
+        return None
+    sanitized = {k: enc_policy[k] for k in _NON_SECRET_ENC_POLICY_FIELDS if k in enc_policy}
+    if lease_deadline_epoch is not None:
+        sanitized["lease_deadline_epoch"] = float(lease_deadline_epoch)
+    _write_secret(policy_path, json.dumps(sanitized, sort_keys=True, separators=(",", ":")))
+    return policy_path
+
+
+def hydrate_workspace(
+    root: Path,
+    worker,
+    *,
+    local_min_free_gb: int = 20,
+    key_holder=None,
+) -> None:
     """Run boot-time hydration (user/, warmup/, bounded input/) via native_drive_sync.py."""
     auth_path = root / "drive-auth.json"
     sync_script = root / "native_drive_sync.py"
     if not auth_path.is_file() or not sync_script.is_file():
         return
-    worker._run(
-        [
-            sys.executable,
-            str(sync_script),
-            "hydrate",
-            "--root",
-            str(root),
-            "--local-min-free-gb",
-            str(int(local_min_free_gb)),
-        ],
-        timeout=180,
-    )
+    base_args = [
+        sys.executable,
+        str(sync_script),
+        "hydrate",
+        "--root",
+        str(root),
+        "--local-min-free-gb",
+        str(int(local_min_free_gb)),
+    ]
+    if key_holder is not None:
+        key_holder.run_with_keys_pipe(
+            lambda kr: [*base_args, "--drive-keys-fd", str(kr)],
+            timeout=180,
+        )
+        return
+    worker._run(base_args, timeout=180)
 
 
 def start_drive_sync(
@@ -1042,6 +1328,7 @@ def start_drive_sync(
     *,
     local_min_free_gb: int = 20,
     startup_timeout: float = 30.0,
+    key_holder=None,
 ) -> tuple[subprocess.Popen | None, dict]:
     """Start the local 127.0.0.1:5573 Google Drive API v3 incremental sync daemon."""
     auth_path = root / "drive-auth.json"
@@ -1064,13 +1351,25 @@ def start_drive_sync(
         str(int(local_min_free_gb)),
     ]
     with log_path.open("ab") as output:
-        proc = subprocess.Popen(
-            sync_args,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        if key_holder is not None:
+            proc = key_holder.spawn_with_keys_pipe(
+                lambda kr: [*sync_args, "--drive-keys-fd", str(kr)],
+                popen_kwargs={
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": output,
+                    "stderr": subprocess.STDOUT,
+                    "start_new_session": True,
+                },
+            )
+        else:
+            proc = subprocess.Popen(
+                sync_args,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                start_new_session=True,
+            )
     try:
         deadline = time.monotonic() + max(1.0, float(startup_timeout))
         sync_addr = SYNC_DEFAULT_ADDR
@@ -1408,10 +1707,21 @@ def run(root, payload, stages):
             applied_flags[flag_name] = os.environ[flag_name]
 
     secret = payload["native_secrets"]
+    enc_policy = payload.get("drive_encryption")
+    key_holder = payload.get("_drive_encryption_keys_runtime")
+    if isinstance(enc_policy, dict) and enc_policy.get("requires_key_delivery") is True and key_holder is None:
+        raise RuntimeError("Drive client-side encryption requires confidential key delivery; refusing plaintext fallback")
+    lease_deadline_epoch = payload.get("deadline_epoch")
     connection_mode = secret.get("connection_mode", "cloudflare_tunnel")
     use_cloudflare = connection_mode == "cloudflare_tunnel"
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with worker._file_lock(ROOT / ".bootstrap.lock"):
+    def _cleanup_runtime_keys() -> None:
+        payload.pop("_drive_encryption_keys_runtime", None)
+        if key_holder is not None and hasattr(key_holder, "clear"):
+            key_holder.clear()
+
+    with worker._file_lock(ROOT / ".bootstrap.lock"), ExitStack() as _key_guard:
+        _key_guard.callback(_cleanup_runtime_keys)
         mode = secret.get("model_storage_mode", "local")
         local = mode == "local"
         subdir = _validate_subdir(secret.get("native_drive_subdir") or "native-comfy")
@@ -1464,6 +1774,11 @@ def run(root, payload, stages):
                 if drive_crypto_src.is_file():
                     shutil.copyfile(drive_crypto_src, ROOT / "drive_crypto.py")
                 auth_path = _write_drive_auth(ROOT, secret)
+                _write_drive_encryption_policy(
+                    ROOT,
+                    enc_policy if isinstance(enc_policy, dict) else None,
+                    lease_deadline_epoch=float(lease_deadline_epoch) if lease_deadline_epoch is not None else None,
+                )
                 ensure_sync_token(ROOT)
 
                 stages.start("native_models")
@@ -1479,10 +1794,10 @@ def run(root, payload, stages):
                 if auth_path is not None:
                     if boot_pool is not None:
                         hydrate_future = boot_pool.submit(
-                            hydrate_workspace, ROOT, worker, local_min_free_gb=local_min_free_gb
+                            hydrate_workspace, ROOT, worker, local_min_free_gb=local_min_free_gb, key_holder=key_holder
                         )
                     else:
-                        hydrate_workspace(ROOT, worker, local_min_free_gb=local_min_free_gb)
+                        hydrate_workspace(ROOT, worker, local_min_free_gb=local_min_free_gb, key_holder=key_holder)
                 extra = ROOT / "extra_model_paths.yaml"
                 local_config = ROOT / "local-model-config.json"
                 extra.unlink(missing_ok=True)
@@ -1606,8 +1921,9 @@ def run(root, payload, stages):
                 uploader_pid = None
                 sync_meta: dict = {}
                 with ExitStack() as startup:
+                    startup.callback(lambda: shutil.rmtree(ROOT / "enc-staging", ignore_errors=True))
                     sync_proc, sync_meta = start_drive_sync(
-                        ROOT, worker, secret, local_min_free_gb=local_min_free_gb
+                        ROOT, worker, secret, local_min_free_gb=local_min_free_gb, key_holder=key_holder
                     )
                     if sync_proc is not None:
                         startup.callback(_stop_startup_process, sync_proc)
@@ -1618,7 +1934,8 @@ def run(root, payload, stages):
                                                                           "venv_dir": str(venv_dir),
                                                                           "flags": applied_flags})
                         process = subprocess.Popen(
-                            args, cwd=comfy, env=venv_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                            args, cwd=comfy, env=venv_env, stdout=log, stderr=subprocess.STDOUT,
+                            close_fds=True, start_new_session=True,
                         )
                         startup.callback(_stop_startup_process, process)
                     wait_for_comfy(worker, process)
@@ -1641,21 +1958,34 @@ def run(root, payload, stages):
                         with (ROOT / "tunnel.log").open("ab") as log:
                             tunnel = subprocess.Popen(
                                 [binary, "tunnel", "--no-autoupdate", "--protocol", "http2", "--metrics", TUNNEL_METRICS_ADDR, "run", "--token-file", str(tunnel_file)],
-                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                stdout=log, stderr=subprocess.STDOUT, close_fds=True, start_new_session=True,
                             )
                             startup.callback(_stop_startup_process, tunnel)
                         wait_for_tunnel(tunnel)
                     (ROOT / "heartbeat").write_text(str(time.time()))
                     (ROOT / "watchdog.py").write_text(WATCHDOG)
+                    watchdog_base_args = [sys.executable, str(ROOT / "watchdog.py")]
+                    if secret.get("lease_id"):
+                        watchdog_base_args.extend(["--lease-id", str(secret["lease_id"])])
+                    if lease_deadline_epoch is not None:
+                        watchdog_base_args.extend(["--lease-deadline", str(float(lease_deadline_epoch))])
                     with (ROOT / "watchdog.log").open("ab") as log:
-                        watchdog = subprocess.Popen([sys.executable, str(ROOT / "watchdog.py")], stdout=log,
-                                                    stderr=subprocess.STDOUT, start_new_session=True)
+                        if key_holder is not None:
+                            watchdog = key_holder.spawn_with_keys_pipe(
+                                lambda kr: [*watchdog_base_args, "--drive-keys-fd", str(kr)],
+                                popen_kwargs={"stdout": log, "stderr": subprocess.STDOUT, "start_new_session": True},
+                            )
+                        else:
+                            watchdog = subprocess.Popen(
+                                watchdog_base_args, stdout=log, stderr=subprocess.STDOUT,
+                                close_fds=True, start_new_session=True,
+                            )
                         startup.callback(_stop_startup_process, watchdog)
                     if env_cache_plan is not None and persistence.remote.available():
                         with (ROOT / "env-cache.log").open("ab") as log:
                             uploader = subprocess.Popen(
                                 [str(venv_python), str(ROOT / "node_persistence.py"), "upload-env-cache", str(env_cache_plan)],
-                                env=venv_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                env=venv_env, stdout=log, stderr=subprocess.STDOUT, close_fds=True, start_new_session=True,
                             )
                             uploader_pid = uploader.pid
                             startup.callback(_stop_startup_process, uploader)

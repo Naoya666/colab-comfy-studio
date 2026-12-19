@@ -23,7 +23,11 @@ Implements Phase 3 of ``docs/specs/NATIVE_COMFYUI_DRIVE_API_SYNC.md``:
 from __future__ import annotations
 
 import argparse
+import base64
+import contextlib
+import ctypes
 import fnmatch
+import gc
 import hashlib
 import hmac
 import http.client
@@ -32,6 +36,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import secrets
 import shutil
 import signal
@@ -1529,6 +1534,8 @@ class NativeDriveSyncDaemon:
         monotonic: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
         disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+        encryption_policy: dict[str, Any] | None = None,
+        key_store: SyncEncryptionKeyStore | None = None,
     ) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -1578,6 +1585,13 @@ class NativeDriveSyncDaemon:
         self.max_job_attempts = max(1, int(max_job_attempts))
         self.upload_chunk_bytes = int(upload_chunk_bytes)
         self.sqlite_snapshot_max_mb = max(1, int(sqlite_snapshot_max_mb))
+        self.encryption_policy: dict[str, Any] | None = dict(encryption_policy) if isinstance(encryption_policy, dict) else None
+        self.key_store: SyncEncryptionKeyStore | None = key_store
+        if isinstance(self.encryption_policy, dict) and self.encryption_policy.get("requires_key_delivery") is True:
+            if self.key_store is None or not self.key_store.key_ids:
+                raise DriveSecurityError(
+                    "Drive encryption policy requires confidential keys via --drive-keys-fd; refusing plaintext fallback"
+                )
 
         self._proc_root = Path(proc_root)
         self._clock = clock
@@ -2913,6 +2927,151 @@ class NativeDriveSyncDaemon:
         self._publish_status_file()
         self._closed = True
         self.store.close()
+        if self.key_store is not None:
+            self.key_store.clear()
+
+
+# ---------------------------------------------------------------------------
+# Confidential Key-Pipe Reception & Process Hardening (§4.2, Commit 3b)
+# ---------------------------------------------------------------------------
+
+_DRIVE_ENC_PROTOCOL_VERSION = 1
+_DRIVE_ENC_BUNDLE_FORMAT = "CGS-SESSION-KEYS-V1"
+_DRIVE_ENC_KEY_ID_PREFIX = b"CGSENC/v1/key-id"
+_DRIVE_ENC_HEX32 = re.compile(r"^[0-9a-f]{32}$")
+
+
+def harden_key_holding_process() -> dict[str, Any]:
+    """Disable core dumps & Linux ptrace dumpability before reading key material from pipe FD."""
+    info: dict[str, Any] = {"platform": sys.platform}
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        rc = int(libc.prctl(4, 0, 0, 0, 0))
+        if rc != 0:
+            raise DriveSecurityError(f"prctl(PR_SET_DUMPABLE, 0) failed errno={ctypes.get_errno()}")
+        after = int(libc.prctl(3, 0, 0, 0, 0))
+        if after != 0:
+            raise DriveSecurityError(f"PR_GET_DUMPABLE remained {after}")
+        info["dumpable"] = after
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+        if soft != 0 or hard != 0:
+            raise DriveSecurityError(f"RLIMIT_CORE remained {(soft, hard)}")
+        info["rlimit_core"] = [soft, hard]
+    except ImportError:
+        pass
+    return info
+
+
+class SyncEncryptionKeyStore:
+    """In-memory Drive encryption key holder for hydrate/serve processes (redacted repr)."""
+
+    def __init__(self, metadata: dict[str, Any], keys: dict[str, bytes]) -> None:
+        self.metadata = dict(metadata)
+        self._keys = dict(keys)
+        self._cleared = False
+
+    def __repr__(self) -> str:
+        return (
+            f"SyncEncryptionKeyStore(scope_digest={self.metadata.get('scope_digest')!r}, "
+            f"key_count={len(self._keys)}, cleared={self._cleared!r}, keys='<redacted>')"
+        )
+
+    __str__ = __repr__
+
+    @property
+    def key_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(self._keys.keys()))
+
+    def get_key(self, key_id: str) -> bytes | None:
+        return self._keys.get(key_id)
+
+    def clear(self) -> None:
+        self._keys.clear()
+        self._cleared = True
+        gc.collect()
+
+
+def load_sync_encryption_policy(root: Path) -> dict[str, Any] | None:
+    policy_path = Path(root) / "drive-encryption-policy.json"
+    if not policy_path.is_file():
+        return None
+    try:
+        parsed = json.loads(policy_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DriveSecurityError(f"Invalid drive-encryption-policy.json: {type(exc).__name__}") from exc
+    if not isinstance(parsed, dict):
+        raise DriveSecurityError("drive-encryption-policy.json must be a JSON object")
+    if parsed.get("protocol_version") != _DRIVE_ENC_PROTOCOL_VERSION:
+        raise DriveSecurityError(f"Unsupported drive encryption protocol_version: {parsed.get('protocol_version')!r}")
+    return parsed
+
+
+def load_sync_key_store_from_fd(
+    fd: int,
+    *,
+    policy: dict[str, Any] | None = None,
+) -> SyncEncryptionKeyStore:
+    """Harden process, read & immediately close anonymous pipe FD, and validate key fingerprints."""
+    if not isinstance(fd, int) or fd < 3:
+        raise DriveSecurityError(f"Invalid --drive-keys-fd: {fd!r}")
+    harden_key_holding_process()
+    with os.fdopen(fd, "rb") as kf:
+        raw = kf.read()
+    try:
+        bundle = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DriveSecurityError("Malformed key bundle received over --drive-keys-fd") from exc
+    finally:
+        del raw
+    if not isinstance(bundle, dict) or bundle.get("format") != _DRIVE_ENC_BUNDLE_FORMAT:
+        raise DriveSecurityError("Unsupported key bundle format received over --drive-keys-fd")
+    if bundle.get("protocol_version") != _DRIVE_ENC_PROTOCOL_VERSION:
+        raise DriveSecurityError("Unsupported key bundle protocol_version received over --drive-keys-fd")
+    raw_keys = bundle.get("keys")
+    if not isinstance(raw_keys, dict) or not raw_keys:
+        raise DriveSecurityError("Empty key bundle received over --drive-keys-fd")
+    parsed_keys: dict[str, bytes] = {}
+    for kid, enc in raw_keys.items():
+        if not isinstance(kid, str) or not _DRIVE_ENC_HEX32.fullmatch(kid) or not isinstance(enc, str) or "=" in enc:
+            raise DriveSecurityError("Invalid key entry in --drive-keys-fd bundle")
+        padded = enc + ("=" * ((4 - len(enc) % 4) % 4))
+        mk = base64.urlsafe_b64decode(padded.encode("ascii"))
+        if len(mk) != 32 or hashlib.sha256(_DRIVE_ENC_KEY_ID_PREFIX + mk).digest()[:16].hex() != kid:
+            raise DriveSecurityError("Key fingerprint mismatch in --drive-keys-fd bundle")
+        parsed_keys[kid] = mk
+    if isinstance(policy, dict):
+        for field in ("scope_digest", "owner_id", "drive_account_id", "native_drive_subdir", "lease_id", "policy_version"):
+            if field in policy and bundle.get(field) != policy.get(field):
+                raise DriveSecurityError(f"Key bundle {field} mismatch against drive-encryption-policy.json")
+        active_kid = policy.get("active_key_id")
+        if policy.get("enabled") is True and (not isinstance(active_kid, str) or active_kid not in parsed_keys):
+            raise DriveSecurityError("Key bundle missing active key required by policy")
+        for req_kid in policy.get("required_key_ids") or ():
+            if req_kid not in parsed_keys:
+                raise DriveSecurityError("Key bundle missing historical decryption key required by policy")
+    meta = {k: v for k, v in bundle.items() if k != "keys"}
+    return SyncEncryptionKeyStore(meta, parsed_keys)
+
+
+def _strip_drive_keys_fd_arg(argv: list[str]) -> list[str]:
+    """Never persist transient ``--drive-keys-fd`` numbers into ``sync-state.json``."""
+    out: list[str] = []
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--drive-keys-fd":
+            skip_next = True
+            continue
+        if token.startswith("--drive-keys-fd="):
+            continue
+        out.append(token)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2945,6 +3104,7 @@ def main(argv: list[str] | None = None) -> int:
     p_hydrate.add_argument("--root", default="/content/ai-studio/native")
     p_hydrate.add_argument("--auth", default=None)
     p_hydrate.add_argument("--local-min-free-gb", type=int, default=DEFAULT_MIN_FREE_GB)
+    p_hydrate.add_argument("--drive-keys-fd", type=int, default=None)
 
     p_serve = sub.add_parser("serve", help="Run incremental sync daemon + 127.0.0.1:5573 control API")
     p_serve.add_argument("--root", default="/content/ai-studio/native")
@@ -2953,6 +3113,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--port", type=int, default=DEFAULT_SYNC_PORT)
     p_serve.add_argument("--hydrate", action="store_true")
     p_serve.add_argument("--local-min-free-gb", type=int, default=DEFAULT_MIN_FREE_GB)
+    p_serve.add_argument("--drive-keys-fd", type=int, default=None)
 
     p_status = sub.add_parser("status", help="Query local sync daemon /status")
     p_status.add_argument("--root", default="/content/ai-studio/native")
@@ -3010,42 +3171,65 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if 200 <= code < 300 else 1
 
     _configure_logging(root)
-    auth_path = Path(args.auth) if args.auth else (root / "drive-auth.json")
-    client = NativeDriveClient.from_auth_file(auth_path)
-    daemon = NativeDriveSyncDaemon(
-        root,
-        client,
-        host=getattr(args, "host", DEFAULT_SYNC_HOST),
-        port=getattr(args, "port", DEFAULT_SYNC_PORT),
-        local_min_free_gb=int(args.local_min_free_gb),
-    )
-
-    if args.command == "hydrate":
-        try:
-            result = daemon.hydrate()
-            print(json.dumps(result, ensure_ascii=False))
-            return 0
-        finally:
-            daemon.store.close()
-
-    # serve
-    if args.hydrate:
-        daemon.hydrate()
-    stop_signal = threading.Event()
-
-    def _handle_signal(_signum: int, _frame: Any) -> None:
-        stop_signal.set()
-
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
-    daemon.start(run_recovery=True, start_worker=True, args=sys.argv)
+    enc_policy = load_sync_encryption_policy(root)
+    key_store: SyncEncryptionKeyStore | None = None
+    keys_fd = getattr(args, "drive_keys_fd", None)
     try:
-        while not stop_signal.is_set():
-            stop_signal.wait(timeout=0.5)
+        if keys_fd is not None:
+            key_store = load_sync_key_store_from_fd(keys_fd, policy=enc_policy)
+            keys_fd = None
+        elif isinstance(enc_policy, dict) and enc_policy.get("requires_key_delivery") is True:
+            raise DriveSecurityError(
+                "drive-encryption-policy.json requires keys over --drive-keys-fd; refusing plaintext fallback"
+            )
+
+        auth_path = Path(args.auth) if args.auth else (root / "drive-auth.json")
+        client = NativeDriveClient.from_auth_file(auth_path)
+        daemon = NativeDriveSyncDaemon(
+            root,
+            client,
+            host=getattr(args, "host", DEFAULT_SYNC_HOST),
+            port=getattr(args, "port", DEFAULT_SYNC_PORT),
+            local_min_free_gb=int(args.local_min_free_gb),
+            encryption_policy=enc_policy,
+            key_store=key_store,
+        )
+
+        if args.command == "hydrate":
+            try:
+                result = daemon.hydrate()
+                print(json.dumps(result, ensure_ascii=False))
+                return 0
+            finally:
+                daemon.store.close()
+                if key_store is not None:
+                    key_store.clear()
+
+        # serve
+        if args.hydrate:
+            daemon.hydrate()
+        stop_signal = threading.Event()
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            stop_signal.set()
+
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+
+        clean_args = _strip_drive_keys_fd_arg(list(sys.argv if argv is None else [sys.argv[0], *argv]))
+        daemon.start(run_recovery=True, start_worker=True, args=clean_args)
+        try:
+            while not stop_signal.is_set():
+                stop_signal.wait(timeout=0.5)
+        finally:
+            daemon.stop()
+        return 0
     finally:
-        daemon.stop()
-    return 0
+        if keys_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(keys_fd)
+        if key_store is not None:
+            key_store.clear()
 
 
 if __name__ == "__main__":
