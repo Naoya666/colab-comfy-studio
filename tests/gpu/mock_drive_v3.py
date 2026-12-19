@@ -239,6 +239,7 @@ class MockDriveV3:
                 "size": str(len(raw)),
                 "quotaBytesUsed": str(len(raw)),
                 "md5Checksum": md5,
+                "version": "1",
                 "createdTime": ts,
                 "modifiedTime": ts,
                 "trashed": trashed,
@@ -673,6 +674,10 @@ class MockDriveV3:
                         parents.append(ap)
                 meta["parents"] = parents
             meta["modifiedTime"] = self._next_timestamp()
+            try:
+                meta["version"] = str(int(meta.get("version") or 1) + 1)
+            except (TypeError, ValueError):
+                meta["version"] = "2"
             self._record_change(fid)
             return self._json_response(200, self._public_meta(meta))
 
@@ -708,6 +713,10 @@ class MockDriveV3:
             meta["quotaBytesUsed"] = str(len(raw))
             meta["md5Checksum"] = hashlib.md5(raw).hexdigest()
             meta["modifiedTime"] = self._next_timestamp()
+            try:
+                meta["version"] = str(int(meta.get("version") or 1) + 1)
+            except (TypeError, ValueError):
+                meta["version"] = "2"
             if "name" in metadata:
                 meta["name"] = metadata["name"]
             if "mimeType" in metadata:

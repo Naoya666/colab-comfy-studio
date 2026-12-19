@@ -63,13 +63,15 @@ DEFAULT_MAX_RETRIES = 4
 DEFAULT_HTTPX_DOWNLOAD_MIN_BYTES = 16 * 1024 * 1024
 
 MAX_APP_PROPERTY_BYTES = 124
-_DEFAULT_FILE_FIELDS = "id,name,parents,size,md5Checksum,modifiedTime,mimeType,trashed,appProperties"
+_DEFAULT_FILE_FIELDS = "id,name,parents,size,md5Checksum,modifiedTime,version,mimeType,trashed,appProperties"
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 _SUBDIR_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _RANGE_HEADER_RE = re.compile(r"bytes\s*=\s*0-(\d+)", re.IGNORECASE)
+_CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.IGNORECASE)
+_CONTENT_RANGE_UNSAT_RE = re.compile(r"bytes\s+\*/(\d+)", re.IGNORECASE)
 
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE), r"\1[REDACTED]"),
@@ -393,6 +395,39 @@ def _parse_retry_after(headers: dict[str, str]) -> float | None:
         return max(0.0, min(val, 60.0))
     except ValueError:
         return None
+
+
+def _canonical_remote_version(meta: dict[str, Any]) -> str:
+    """Compute canonical version token matching ``drive_encrypted_reader.RemoteObjectMeta.remote_version``."""
+    ver = str(meta.get("version")).strip() if meta.get("version") not in (None, "") else ""
+    md5 = str(meta.get("md5Checksum") or "").strip().lower()
+    raw_sz = meta.get("size")
+    size_s = ""
+    if raw_sz not in (None, ""):
+        try:
+            size_s = str(int(raw_sz))
+        except (TypeError, ValueError):
+            size_s = str(raw_sz).strip()
+    mtime = str(meta.get("modifiedTime") or "").strip()
+    if ver or md5:
+        return f"v={ver}|md5={md5}|sz={size_s}"
+    if mtime or size_s:
+        return f"mt={mtime}|sz={size_s}"
+    return "unversioned"
+
+
+def _remote_version_matches(remote_meta: dict[str, Any], expected_version: str | None) -> bool:
+    if not expected_version or expected_version == "unversioned":
+        return True
+    exp = str(expected_version).strip()
+    if not exp:
+        return True
+    if exp.startswith(("v=", "mt=")):
+        return _canonical_remote_version(remote_meta) == exp
+    actual_ver = remote_meta.get("version")
+    if actual_ver in (None, ""):
+        return True
+    return str(actual_ver).strip() == exp
 
 
 def _parse_range_end(headers: dict[str, str]) -> int | None:
@@ -1167,6 +1202,30 @@ class NativeDriveClient:
             current_id = parent_id
         return False, []
 
+    def verify_file_scope(
+        self,
+        file_id: str,
+        *,
+        expected_parent_relpath: str | None = None,
+        allow_subfolders: bool = False,
+        allow_trashed: bool = False,
+    ) -> tuple[bool, list[str]]:
+        """Verify ``file_id`` resides under ``<native_drive_subdir>`` and optionally under ``expected_parent_relpath``."""
+        in_subdir, segments = self.verify_under_subdir(file_id, allow_trashed=allow_trashed)
+        if not in_subdir:
+            return False, []
+        if expected_parent_relpath is not None:
+            norm_parent = normalize_relpath(expected_parent_relpath, allow_empty=True)
+            expected_segs = norm_parent.split("/") if norm_parent else []
+            actual_parent_segs = segments[:-1]
+            if allow_subfolders:
+                if len(actual_parent_segs) < len(expected_segs) or actual_parent_segs[: len(expected_segs)] != expected_segs:
+                    return False, segments
+            else:
+                if actual_parent_segs != expected_segs:
+                    return False, segments
+        return True, segments
+
     # ------------------------------------------------------------------
     # Resumable Upload Engine (256 KiB alignment + 308/Range resume)
     # ------------------------------------------------------------------
@@ -1658,6 +1717,95 @@ class NativeDriveClient:
 
         raise DriveUploadError(f"Failed to PATCH {relpath!r}")
 
+    def patch_existing_file(
+        self,
+        file_id: str,
+        relpath: str,
+        local_path: Path | str,
+        *,
+        expected_md5: str | None = None,
+        expected_version: str | None = None,
+        verify_boundary: bool = True,
+        verify_parent_relpath: str | None = None,
+        allow_subfolders: bool = False,
+        app_props: dict[str, str] | None = None,
+        session_uri: str | None = None,
+        offset: int = 0,
+        chunk_size: int = DEFAULT_UPLOAD_CHUNK_BYTES,
+        mime_type: str | None = None,
+        on_session_created: Callable[[str], None] | None = None,
+        on_chunk_confirmed: Callable[[int], None] | None = None,
+    ) -> dict[str, Any]:
+        """Strictly scope-checked and version-checked in-place ``PATCH`` for an existing Drive file ID.
+
+        Raises:
+          - ``DriveBoundaryError`` if ``file_id`` is outside ``<native_drive_subdir>`` or ``verify_parent_relpath``.
+          - ``DriveNotFoundError`` if ``file_id`` is missing or trashed remotely.
+          - ``DriveConflictError`` if remote ``version`` or ``md5Checksum`` drifted from expected baseline.
+        """
+        fid = validate_file_id(file_id, label="file_id")
+        norm = normalize_relpath(relpath)
+        validated_props = validate_app_properties(app_props)
+        src = Path(local_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Local file does not exist: {src}")
+
+        local_md5, local_size = compute_file_md5_and_size(src)
+        mime = _guess_mime_type(norm, mime_type)
+
+        remote = self.get_file_metadata(fid)
+        if remote is None or remote.get("trashed") is True:
+            raise DriveNotFoundError(f"Drive file {fid} not found or trashed", status_code=404)
+
+        if verify_boundary:
+            in_scope, _ = self.verify_file_scope(
+                fid,
+                expected_parent_relpath=verify_parent_relpath,
+                allow_subfolders=allow_subfolders,
+                allow_trashed=False,
+            )
+            if not in_scope:
+                raise DriveBoundaryError(
+                    f"Refused to PATCH file {fid}: outside active scope {self.native_drive_subdir!r}"
+                    + (f"/{verify_parent_relpath}" if verify_parent_relpath else "")
+                )
+
+        r_md5 = str(remote.get("md5Checksum") or "").lower()
+        try:
+            r_size = int(remote.get("size") or -1)
+        except (TypeError, ValueError):
+            r_size = -1
+        if r_md5 == local_md5 and r_size == local_size:
+            out = dict(remote)
+            out["_conflict"] = False
+            out["_action"] = "unchanged"
+            return out
+
+        norm_expected_md5 = expected_md5.lower() if isinstance(expected_md5, str) and expected_md5 else None
+        if norm_expected_md5 is not None and r_md5 != norm_expected_md5:
+            raise DriveConflictError(f"Remote MD5 drifted for file {fid}", status_code=409)
+        if expected_version is not None and not _remote_version_matches(remote, expected_version):
+            raise DriveConflictError(f"Remote version drifted for file {fid}", status_code=409)
+
+        updated = self._patch_resumable_file(
+            fid,
+            norm,
+            src,
+            local_md5=local_md5,
+            local_size=local_size,
+            mime_type=mime,
+            app_props=validated_props,
+            session_uri=session_uri,
+            offset=offset if session_uri else 0,
+            chunk_size=chunk_size,
+            on_session_created=on_session_created,
+            on_chunk_confirmed=on_chunk_confirmed,
+        )
+        out = dict(updated)
+        out["_conflict"] = False
+        out["_action"] = "updated"
+        return out
+
     def upsert_by_file_id(
         self,
         relpath: str,
@@ -1665,6 +1813,7 @@ class NativeDriveClient:
         *,
         expected_file_id: str | None = None,
         expected_md5: str | None = None,
+        expected_version: str | None = None,
         pregen_id: str | None = None,
         app_props: dict[str, str] | None = None,
         session_uri: str | None = None,
@@ -1733,6 +1882,8 @@ class NativeDriveClient:
                 return out
             r_md5 = str(target_meta.get("md5Checksum") or "").lower()
             if norm_expected_md5 is not None and r_md5 != norm_expected_md5:
+                return _upload_conflict_copy()
+            if expected_version is not None and not _remote_version_matches(target_meta, expected_version):
                 return _upload_conflict_copy()
             updated = self._patch_resumable_file(
                 str(target_meta["id"]),
@@ -2196,3 +2347,52 @@ class NativeDriveClient:
                 f"Downloaded bytes MD5 mismatch for {fid}: expected {expected_md5}, got {actual_md5}"
             )
         return resp.body
+
+    def download_range(
+        self,
+        file_id: str,
+        start: int,
+        end: int,
+    ) -> tuple[bytes, int | None]:
+        """Fetch an inclusive byte range ``[start, end]`` via HTTP Range, returning ``(data, total_size)``."""
+        fid = validate_file_id(file_id)
+        if start < 0 or end < start:
+            raise DriveValidationError(f"Invalid byte range [{start}, {end}]")
+        expected_max = end - start + 1
+        resp = self._authed_request(
+            "GET",
+            f"{DRIVE_API_BASE}/files/{urllib.parse.quote(fid, safe='')}",
+            params={"alt": "media"},
+            headers={"Range": f"bytes={start}-{end}"},
+            retryable=True,
+        )
+        if resp.status_code == 206:
+            cr = resp.headers.get("content-range") or ""
+            m = _CONTENT_RANGE_RE.search(cr)
+            if not m:
+                raise DriveClientError(f"Drive Range response for {fid} missing valid Content-Range header")
+            r_start = int(m.group(1))
+            r_end = int(m.group(2))
+            r_total = None if m.group(3) == "*" else int(m.group(3))
+            if r_start != start or r_end < r_start or r_end > end:
+                raise DriveClientError(
+                    f"Drive Range response bounds mismatch for {fid}: requested {start}-{end}, got {r_start}-{r_end}"
+                )
+            if len(resp.body) != (r_end - r_start + 1):
+                raise DriveClientError(
+                    f"Drive Range short read for {fid}: expected {r_end - r_start + 1}, got {len(resp.body)}"
+                )
+            return resp.body, r_total
+        if resp.status_code == 200:
+            if start != 0 or len(resp.body) > expected_max:
+                raise DriveClientError(
+                    f"Drive returned unexpected HTTP 200 ({len(resp.body)} bytes) for Range {start}-{end} on {fid}"
+                )
+            return resp.body, len(resp.body)
+        if resp.status_code == 416:
+            cr = resp.headers.get("content-range") or ""
+            m = _CONTENT_RANGE_UNSAT_RE.search(cr)
+            total = int(m.group(1)) if m else 0
+            return b"", total
+        self._raise_http_error(resp, context="download_range")
+        raise AssertionError("unreachable")
