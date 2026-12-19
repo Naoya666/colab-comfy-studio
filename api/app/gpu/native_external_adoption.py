@@ -98,6 +98,9 @@ _REASON_MESSAGES: dict[str, str] = {
     "ACCOUNT_ALLOCATION_PENDING": "该账号存在结果未决的分配请求，请先等待核对完成",
     "DRIVE_ACCOUNT_NOT_CONNECTED": "该算力账号未绑定可用的 Google Drive，请先在账号设置中绑定",
     "DRIVE_ACCOUNT_REAUTH_REQUIRED": "关联的 Google Drive 授权已失效，请先重新授权",
+    "DRIVE_ENCRYPTION_EXTERNAL_ADOPTION_FORBIDDEN": "客户端加密模式已启用或作用域存在受保护密文，外部接管实例无法证明独占清理边界，禁止接管并禁止下发密钥",
+    "DRIVE_ENCRYPTION_VAULT_ERROR": "当前 Drive 作用域的客户端加密密钥环异常，已阻止外部接管",
+    "ACTIVE_MIGRATION_CONFLICT": "当前 Drive 作用域存在进行中或暂停中的加密迁移任务，禁止接管外部实例",
 }
 
 
@@ -620,6 +623,10 @@ def discover_external_runtimes(
         raise native_admission.error(native_admission.CLI_REQUIRED)
 
     drive_account_id, drive_alias, drive_error = _resolve_drive_binding_info(repo, owner, account_id)
+    if drive_error is None:
+        from .drive_encryption_session import check_external_adoption_encryption_block
+
+        drive_error = check_external_adoption_encryption_block(repo, owner, drive_account_id)
     auth_subject = _account_auth_subject(repo, owner, account_id, account_row=acct_row)
 
     # Strictly read-only upstream call: GET /tun/m/assignments
@@ -921,6 +928,11 @@ def adopt_external_runtime(
     drive_account_id, _drive_alias, drive_error = _resolve_drive_binding_info(repo, owner, account_id)
     if drive_error is not None:
         raise drive_error
+    from .drive_encryption_session import check_external_adoption_encryption_block
+
+    enc_block = check_external_adoption_encryption_block(repo, owner, drive_account_id)
+    if enc_block is not None:
+        raise enc_block
 
     # Both connection modes manage a billable Colab VM and need a live baseline.
     verified_sample_at = native_admission.verify_live(repo, owner, account_id)
@@ -1083,6 +1095,9 @@ def adopt_external_runtime(
         drive_id_locked, _drive_alias_locked, drive_err_locked = _resolve_drive_binding_info(repo, owner, account_id)
         if drive_err_locked is not None:
             raise drive_err_locked
+        enc_block_locked = check_external_adoption_encryption_block(repo, owner, drive_id_locked)
+        if enc_block_locked is not None:
+            raise enc_block_locked
         if (drive_id_locked or "") != (drive_account_id or ""):
             raise APIError(
                 "CANDIDATE_STALE",

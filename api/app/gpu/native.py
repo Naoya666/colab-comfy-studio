@@ -994,6 +994,32 @@ def _admit_locked(
             raise APIError("INSTANCE_CONFLICT", "待命实例的 Drive 绑定已变更，请恢复原绑定或停止实例", 409)
         if mode != standby_retry_instance.get("native_connection_mode"):
             raise APIError("INSTANCE_CONFLICT", "待命实例的连接方式已变更，请恢复原配置或停止实例", 409)
+
+    from .accounts import AccountService
+    from .drive_encryption_session import check_native_admission_encryption_preflight
+
+    acct_svc = AccountService(repo, owner)
+    drive_account_ids_for_enc: list[str] = []
+    if is_adopted_standby:
+        drive_account_ids_for_enc.append(pinned_drive)
+    else:
+        for cand in candidates:
+            cid = cand.get("account_id") or cand["id"]
+            resolved_d = acct_svc.resolve_drive_account_id(cid) or cid
+            if resolved_d:
+                drive_account_ids_for_enc.append(resolved_d)
+        if not drive_account_ids_for_enc and account:
+            resolved_d = acct_svc.resolve_drive_account_id(account) or account
+            if resolved_d:
+                drive_account_ids_for_enc.append(resolved_d)
+    candidates = check_native_admission_encryption_preflight(
+        repo,
+        owner,
+        drive_account_ids=drive_account_ids_for_enc,
+        compute_candidates=candidates,
+        explicit_account_id=account,
+        is_adopted_standby=is_adopted_standby,
+    )
     if cancel_recovery_plan:
         with repo.store.db_lock(), repo.store.Session.begin() as session:
             repo.store.begin_immediate(session)

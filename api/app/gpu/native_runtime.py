@@ -1460,6 +1460,9 @@ def run(root, payload, stages):
                 drive_sync_src = Path(__file__).with_name("native_drive_sync.py")
                 if drive_sync_src.is_file():
                     shutil.copyfile(drive_sync_src, ROOT / "native_drive_sync.py")
+                drive_crypto_src = Path(__file__).with_name("drive_crypto.py")
+                if drive_crypto_src.is_file():
+                    shutil.copyfile(drive_crypto_src, ROOT / "drive_crypto.py")
                 auth_path = _write_drive_auth(ROOT, secret)
                 ensure_sync_token(ROOT)
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
+import secrets
 import time
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from urllib.parse import urlencode
 
@@ -1641,3 +1644,243 @@ class GoogleColabProvider:
     def close(self):
         if self._owns_client:
             self.client.close()
+
+
+STDIN_SECRET_PROMPT_PREFIX = "CGS-DRIVE-KEY-V1"
+STDIN_SECRET_DEFAULT_TIMEOUT_SECONDS = 20.0
+_STDIN_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+class StdinSecretDeliveryError(ColabError):
+    """Fail-closed error for the controlled Colab Jupyter WSS stdin secret channel."""
+
+    def __init__(self, message: str, *, reason: str = "stdin_delivery_rejected") -> None:
+        self.reason = reason
+        super().__init__(
+            message,
+            error_code=f"colab_stdin_{reason}",
+            category="security",
+            phase="stdin_secret_delivery",
+            remote_state_unknown=False,
+            retryable_before_post=False,
+        )
+
+
+def build_stdin_secret_challenge(*, lease_id: str, execution_id: str) -> str:
+    """Build a single-use random Jupyter stdin prompt bound to ``lease_id`` and ``execution_id``."""
+    clean_lease = str(lease_id or "").strip()
+    clean_exec = str(execution_id or "").strip()
+    if not _STDIN_SAFE_TOKEN_RE.fullmatch(clean_lease):
+        raise StdinSecretDeliveryError("保密取钥通道缺少合法的 lease_id", reason="invalid_lease_id")
+    if not _STDIN_SAFE_TOKEN_RE.fullmatch(clean_exec):
+        raise StdinSecretDeliveryError("保密取钥通道缺少合法的 execution_id", reason="invalid_execution_id")
+    nonce = secrets.token_hex(16)
+    return f"{STDIN_SECRET_PROMPT_PREFIX}:{clean_lease}:{clean_exec}:{nonce}"
+
+
+class StdinSecretDelivery:
+    """Controlled single-use Jupyter WSS ``stdin`` (``password=True``) secret delivery guard.
+
+    Security invariants (see ``docs/specs/DRIVE_CLIENT_SIDE_ENCRYPTION.md`` §4.2 & Phase 0c PoC):
+    - Only attached to trusted bootstrap ``execute_request`` calls; all normal executions keep
+      ``allow_stdin=False``.
+    - Strictly validates ``kernel_id``, ``lease_id``, ``execution_id``, ``parent_header.msg_id``,
+      ``channel``, ``password=True``, exact one-time ``expected_prompt`` challenge (constant-time),
+      delivery count limit (default 1), and tight wall-clock deadline.
+    - Any mismatch, replay, non-password prompt, or timeout returns an empty ``input_reply`` to
+      unblock the kernel without releasing any key bytes and marks the delivery as rejected so the
+      caller fails closed immediately.
+    - Clears its in-memory secret reference immediately after delivery or on ``clear()``, and
+      redacts all secrets from ``__repr__``.
+    """
+
+    def __init__(
+        self,
+        *,
+        lease_id: str,
+        execution_id: str,
+        expected_prompt: str,
+        secret_payload: str,
+        secret_needles: Iterable[str] = (),
+        max_deliveries: int = 1,
+        timeout_seconds: float = STDIN_SECRET_DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        if not isinstance(lease_id, str) or not _STDIN_SAFE_TOKEN_RE.fullmatch(lease_id.strip()):
+            raise StdinSecretDeliveryError("保密取钥通道缺少合法的 lease_id", reason="invalid_lease_id")
+        if not isinstance(execution_id, str) or not _STDIN_SAFE_TOKEN_RE.fullmatch(execution_id.strip()):
+            raise StdinSecretDeliveryError("保密取钥通道缺少合法的 execution_id", reason="invalid_execution_id")
+        if not isinstance(expected_prompt, str) or not expected_prompt.startswith(f"{STDIN_SECRET_PROMPT_PREFIX}:"):
+            raise StdinSecretDeliveryError("保密取钥通道挑战提示无效", reason="invalid_prompt")
+        if not isinstance(secret_payload, str) or not secret_payload:
+            raise StdinSecretDeliveryError("保密取钥通道载荷为空", reason="empty_secret")
+        if not isinstance(max_deliveries, int) or isinstance(max_deliveries, bool) or max_deliveries < 1:
+            raise StdinSecretDeliveryError("保密取钥通道限次配置无效", reason="invalid_limit")
+        if timeout_seconds <= 0:
+            raise StdinSecretDeliveryError("保密取钥通道超时窗口无效", reason="invalid_timeout")
+
+        self.lease_id = lease_id.strip()
+        self.execution_id = execution_id.strip()
+        self.expected_prompt = expected_prompt
+        self._secret_payload: str = secret_payload
+        self._needles: tuple[str, ...] = tuple(
+            dict.fromkeys(n for n in (*secret_needles, secret_payload) if isinstance(n, str) and len(n) >= 16)
+        )
+        self.max_deliveries = max_deliveries
+        self.timeout_seconds = float(timeout_seconds)
+        self.kernel_id: str | None = None
+        self.parent_msg_id: str | None = None
+        self.started_at: float | None = None
+        self.deliveries: int = 0
+        self.rejected_reasons: list[str] = []
+
+    def __repr__(self) -> str:
+        return (
+            f"StdinSecretDelivery(lease_id={self.lease_id!r}, execution_id={self.execution_id!r}, "
+            f"kernel_id={self.kernel_id!r}, deliveries={self.deliveries}, "
+            f"rejected={self.rejected_reasons!r}, secret='<redacted>')"
+        )
+
+    def bind_request(self, *, kernel_id: str, parent_msg_id: str, now: float | None = None) -> None:
+        """Bind this delivery strictly to one ``kernel_id`` and ``execute_request`` ``msg_id``."""
+        if self.deliveries > 0 or self.rejected_reasons:
+            raise StdinSecretDeliveryError("保密取钥通道已使用或已拒绝，禁止重放绑定", reason="already_used")
+        if not isinstance(kernel_id, str) or not kernel_id.strip():
+            raise StdinSecretDeliveryError("保密取钥通道缺少 kernel_id", reason="invalid_kernel_id")
+        if not isinstance(parent_msg_id, str) or not parent_msg_id.strip():
+            raise StdinSecretDeliveryError("保密取钥通道缺少 parent_msg_id", reason="invalid_msg_id")
+        self.kernel_id = kernel_id.strip()
+        self.parent_msg_id = parent_msg_id.strip()
+        self.started_at = time.monotonic() if now is None else float(now)
+
+    def check_no_echo(self, raw_frame: str | bytes | bytearray) -> None:
+        """Abort immediately if any received WS frame echoes key material."""
+        if not self._needles:
+            return
+        if isinstance(raw_frame, (bytes, bytearray)):
+            raw_bytes = bytes(raw_frame)
+            for needle in self._needles:
+                if needle.encode("utf-8") in raw_bytes:
+                    self.rejected_reasons.append("secret_echo_detected")
+                    self.clear()
+                    raise StdinSecretDeliveryError(
+                        "保密取钥通道检测到远端异常回显密钥，已立即中止会话",
+                        reason="secret_echo_detected",
+                    )
+        else:
+            text = str(raw_frame)
+            for needle in self._needles:
+                if needle in text:
+                    self.rejected_reasons.append("secret_echo_detected")
+                    self.clear()
+                    raise StdinSecretDeliveryError(
+                        "保密取钥通道检测到远端异常回显密钥，已立即中止会话",
+                        reason="secret_echo_detected",
+                    )
+
+    @staticmethod
+    def _build_input_reply(request_msg: dict, *, session_id: str, value: str) -> dict:
+        return {
+            "header": {
+                "msg_id": uuid.uuid4().hex,
+                "username": "studio",
+                "session": session_id,
+                "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "msg_type": "input_reply",
+                "version": "5.3",
+            },
+            "parent_header": request_msg.get("header") or {},
+            "metadata": {},
+            "content": {"value": value},
+            "channel": "stdin",
+        }
+
+    def handle_input_request(
+        self,
+        msg: dict,
+        *,
+        kernel_id: str,
+        session_id: str,
+        now: float | None = None,
+    ) -> tuple[bool, dict, str | None]:
+        """Validate a Jupyter ``input_request`` and produce an ``input_reply``.
+
+        Returns ``(accepted, reply_msg, reject_reason)``.
+        When rejected, ``reply_msg`` carries an empty string (never any secret) so the kernel
+        unblocks cleanly and fails closed.
+        """
+        current = time.monotonic() if now is None else float(now)
+        parent_msg_id = (msg.get("parent_header") or {}).get("msg_id")
+        channel = msg.get("channel")
+        content = msg.get("content") or {}
+        prompt = content.get("prompt")
+        password_flag = content.get("password")
+
+        reason: str | None = None
+        if not self.kernel_id or not self.parent_msg_id or self.started_at is None:
+            reason = "delivery_not_bound"
+        elif kernel_id != self.kernel_id:
+            reason = "kernel_mismatch"
+        elif parent_msg_id != self.parent_msg_id:
+            reason = "parent_msg_id_mismatch"
+        elif channel not in {None, "stdin"}:
+            reason = "unexpected_channel"
+        elif current > self.started_at + self.timeout_seconds:
+            reason = "stdin_timeout"
+        elif self.deliveries >= self.max_deliveries:
+            reason = "replay_exceeded"
+        elif password_flag is not True:
+            reason = "password_flag_not_true"
+        elif not isinstance(prompt, str) or not hmac.compare_digest(prompt, self.expected_prompt):
+            reason = "prompt_mismatch"
+        elif not self._secret_payload:
+            reason = "no_secret_configured"
+
+        if reason is not None:
+            self.rejected_reasons.append(reason)
+            logger.warning(
+                "colab_stdin_secret_rejected lease=%s exec=%s reason=%s deliveries=%d",
+                self.lease_id,
+                self.execution_id,
+                reason,
+                self.deliveries,
+            )
+            return False, self._build_input_reply(msg, session_id=session_id, value=""), reason
+
+        secret_value = self._secret_payload
+        self.deliveries += 1
+        if self.deliveries >= self.max_deliveries:
+            # Drop reference immediately after single-use handoff.
+            self._secret_payload = ""
+        logger.info(
+            "colab_stdin_secret_delivered lease=%s exec=%s deliveries=%d elapsed_ms=%.1f",
+            self.lease_id,
+            self.execution_id,
+            self.deliveries,
+            (current - self.started_at) * 1000.0,
+        )
+        return True, self._build_input_reply(msg, session_id=session_id, value=secret_value), None
+
+    def verify_completed(self, result: dict | None = None) -> None:
+        """Assert that secret delivery completed cleanly without rejections or unexpected omission."""
+        if self.rejected_reasons:
+            reason = self.rejected_reasons[0]
+            raise StdinSecretDeliveryError(
+                f"保密取钥通道拒绝交付（{reason}），已中止加密会话启动",
+                reason=reason,
+            )
+        if self.deliveries > self.max_deliveries:
+            raise StdinSecretDeliveryError(
+                "保密取钥通道交付次数超过限制，已中止加密会话启动",
+                reason="replay_exceeded",
+            )
+        if isinstance(result, dict) and result.get("existing") is True and not result.get("started"):
+            return
+        if self.deliveries < 1:
+            raise StdinSecretDeliveryError(
+                "启动脚本未通过受控 Jupyter stdin 通道完成密钥交付，已中止加密会话启动",
+                reason="delivery_not_completed",
+            )
+
+    def clear(self) -> None:
+        """Drop in-memory secret payload reference."""
+        self._secret_payload = ""

@@ -54,6 +54,10 @@ TRUSTED_WORKER_MODULES = frozenset({
     "train_vm.py",
 })
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
+DRIVE_ENCRYPTION_PROTOCOL_VERSION = 1
+_DRIVE_ENCRYPTION_KEY_BUNDLE_FORMAT = "CGS-SESSION-KEYS-V1"
+_DRIVE_ENCRYPTION_KEY_ID_PREFIX = b"CGSENC/v1/key-id"
+_DRIVE_ENCRYPTION_HEX32 = re.compile(r"^[0-9a-f]{32}$")
 COMFY_REPO = "https://github.com/comfyanonymous/ComfyUI"
 NATIVE_SERVICE_MARKER = Path("/content/ai-studio/native/state.json")
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -4884,6 +4888,85 @@ def run_teardown(payload: dict, root: Path, *, home_dir: Path | None = None, mou
         return _fail("teardown_exception", _safe_error(exc))
 
 
+class _DriveEncryptionKeyHolder:
+    """In-memory holder for confidential Drive encryption keys received over an anonymous pipe FD.
+
+    Redacts all raw key material in ``__repr__`` / ``__str__`` so logs and tracebacks never leak keys.
+    """
+
+    def __init__(self, metadata: dict[str, Any], keys: dict[str, bytes]) -> None:
+        self.metadata = dict(metadata)
+        self._keys = dict(keys)
+
+    def __repr__(self) -> str:
+        return (
+            f"_DriveEncryptionKeyHolder(scope_digest={self.metadata.get('scope_digest')!r}, "
+            f"key_count={len(self._keys)}, keys='<redacted>')"
+        )
+
+    __str__ = __repr__
+
+    @property
+    def key_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(self._keys.keys()))
+
+    def get_key(self, key_id: str) -> bytes | None:
+        return self._keys.get(key_id)
+
+    def clear(self) -> None:
+        self._keys.clear()
+
+
+def _parse_drive_keys_bundle(raw_bytes: bytes, enc_policy: dict[str, Any] | None) -> _DriveEncryptionKeyHolder:
+    if not raw_bytes or not raw_bytes.strip():
+        raise WorkerError("drive encryption key pipe payload is empty")
+    try:
+        bundle = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WorkerError("drive encryption key bundle is malformed") from exc
+    if not isinstance(bundle, dict):
+        raise WorkerError("drive encryption key bundle must be an object")
+    if bundle.get("format") != _DRIVE_ENCRYPTION_KEY_BUNDLE_FORMAT:
+        raise WorkerError("unsupported drive encryption key bundle format")
+    proto = bundle.get("protocol_version")
+    if proto != DRIVE_ENCRYPTION_PROTOCOL_VERSION:
+        raise WorkerError(f"unsupported drive encryption protocol version: {proto!r}")
+    raw_keys = bundle.get("keys")
+    if not isinstance(raw_keys, dict) or not raw_keys:
+        raise WorkerError("drive encryption key bundle contains no keys")
+    parsed_keys: dict[str, bytes] = {}
+    for kid, encoded in raw_keys.items():
+        if not isinstance(kid, str) or not _DRIVE_ENCRYPTION_HEX32.fullmatch(kid):
+            raise WorkerError("invalid key_id in drive encryption key bundle")
+        if not isinstance(encoded, str) or not encoded or "=" in encoded:
+            raise WorkerError("invalid key encoding in drive encryption key bundle")
+        padded = encoded + ("=" * ((4 - len(encoded) % 4) % 4))
+        try:
+            raw_mk = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (ValueError, UnicodeEncodeError) as exc:
+            raise WorkerError("invalid base64url key in drive encryption key bundle") from exc
+        if len(raw_mk) != 32:
+            raise WorkerError("invalid master key length in drive encryption key bundle")
+        derived_kid = hashlib.sha256(_DRIVE_ENCRYPTION_KEY_ID_PREFIX + raw_mk).digest()[:16].hex()
+        if derived_kid != kid:
+            raise WorkerError("key_id fingerprint mismatch in drive encryption key bundle")
+        parsed_keys[kid] = raw_mk
+
+    if isinstance(enc_policy, dict):
+        for field in ("scope_digest", "owner_id", "drive_account_id", "native_drive_subdir", "lease_id", "policy_version"):
+            if field in enc_policy and bundle.get(field) != enc_policy.get(field):
+                raise WorkerError(f"drive encryption key bundle {field} mismatch")
+        active_kid = enc_policy.get("active_key_id")
+        if enc_policy.get("enabled") is True and (not isinstance(active_kid, str) or active_kid not in parsed_keys):
+            raise WorkerError("drive encryption key bundle missing active key")
+        for req_kid in enc_policy.get("required_key_ids") or ():
+            if req_kid not in parsed_keys:
+                raise WorkerError("drive encryption key bundle missing required decryption key")
+
+    meta = {k: v for k, v in bundle.items() if k != "keys"}
+    return _DriveEncryptionKeyHolder(meta, parsed_keys)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if len(argv) == 2 and argv[0] == "workbench":
@@ -4908,20 +4991,40 @@ def main(argv: list[str] | None = None) -> int:
                 _status(root, "failed", cleaned=False, error_code="teardown_bootstrap_failed", error_message=_safe_error(exc))
             return 1
     secrets_from_stdin = False
-    if len(argv) == 2 and argv[0] == "--secrets-stdin":
-        secrets_from_stdin = True
-        payload_path = Path(argv[1]).resolve()
-    elif len(argv) == 1:
-        payload_path = Path(argv[0]).resolve()
-    else:
+    drive_keys_fd: int | None = None
+    idx = 0
+    while idx < len(argv) - 1:
+        flag = argv[idx]
+        if flag == "--secrets-stdin" and not secrets_from_stdin:
+            secrets_from_stdin = True
+            idx += 1
+        elif flag == "--drive-keys-fd" and drive_keys_fd is None and idx + 1 < len(argv) - 1:
+            try:
+                drive_keys_fd = int(argv[idx + 1])
+            except ValueError:
+                return 2
+            if drive_keys_fd < 3:
+                return 2
+            idx += 2
+        else:
+            return 2
+    if idx != len(argv) - 1:
         return 2
+    payload_path = Path(argv[idx]).resolve()
+    raw_drive_keys: bytes | None = None
+    key_holder: _DriveEncryptionKeyHolder | None = None
     try:
+        if drive_keys_fd is not None:
+            # Read immediately and close the anonymous pipe FD even if later steps fail.
+            with os.fdopen(drive_keys_fd, "rb") as key_pipe:
+                raw_drive_keys = key_pipe.read()
+            drive_keys_fd = None
         payload = json.loads(payload_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise WorkerError("payload must be an object")
         root = Path(payload["execution_dir"]).resolve()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        secret_fields = {"drive_cache", "lora_drive_cache", "native_secrets", "source_tokens"}
+        secret_fields = {"drive_cache", "lora_drive_cache", "native_secrets", "source_tokens", "drive_encryption_keys"}
         if secret_fields & payload.keys():  # keep credentials out of files that outlive the worker's read
             payload_path.chmod(0o600)
             _atomic_json(payload_path, {k: v for k, v in payload.items() if k not in secret_fields})
@@ -4932,9 +5035,27 @@ def main(argv: list[str] | None = None) -> int:
                 pipe_secrets = json.loads(raw_secrets)
                 if not isinstance(pipe_secrets, dict):
                     raise WorkerError("worker secrets payload must be an object")
-                for key in secret_fields:
+                if "drive_encryption_keys" in pipe_secrets:
+                    raise WorkerError("drive encryption keys must never be sent in worker stdin secrets")
+                for key in ("drive_cache", "lora_drive_cache", "native_secrets", "source_tokens"):
                     if key in pipe_secrets:
                         payload[key] = pipe_secrets[key]
+        enc_policy = payload.get("drive_encryption")
+        if enc_policy is not None:
+            if not isinstance(enc_policy, dict):
+                raise WorkerError("drive_encryption policy must be an object")
+            proto = enc_policy.get("protocol_version")
+            if proto != DRIVE_ENCRYPTION_PROTOCOL_VERSION:
+                raise WorkerError(f"unsupported drive_encryption protocol_version: {proto!r}")
+            if enc_policy.get("requires_key_delivery") is True:
+                if raw_drive_keys is None:
+                    raise WorkerError("drive encryption requires key delivery over --drive-keys-fd")
+                key_holder = _parse_drive_keys_bundle(raw_drive_keys, enc_policy)
+                payload["_drive_encryption_keys_runtime"] = key_holder
+        elif raw_drive_keys is not None:
+            key_holder = _parse_drive_keys_bundle(raw_drive_keys, None)
+            payload["_drive_encryption_keys_runtime"] = key_holder
+        raw_drive_keys = None
         artifacts = (
             _MCPManifestStore(root, e2ee_config=payload.get("output_e2ee"))
             if payload.get('output_transport') == 'mcp-chunks-v1'
@@ -4953,6 +5074,13 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001 - status persistence must not mask exit code
             return 1
         return 1
+    finally:
+        raw_drive_keys = None
+        if drive_keys_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(drive_keys_fd)
+        if key_holder is not None:
+            key_holder.clear()
 
 
 if __name__ == "__main__":

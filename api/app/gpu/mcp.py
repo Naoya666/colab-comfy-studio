@@ -46,6 +46,14 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DEFAULT_CHUNK_BYTES = 1024 * 1024
 _TUNNEL_CHUNK_BYTES = 4 * 1024 * 1024
 _MAX_CHUNK_BYTES = 8 * 1024 * 1024
+_FORBIDDEN_CODE_KEY_FIELDS = frozenset(
+    {
+        "drive_encryption_keys",
+        "master_key",
+        "master_keys",
+        "vault_keys",
+    }
+)
 
 
 def _prefer_ipv4_direct() -> bool:
@@ -144,16 +152,53 @@ def _b64_json(value: Any) -> str:
     return base64.b64encode(raw).decode("ascii")
 
 
-def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | None = None) -> str:
+def _assert_no_raw_encryption_keys_in_payload(payload: dict) -> None:
+    """Defense-in-depth guard ensuring raw Drive encryption keys never enter bootstrap code or native_secrets."""
+    for field in _FORBIDDEN_CODE_KEY_FIELDS:
+        if field in payload:
+            raise MCPError(f"禁止将客户端加密密钥字段 {field} 写入启动载荷或代码")
+    native_secrets = payload.get("native_secrets")
+    if isinstance(native_secrets, dict):
+        for field in _FORBIDDEN_CODE_KEY_FIELDS:
+            if field in native_secrets:
+                raise MCPError(f"禁止将客户端加密密钥字段 {field} 写入 native_secrets")
+
+
+def _assert_worker_supports_drive_encryption(worker_source: str, protocol_version: int) -> None:
+    """Reject older runtime_worker sources that do not understand the requested encryption protocol."""
+    expected_decl = f"DRIVE_ENCRYPTION_PROTOCOL_VERSION = {int(protocol_version)}"
+    if expected_decl not in worker_source or "--drive-keys-fd" not in worker_source:
+        raise MCPError(
+            f"远端 runtime_worker 版本不支持客户端加密协议 v{int(protocol_version)}，已拒绝启动以避免明文回退"
+        )
+
+
+def build_bootstrap_code(
+    execution_id: str,
+    payload: dict,
+    worker_source: str | None = None,
+    *,
+    key_delivery_prompt: str | None = None,
+) -> str:
     """Return the one trusted code string accepted by ``execute_code``.
 
     Caller data is transported as base64 JSON, never interpolated as Python.
     The worker source is the checked-in runtime_worker.py, not user supplied
     code.  The O_EXCL lock and marker make repeated starts harmless.
+
+    When ``key_delivery_prompt`` is set, Drive encryption master keys are NEVER
+    embedded in this code or ``native_secrets``; instead, a local-scope helper
+    requests them via Jupyter ``stdin`` (``getpass.getpass`` -> ``password=True``)
+    and immediately transfers them to ``runtime_worker.py`` over an anonymous pipe
+    FD (``--drive-keys-fd`` with ``pass_fds`` and ``close_fds=True``).
     """
+    from .colab import STDIN_SECRET_PROMPT_PREFIX
+    from .drive_encryption_session import DRIVE_ENCRYPTION_PROTOCOL_VERSION
+
     execution_id = _uuid4(execution_id)
     if not isinstance(payload, dict):
         raise MCPError("worker payload必须是对象")
+    _assert_no_raw_encryption_keys_in_payload(payload)
     if worker_source is None:
         worker_source = Path(__file__).with_name("runtime_worker.py").read_text(encoding="utf-8")
     if not isinstance(worker_source, str) or not worker_source:
@@ -175,6 +220,11 @@ def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | 
             extra_modules["native_drive_sync.py"] = base64.b64encode(
                 sync_module.read_bytes()
             ).decode("ascii")
+        crypto_module = Path(__file__).with_name("drive_crypto.py")
+        if crypto_module.is_file():
+            extra_modules["drive_crypto.py"] = base64.b64encode(
+                crypto_module.read_bytes()
+            ).decode("ascii")
         extra_modules["native_runtime.py"] = base64.b64encode(
             Path(__file__).with_name("native_runtime.py").read_bytes()
         ).decode("ascii")
@@ -183,6 +233,26 @@ def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | 
             extra_modules[name] = base64.b64encode(
                 Path(__file__).with_name(name).read_bytes()
             ).decode("ascii")
+
+    enc_policy = payload.get("drive_encryption")
+    requires_keys = bool(
+        key_delivery_prompt is not None
+        or (isinstance(enc_policy, dict) and enc_policy.get("requires_key_delivery") is True)
+    )
+    if requires_keys:
+        if not isinstance(enc_policy, dict):
+            raise MCPError("启动加密会话缺少 drive_encryption 策略配置")
+        proto = enc_policy.get("protocol_version")
+        if proto != DRIVE_ENCRYPTION_PROTOCOL_VERSION:
+            raise MCPError(f"不支持的客户端加密协议版本：{proto!r}")
+        if not isinstance(key_delivery_prompt, str) or not key_delivery_prompt.startswith(
+            f"{STDIN_SECRET_PROMPT_PREFIX}:"
+        ):
+            raise MCPError("启动加密会话缺少合法的一次性 stdin 取钥挑战")
+        if "drive_crypto.py" not in extra_modules:
+            raise MCPError("启动加密会话缺少打包的 drive_crypto.py 模块")
+        _assert_worker_supports_drive_encryption(worker_source, DRIVE_ENCRYPTION_PROTOCOL_VERSION)
+
     _secret_fields = ("drive_cache", "lora_drive_cache", "native_secrets", "source_tokens")
     disk_payload = {k: v for k, v in payload.items() if k not in _secret_fields}
     secrets_payload = {k: payload[k] for k in _secret_fields if k in payload}
@@ -190,6 +260,147 @@ def build_bootstrap_code(execution_id: str, payload: dict, worker_source: str | 
     payload_b64 = _b64_json(disk_payload)
     secrets_b64 = _b64_json(secrets_payload)
     execution_literal = repr(execution_id)
+
+    if requires_keys:
+        prompt_literal = repr(key_delivery_prompt)
+        return f"""# Colab GPU Studio fixed trusted encrypted bootstrap; no caller Python or master key is embedded.
+import base64 as _base64
+import json as _json
+import os as _os
+from pathlib import Path as _Path
+import subprocess as _subprocess
+import sys as _sys
+
+def _cgs_bootstrap_launch():
+    import gc as _gc
+    import getpass as _getpass
+    import importlib.util as _importlib_util
+
+    _execution_id = {execution_literal}
+    _root = _Path("/content/ai-studio")
+    _dir = _root / _execution_id
+    _dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _lock = _dir / ".worker.lock"
+    _marker = _dir / "marker.json"
+    _status = _dir / "status.json"
+    _worker = _dir / "runtime_worker.py"
+    _payload = _dir / "payload.json"
+    _log = _dir / "worker.log"
+    _result = {{"execution_id": _execution_id, "directory": str(_dir), "started": False, "existing": False}}
+
+    def _fail_closed(_code, _msg):
+        try:
+            _status.write_text(
+                _json.dumps({{"execution_id": _execution_id, "state": "failed", "error_code": _code, "error_message": _msg}}, sort_keys=True),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        _result.update({{"started": False, "error_code": _code, "error_message": _msg}})
+        return _result
+
+    if _marker.exists():
+        _result["existing"] = True
+    elif _status.exists() or _lock.exists():
+        _result["existing"] = True
+    else:
+        try:
+            # mode=x maps to an O_EXCL|O_CREAT exclusive lock.
+            _lock.open("x").close()
+        except FileExistsError:
+            _result["existing"] = True
+        else:
+            for _filename, _content in {extra_modules!r}.items():
+                (_dir / _filename).write_bytes(_base64.b64decode(_content))
+            _worker.write_bytes(_base64.b64decode({source_b64!r}))
+            _payload.touch(mode=0o600)
+            _payload.chmod(0o600)
+            _payload.write_bytes(_base64.b64decode({payload_b64!r}))
+
+            # Pre-check host Python cryptography + drive_crypto independently of ComfyUI venv (§5.2)
+            try:
+                import cryptography as _cryptography
+                from cryptography.hazmat.primitives import hashes as _hashes
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+                from cryptography.hazmat.primitives.kdf.hkdf import HKDF as _HKDF
+
+                _probe_key = _HKDF(
+                    algorithm=_hashes.SHA256(),
+                    length=32,
+                    salt=b"\\x00" * 12,
+                    info=b"CGSENC/v1/probe",
+                ).derive(b"\\x01" * 32)
+                _probe_ct = _AESGCM(_probe_key).encrypt(b"\\x00" * 12, b"ok", b"probe")
+                if _AESGCM(_probe_key).decrypt(b"\\x00" * 12, _probe_ct, b"probe") != b"ok":
+                    raise RuntimeError("AESGCM self-test mismatch")
+                _spec = _importlib_util.spec_from_file_location("_cgs_drive_crypto_probe", str(_dir / "drive_crypto.py"))
+                if _spec is None or _spec.loader is None:
+                    raise RuntimeError("drive_crypto.py spec unavailable")
+                _crypto_ver = str(getattr(_cryptography, "__version__", "unknown"))
+            except Exception as _exc:
+                return _fail_closed(
+                    "drive_encryption_cryptography_unavailable",
+                    f"宿主 Python（{{_sys.executable}}）无法加载兼容的 cryptography 依赖：{{type(_exc).__name__}}",
+                )
+
+            _key_raw = _getpass.getpass({prompt_literal})
+            if not isinstance(_key_raw, str) or not _key_raw:
+                _key_raw = None
+                return _fail_closed(
+                    "drive_encryption_key_delivery_failed",
+                    "保密取钥通道未返回有效密钥包，已中止启动",
+                )
+            _key_bytes = _key_raw.encode("utf-8")
+            del _key_raw
+
+            _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "reserved"}}, sort_keys=True), encoding="utf-8")
+            _kr, _kw = _os.pipe()
+            _log_handle = _log.open("ab")
+            _proc = None
+            try:
+                _proc = _subprocess.Popen(
+                    [_sys.executable, str(_worker), "--secrets-stdin", "--drive-keys-fd", str(_kr), str(_payload)],
+                    cwd=str(_dir),
+                    stdin=_subprocess.PIPE,
+                    stdout=_log_handle,
+                    stderr=_subprocess.STDOUT,
+                    pass_fds=(_kr,),
+                    close_fds=True,
+                    shell=False,
+                    start_new_session=True,
+                )
+            except Exception:
+                _os.close(_kw)
+                _kw = -1
+                raise
+            finally:
+                _os.close(_kr)
+                _log_handle.close()
+            _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "launched", "pid": _proc.pid}}, sort_keys=True), encoding="utf-8")
+            try:
+                with _os.fdopen(_kw, "wb") as _kf:
+                    _kf.write(_key_bytes)
+            finally:
+                del _key_bytes
+                _gc.collect()
+            with _proc.stdin:
+                _proc.stdin.write(_base64.b64decode({secrets_b64!r}))
+            _result.update({{"started": True, "pid": _proc.pid, "cryptography_version": _crypto_ver}})
+
+    if _result["existing"] and not _status.exists():
+        try:
+            _prior = _json.loads(_marker.read_text(encoding="utf-8"))
+            _result["pending"] = _prior.get("state") != "launched" or _prior.get("execution_id") != _execution_id
+        except (OSError, ValueError):
+            _result["pending"] = True
+    return _result
+
+_cgs_out = _cgs_bootstrap_launch()
+del _cgs_bootstrap_launch
+print(_json.dumps(_cgs_out, separators=(",", ":")))
+del _cgs_out
+"""
+
     return f"""# Colab GPU Studio fixed trusted bootstrap; no caller Python is executed.
 import base64 as _base64
 import json as _json
@@ -230,7 +441,7 @@ else:
         _log_handle = _log.open("ab")
         _proc = _subprocess.Popen([_sys.executable, str(_worker), "--secrets-stdin", str(_payload)], cwd=str(_dir),
                                   stdin=_subprocess.PIPE, stdout=_log_handle, stderr=_subprocess.STDOUT,
-                                  shell=False, start_new_session=True)
+                                  close_fds=True, shell=False, start_new_session=True)
         _log_handle.close()
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "launched", "pid": _proc.pid}}, sort_keys=True), encoding="utf-8")
         with _proc.stdin:
@@ -898,9 +1109,12 @@ class MCPGPUExecutor:
     def _execute_tunnel_code(
         self, lease: dict, code: str, *, exec_timeout: float | None = None,
         bootstrap_deadline: float | None = None, check_allowed: Callable[[], None] | None = None,
+        stdin_delivery: Any | None = None,
     ) -> dict:
         from websockets.exceptions import InvalidStatus
         from websockets.sync.client import connect as ws_connect
+
+        from .colab import StdinSecretDeliveryError
 
         fast_cp = env_flag("NATIVE_FAST_CONTROL_PLANE", True)
         base_timeout = float(getattr(self, "timeout", 30.0))
@@ -1008,6 +1222,7 @@ class MCPGPUExecutor:
         stdout_parts: list[str] = []
         error_info: dict | None = None
         ws_open_s = 0.0
+        allow_stdin = stdin_delivery is not None
 
         for ws_pass in range(2):
             session_id = uuid.uuid4().hex
@@ -1030,7 +1245,7 @@ class MCPGPUExecutor:
                     "silent": False,
                     "store_history": False,
                     "user_expressions": {},
-                    "allow_stdin": False,
+                    "allow_stdin": allow_stdin,
                     "stop_on_error": True,
                 },
                 "channel": "shell",
@@ -1071,6 +1286,8 @@ class MCPGPUExecutor:
                     if check_allowed is not None:
                         check_allowed()
                     bounded(effective_timeout)
+                    if stdin_delivery is not None:
+                        stdin_delivery.bind_request(kernel_id=str(kernel_id), parent_msg_id=msg_id)
                     phase = "ws_send"
                     phase_start = time.monotonic()
                     ws.send(self._ws_pack_default(req_msg))
@@ -1082,12 +1299,29 @@ class MCPGPUExecutor:
                         if remaining <= 0:
                             raise TimeoutError("Kernel reply timed out")
                         raw = ws.recv(timeout=remaining)
+                        if stdin_delivery is not None:
+                            stdin_delivery.check_no_echo(raw)
                         msg = self._ws_unpack_default(raw)
                         if (msg.get("parent_header") or {}).get("msg_id") != msg_id:
                             continue
                         mtype = (msg.get("header") or {}).get("msg_type") or msg.get("msg_type")
                         content = msg.get("content") or {}
-                        if mtype == "stream":
+                        if mtype == "input_request":
+                            if stdin_delivery is None:
+                                log.warning("tunnel_exec unexpected_input_request_while_stdin_disabled")
+                                continue
+                            accepted, reply_msg, reject_reason = stdin_delivery.handle_input_request(
+                                msg,
+                                kernel_id=str(kernel_id),
+                                session_id=session_id,
+                            )
+                            ws.send(self._ws_pack_default(reply_msg))
+                            if not accepted:
+                                raise StdinSecretDeliveryError(
+                                    f"保密取钥通道拒绝交付（{reject_reason or 'rejected'}），已中止加密会话启动",
+                                    reason=reject_reason or "rejected",
+                                )
+                        elif mtype == "stream":
                             if content.get("name") == "stdout":
                                 stdout_parts.append(str(content.get("text") or ""))
                         elif mtype in ("execute_result", "display_data"):
@@ -1114,9 +1348,16 @@ class MCPGPUExecutor:
                     phase = "ws_close"
                     phase_start = time.monotonic()
                 break
+            except StdinSecretDeliveryError as exc:
+                raise MCPError(str(exc)) from exc
             except InvalidStatus as exc:
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
-                if status_code in {404, 410} and skipped_kernel_verify and ws_pass == 0:
+                if (
+                    status_code in {404, 410}
+                    and skipped_kernel_verify
+                    and ws_pass == 0
+                    and (stdin_delivery is None or (stdin_delivery.deliveries == 0 and not stdin_delivery.rejected_reasons))
+                ):
                     log.info("tunnel_exec kernel_id stale (HTTP %s); recreating kernel", status_code)
                     t_recreate = time.monotonic()
                     kernel_id = _ensure_kernel(None, verify_existing=False)
@@ -1130,6 +1371,19 @@ class MCPGPUExecutor:
                 raise MCPTransient(f"Colab 隧道 WebSocket HTTP {status_code or 'error'}") from exc
             except TimeoutError as exc:
                 elapsed = time.monotonic() - phase_start
+                if (
+                    stdin_delivery is not None
+                    and ws_pass == 0
+                    and phase in {"tcp_connect", "ws_connect", "ws_handshake"}
+                    and stdin_delivery.deliveries == 0
+                    and not stdin_delivery.rejected_reasons
+                ):
+                    log.warning(
+                        "tunnel_exec stdin_ws_open_retry phase=%s elapsed_s=%.3f",
+                        phase,
+                        elapsed,
+                    )
+                    continue
                 log.warning(
                     "tunnel_exec timeout phase=%s total_s=%.3f refresh_s=%.3f kernel_http_s=%.3f "
                     "ws_open_s=%.3f tcp_connect_s=%.3f ws_handshake_s=%.3f ws_send_s=%.3f kernel_exec_s=%.3f",
@@ -1278,8 +1532,13 @@ class MCPGPUExecutor:
         self, handle: dict, session: str, execution_id: str, code: str, *,
         check_allowed: Callable[[], None] | None = None,
         bootstrap_deadline: float | None = None,
+        stdin_delivery: Any | None = None,
     ) -> Any:
         tunnel_lease = self._tunnel_lease(handle)
+        if stdin_delivery is not None and tunnel_lease is None:
+            raise MCPError(
+                "客户端加密会话需要受控 Jupyter stdin 保密取钥通道；当前仅支持 execute_code 的后端不兼容，已阻止启动"
+            )
         if tunnel_lease is not None:
             # Scheduler owns durable bootstrap backoff. Do not sleep or multiply attempts here.
             if bootstrap_deadline is not None:
@@ -1287,14 +1546,21 @@ class MCPGPUExecutor:
                     check_allowed()
                 return self._tool_value(self._execute_tunnel_code(
                     tunnel_lease, code, bootstrap_deadline=bootstrap_deadline, check_allowed=check_allowed,
+                    stdin_delivery=stdin_delivery,
                 ))
             fast_cp = env_flag("NATIVE_FAST_CONTROL_PLANE", True)
             for attempt in range(_NETWORK_ATTEMPTS):
                 if check_allowed is not None:
                     check_allowed()
                 try:
-                    return self._tool_value(self._execute_tunnel_code(tunnel_lease, code))
+                    return self._tool_value(
+                        self._execute_tunnel_code(tunnel_lease, code, stdin_delivery=stdin_delivery)
+                    )
                 except MCPTransient as exc:
+                    if stdin_delivery is not None and (
+                        stdin_delivery.deliveries > 0 or stdin_delivery.rejected_reasons
+                    ):
+                        raise MCPError("保密取钥通道在密钥交付后发生异常，已中止启动") from exc
                     if attempt == _NETWORK_ATTEMPTS - 1:
                         raise
                     delay = 0.5 * (attempt + 1) if fast_cp else 2 * (attempt + 1)
@@ -1433,21 +1699,111 @@ class MCPGPUExecutor:
             raise MCPError("job无效")
         if check_allowed is not None:
             check_allowed()
-        options = {"check_allowed": check_allowed} if check_allowed is not None else {}
+        options: dict[str, Any] = {"check_allowed": check_allowed} if check_allowed is not None else {}
         session = self._session(handle, job["id"])
         root = "/content/ai-studio/" + execution_id
         payload = self._payload(job, execution_id, root)
+        key_delivery_prompt: str | None = None
+        stdin_delivery = None
+        session_bundle = None
         if (job.get("snapshot") or {}).get("native_comfy"):
+            from .colab import (
+                StdinSecretDelivery,
+                StdinSecretDeliveryError,
+                build_stdin_secret_challenge,
+            )
+            from .drive import DriveStorage
+            from .drive_encryption_session import (
+                DriveEncryptionSessionError,
+                prepare_session_encryption,
+            )
             from .native import native_optimization_flags, runtime_secrets
-            payload["native_secrets"] = runtime_secrets(self.store, job)
+
+            native_sec = runtime_secrets(self.store, job)
+            payload["native_secrets"] = native_sec
             payload["native_plugin_generation"] = job["snapshot"].get("native_plugin_generation")
             payload["native_flags"] = native_optimization_flags()
-        code = build_bootstrap_code(execution_id, payload)
+
+            tunnel_lease = self._tunnel_lease(handle)
+            lease_for_scope = tunnel_lease
+            if lease_for_scope is None and job.get("lease_id") and hasattr(self.store, "get"):
+                lease_for_scope = self.store.get("leases", job["lease_id"], job["owner_id"])
+            try:
+                session_bundle = prepare_session_encryption(
+                    self.store,
+                    job,
+                    lease=lease_for_scope,
+                    drive_account_id=native_sec.get("drive_account"),
+                    owner_folder_id=native_sec.get("owner_folder_id"),
+                    subdir=native_sec.get("native_drive_subdir"),
+                    drive_factory=lambda: DriveStorage(job, self.store),
+                    has_confidential_channel=tunnel_lease is not None,
+                )
+            except DriveEncryptionSessionError as exc:
+                raise MCPError(exc.message) from exc
+
+            if session_bundle.requires_key_delivery:
+                policy_dict = session_bundle.policy.to_payload_dict()
+                payload["drive_encryption"] = policy_dict
+                if tunnel_lease is not None and tunnel_lease.get("id") and hasattr(self.store, "update"):
+                    self.store.update(
+                        "leases",
+                        tunnel_lease["id"],
+                        {"drive_encryption_policy": policy_dict},
+                        self.owner_id,
+                    )
+                try:
+                    key_delivery_prompt = build_stdin_secret_challenge(
+                        lease_id=session_bundle.policy.lease_id,
+                        execution_id=execution_id,
+                    )
+                    wire_json = session_bundle.to_wire_json()
+                    stdin_delivery = StdinSecretDelivery(
+                        lease_id=session_bundle.policy.lease_id,
+                        execution_id=execution_id,
+                        expected_prompt=key_delivery_prompt,
+                        secret_payload=wire_json,
+                        secret_needles=session_bundle.secret_needles(),
+                    )
+                except (DriveEncryptionSessionError, StdinSecretDeliveryError) as exc:
+                    raise MCPError(str(exc)) from exc
+            elif session_bundle.policy.ever_enabled:
+                payload["drive_encryption"] = session_bundle.policy.to_payload_dict()
+
+        if key_delivery_prompt is not None:
+            code = build_bootstrap_code(execution_id, payload, key_delivery_prompt=key_delivery_prompt)
+        else:
+            code = build_bootstrap_code(execution_id, payload)
+        if session_bundle is not None and session_bundle.requires_key_delivery:
+            # Hard zero-leakage invariant: raw master keys must NEVER appear in bootstrap code or payload.
+            if session_bundle.contains_secret_material(code) or session_bundle.contains_secret_material(
+                json.dumps(payload, default=str)
+            ):
+                if stdin_delivery is not None:
+                    stdin_delivery.clear()
+                raise MCPError("安全自检失败：检测到加密密钥意外出现在启动代码或载荷中，已中止启动")
         if bootstrap_deadline is not None:
             options["bootstrap_deadline"] = bootstrap_deadline
-        result = self._exec_code_on_handle(handle, session, execution_id, code, **options)
+        if stdin_delivery is not None:
+            options["stdin_delivery"] = stdin_delivery
+        try:
+            result = self._exec_code_on_handle(handle, session, execution_id, code, **options)
+        finally:
+            if stdin_delivery is not None:
+                stdin_delivery.clear()
         if isinstance(result, dict) and result.get("execution_id") not in {None, execution_id}:
             raise MCPError("Colab 启动返回的执行 ID 不匹配")
+        if isinstance(result, dict) and result.get("error_code"):
+            err_code = str(result.get("error_code"))
+            err_msg = str(result.get("error_message") or err_code)[:300]
+            raise MCPError(f"Colab 加密启动失败（{err_code}）：{err_msg}")
+        if stdin_delivery is not None:
+            from .colab import StdinSecretDeliveryError
+
+            try:
+                stdin_delivery.verify_completed(result if isinstance(result, dict) else None)
+            except StdinSecretDeliveryError as exc:
+                raise MCPError(str(exc)) from exc
         if isinstance(result, dict) and result.get("pending"):
             raise MCPTransient("Colab 启动已登记，等待远端进程确认")
         return {
