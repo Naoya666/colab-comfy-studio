@@ -1,10 +1,10 @@
 # Google Drive 客户端加密模式（统一对称加密）设计与实施规范
 
-> **状态**　修订草案，尚未实施。本文定义首个拟发布的 `.cgsenc` v1 格式。
+> **状态**　已实施并通过 Phase 0–5 全量自动化回归、隔离 Canary 真机演练（Native SSH + Cloudflare 双通道）与 1 GiB VPS 压测验收。默认关闭，用户需完成密钥备份确认后按需开启。
 >
-> **创建与修订日期**　2026-12-14
+> **创建与修订日期**　2026-12-14（2026-12-19 完成实施与验收更新）
 >
-> **关联文档**　[Drive API 同步](./NATIVE_COMFYUI_DRIVE_API_SYNC.md) · [存储治理](./GOOGLE_DRIVE_STORAGE_GOVERNANCE.md) · [工作区管理](./NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [连接与 SSH](./NATIVE_COMFYUI_CONNECTION_AND_NATIVE_SSH.md)
+> **关联文档**　[实施与验收记录](./DRIVE_CLIENT_SIDE_ENCRYPTION_IMPLEMENTATION.md) · [离线恢复工具使用指南](../DRIVE_CLIENT_SIDE_ENCRYPTION_RECOVERY.md) · [原生 ComfyUI 指南](../NATIVE_COMFYUI.md) · [Drive API 同步](./NATIVE_COMFYUI_DRIVE_API_SYNC.md) · [存储治理](./GOOGLE_DRIVE_STORAGE_GOVERNANCE.md) · [工作区管理](./NATIVE_COMFYUI_WORKSPACE_MANAGER.md) · [连接与 SSH](./NATIVE_COMFYUI_CONNECTION_AND_NATIVE_SSH.md)
 
 ## 1. 决策、目标与信任边界
 
@@ -180,7 +180,7 @@ SHA256(file)= 7c813f9466bf1cac1e89c5b2c1dbff57427c69ddd02962f3a00c2209ce81862e
 1. VPS 从已认证的会话解析实际 owner、主 Drive 账号、根目录、子目录和 lease，冻结本次同步策略与配置版本。下发本次写入所需的活动密钥，以及恢复工作流、用户文件、输入和未完成任务所需的历史版本。按受管目录的头部或已校验索引确定指纹，不能仅凭客户端提交的 ID 任意取钥。仅历史输出使用的旧版本无需下发。关闭后仍有密文时也执行这一步。
 2. [mcp.py](../../api/app/gpu/mcp.py) 当前把 `native_secrets` 编入启动代码，随后才通过子进程 stdin 转交。**禁止把主密钥直接加入该对象或任何代码字符串**。Base64 和关闭历史记录均不能消除执行代码中的密钥副本。
 3. 首选在已认证且校验证书的 Colab 内核 WSS 上为此启动请求单独实现 [Jupyter stdin 消息](https://jupyter-client.readthedocs.io/en/stable/messaging.html#messages-on-the-stdin-router-dealer-channel)。仅受信启动代码允许 `allow_stdin=true`，用密码模式请求。控制面核对目标内核、lease、执行 ID、父消息 ID 和一次性随机挑战后通过 `input_reply` 交付，限制时效和次数。拒绝无关提示、重放、错配和超时。禁止记录消息正文、异常局部变量或完整请求。普通执行继续禁止 stdin。
-4. 此路径需先在真实 Colab 验证。仅支持 `execute_code` 的后端若无等效保密输入通道，启用前明确报告不兼容并阻止该加密会话启动。不得把密钥拼进代码、URL、命令行、环境变量、`drive-auth.json`、状态文件、日志或同步队列。Native SSH 与 Cloudflare 是画布连接方式，均不能作为启动前已就绪的前提。
+4. 此路径已在真实 Colab T4 完成 PoC 与双通道 Canary 验收（详见 [实施记录 §4](./DRIVE_CLIENT_SIDE_ENCRYPTION_IMPLEMENTATION.md#4-前置-poc-冻结结论表phase-0c-回填)）。仅支持 `execute_code` 的后端以及不具备干净隔离来源证明的外部接管运行时（`external_adopted`）在加密模式下均明确报告不兼容并 fail-closed 阻止启动。不得把密钥拼进代码、URL、命令行、环境变量、`drive-auth.json`、状态文件、日志或同步队列。Native SSH 与 Cloudflare 是画布连接方式，均不能作为启动前已就绪的前提。
 5. 启动代码在局部作用域内经匿名管道交给 runtime worker。worker 通过专用管道向 hydrate、同步守护进程和负责重启它的 watchdog 分别传递所需密钥。仅显式传递对应文件描述符，读取后关闭。禁止让 ComfyUI、插件安装器和其他子进程继承。清除临时引用，禁用含密钥进程的内存转储，不承诺 Python 可彻底擦除所有内存副本。
 6. watchdog 仅在本 lease 有效期内保留内存副本，重启同步进程时重新走匿名管道。若持钥进程全部丢失，暂停写入并由控制面重新鉴权取钥，失败则保留待同步数据并进入隔离状态。正常停机先排空和验收，再终止持钥进程。失败启动、租约结束和 VM 转用前关闭管道、清理工作区与暂存，无法证明清理完成时禁止复用。
 
@@ -272,7 +272,7 @@ pending → id_allocated → staged → uploaded → verified
         → metadata_migrated → source_trashed → done
 ```
 
-1. **预分配**　记录源文件 ID、[Drive version](https://developers.google.com/workspace/drive/api/reference/rest/v3/files)、父目录、大小及校验值。使用 [Drive 预生成 ID](https://developers.google.com/workspace/drive/api/guides/create-file)，在上传前持久化目标 ID 与路径。超时、重启或 409 时先按 ID 查询并核对目标，不另建重复对象。
+1. **预分配**　记录源文件 ID、[Drive `headRevisionId` / `version`](https://developers.google.com/workspace/drive/api/reference/rest/v3/files)、父目录、大小及校验值（优先以 `headRevisionId` + 校验和判定内容修订，避免 Drive 后台异步元数据计数自增误报漂移；缺失时平滑回退 `version`）。使用 [Drive 预生成 ID](https://developers.google.com/workspace/drive/api/guides/create-file)，在上传前持久化目标 ID 与路径。超时、重启或 409 时先按 ID 查询并核对目标，不另建重复对象。
 2. **暂存**　下载稳定快照并核对源版本。按 §3 两遍处理，保存明文 SHA256、目标摘要及大小。对加密和换钥目标用目标密钥完整流式验解，比对源明文 SHA256。解密回滚先验证原密文的每个块和整体摘要，再准备明文目标。清理临时文件时保留续传所需的唯一副本。
 3. **上传与校验**　上传新对象，记录会话和确认偏移。核对远端 ID、父目录、长度、可用的云端校验值及目标版本。优先比对 SHA256，只有 MD5 或缺少可信完整摘要时，回读目标并计算 SHA256。加密目标另从云端读头验解，确认指纹、类型和路径。禁止以仅能解开头部作为完整验收。
 4. **切换关联**　再次核对源和目标。复用 [drive_outputs_governance.py](../../api/app/gpu/drive_outputs_governance.py) 中的事务逻辑，抽取不依赖图床卸载记录的公共部分。原子迁移收藏、归因、图床映射、工作流封面和旧 ID 重定向，压缩已有重定向链，更新工作流偏好及绑定。提交后刷新索引和缩略图。重复执行不得重复创建记录。
@@ -296,7 +296,7 @@ pending → id_allocated → staged → uploaded → verified
 
 ## 8. 独立离线恢复工具
 
-计划提供单文件 `scripts/cgs_decrypt.py`，仅依赖 Python 标准库和 `cryptography`，无需 Studio 服务、网络、数据库或 Drive 凭据。支持重复传入 `--key-file` 导入多个历史版本，不接受命令行明文密钥。
+仓库提供单文件独立工具 [scripts/cgs_decrypt.py](../../scripts/cgs_decrypt.py)，仅依赖 Python 3.11+ 标准库和 `cryptography`，无需 Studio 服务、网络、数据库或 Drive 凭据。支持重复传入 `--key-file` 导入多个历史版本，不接受命令行明文密钥。完整使用步骤、输出格式、退出码与 VPS 灾难恢复手册见 [离线恢复工具使用指南](../DRIVE_CLIENT_SIDE_ENCRYPTION_RECOVERY.md)。
 
 ```bash
 python scripts/cgs_decrypt.py inspect --key-file current.key --input ./downloaded/
@@ -308,7 +308,7 @@ python scripts/cgs_decrypt.py decrypt --key-file current.key --key-file old.key 
 - `inspect` 仅读取并认证头部，展示指纹、类别、路径、大小和缺钥信息，不宣称正文完整。
 - `verify` 完整流式验解，不写出明文。`decrypt` 强制完整校验后发布文件。按类别恢复到对应根目录，不依赖 Drive 上的物理文件名。
 - 禁止覆盖、路径逃逸及跟随符号链接。遇到同路径多份作品时保留每份数据，以确定性后缀区分并生成路径对照清单。损坏、缺钥和未处理冲突分别汇总并返回非零退出码。失败临时文件不得当作成功结果。
-- 发布时提供脚本及依赖说明，用户可与密钥分开保存。可选为 `ccs vault decrypt` 提供薄封装。
+- 仓库随版本提供单文件脚本及独立指南（[DRIVE_CLIENT_SIDE_ENCRYPTION_RECOVERY.md](../DRIVE_CLIENT_SIDE_ENCRYPTION_RECOVERY.md)），用户可脱离项目目录与 `.key` 分开保存。
 
 ## 9. 数据库、API 与交互
 
@@ -327,17 +327,18 @@ python scripts/cgs_decrypt.py decrypt --key-file current.key --key-file old.key 
 
 ### 9.2 控制面接口
 
-以下是计划中的 `/api/drive/encryption` 相对路径。服务端鉴权、核对作用域和授权，写操作沿用项目请求保护机制。密钥与回滚操作要求近期重新认证。敏感响应使用 `Cache-Control: no-store`，禁止请求体采集和浏览器持久化。Colab 取钥不复用用户下载接口。
+以下是已实现的 `/api/drive/encryption` 相对路径（见 [drive_encryption_routes.py](../../api/app/drive_encryption_routes.py)）。服务端鉴权、核对作用域和授权，写操作沿用项目请求保护机制。密钥与回滚操作要求近期重新认证（`POST /api/auth/reauth`）。敏感响应使用 `Cache-Control: no-store`，禁止请求体采集和浏览器持久化。Colab 取钥不复用用户下载接口。
 
 | 请求 | 行为 |
 | --- | --- |
 | `GET /status` | 返回开关、输入策略、指纹、各版本备份状态、缺钥及活动任务。 |
 | `POST /keys/generate` | 创建待确认版本并一次性返回备份附件。 |
+| `POST /keys/discard-pending` | 废弃尚未激活的 `pending` 待确认密钥版本以便重新生成。 |
 | `POST /keys/import` | 校验并导入备份，不自动替换活动版本。 |
 | `POST /keys/confirm-backup` | 完整回填验证，绑定当前作用域和具体版本。 |
 | `PATCH /config` | 校验预期策略版本、备份、空闲状态和用户确认，切换模式、输入策略或活动版本。 |
 | `POST /migrate/preview`、`POST /migrate/start` | 预览并确认加密、换钥或回滚。过期、源变化或范围扩大需重新预览。 |
-| `GET /migrate/jobs/{id}` | 返回已完成、失败、跳过、冲突、字节进度和可恢复状态。 |
+| `GET /migrate/jobs`、`GET /migrate/jobs/{id}` | 列出当前作用域任务或返回单任务已完成、失败、跳过、冲突、字节进度和可恢复状态（严禁返回 `upload_session_ref` / `lease_token`）。 |
 | `POST /migrate/jobs/{id}/{action}` | 支持 `pause`、`resume`、`retry-failed`、`cancel`，复核所有者和状态转换。 |
 
 ### 9.3 前端
@@ -355,4 +356,4 @@ python scripts/cgs_decrypt.py decrypt --key-file current.key --key-file old.key 
 | 4 · 迁移与回滚 | 在每个检查点前后注入崩溃、网络中断、配额不足、锁丢失、外部改动和上传响应丢失。检查重复执行、错误源保护、旧链接、封面、收藏和归因。加密、换钥、回滚及独立恢复后逐文件比对 SHA256。 |
 | 5 · Canary 与灰度 | 独立 `NATIVE_DRIVE_SUBDIR=native-comfy-canary` 完成明文生成、预览、迁移、新会话编辑与创作、关机重启、跨版本恢复和回滚。检查生产目录未变。记录首次和缓存命中时的画廊延迟、拖拽延迟、VPS 峰值 RSS、临时磁盘、启动耗时与流量。 |
 
-初始资源预算为读头并发 4、大文件迁移并发 1、VPS 缩略图解码并发 1。1 GiB 部署需在真实并发下载、ZIP 去元数据和迁移同时运行时评估整个服务的内存余量，超限先限流或暂停。未通过取钥、灾难恢复及故障注入验收前不得开启生产写入。
+初始资源预算为读头并发 4、大文件迁移并发 1、VPS 缩略图解码并发 1。以上 6 个阶段已于 2026-12-19 全部完成实施并通过 1 GiB 硬上限压测（三容器合计峰值 `383.41 MiB`、零 OOM、临时盘归零）、真实 Canary 9 步演练（生产目录 `0` 变化）与全仓自动化回归；详见 [实施与验收记录 §5–§6](./DRIVE_CLIENT_SIDE_ENCRYPTION_IMPLEMENTATION.md#5-性能与资源预算实测记录表phase-5-回填)。

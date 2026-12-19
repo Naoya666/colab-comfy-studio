@@ -55,10 +55,11 @@ AI-Studio/<owner>/
     by-sha256/<前两位>/<SHA-256>    # 统一模型库内容寻址权重
     library-uploads/                # 浏览器分块直传原文件
   <NATIVE_DRIVE_SUBDIR>/            # 生产默认 native-comfy；Canary 隔离可设为 native-comfy-canary
-    user/                           # 原生工作流（default/workflows/）、前端与 Manager 配置
-    warmup/                         # 可选自定义预热工作流目录
-    input/                          # 参考图与上传素材（开机优先恢复 + 磁盘保护后台补齐）
-    output/                         # 原生图片/视频产出（只增不删、0s 即传、供画廊 Changes API 索引）
+    user/                           # 原生工作流（default/workflows/）、前端与 Manager 配置（开启加密后新密文落于 _enc_workflows/ 与 _enc/）
+    workflows-archived/             # 离线工作区归档工作流（开启加密后新密文落于 _enc/）
+    warmup/                         # 可选自定义预热/API 工作流目录（开启加密后新密文落于 _enc/）
+    input/                          # 参考图与上传素材（开机优先恢复 + 磁盘保护后台补齐；开启加密后落于 _enc/ 或按 ephemeral 不上云）
+    output/                         # 原生图片/视频产出（只增不删、0s 即传、供画廊 Changes API 索引；开启加密后落于 _enc/YYYY-MM/）
     plugins/                        # 自定义节点不可变归档对象、head/pending 清单与最近 20 版历史
     env-cache/                      # 增量 Python site-packages 环境缓存（加速冷启动）
 ```
@@ -122,7 +123,30 @@ AI-Studio/<owner>/
 
 ---
 
-## 7. 常用原生环境变量一览
+## 7. Google Drive 客户端加密模式（默认关闭，可选）
+
+Studio 支持基于 `.cgsenc` v1 统一对称加密（AES-256-GCM + HKDF-SHA256，64 KiB 流式分块）的 **Google Drive 客户端加密模式**，默认关闭，未启用用户完全沿用原有明文同步与零额外开销。
+
+- **信任边界**：**Google Drive 客户端加密，VPS 和运行中的可信 Colab 可解密**。Google Drive 静态存储中不再暴露受保护文件的内容、原始文件名、路径、提示词、缩略图或 `st_*` 业务属性（对象统一以 `<uuid>.cgsenc` 存储，仅保留 `cgs_enc="1"`、`cgs_cat`、`cgs_kid` 属性）；模型库（`models/`）、插件归档（`plugins/`）、`env-cache/`、`datasets/` 与 `training-runs/` 不在加密范围内。
+- **启用与密钥备份闭环**：
+  1. 在 **「设置 → 存储与维护 → Google Drive 客户端加密」** 完成本人近期重认证（`POST /api/auth/reauth`），生成当前 `(owner_id, drive_account_id, native_drive_subdir)` 作用域独立的 32 字节主密钥；
+  2. 一次性下载 `CGS-VAULT-KEY-1` 格式的 `.key` 备份文件并离线妥善保管（**严禁上传至受保护的 Google Drive**），随后在向导中重新上传该 `.key` 文件完成服务端完整核对；未完成备份确认前无法激活密钥或开启写入；
+  3. 仅在无活跃会话、无进行中迁移与待续传任务时切换主开关、轮换密钥或调整输入策略：
+     - `input_sync_policy=encrypted`（默认）：Colab 本地按原明文预算（启动 512 MiB / 后台 2 GiB）解密恢复与加密回传 `input/`；
+     - `input_sync_policy=ephemeral`：完全跳过远端 `input/` 的列举、恢复、回填与上传，并在停机排空与 VM 复用前验证本地输入清空；
+  4. 密钥环持久化于 VPS `${DATA_DIR}/vault/<scope_digest>/drive-vault.json`（目录 `0700`、文件 `0600`、独立于 `ENCRYPTION_KEY`、多容器部署共享同一 `studio-data` 卷，损坏或缺失时 fail-closed 绝不自动重建覆盖）。
+- **Colab 运行时保密取钥与兼容性**：
+  - 启动加密会话时，VPS 仅筛选本次最小必要密钥集合（活动密钥 + 恢复工作流/配置/输入所需历史版本，不下发仅历史作品使用的旧密钥），通过受控 **Jupyter WSS `stdin`（`password=True`）** 通道一次性交付给可信 Colab 启动脚本，并经匿名管道 FD（`close_fds=True`、`PR_SET_DUMPABLE=0`、`RLIMIT_CORE=0`）隔离传递给 `hydrate` / `sync` / `watchdog`，严禁写入 `native_secrets`、启动代码、环境变量、`sync-queue.db`、日志或让 ComfyUI 子进程继承；
+  - **Native SSH** 与 **Cloudflare Tunnel** 双画布模式均完整支持；但 **仅支持 `execute_code` 的后端** 以及 **外部接管实例（`external_adopted`）** 在加密模式下会 fail-closed 阻止启动。
+- **存量加密、换钥、回滚与治理联动**：
+  - 在设置页存量区可先执行直连 Drive 的 **预检（`preview`）**，核对 6 类文件统计、配额/本地盘余量、冲突与历史 `input/` 处理选项（保留 / 加密迁移 / 独立授权移入回收站）后，由 `worker` 以并发 1 流式执行 `encrypt` / `rekey` / `decrypt`（支持暂停/恢复/重试/取消）；
+  - 迁移原子保留收藏、归因、图床映射、工作流封面与旧 ID 重定向链，且被替换原件**仅移入 Google Drive 回收站（永不永久删除，绝不自动清空回收站）**；
+  - 加密作品支持画廊缩略图、高清预览、206/416 视频 HTTP Range、PNG 工作流提取、去元数据批量 ZIP；**禁止**自动 offload 至图床，手动上传图床强制明文外发二次确认；当任一工作流出现缺钥/损坏/冲突时，模型存储治理会自动标记引用分析不完整并阻断按“未引用”自动清理；
+  - 脱离 Studio 服务独立恢复或 VPS 整机灾难恢复详见 **[离线恢复与容灾指南（`scripts/cgs_decrypt.py`）](DRIVE_CLIENT_SIDE_ENCRYPTION_RECOVERY.md)**，完整协议与实测数据见 [设计规范](specs/DRIVE_CLIENT_SIDE_ENCRYPTION.md) 与 [实施验收记录](specs/DRIVE_CLIENT_SIDE_ENCRYPTION_IMPLEMENTATION.md)。
+
+---
+
+## 8. 常用原生环境变量一览
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -144,5 +168,7 @@ AI-Studio/<owner>/
 | `NATIVE_INPUT_HYDRATE_BOOT_MB` / `NATIVE_INPUT_HYDRATE_MAX_MB` | `512` / `2048` | 开机优先恢复 `input/` 的字节预算与后台补齐总容量硬上限（MiB） |
 | `NATIVE_COMFY_CACHE_GB` / `NATIVE_COMFY_CACHE_MAX_AGE_MINUTES` | `20` / `60` | 兼容保留字段（`drive_mount` 模式已下线并自动归一化为 `local`） |
 | `NATIVE_COMFY_MAX_UPLOAD_MB` | `2048` | 透传给 ComfyUI `--max-upload-size` |
-| `NATIVE_EXTERNAL_ADOPTION_ENABLED` | `0` | 原生 ComfyUI 手动接管外部浏览器开卡 Colab 运行时开关（`0` 关闭、`1` 启用；关闭后仅禁用新增发现与提交，已接管实例的查询/同步/停机仍可用） |
+| `NATIVE_EXTERNAL_ADOPTION_ENABLED` | `0` | 原生 ComfyUI 手动接管外部浏览器开卡 Colab 运行时开关（`0` 关闭、`1` 启用；关闭后仅禁用新增发现与提交，已接管实例的查询/同步/停机仍可用；开启 Drive 客户端加密时外部接管实例被 fail-closed 阻断） |
+| `DRIVE_VAULT_DIR` | `${DATA_DIR}/vault` | Drive 客户端加密主密钥环存储根目录（目录 `0700`、文件 `0600`，多容器部署须指向共享持久卷，独立于 `ENCRYPTION_KEY`） |
+| `DRIVE_ENCRYPTION_REAUTH_MAX_AGE_SECONDS` | `300` | Drive 客户端加密高敏操作（生成/导入/确认密钥与明文回滚）要求的近期重认证有效期（秒，范围 `30..3600`） |
 | `NATIVE_FAST_SCAN` / `NATIVE_PARALLEL_RESTORE` / `NATIVE_USE_UV` / `NATIVE_FAST_CONTROL_PLANE` / `NATIVE_ENV_CACHE` / `NATIVE_BATCH_PLUGIN_PIP` / `NATIVE_PARALLEL_BOOTSTRAP` | `1` | 原生冷启动加速开关组，任意单项置 `0` 可独立回退 |

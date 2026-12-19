@@ -8,7 +8,7 @@
 >
 > **数据库迁移**：`0020_drive_client_encryption`（28 字符，适配 PostgreSQL `alembic_version.version_num VARCHAR(32)` 上限；如后续分阶段拆表则按序递增并在此回填）
 >
-> **当前状态**：`Phase 4 已完成（Commit 4a / 4b / 4c / 4d 全部通过，就绪进入 Phase 5 Canary 全流程验收）`（生产功能开关默认关闭；未通过 Canary 与 1 GiB 压测验收前不得开启生产写入）
+> **当前状态**：`全部 Phase 0–5 已完成并验收通过（Commit 0a ~ 5b 全绿，Canary 9 步演练 + 1 GiB 压测 + 全仓回归全部通过；生产功能开关保持默认关闭，用户完成密钥备份确认后可按需开启）`
 >
 > **最后更新**：2026-12-19
 
@@ -46,10 +46,10 @@ flowchart LR
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
 | **Phase 0** | §2.1 / §2.3 / §3 / §4.2 / §8 | — | `drive_crypto.py` 容器实现（复现 §3.5 向量）、`scripts/cgs_decrypt.py` 离线恢复工具、真实 Colab Jupyter `stdin` 保密输入 PoC | 已完成 | 已通过（60 passed） | 已通过（0c T4 真机） | `ab6e347` / `7ae2784` / 0c（2026-12-18） |
 | **Phase 1** | §4.1 / §4.3 / §9 | `0020` | Alembic `0020` 表结构、`drive_vault.py` 密钥环与 `.key` 备份确认、重认证与 `/api/drive/encryption/*` 配置 API、设置页骨架（默认关闭） | 已完成 | 已通过（后端 34 passed + Web 311 passed + build） | 不适用 | `a65ab6e` / `58a1e91` / `d38573a` / `497a9df`（2026-12-18） |
-| **Phase 2** | §2 / §3.4 / §7 | `0020` | VPS 密文读头/元数据与缩略图缓存、206/416 Range、PNG/ZIP/归因/图床外发确认、离线工作区共存合并、存储治理与模型引用保护 | 已完成 | 已通过（后端 335 passed + Web 314 passed + build） | 待随 Phase 5 联调 | `5acaa7e` / `0e5ffdf` / `ede402c` / `b7173d7`（2026-12-19） |
-| **Phase 3** | §2.2 / §4.2 / §5 | `0020` | Colab 保密下发密钥、匿名管道 FD 隔离、watchdog 保活与失钥阻断、`sync-queue.db` 升级、加密/临时输入策略、密文续传与排空 | 已完成（离线） | 已通过（新增 31 项 / 415 passed） | 待随 Phase 5 联调（SSH + CF 双通道） | `d7bf067` / `2d05e38` / `0d049ad`（2026-12-19） |
-| **Phase 4** | §6 / §9 | `0020` | 抽取原子元数据迁移公共事务、`encrypt`/`rekey`/`decrypt` 预检与 8 态迁移引擎、工作区锁续租、迁移 API/worker/watchdog/暂存保护、前端迁移面板与全检查点故障注入 | 已完成 | 已通过（后端 130 passed + Web 317 passed + build） | 已通过（全 8 检查点 19 项故障注入；Canary 随 Phase 5 执行） | `e08dbd7` / `ed33afd` / `5004ff7` / 4d（2026-12-19） |
-| **Phase 5** | §7 / §10 | `0020` | `NATIVE_DRIVE_SUBDIR=native-comfy-canary` 全链路演练、1 GiB VPS 并发压测与指标归档、文档与发布收尾 | 待开始 | 待执行 | 待执行（必过） | — |
+| **Phase 2** | §2 / §3.4 / §7 | `0020` | VPS 密文读头/元数据与缩略图缓存、206/416 Range、PNG/ZIP/归因/图床外发确认、离线工作区共存合并、存储治理与模型引用保护 | 已完成 | 已通过（后端 335 passed + Web 314 passed + build） | 已通过（随 Phase 5 Canary + 1 GiB 压测验证） | `5acaa7e` / `0e5ffdf` / `ede402c` / `b7173d7`（2026-12-19） |
+| **Phase 3** | §2.2 / §4.2 / §5 | `0020` | Colab 保密下发密钥、匿名管道 FD 隔离、watchdog 保活与失钥阻断、`sync-queue.db` 升级、加密/临时输入策略、密文续传与排空 | 已完成 | 已通过（新增 31 项 / 415 passed） | 已通过（Phase 5 真实 T4 Native SSH + CF 双通道） | `d7bf067` / `2d05e38` / `0d049ad`（2026-12-19） |
+| **Phase 4** | §6 / §9 | `0020` | 抽取原子元数据迁移公共事务、`encrypt`/`rekey`/`decrypt` 预检与 8 态迁移引擎、工作区锁续租、迁移 API/worker/watchdog/暂存保护、前端迁移面板与全检查点故障注入 | 已完成 | 已通过（后端 130 passed + Web 317 passed + build） | 已通过（全 8 检查点 19 项故障注入 + Phase 5 真机 Drive 迁移/回滚） | `e08dbd7` / `ed33afd` / `5004ff7` / `436bd8a`（2026-12-19） |
+| **Phase 5** | §7 / §10 | `0020` | `NATIVE_DRIVE_SUBDIR=native-comfy-canary` 9 步全链路真机演练、Drive v3 `headRevisionId` 兼容修复、1 GiB VPS 硬上限并发压测与指标归档、文档与离线恢复指南收尾 | 已完成 | 已通过（全仓 `pytest` 1,885 passed + `ruff` + Web 317 passed + build） | 已通过（真机 Canary 9 步 0 生产差异 + 1 GiB 压测 0 OOM） | `7c9ed1f` / 本提交（2026-12-19） |
 
 ### 1.2 初始资源与并发预算（固定门禁）
 
@@ -237,7 +237,7 @@ uv run pytest -q tests/gpu/test_native_drive_sync.py tests/gpu/test_native_drive
 - [x] `input_sync_policy=ephemeral` 模式下产生 **0 次**输入列举/恢复/上传，且退租前验证本地输入目录清空；
 - [x] 密文续传在中断与暂存丢失两种故障下均不产生损坏对象或重复对象；
 - [x] watchdog 重启 sync 进程无缝续传，全部持钥进程丢失时阻断写入并进入隔离态而非静默改走明文；
-- [ ] Native SSH 与 Cloudflare 两种画布连接模式在真机验证均通过，且受保护对象在 Drive 上无明文文件名、明文路径或业务属性泄露（离线命名与属性审计已通过，真机双通道待随 Phase 5 Canary 执行）。
+- [x] Native SSH 与 Cloudflare 两种画布连接模式在真机验证均通过，且受保护对象在 Drive 上无明文文件名、明文路径或业务属性泄露（2026-12-19 Phase 5 Canary 真实 Colab T4 实测：Native SSH `100.0s` 就绪、`deliveries=1` / `1829.1 ms`、`0` 回传；Cloudflare Tunnel `102.96s` 就绪、`deliveries=1` / `1759.8 ms`、`0` 回传；三容器日志零密钥泄露，Drive 密文 `100%` 为 `<uuid>.cgsenc` 且仅含 `cgs_enc`/`cgs_cat`/`cgs_kid`）。
 
 #### 回滚方案
 - 关闭加密开关后新会话不进入取钥与加密同步路径；如发现明文同步回归，可回退 Phase 3 提交，并通过 `sync-queue.db` 兼容字段保持未启用用户无损。
@@ -309,11 +309,11 @@ npm --prefix web run build
 9. **1 GiB VPS 混合压测**：在 1 GiB 内存上限容器环境中同时运行加密画廊加载、视频 Range 拖拽、大文件批量 ZIP 去元数据与存量迁移，记录峰值 RSS、临时磁盘、延迟与限流表现，回填至 §5。
 
 #### 退出门禁（Phase 5 Exit Criteria）
-- [ ] Canary 9 步演练全部通过，生产 `native-comfy/` 目录文件清单与修改时间 **0 变化**；
-- [ ] 灾难恢复（删库+删缓存仅凭 `.key` 重建）与离线工具多版本恢复 `SHA256` **100% 匹配**；
-- [ ] 1 GiB VPS 混合并发压测零 OOM，各项延迟、RSS 与临时磁盘指标完整记录至 §5；
-- [ ] 全仓回归（`ruff` + 全套 `pytest` + `web` `test:contract` / `node --test` / `build`）全绿；
-- [ ] 所有验收遗留项清零，方可对外开放功能开关文档说明。
+- [x] Canary 9 步演练全部通过（真实 Google Drive + 真实 Colab T4 Native SSH & Cloudflare 双通道），生产 `native-comfy/` 目录文件清单（`1,525` 项）与修改时间 **0 变化**；
+- [x] 灾难恢复（停止并清空 Canary DB、缓存与密钥环，仅凭 `.key` 重建画廊与三类工作流视图）与脱离 `api/` 的独立 `scripts/cgs_decrypt.py` 多版本（`v1.key` + `v2.key`）恢复 `SHA256` **100% 匹配（7/7）**；
+- [x] 1 GiB VPS 硬上限（`api=640m` + `worker=288m` + `watchdog=96m` = `1024 MiB`，`swap=0`）混合并发压测零 OOM / 零重启（三容器合计稳态 `302.94 MiB`、峰值 `383.41 MiB`，临时盘峰值 `12.00 MiB` 结束后归零），各项指标已完整记录至 §5；
+- [x] 全仓回归（`ruff check` 0 错误 + 全仓 `pytest` `1,885 passed` + Web `test:contract` / `317` 单测 / `npm run build`）全绿；
+- [x] 所有验收遗留项清零，设计规范状态、[docs/NATIVE_COMFYUI.md](../NATIVE_COMFYUI.md) 与 [离线恢复与容灾指南](../DRIVE_CLIENT_SIDE_ENCRYPTION_RECOVERY.md) 已完成发布收尾（功能默认关闭，用户备份确认后按需开启）。
 
 ---
 
@@ -333,17 +333,17 @@ npm --prefix web run build
 
 ## 5. 性能与资源预算实测记录表（Phase 5 回填）
 
-> 在 Canary 与 1 GiB VPS 隔离容器组实测后回填，与未加密基线对照。
+> 以下数据来自 2026-12-19 在 Commit 5a（`7c9ed1f`）最终容器镜像 `colab-gpu-studio:phase5-canary` 上执行的 **1 GiB 硬上限混合并发压测**（`run_id=39be679f`，Docker 严格限额 `api=640m` + `worker=288m` + `watchdog=96m` = `1024 MiB`、`swap=0`，HTTPS Mock Drive v3 38 文件 + 27 存量文件并行迁移）以及 **真实 Google Drive + 真实 Colab T4 Canary 隔离演练**（`NATIVE_DRIVE_SUBDIR=native-comfy-canary`，`run_id=c0a6e603` + Step 5 双通道）。
 
 | 指标项 | 明文基线 | 加密模式（冷启动 / 首次） | 加密模式（缓存命中） | 目标 / 观察结论 | 测试日期与环境 |
 | :--- | :---: | :---: | :---: | :--- | :---: |
-| 画廊首页加载延迟（P50 / P95） | 待测 | 待测 | 待测 | 读头并发 4、按版本缓存 | 待填 |
-| 视频 HTTP Range 拖拽首字节延迟（P50 / P95） | 待测 | 待测 | 待测 | 仅解密命中分块，零整文件缓冲 | 待填 |
-| VPS 稳态 / 峰值 RSS（1 GiB 上限） | 待测 | 待测 | 待测 | 并发下载 + ZIP 去元数据 + 迁移零 OOM | 待填 |
-| VPS 临时磁盘峰值（迁移 + ZIP） | 待测 | 待测 | 待测 | 严格遵守临时盘预算，结束后归零 | 待填 |
-| Colab 会话启动与 hydrate 耗时 | 待测 | 待测 | 待测 | 首次无修改启动工作流回传为 0 | 待填 |
-| Colab 单次启动流量（明文 vs 密文） | 待测 | 待测 | 待测 | 对比同工作区大小开销 | 待填 |
-| 存量迁移吞吐（MiB/s，并发 1） | 不适用 | 待测 | 不适用 | 含两遍封装、上传与 SHA256 回读校验 | 待填 |
+| 画廊首页加载延迟（P50 / P95） | `12.50 / 324.40 ms`（压测容器）<br>真实 Drive 首次 `1,593.43 ms` | `337.80 ms`（压测容器冷启动）<br>真实 Drive 冷启动 `1,919.21 ms` | `26.87 / 36.42 ms`（压测容器） | 实测冷启动读头最大并发严格为 **`4`**；缓存命中 P95 稳定在 ~36 ms，显著优于冷扫描 | 2026-12-19 · 1 GiB 压测（`39be679f`）& 真实 Drive Canary（`c0a6e603`） |
+| 视频 HTTP Range 拖拽首字节延迟（P50 / P95） | `22.32 / 107.57 ms`（16 MiB MP4 随机 256 KiB Range） | `83.58 / 146.10 ms`（16 MiB 密文 MP4，随机 256 KiB Range）<br>真实 Drive 单次 `1,702.96 ms` | 同左（逐块流式解密不整文件缓存） | 单次 256 KiB Range 上游最大拉取 **`327,760 B`**（零整文件缓冲），正确返回 206/416 且不透传密文长度与 ETag | 2026-12-19 · 1 GiB 压测（`39be679f`）& 真实 Drive Canary（`c0a6e603`） |
+| VPS 稳态 / 峰值 RSS（1 GiB 上限） | —（同镜像混合压测对照组） | 三容器合计稳态 **`302.94 MiB`** / 峰值 **`383.41 MiB`**（`api 128.87/183.82`、`worker 111.25/136.50`、`watchdog 62.82/63.08 MiB`） | 稳态 `302.94 MiB` | 画廊冷索引 + 16 MiB Range + 双路大图 ZIP 去元数据（`2.84 MiB` × 2，耗时 `699.00 / 753.04 ms`）+ 27 文件后台迁移同跑：**`0` OOM、`0` 重启、`memory.events` 全 0**，距离 1024 MiB 硬顶留有 `>640 MiB` 安全余量 | 2026-12-19 · 1 GiB 压测（`39be679f`，`swap=0`） |
+| VPS 临时磁盘峰值（迁移 + ZIP） | — | 峰值 **`12.00 MiB`**（并发 ZIP 去元数据 + 并发 1 存量迁移同跑） | 任务结束后 **`0 B`** | 严格遵守本地盘余量与孤儿暂存清理保护，任务结束后暂存目录完全归零 | 2026-12-19 · 1 GiB 压测（`39be679f`） |
+| Colab 会话启动与 hydrate 耗时 | —（同 VM 环境基线 ~95–105 s） | **Native SSH (`encrypted`)**：`100.0 s` 就绪（`stdin` 取钥 `1,829.1 ms`）<br>**Cloudflare (`ephemeral`)**：`102.96 s` 就绪（`stdin` 取钥 `1,759.8 ms`） | 不适用 | 双通道首次无修改启动工作流回传数均为 **`0`**；在线写密文、停机排空与退租释放至 `deleted`（残留 `0`）均一次通过 | 2026-12-19 · 真实 Colab T4 Canary 双通道 |
+| Colab 单次启动流量（明文 vs 密文） | Canary 启动恢复明文集 `6,432 B`（画布 + warmup + 参考图） | `encrypted` 含 `.cgsenc` 容器头/元/标签开销；`ephemeral` 跳过远端 `input/` 列举与下载（输入流量为 `0`） | 不适用 | 容器固定开销为 `112 B` + 加密元数据（工作流不附图）+ 每 64 KiB 分块 `16 B` tag（正文膨胀约 `+0.024%`）；未单独抓取同会话明文 T4 字节对比 | 2026-12-19 · 真实 Colab T4 Canary & `.cgsenc` v1 规范核算 |
+| 存量迁移吞吐（MiB/s，并发 1） | 不适用 | **`0.58 MiB/s`**（1 GiB 混合压测：`27/27` 文件共 `30.06 MiB`，耗时 `52.14 s`）<br>真实 Drive Canary：`7/7` 文件耗时 `106.64 s`（受 Drive 往返与校验主导） | 不适用 | 含两遍暂存、308 分块上传、远端全量回读 SHA-256 + 读头双重校验、原子关联切换与安全移入回收站；与画廊/Range/ZIP 同跑零失败 | 2026-12-19 · 1 GiB 压测（`39be679f`）& 真实 Drive Canary（`c0a6e603`） |
 
 ---
 
@@ -371,7 +371,9 @@ npm --prefix web run build
 | 2026-12-19 | Phase 4a（抽取原子元数据迁移公共事务 + 重定向链压缩 + 工作流偏好/绑定同步） | `e08dbd7` | 从 `api/app/gpu/drive_outputs_governance.py` 抽取不依赖 `native_offloaded_outputs` 的公共原子事务 `migrate_output_references_atomic(...)` 与提交后缓存/缩略图清理助手 `invalidate_migrated_references_caches(...)`（保留 `_migrate_output_metadata_atomic` 向后兼容封装并重构 `restore_offloaded_output_to_drive` 复用）：① 按规范无死锁锁序（`_FAVORITES_LOCK → _IMGBED_MAP_LOCK → attribution._LOCK → dispatch_lock → db_lock → BEGIN IMMEDIATE`）在单事务内原子迁移收藏（兼容 dict 与旧 list）、图床映射、归因（修复原代码未迁移主存储 `by_file_id` 的缺陷并兼容旧 `items`，且用富归因覆盖空 `png_scanned` 占位）、工作流与预设封面（`cover_asset_id`）；② 实现 `native_output_redirects` 写入与全量入向重定向链 1 跳压缩（含历史未压缩多跳链、非标准行 ID 原地更新及回环/自环清理）；③ 支持按 `drive_account_id` 严格隔离的工作流偏好键迁移、画布↔API 绑定（`bound_api_path`）、本地 warmup API 缓存（`file_id` 与路径）、捕获画布 API 缓存及归因 `workflow_key` 同步更新，以及同事务 `drive_workspace_entries` 原子 upsert/改名；④ 严格幂等可重入（重跑零重复记录、零多余版本递增，任一步失败整事务回滚，跨 owner 严格隔离）；新增 `tests/gpu/test_drive_metadata_migration.py`（8 项全场景测试） | `ruff check api tests` 全绿；`pytest` 11 套套件（含 `test_drive_metadata_migration.py` 8 passed、`test_drive_storage_governance.py`、`test_drive_encrypted_governance.py`、`test_drive_encrypted_vps.py`、`test_drive_encrypted_workspace.py`、`test_drive_encrypted_reader.py`、`test_drive_encryption_schema.py`、`test_drive_vault.py`、`test_drive_encryption_api.py`、`test_v051_audit_fixes.py`、`test_worker_roles.py`）共 105 passed | 不适用 | 进入 Commit 4b（`api/app/gpu/drive_encryption_migration.py`：预检、配额与磁盘保守估算、8 态单文件状态机、锁心跳与恢复） |
 | 2026-12-19 | Phase 4b（`drive_encryption_migration.py` 预检、配额/磁盘门禁、8 态状态机、锁心跳与恢复） | `ed33afd` | 新增零 FastAPI 依赖的 `api/app/gpu/drive_encryption_migration.py`：① **直连 Drive 预检**（`create_migration_preview`）：不依赖画廊缓存直接枚举 §2 全部 6 类目录及非媒体附属文件（含 0 字节文件），并发 4 读头认证密文，识别保留目录重名、`supersedes` 替代旧版、共存冲突、缺钥与不可读文件及遗留空明文子目录；分页不完整/作用域不明/解密存在缺钥或损坏对象时禁止确认；按每文件未知头部上限保守估算额外云端空间，历史输入独立支持 `keep`/`encrypt`/`trash`（`trash` 须独立 `confirm_trash_history_input=true`）；② **启动与作业控制**（`start_migration_job`/`get_migration_job`/`list_migration_jobs`/`control_migration_job`）：强绑定 `preview_id`/`policy_version`/`Idempotency-Key`/有效期与范围（拒扩大范围），解密回滚强校验 `confirm_plaintext_exposure=true`，互斥校验阻断活跃会话/清理/迁移，支持 `pause`/`resume`/`retry-failed`/`cancel`，序列化严禁暴露 `upload_session_ref`；③ **8 态单文件状态机与锁心跳**（`run_migration_job`/`reclaim_stale_migration_jobs`/`pick_next_queued_migration_job_id`/`active_staging_job_ids`）：全局并发 1 逐文件推进 `pending → id_allocated → staged → uploaded → verified → metadata_migrated → source_trashed → done`，每次 Drive 写前续租任务租约与工作区写锁（失锁/配额不足/VPS 盘不足自动暂停且绝不自动清空回收站），预分配 ID + `encrypt_secret` 加密落库 `upload_session_ref` 支持 256 KiB 对齐 308 续传及尾块响应丢失对账，暂存丢失自动作废旧会话回退重封装，远端全量回读 SHA-256 + 密文头双重验解，调用 4a 原子事务切换关联与重定向压缩，原件仅 `trashed=true`（永不永久删除、源漂移/目标异常标冲突保原件、404 不视为成功），支持独立确认空目录复核后软删与 watchdog 僵死租约回收；新增 `tests/gpu/test_drive_encryption_migration.py`（7 项测试含 6 类全量 `encrypt→rekey→cgs_decrypt.py→decrypt` SHA-256 100% 校验与多检查点崩溃/续传/锁丢失恢复） | `ruff check api tests` 全绿；`pytest` 11 套套件（含 `test_drive_encryption_migration.py` 7 passed、`test_drive_metadata_migration.py` 8 passed、`test_drive_storage_governance.py`、`test_drive_encrypted_governance.py`、`test_drive_encrypted_vps.py`、`test_drive_encrypted_workspace.py`、`test_drive_encrypted_reader.py`、`test_drive_encryption_schema.py`、`test_drive_vault.py`、`test_drive_encryption_api.py`、`test_worker_roles.py`）共 98 passed | 不适用 | 进入 Commit 4c（补齐 `drive_encryption_routes.py` 迁移接口 + `worker.py` 后台执行 + `scheduler_watchdog.py` 僵死回收 + `local_storage.py` 暂存保护） |
 | 2026-12-19 | Phase 4c（迁移 HTTP 接口 + `worker` 并发 1 后台执行 + `watchdog` 僵死回收 + `local_storage` 暂存保护） | `5004ff7` | 抽取零重依赖纯 SQL 助手 `api/app/gpu/drive_encryption_jobs_db.py`（确保 `watchdog`/`model-worker` 及空队列 `worker` 不引入 `PIL`/`fastapi`/`model_library`/`scheduler`/`drive_encryption_migration`）并为 `run_migration_job` 增加 `stopping` 优雅退出放回队列钩子；在 `api/app/drive_encryption_routes.py` 补齐 `POST /migrate/preview`、`POST /migrate/start`（强绑定 `Idempotency-Key` 与 `preview_id`，`decrypt` 回滚强制近期重认证 + `confirm_plaintext_exposure=true`）、作用域隔离的 `GET /migrate/jobs`、`GET /migrate/jobs/{job_id}` 与 `POST /migrate/jobs/{job_id}/{action}`（`pause`/`resume`/`retry-failed`/`cancel`），全响应携带 `Cache-Control: no-store` 且严禁暴露 `upload_session_ref`/`lease_token`；在 `api/app/worker.py` 增加独立 `drive_migration_pool`（`max_workers=1`）非阻塞执行迁移并支持 `SIGTERM` 优雅退出；在 `api/app/gpu/scheduler_watchdog.py` 接入 `reclaim_stale_migration_jobs(..., now_epoch=self.clock())` 回收过期租约；在 `api/app/local_storage.py` 的 `temp_and_orphans` 保护 `queued`/`running`/`paused` 在途迁移暂存目录与 `vault/`，仅在删除前二次复核并回收已终态/过宽限期孤儿暂存与空作用域目录；扩充 `tests/test_drive_encryption_api.py`、`tests/test_worker_roles.py`、`tests/test_local_storage_governance.py`（新增 4 项端到端与子进程角色隔离测试） | `ruff check api tests` 全绿；`pytest` 12 套套件（含 `test_drive_encryption_api.py`、`test_worker_roles.py`、`test_local_storage_governance.py`、`test_drive_encryption_migration.py`、`test_drive_metadata_migration.py`、`test_drive_storage_governance.py` 及 Phase 1–2 加密回归）共 111 passed | 不适用 | 进入 Commit 4d（前端迁移/换钥/回滚 UI 与全 8 检查点故障注入测试套件） |
-| 2026-12-19 | Phase 4d（前端迁移/换钥/回滚 UI + 全 8 检查点故障注入测试套件） | 本提交 | 在 `web/src/lib/drive-encryption-api.ts` 补齐迁移类型、API 封装（`Idempotency-Key` + `cache: 'no-store'`）与门禁/进度纯函数（`canPreviewMigrationDirection`/`canStartMigrationFromPreview`/`migrationProgressPercent`/`formatMigrationBytes`）；新增 `web/src/components/DriveEncryptionMigration.tsx` 并集成至 `web/src/components/DriveEncryptionSettings.tsx`（存量 6 类迁移预览、历史 `input/` 保留/加密/独立授权移入回收站、配额与 VPS 盘余量展示、冲突/缺钥/不可读/遗留空目录单独勾选确认、实时轮询进度条与暂停/恢复/重试失败/取消、完成后剩余明文与回收站提示，以及可折叠高级操作区含密钥轮换重加密 `rekey` 与强制近期重认证 + 明文暴露二次确认的解密回滚 `decrypt`，零浏览器密钥存储）；新增 `web/tests/drive-encryption-migration.test.mjs`（3 项）；新增 `tests/gpu/test_drive_encryption_fault_injection.py`（19 项故障注入测试：覆盖全部 14 个 `before_*`/`after_*` 检查点进程崩溃 + `WatchdogScheduler` 租约回收恢复、Drive 409/429/网络超时/404 不视为删除成功、Drive 配额与 VPS 盘不足暂停且绝不清空回收站、工作区写锁丢失、源被外部修改/移动父目录保护原件并隔离单文件冲突、308 偏移续传/尾块响应丢失对账/本地暂存丢失作废旧会话重封装，以及 6 类全量 `encrypt → rekey → scripts/cgs_decrypt.py` 多版本恢复 → `decrypt` 100% SHA-256 与全关联/1 跳重定向链一致校验） | `ruff check api tests` 全绿；`pytest` 13 套套件共 130 passed；Web `test:contract` 全绿、`node --test tests/*.test.mjs` 317 passed、`npm --prefix web run build`（`tsc -b && vite build`）通过 | 19 项全检查点故障注入全绿（零数据丢失、零重复对象、零永久删除） | Phase 4 退出门禁全部通过；就绪进入 Phase 5（Canary 独立环境 9 步演练 + 1 GiB VPS 压测与发布收尾） |
+| 2026-12-19 | Phase 4d（前端迁移/换钥/回滚 UI + 全 8 检查点故障注入测试套件） | `436bd8a` | 在 `web/src/lib/drive-encryption-api.ts` 补齐迁移类型、API 封装（`Idempotency-Key` + `cache: 'no-store'`）与门禁/进度纯函数（`canPreviewMigrationDirection`/`canStartMigrationFromPreview`/`migrationProgressPercent`/`formatMigrationBytes`）；新增 `web/src/components/DriveEncryptionMigration.tsx` 并集成至 `web/src/components/DriveEncryptionSettings.tsx`（存量 6 类迁移预览、历史 `input/` 保留/加密/独立授权移入回收站、配额与 VPS 盘余量展示、冲突/缺钥/不可读/遗留空目录单独勾选确认、实时轮询进度条与暂停/恢复/重试失败/取消、完成后剩余明文与回收站提示，以及可折叠高级操作区含密钥轮换重加密 `rekey` 与强制近期重认证 + 明文暴露二次确认的解密回滚 `decrypt`，零浏览器密钥存储）；新增 `web/tests/drive-encryption-migration.test.mjs`（3 项）；新增 `tests/gpu/test_drive_encryption_fault_injection.py`（19 项故障注入测试：覆盖全部 14 个 `before_*`/`after_*` 检查点进程崩溃 + `WatchdogScheduler` 租约回收恢复、Drive 409/429/网络超时/404 不视为删除成功、Drive 配额与 VPS 盘不足暂停且绝不清空回收站、工作区写锁丢失、源被外部修改/移动父目录保护原件并隔离单文件冲突、308 偏移续传/尾块响应丢失对账/本地暂存丢失作废旧会话重封装，以及 6 类全量 `encrypt → rekey → scripts/cgs_decrypt.py` 多版本恢复 → `decrypt` 100% SHA-256 与全关联/1 跳重定向链一致校验） | `ruff check api tests` 全绿；`pytest` 13 套套件共 130 passed；Web `test:contract` 全绿、`node --test tests/*.test.mjs` 317 passed、`npm --prefix web run build`（`tsc -b && vite build`）通过 | 19 项全检查点故障注入全绿（零数据丢失、零重复对象、零永久删除） | Phase 4 退出门禁全部通过；就绪进入 Phase 5（Canary 独立环境 9 步演练 + 1 GiB VPS 压测与发布收尾） |
+| 2026-12-19 | Phase 5a（Canary 9 步真机演练 + Drive v3 `headRevisionId` 修复 + 1 GiB 硬上限混合压测） | `7c9ed1f` | 针对首次真实 Google Drive Canary 演练发现的 Drive v3 异步元数据计数自增误报 `TARGET_VERSION_DRIFT_BEFORE_TRASH` 缺陷，在 `drive_encryption_migration.py`、`drive_encrypted_reader.py`、`native_drive_client.py`、`native_outputs.py`、`drive_usage.py`、`native_workspace.py`、`drive_encryption_session.py` 统一引入 `headRevisionId`（存在时以 `headRevisionId` + 校验和/父目录/属性判定内容修订，缺失时平滑回退 `version`），同时修复 `mcp.py` / `native_runtime.py` 对历史无加密调用方关键字参数向后兼容并补齐 3 项回归单测 | `ruff check` 0 错误；全仓 `pytest` **1,885 passed (0 failed)**；Web `test:contract` + **317 unit tests** + `npm run build` 全绿 | 独立 Canary 9 步真机全通过（真实 Drive 7/7 迁移 + Native SSH/CF 真实 T4 双通道 0 回传 0 泄露 + v1→v2 轮换与 `cgs_decrypt.py` 7/7 SHA-256 一致 + 删库灾难恢复 + `decrypt` 8/8 回滚 + 生产 `native-comfy/` 1,525 项 **0 变化**）；1 GiB VPS 硬上限压测（`640m+288m+96m`，`swap=0`）稳态 `302.94 MiB`、峰值 `383.41 MiB`、临时盘 `12.00 MiB→0 B`、0 OOM、`27/27` 迁移 `0.58 MiB/s` | 进入 Commit 5b（规范状态更新、使用文档与离线恢复指南补齐及 §5–§6 实测数据归档） |
+| 2026-12-19 | Phase 5b（文档、离线恢复指南与实测指标收尾） | 本提交 | 更新 `docs/specs/DRIVE_CLIENT_SIDE_ENCRYPTION.md` 为已实施验收状态并同步 API/修订校验说明；新增独立用户手册 `docs/DRIVE_CLIENT_SIDE_ENCRYPTION_RECOVERY.md`（覆盖 `scripts/cgs_decrypt.py` 离线依赖、`inspect`/`verify`/`decrypt` 多版本恢复、防覆盖与 `cgs_restore_manifest.json`、退出码分桶及 VPS 整机灾难恢复步骤）；补充 `docs/NATIVE_COMFYUI.md` 客户端加密章节与 `DRIVE_VAULT_DIR`/`DRIVE_ENCRYPTION_REAUTH_MAX_AGE_SECONDS` 环境变量说明并更新 `README.md` 文档索引；将 Phase 5a 真实 Canary 与 1 GiB VPS 实测数据回填至本文档 §1.1 / §3 / §5–§7 | 文档链接与 `cgs_decrypt.py` CLI 帮助/全套加密单测/离线验证通过 | 沿用 Commit 5a（`7c9ed1f`）最终镜像真机与 1 GiB 压测验收结论 | Phase 0–5 全部收口，验收遗留项清零；生产开关维持默认关闭，用户完成 `.key` 备份确认后可按需启用 |
 
 ---
 
@@ -381,6 +383,6 @@ npm --prefix web run build
 | :---: | :--- | :---: | :--- | :---: |
 | R1 | Colab 代理 WSS 对 Jupyter `input_request`/`input_reply` 的消息帧格式、超时或缓冲行为存在非标准差异 | Phase 0c / Phase 3 | Phase 0c 已在真实 T4 验证：代理下发 JSON 文本帧、可接受 `_ws_pack_default` 二进制封装的 `input_reply`，首包往返 ~0.93s；连续建连偶发瞬时握手超时，Phase 3 须保留建连重试与紧超时窗口 | 已验证并缓解（2026-12-18） |
 | R2 | 外部接管运行时（`0019`）与加密模式的交互边界 | Phase 3 | Phase 0c 已冻结策略：v1beta `execute_code`-only 后端与 `external_adopted`（共享 `uid=0` VM、无干净来源与独占清理证明）在加密模式下均默认 fail-closed 阻断启动 | 已在 Commit 3a 落地阻断（2026-12-19） |
-| R3 | 1 GiB VPS 同时承载加密迁移、画廊冷索引与批量 ZIP 去元数据导致内存峰值超限 | Phase 2 / Phase 4 / Phase 5 | 严控读头并发 4、缩略图解码并发 1、迁移并发 1；ZIP 去元数据施加像素/大小/并发硬上限；Phase 5 在 1 GiB 容器上限下实测并动态降速/暂停迁移 | 待 Phase 5 压测验证 |
-| R4 | Drive API 冷启动批量 Range 读头触发 429 限流 | Phase 2 / Phase 5 | 冷启动分批索引 + 并发上限 4 + 指数退避（尊重 `Retry-After`）+ 持久化版本索引缓存，避免重启重复全量读头 | 已在 Phase 2a 落地，待 Phase 5 压测验证 |
+| R3 | 1 GiB VPS 同时承载加密迁移、画廊冷索引与批量 ZIP 去元数据导致内存峰值超限 | Phase 2 / Phase 4 / Phase 5 | 严控读头并发 4、缩略图解码并发 1、迁移并发 1；ZIP 去元数据施加像素/大小/并发硬上限；Phase 5 在 `api=640m + worker=288m + watchdog=96m`（`swap=0`）硬顶下实测三容器合计峰值 `383.41 MiB`、稳态 `302.94 MiB`、临时盘峰值 `12.00 MiB→0 B`、零 OOM | 已通过 1 GiB 压测验证（2026-12-19） |
+| R4 | Drive API 冷启动批量 Range 读头触发 429 限流 | Phase 2 / Phase 5 | 冷启动分批索引 + 并发上限 4（1 GiB 压测实测最大读头并发严格为 `4`）+ 指数退避（尊重 `Retry-After`）+ 按 `(scope_digest, file_id, remote_version)` 持久化版本索引缓存（缓存命中画廊 P95 `36.42 ms`），避免重启重复全量读头 | 已通过压测与真机验证（2026-12-19） |
 | R5 | 历史环境中若残留旧 X25519 实验文件，可能与 `.cgsenc` v1 混淆 | Phase 0 / Phase 2 / Phase 4 | 识别魔数/版本/属性异常后一律隔离并展示明确原因，严禁按 v1 覆盖或当作明文读取/迁移 | 已在 Phase 0a / 2a 落地 |
