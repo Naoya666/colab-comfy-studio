@@ -2,6 +2,36 @@ import { apiFetch } from './gpu-api';
 
 export type DriveEncryptionInputPolicy = 'encrypted' | 'ephemeral';
 export type DriveEncryptionKeyState = 'pending' | 'active' | 'decrypt_only';
+export type DriveEncryptionMigrationDirection = 'encrypt' | 'rekey' | 'decrypt';
+export type DriveEncryptionMigrationCategory =
+  | 'output'
+  | 'workflow'
+  | 'archived'
+  | 'warmup'
+  | 'input'
+  | 'user';
+export type DriveEncryptionHistoryInputMode = 'keep' | 'encrypt' | 'trash';
+export type DriveEncryptionMigrationJobState =
+  | 'queued'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+export type DriveEncryptionMigrationAction = 'pause' | 'resume' | 'retry-failed' | 'cancel';
+
+export const DRIVE_ENCRYPTION_MIGRATION_CATEGORIES: readonly DriveEncryptionMigrationCategory[] = [
+  'output',
+  'workflow',
+  'archived',
+  'warmup',
+  'input',
+  'user',
+] as const;
+
+export const PLAINTEXT_EXPOSURE_WARNING =
+  '明文解密回滚会重新将作品、工作流与配置的文件名、内容、提示词及预览图暴露给 Google Drive；回滚期间冻结写入，未完成回滚前不会自动关闭双读或降级剩余密文。';
 
 export const TRUST_BOUNDARY_NOTICE = 'Google Drive 客户端加密，VPS 和运行中的可信 Colab 可解密';
 
@@ -103,6 +133,153 @@ export interface DriveEncryptionConfigPatch extends DriveEncryptionScopeOptions 
   enabled?: boolean;
   input_sync_policy?: DriveEncryptionInputPolicy;
   active_key_id?: string;
+}
+
+export interface DriveEncryptionMigrationCategoryStats {
+  count: number;
+  plain_bytes: number;
+  estimated_extra_cloud_bytes: number;
+  already_target_count: number;
+}
+
+export interface DriveEncryptionMigrationBlockingReason {
+  code: string;
+  message: string;
+}
+
+export interface DriveEncryptionMigrationConflict {
+  reason: string;
+  category?: string;
+  relpath?: string;
+  file_id?: string;
+  file_ids?: string[];
+  plaintext_file_id?: string;
+  encrypted_file_id?: string;
+  superseded_by_file_id?: string;
+  message: string;
+}
+
+export interface DriveEncryptionMigrationEmptyDir {
+  category: string;
+  folder_id: string;
+  parent_id: string | null;
+  relpath: string;
+}
+
+export interface DriveEncryptionMigrationPreview {
+  preview_id: string;
+  scope: DriveEncryptionScope;
+  direction: DriveEncryptionMigrationDirection;
+  policy_version: number;
+  target_key_id: string | null;
+  categories: DriveEncryptionMigrationCategory[];
+  history_input_mode: DriveEncryptionHistoryInputMode;
+  pagination_complete: boolean;
+  confirmable: boolean;
+  blocking_reasons: DriveEncryptionMigrationBlockingReason[];
+  total_files: number;
+  total_plain_bytes: number;
+  estimated_extra_cloud_bytes: number;
+  skipped_history_input_count: number;
+  per_category: Record<string, DriveEncryptionMigrationCategoryStats>;
+  conflicts: DriveEncryptionMigrationConflict[];
+  missing_keys: Array<{ key_id: string; count: number; categories?: string[] }>;
+  unreadable_files: Array<{ file_id: string; category?: string; status?: string; relpath?: string; message?: string }>;
+  empty_dirs: DriveEncryptionMigrationEmptyDir[];
+  quota: {
+    limit: number | null;
+    usage: number | null;
+    usage_in_drive: number | null;
+    usage_in_trash: number | null;
+    available: number | null;
+    sufficient: boolean;
+  };
+  vps_disk: {
+    free_bytes: number;
+    max_single_file_required_bytes: number;
+    safety_margin_bytes: number;
+    sufficient: boolean;
+  };
+  warnings: string[];
+  created_at: string;
+  expires_at: string;
+}
+
+export interface DriveEncryptionMigrationItem {
+  id: string;
+  job_id: string;
+  category: string;
+  action: string;
+  old_file_id: string;
+  source_version: string | null;
+  source_parent_id: string | null;
+  new_file_id: string | null;
+  target_version: string | null;
+  target_path: string | null;
+  relpath: string | null;
+  plain_size: number;
+  plain_sha256: string | null;
+  target_size: number | null;
+  confirmed_offset: number;
+  checkpoint: string;
+  state: 'pending' | 'in_progress' | 'done' | 'failed' | 'conflict' | 'skipped' | 'cancelled' | string;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface DriveEncryptionMigrationProgress {
+  total_items: number;
+  pending_items: number;
+  in_progress_items: number;
+  completed_items: number;
+  failed_items: number;
+  conflict_items: number;
+  skipped_items: number;
+  cancelled_items: number;
+  total_plain_bytes: number;
+  completed_plain_bytes: number;
+  pause_reason?: string | null;
+  pause_message?: string | null;
+  empty_dirs_trashed?: string[];
+  empty_dirs_skipped?: string[];
+  remaining_plaintext_warning?: string | null;
+  trash_retention_notice?: string | null;
+}
+
+export interface DriveEncryptionMigrationJob {
+  id: string;
+  owner_id: string;
+  account_id: string;
+  subdir: string;
+  direction: DriveEncryptionMigrationDirection;
+  preview_id: string;
+  policy_version: number;
+  target_key_id: string | null;
+  state: DriveEncryptionMigrationJobState;
+  resumable: boolean;
+  progress: DriveEncryptionMigrationProgress;
+  created_at: string | null;
+  updated_at: string | null;
+  items?: DriveEncryptionMigrationItem[];
+}
+
+export interface DriveEncryptionMigrationPreviewRequest extends DriveEncryptionScopeOptions {
+  direction: DriveEncryptionMigrationDirection;
+  categories?: DriveEncryptionMigrationCategory[];
+  history_input_mode?: DriveEncryptionHistoryInputMode;
+}
+
+export interface DriveEncryptionMigrationStartRequest extends DriveEncryptionScopeOptions {
+  preview_id: string;
+  confirmed: boolean;
+  idempotency_key: string;
+  confirm_plaintext_exposure?: boolean;
+  confirm_trash_history_input?: boolean;
+  confirm_trash_empty_dirs?: boolean;
+  empty_dir_ids?: string[];
+  selected_file_ids?: string[];
 }
 
 function buildScopeQuery(options?: DriveEncryptionScopeOptions): string {
@@ -207,6 +384,94 @@ export function updateDriveEncryptionConfig(
       method: 'PATCH',
       cache: 'no-store',
       body: JSON.stringify(withScopeBody(body, patch)),
+    },
+  );
+}
+
+export function previewDriveEncryptionMigration(
+  req: DriveEncryptionMigrationPreviewRequest,
+): Promise<DriveEncryptionMigrationPreview> {
+  const body: Record<string, unknown> = {
+    direction: req.direction,
+    history_input_mode: req.history_input_mode || 'keep',
+  };
+  if (req.categories && req.categories.length > 0) {
+    body.categories = req.categories;
+  }
+  return apiFetch<DriveEncryptionMigrationPreview>(
+    '/api/drive/encryption/migrate/preview',
+    {
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify(withScopeBody(body, req)),
+    },
+  );
+}
+
+export function startDriveEncryptionMigration(
+  req: DriveEncryptionMigrationStartRequest,
+): Promise<DriveEncryptionMigrationJob> {
+  const body: Record<string, unknown> = {
+    preview_id: req.preview_id,
+    confirmed: req.confirmed,
+  };
+  if (req.confirm_plaintext_exposure) body.confirm_plaintext_exposure = true;
+  if (req.confirm_trash_history_input) body.confirm_trash_history_input = true;
+  if (req.confirm_trash_empty_dirs) body.confirm_trash_empty_dirs = true;
+  if (req.empty_dir_ids && req.empty_dir_ids.length > 0) body.empty_dir_ids = req.empty_dir_ids;
+  if (req.selected_file_ids && req.selected_file_ids.length > 0) {
+    body.selected_file_ids = req.selected_file_ids;
+  }
+  return apiFetch<DriveEncryptionMigrationJob>(
+    '/api/drive/encryption/migrate/start',
+    {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Idempotency-Key': req.idempotency_key,
+      },
+      body: JSON.stringify(withScopeBody(body, req)),
+    },
+  );
+}
+
+export function listDriveEncryptionMigrationJobs(
+  options?: DriveEncryptionScopeOptions & { limit?: number; signal?: AbortSignal },
+): Promise<{ jobs: DriveEncryptionMigrationJob[] }> {
+  const params = new URLSearchParams();
+  if (options?.accountId && options.accountId.trim()) params.set('account_id', options.accountId.trim());
+  if (options?.subdir && options.subdir.trim()) params.set('subdir', options.subdir.trim());
+  if (typeof options?.limit === 'number' && Number.isFinite(options.limit)) {
+    params.set('limit', String(Math.max(1, Math.min(100, Math.round(options.limit)))));
+  }
+  const q = params.toString();
+  return apiFetch<{ jobs: DriveEncryptionMigrationJob[] }>(
+    `/api/drive/encryption/migrate/jobs${q ? `?${q}` : ''}`,
+    { method: 'GET', cache: 'no-store', signal: options?.signal },
+  );
+}
+
+export function getDriveEncryptionMigrationJob(
+  jobId: string,
+  options?: { includeItems?: boolean; signal?: AbortSignal },
+): Promise<DriveEncryptionMigrationJob> {
+  const includeItems = options?.includeItems !== false;
+  const q = includeItems ? '' : '?include_items=false';
+  return apiFetch<DriveEncryptionMigrationJob>(
+    `/api/drive/encryption/migrate/jobs/${encodeURIComponent(jobId)}${q}`,
+    { method: 'GET', cache: 'no-store', signal: options?.signal },
+  );
+}
+
+export function controlDriveEncryptionMigrationJob(
+  jobId: string,
+  action: DriveEncryptionMigrationAction,
+): Promise<DriveEncryptionMigrationJob> {
+  return apiFetch<DriveEncryptionMigrationJob>(
+    `/api/drive/encryption/migrate/jobs/${encodeURIComponent(jobId)}/${action}`,
+    {
+      method: 'POST',
+      cache: 'no-store',
     },
   );
 }
@@ -427,4 +692,211 @@ export function requiresImgBedPlaintextExportConfirmation(
     }
   }
   return { required: encryptedCount > 0, encryptedCount };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4d: Migration UI Gate, Progress & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+export function generateMigrationIdempotencyKey(direction: DriveEncryptionMigrationDirection): string {
+  const suffix =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  return `drive-enc-${direction}-${suffix}`;
+}
+
+export function formatMigrationBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '未知';
+  const abs = Math.max(0, bytes);
+  if (abs < 1024) return `${Math.round(abs)} B`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let val = abs / 1024;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+}
+
+export function migrationDirectionLabel(direction: DriveEncryptionMigrationDirection | string): string {
+  switch (direction) {
+    case 'encrypt':
+      return '存量加密迁移';
+    case 'rekey':
+      return '密钥轮换重加密';
+    case 'decrypt':
+      return '明文解密回滚';
+    default:
+      return direction;
+  }
+}
+
+export function migrationCategoryLabel(category: DriveEncryptionMigrationCategory | string): string {
+  switch (category) {
+    case 'output':
+      return '作品与附属文件 (output/)';
+    case 'workflow':
+      return '画布工作流 (workflows/)';
+    case 'archived':
+      return '归档工作流 (workflows-archived/)';
+    case 'warmup':
+      return 'API / 预热工作流 (warmup/)';
+    case 'input':
+      return '历史参考图输入 (input/)';
+    case 'user':
+      return '用户配置 (user/)';
+    default:
+      return category;
+  }
+}
+
+export function migrationJobStateLabel(state: DriveEncryptionMigrationJobState | string): string {
+  switch (state) {
+    case 'queued':
+      return '排队中';
+    case 'running':
+      return '执行中';
+    case 'paused':
+      return '已暂停';
+    case 'completed':
+      return '已完成';
+    case 'partial':
+      return '部分完成';
+    case 'failed':
+      return '失败';
+    case 'cancelled':
+      return '已取消';
+    default:
+      return state;
+  }
+}
+
+export function isActiveMigrationJobState(state: string | null | undefined): boolean {
+  return state === 'queued' || state === 'running' || state === 'paused';
+}
+
+export function migrationProgressPercent(progress?: Partial<DriveEncryptionMigrationProgress> | null): number {
+  if (!progress) return 0;
+  const totalBytes = Number(progress.total_plain_bytes || 0);
+  const doneBytes = Number(progress.completed_plain_bytes || 0);
+  const totalItems = Number(progress.total_items || 0);
+  const doneItems = Number(progress.completed_items || 0);
+  if (totalBytes > 0) {
+    return Math.max(0, Math.min(100, Math.round((doneBytes / totalBytes) * 100)));
+  }
+  if (totalItems > 0) {
+    return Math.max(0, Math.min(100, Math.round((doneItems / totalItems) * 100)));
+  }
+  return 0;
+}
+
+export function canPreviewMigrationDirection(
+  status: DriveEncryptionStatus | null,
+  direction: DriveEncryptionMigrationDirection,
+): { allowed: boolean; reason: string | null } {
+  if (!status) return { allowed: false, reason: '正在加载加密配置状态' };
+  if (!status.connected) return { allowed: false, reason: '请先连接 Google Drive 账号' };
+  if (status.vault_error) {
+    return {
+      allowed: false,
+      reason: status.vault_error_message || '密钥环异常，已阻止存量迁移与回滚',
+    };
+  }
+  const activeKey = status.keys.find((k) => k.key_id === status.active_key_id) ?? null;
+  if (direction === 'encrypt') {
+    if (!status.enabled) {
+      return { allowed: false, reason: '请先开启客户端加密主开关（让新写入遵循加密策略），再执行存量加密迁移' };
+    }
+    if (!activeKey || !activeKey.backup_confirmed) {
+      return { allowed: false, reason: '请先完成当前活动主密钥的 .key 备份回填确认，才能执行存量加密迁移' };
+    }
+    return { allowed: true, reason: null };
+  }
+  if (direction === 'rekey') {
+    if (!activeKey || !activeKey.backup_confirmed) {
+      return { allowed: false, reason: '请先生成、确认备份并激活新版本主密钥，再执行密钥轮换重加密' };
+    }
+    return { allowed: true, reason: null };
+  }
+  // direction === 'decrypt'
+  if (!status.vault_present || status.keys.length === 0) {
+    return { allowed: false, reason: '当前作用域尚未存在可用的解密密钥，无法执行明文解密回滚' };
+  }
+  return { allowed: true, reason: null };
+}
+
+export function canStartMigrationFromPreview(options: {
+  status: DriveEncryptionStatus | null;
+  preview: DriveEncryptionMigrationPreview | null;
+  confirmed: boolean;
+  confirmPlaintextExposure: boolean;
+  confirmTrashHistoryInput: boolean;
+  selectedEmptyDirIds: string[];
+  confirmTrashEmptyDirs: boolean;
+}): { allowed: boolean; reason: string | null } {
+  const {
+    status,
+    preview,
+    confirmed,
+    confirmPlaintextExposure,
+    confirmTrashHistoryInput,
+    selectedEmptyDirIds,
+    confirmTrashEmptyDirs,
+  } = options;
+  if (!status || !preview) return { allowed: false, reason: '请先运行迁移预览' };
+  const dirGate = canPreviewMigrationDirection(status, preview.direction);
+  if (!dirGate.allowed) return dirGate;
+  if (!status.idle) {
+    return {
+      allowed: false,
+      reason: status.blocking_reason || '当前存在活跃会话、清理或进行中迁移任务，无法启动新迁移',
+    };
+  }
+  if (!preview.pagination_complete || !preview.confirmable) {
+    return {
+      allowed: false,
+      reason:
+        preview.blocking_reasons[0]?.message
+        || '当前预览存在未解决的阻塞项或分页不完整，禁止确认启动迁移',
+    };
+  }
+  if (preview.total_files === 0 && selectedEmptyDirIds.length === 0) {
+    return { allowed: false, reason: '预览清单中没有待迁移的文件或选中的遗留空目录' };
+  }
+  if (preview.direction === 'decrypt') {
+    if (!status.reauth?.recent) {
+      return {
+        allowed: false,
+        reason: '明文解密回滚属于高敏感操作，请先在上方完成本人近期身份重认证',
+      };
+    }
+    if (!confirmPlaintextExposure) {
+      return {
+        allowed: false,
+        reason: '请先勾选确认「明文内容与文件名将重新暴露给 Google Drive」风险提示',
+      };
+    }
+  }
+  const hasTrashInput =
+    preview.direction === 'encrypt'
+    && preview.history_input_mode === 'trash'
+    && (preview.per_category.input?.count ?? 0) > 0;
+  if (hasTrashInput && !confirmTrashHistoryInput) {
+    return {
+      allowed: false,
+      reason: '将历史明文 input/ 移入回收站需要勾选独立显式清理授权',
+    };
+  }
+  if (selectedEmptyDirIds.length > 0 && !confirmTrashEmptyDirs) {
+    return {
+      allowed: false,
+      reason: '清理选中的遗留空明文目录需要单独勾选确认',
+    };
+  }
+  if (!confirmed) {
+    return { allowed: false, reason: '请先勾选确认本次迁移范围与回收站规则' };
+  }
+  return { allowed: true, reason: null };
 }

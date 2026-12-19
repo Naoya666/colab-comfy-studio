@@ -13,6 +13,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { GpuAccount } from './AccountDirectory';
+import { DriveEncryptionMigration } from './DriveEncryptionMigration';
 import { Card, Segmented } from './ui';
 import {
   OFFLINE_DECRYPT_COMMANDS,
@@ -721,7 +722,7 @@ export function DriveEncryptionSettings({
 
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <span className="muted small">
-                存量加密迁移、换钥重加密与明文解密回滚将在 Phase 4 解锁（同样要求完成备份确认）。
+                切换开关与策略版本后，可在下方「存量文件加密迁移 / 高级操作」执行预检、批量加密、换钥或解密回滚。
               </span>
               <button
                 type="button"
@@ -742,7 +743,17 @@ export function DriveEncryptionSettings({
           </section>
         )}
 
-        {/* 3. 历史密钥版本列表与导入恢复 */}
+        {/* 3. 存量加密迁移、换钥重加密与明文解密回滚（Phase 4d） */}
+        {statusData && statusData.connected && (
+          <DriveEncryptionMigration
+            statusData={statusData}
+            canEdit={canEdit}
+            effectiveAccountId={effectiveAccountId}
+            onRefreshStatus={() => refreshStatus()}
+          />
+        )}
+
+        {/* 4. 历史密钥版本列表与导入恢复 */}
         {statusData && statusData.connected && (
           <section
             aria-label="密钥版本与导入恢复"
