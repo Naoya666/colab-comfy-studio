@@ -32,6 +32,37 @@ export type WorkspaceWorkflowItem = {
   api_fingerprint?: string | null;
   canvas_captured_api_available?: boolean;
   canvas_captured_api_at?: number | null;
+  encrypted?: boolean;
+  encryption_status?: string;
+  readable?: boolean;
+  key_id?: string | null;
+  remote_version?: string | null;
+  conflict?: boolean;
+  conflict_reason?: string | null;
+  has_legacy_plaintext?: boolean;
+};
+
+export type WorkspaceIsolatedEncryptedItem = {
+  file_id: string;
+  source: 'comfy' | 'archived' | 'warmup' | string;
+  category: string;
+  name?: string;
+  key_id?: string | null;
+  encryption_status: string;
+  reason?: string;
+};
+
+export type WorkspaceEncryptionSummary = {
+  encrypted_count: number;
+  plaintext_count: number;
+  missing_key_count: number;
+  corrupt_count: number;
+  conflict_count: number;
+  reserved_conflict_count: number;
+  isolated_count: number;
+  legacy_plaintext_count: number;
+  missing_key_ids: string[];
+  analysis_incomplete: boolean;
 };
 
 export type WorkspacePluginCategory =
@@ -116,6 +147,10 @@ export type WorkspaceOverview = {
     archived: WorkspaceWorkflowItem[];
     warmup: WorkspaceWorkflowItem[];
     studio_published: WorkspaceWorkflowItem[];
+    conflicts?: Array<{ path?: string; source?: string; reason?: string }>;
+    reserved_conflicts?: Array<{ reserved_path?: string; name?: string; source?: string; reason?: string }>;
+    isolated?: WorkspaceIsolatedEncryptedItem[];
+    encryption_summary?: WorkspaceEncryptionSummary;
   };
   plugins: {
     active: WorkspacePluginRow[];

@@ -15,6 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { isReferenceAnalysisIncomplete } from '../lib/drive-encryption-api';
 import { apiMessage } from '../lib/gpu-api';
 import {
   buildQuotaBarModel,
@@ -675,6 +676,8 @@ export function DriveStorageGovernance({
   const restrictedItems = trashData?.restricted || [];
   const wildFiles = modelsData?.models_other || [];
   const modelSummary = modelsData?.summary;
+  const refAnalysisIncomplete = isReferenceAnalysisIncomplete(modelsData?.reference_scan);
+  const missingKeyIds = modelsData?.reference_scan?.missing_key_ids || [];
 
   const filteredModels = useMemo(() => {
     const all = (modelsData?.models || []).filter((m) => Boolean(m.drive_file_id));
@@ -1179,12 +1182,16 @@ export function DriveStorageGovernance({
                   type="button"
                   className={driveStyles.diagCard}
                   data-active={activeModule === 'models'}
-                  onClick={() => jumpToModule('models', { modelFilter: 'unreferenced' })}
+                  onClick={() => jumpToModule('models', { modelFilter: refAnalysisIncomplete ? 'unknown' : 'unreferenced' })}
                 >
                   <span className={driveStyles.diagLabel}>确认无引用闲置模型</span>
-                  <span className={driveStyles.diagValue}>{formatStorageBytes(modelSummary?.unreferenced_bytes ?? 0)}</span>
+                  <span className={driveStyles.diagValue}>
+                    {refAnalysisIncomplete ? '引用分析不完整' : formatStorageBytes(modelSummary?.unreferenced_bytes ?? 0)}
+                  </span>
                   <span className={driveStyles.diagSub}>
-                    {modelSummary?.unreferenced_count ?? 0} 个 · 可转云端 {modelSummary?.offloadable_count ?? 0} 个
+                    {refAnalysisIncomplete
+                      ? `未知引用 ${modelSummary?.unknown_ref_count ?? 0} 个 · 已暂停按未引用清理`
+                      : `${modelSummary?.unreferenced_count ?? 0} 个 · 可转云端 ${modelSummary?.offloadable_count ?? 0} 个`}
                   </span>
                 </button>
                 <button
@@ -1369,12 +1376,20 @@ export function DriveStorageGovernance({
             <p className="muted small">暂未获取到模型治理数据，请点击上方「刷新扫描」重试。</p>
           ) : (
             <>
-              {!modelsData.reference_scan.scan_complete && modelsData.reference_scan.unknown_reason && (
+              {refAnalysisIncomplete && (
                 <div className={driveStyles.noticeBanner} data-tone="warning" role="status">
                   <AlertTriangle size={15} aria-hidden style={{ flex: 'none', marginTop: 2 }} />
-                  <span>
-                    引用状态未完全确认（{modelsData.reference_scan.unknown_reason}）。未命中引用的模型已标为「引用未知」，绝不归入「确认无引用」快捷筛选。
-                  </span>
+                  <div>
+                    <strong>引用分析不完整，已禁用按「未引用」批量清理模型</strong>
+                    <p className="small" style={{ margin: '2px 0 0' }}>
+                      引用状态未完全确认（{modelsData.reference_scan.unknown_reason || '存在缺钥、损坏、冲突或未完成索引的工作流'}）。未命中引用的模型已标为「引用未知」，绝不归入「确认无引用」快捷筛选。
+                    </p>
+                    {missingKeyIds.length > 0 && (
+                      <p className="small" style={{ margin: '4px 0 0' }}>
+                        缺失密钥指纹：{missingKeyIds.map((kid) => kid.slice(0, 12)).join(', ')}（请先在「设置 → Google Drive 客户端加密」导入对应备份密钥后重新扫描）
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1392,6 +1407,8 @@ export function DriveStorageGovernance({
                     type="button"
                     className={styles.chip}
                     data-active={modelFilter === 'unreferenced'}
+                    disabled={refAnalysisIncomplete}
+                    title={refAnalysisIncomplete ? '工作流引用分析不完整，已禁用按「确认无引用」筛选与批量清理' : undefined}
                     onClick={() => { setModelFilter('unreferenced'); setModelPage(0); }}
                   >
                     确认无引用 ({modelSummary?.unreferenced_count ?? 0})
@@ -1421,6 +1438,22 @@ export function DriveStorageGovernance({
                     无外部来源
                   </button>
                 </div>
+                {canEdit && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    disabled={previewBusy || refAnalysisIncomplete || (modelSummary?.unreferenced_count ?? 0) === 0}
+                    title={
+                      refAnalysisIncomplete
+                        ? `引用分析不完整（${modelsData.reference_scan.unknown_reason || '存在不可读工作流'}），已禁用按「未引用」批量清理`
+                        : '预演清理所有确认无引用的模型权重'
+                    }
+                    onClick={() => void openPreview('models_delete', { only_unreferenced: true })}
+                  >
+                    <Trash2 size={13} aria-hidden />
+                    批量清理未引用模型 ({refAnalysisIncomplete ? '已禁用' : (modelSummary?.unreferenced_count ?? 0)})
+                  </button>
+                )}
               </div>
 
               {filteredModels.length === 0 ? (
@@ -1832,7 +1865,7 @@ export function DriveStorageGovernance({
                     <div className={driveStyles.strategyInfo}>
                       <strong>释放已上传外部图床的 Drive 原图（转为图床托管态）</strong>
                       <span className="muted small">
-                        释放前逐项下载并核验图床图片解码与一致性；作品页继续保留缩略图、收藏与拉回能力。
+                        释放前逐项下载并核验图床图片解码与一致性；作品页继续保留缩略图、收藏与拉回能力（客户端加密作品禁止自动 offload 到外部图床）。
                       </span>
                       <div className={driveStyles.strategyChecks}>
                         <label className={driveStyles.strategyCheckLabel}>

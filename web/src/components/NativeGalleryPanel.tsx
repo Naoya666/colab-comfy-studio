@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownWideNarrow, Calendar, Check, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Cloud, CloudOff, CloudUpload, Database, Film, Folder, Globe, HardDrive, Image as ImageIcon, Loader2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
+import { AlertTriangle, ArrowDownWideNarrow, Calendar, Check, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Cloud, CloudOff, CloudUpload, Database, Film, Folder, Globe, HardDrive, Image as ImageIcon, KeyRound, Loader2, Lock, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Star, Trash2, Workflow, X } from 'lucide-react';
 import {
   apiMessage,
   backfillNativeOutputAttributions,
@@ -9,6 +9,7 @@ import {
   type NativeOutputOriginBucket,
   type NativeOutputsPage,
 } from '../lib/gpu-api';
+import { describeEncryptionBadge } from '../lib/drive-encryption-api';
 import {
   isStrippableImageMime,
   loadImageDownloadMode,
@@ -1334,6 +1335,8 @@ export function NativeGalleryPanel({
                 const selected = batchMode ? isChecked : inspectedId === asset.id;
                 const hud = dimsLabel(asset);
                 const thumbBroken = brokenThumbs.has(asset.id);
+                const encBadge = describeEncryptionBadge(asset);
+                const unreadableEncrypted = Boolean(asset.encrypted && asset.readable === false);
                 return (
                   <article className={styles.tile} key={asset.id} data-selected={selected}>
                     <div className={styles.tileMedia}>
@@ -1350,13 +1353,13 @@ export function NativeGalleryPanel({
                           onOpen(asset, visible, pageMeta);
                         }}
                       >
-                        {isVideo && thumbBroken ? (
+                        {isVideo && thumbBroken && !unreadableEncrypted ? (
                           <video src={asset.content_url} preload="metadata" muted playsInline aria-label={asset.filename} />
                         ) : (
                           <img
                             loading="lazy"
                             decoding="async"
-                            src={thumbBroken ? asset.content_url : asset.thumbnail_url}
+                            src={thumbBroken && !unreadableEncrypted ? asset.content_url : asset.thumbnail_url}
                             alt={asset.filename}
                             onError={() => {
                               setBrokenThumbs((curr) => {
@@ -1394,6 +1397,22 @@ export function NativeGalleryPanel({
                           已上云
                         </span>
                       ) : null}
+                      {encBadge && (
+                        <span
+                          className={styles.tileEncBadge}
+                          data-tone={encBadge.tone}
+                          title={encBadge.title}
+                        >
+                          {encBadge.kind === 'missing_key' ? (
+                            <KeyRound size={10} strokeWidth={2} aria-hidden />
+                          ) : encBadge.kind === 'encrypted' ? (
+                            <Lock size={10} strokeWidth={2} aria-hidden />
+                          ) : (
+                            <AlertTriangle size={10} strokeWidth={2} aria-hidden />
+                          )}
+                          {encBadge.shortLabel}
+                        </span>
+                      )}
                       {batchMode && (
                         <button
                           type="button"
@@ -1425,13 +1444,19 @@ export function NativeGalleryPanel({
                         </small>
                       </div>
                       <span className={styles.tileMetaActions}>
-                        {!isVideo && (
+                        {!isVideo && !unreadableEncrypted && (
                           <button
                             type="button"
                             className={styles.starBtn}
                             data-on={Boolean(asset.imgbed?.remote_id)}
                             aria-label={asset.imgbed?.remote_id ? '图床管理（已上云）' : '上传到图床'}
-                            title={asset.imgbed?.remote_id ? '图床管理（已上云）' : '上传到图床'}
+                            title={
+                              asset.imgbed?.remote_id
+                                ? '图床管理（已上云）'
+                                : asset.encrypted
+                                  ? '上传到图床（需明文外发二次确认）'
+                                  : '上传到图床'
+                            }
                             onClick={() => setQuickImgBedAssetId(asset.id)}
                           >
                             {asset.imgbed?.remote_id

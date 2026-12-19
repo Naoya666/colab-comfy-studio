@@ -498,6 +498,21 @@
   color: var(--muted);
 }
 
+.miniBadge[data-tone="encrypted"] {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.miniBadge[data-tone="warn"] {
+  border-color: var(--warn, #d97706);
+  color: var(--warn, #d97706);
+}
+
+.miniBadge[data-tone="danger"] {
+  border-color: var(--danger, #dc2626);
+  color: var(--danger, #dc2626);
+}
+
 .wfKeyLine {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.68rem;

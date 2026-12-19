@@ -33,12 +33,135 @@ from app.storage import (
     write_native_pinned_thumb_from_bytes,
 )
 
+from . import drive_crypto, drive_encryption_config, drive_usage, native_output_attribution, native_outputs
 from . import drive_storage_governance as dsg
-from . import drive_usage, native_output_attribution, native_outputs
 from .drive import DriveStorage
-from .native_drive_scope import native_drive_subdir
+from .drive_vault import DriveVaultError, DriveVaultStore, VaultScope
+from .native_drive_scope import (
+    assert_drive_account_matches,
+    assert_drive_write_in_native_subdir,
+    native_drive_subdir,
+)
 
 _VALID_AGE_DAYS = frozenset({0, 7, 14, 30, 60, 90})
+
+
+def _is_encrypted_output_row(row: dict[str, Any] | None) -> bool:
+    if not isinstance(row, dict):
+        return False
+    if row.get("encrypted") is True:
+        return True
+    if row.get("encrypted_status") not in (None, "", "plaintext"):
+        return True
+    fname = str(row.get("filename") or "").strip().lower()
+    if fname.endswith(drive_crypto.DRIVE_ENCRYPTED_EXT):
+        return True
+    sub = str(row.get("subfolder") or "").strip().replace("\\", "/").strip("/")
+    if sub == "_enc" or sub.startswith("_enc/"):
+        return True
+    return False
+
+
+def _ensure_encrypted_output_month_folder(
+    storage: DriveStorage,
+    owner_id: str,
+    *,
+    month_str: str | None = None,
+) -> tuple[str, str, str]:
+    """Ensure ``AI-Studio/<owner>/<subdir>/output/_enc/<YYYY-MM>`` exists and verify write boundary."""
+    resolved_subdir = native_drive_subdir()
+    root_id = storage._folder("AI-Studio", "root")
+    owner_fid = storage._folder(owner_id, root_id)
+    nc_fid = storage._folder(resolved_subdir, owner_fid)
+    out_fid = storage._folder("output", nc_fid)
+    enc_fid = storage._folder("_enc", out_fid)
+    resolved_month = month_str or datetime.now(timezone.utc).strftime("%Y-%m")
+    month_fid = storage._folder(resolved_month, enc_fid)
+    assert_drive_write_in_native_subdir(
+        storage,
+        native_subdir_folder_id=nc_fid,
+        target_id=month_fid,
+        owner_folder_id=owner_fid,
+        subdir=resolved_subdir,
+    )
+    return month_fid, nc_fid, owner_fid
+
+
+def _try_generate_drive_file_id(storage: DriveStorage) -> str | None:
+    """Best-effort Drive v3 ``files.generateIds`` for idempotent encrypted restore."""
+    try:
+        resp = dsg._drive_request_with_backoff(
+            storage,
+            "GET",
+            storage.base_url + "/files/generateIds",
+            params={"count": "1", "space": "drive"},
+            max_attempts=2,
+        )
+        if resp is None or resp.status_code != 200:
+            return None
+        payload = storage._json(resp)
+        ids = payload.get("ids") if isinstance(payload, dict) else None
+        if isinstance(ids, list) and ids and isinstance(ids[0], str) and ids[0].strip():
+            return ids[0].strip()
+    except Exception:
+        return None
+    return None
+
+
+def _upload_encrypted_output_multipart(
+    storage: DriveStorage,
+    *,
+    parent_folder_id: str,
+    filename: str,
+    ciphertext: bytes,
+    app_properties: dict[str, str],
+    file_id: str | None = None,
+) -> dict[str, Any]:
+    boundary = f"studio_enc_restore_{uuid.uuid4().hex}"
+    meta: dict[str, Any] = {
+        "name": filename,
+        "parents": [parent_folder_id],
+        "mimeType": drive_crypto.DRIVE_ENCRYPTED_MIME,
+        "appProperties": dict(app_properties),
+    }
+    if file_id:
+        meta["id"] = file_id
+    body = (
+        f"--{boundary}\r\n"
+        "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+        f"{json.dumps(meta, ensure_ascii=False)}\r\n"
+        f"--{boundary}\r\n"
+        f"Content-Type: {drive_crypto.DRIVE_ENCRYPTED_MIME}\r\n\r\n"
+    ).encode("utf-8") + ciphertext + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    resp = storage._request(
+        "POST",
+        storage.upload_url + "/files",
+        params={"uploadType": "multipart", "fields": "id,name,mimeType,size,md5Checksum,version,modifiedTime,createdTime,parents,appProperties"},
+        content=body,
+        headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+        retryable=False,
+    )
+    return storage._ensure_ok(resp, "加密作品拉回 Drive 上传")
+
+
+def _build_canonical_output_relpath(subfolder: str, filename: str, fallback_id: str) -> str:
+    clean_name = str(filename or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    if not clean_name or clean_name in {".", ".."}:
+        clean_name = f"{fallback_id}.png"
+    clean_segs = [
+        seg.strip()
+        for seg in str(subfolder or "").replace("\\", "/").split("/")
+        if seg.strip() and seg.strip() not in {".", ".."}
+    ]
+    if clean_segs and clean_segs[0] == "_enc":
+        clean_segs = clean_segs[1:]
+    candidate = "/".join([*clean_segs, clean_name]) if clean_segs else clean_name
+    try:
+        return drive_crypto.validate_relpath("output", candidate)
+    except drive_crypto.FormatError:
+        safe_base = f"restored-{fallback_id[:16]}.png"
+        return drive_crypto.validate_relpath("output", safe_base)
 
 
 def _store_of(repo):
@@ -327,6 +450,8 @@ def outputs_storage_summary(
                 "imgbed_stripped_bytes": 0,
                 "offloaded_count": 0,
                 "offloaded_original_bytes": 0,
+                "encrypted_count": 0,
+                "encrypted_bytes": 0,
             },
             "by_month": [],
             "by_workflow": [],
@@ -357,6 +482,8 @@ def outputs_storage_summary(
         "imgbed_stripped_bytes": 0,
         "offloaded_count": len(offloaded_rows),
         "offloaded_original_bytes": sum(int(r.get("size") or 0) for r in offloaded_rows),
+        "encrypted_count": 0,
+        "encrypted_bytes": 0,
     }
 
     months: dict[str, dict[str, Any]] = {}
@@ -370,6 +497,7 @@ def outputs_storage_summary(
         mime = str(row.get("mime") or "")
         is_img = mime.startswith("image/")
         is_vid = mime.startswith("video/")
+        is_enc = _is_encrypted_output_row(row)
         is_fav = fid in favorites
         ib = imgbed_map.get(fid)
         ib_mode = _imgbed_upload_mode(ib) if isinstance(ib, dict) and ib.get("url") else None
@@ -381,6 +509,9 @@ def outputs_storage_summary(
         month = raw_ts[:7] if len(raw_ts) >= 7 and raw_ts[4] == "-" else "未知月份"
 
         totals["drive_bytes"] += size
+        if is_enc:
+            totals["encrypted_count"] += 1
+            totals["encrypted_bytes"] += size
         if is_img:
             totals["image_count"] += 1
             totals["image_bytes"] += size
@@ -395,10 +526,10 @@ def outputs_storage_summary(
             totals["unfavorited_count"] += 1
             totals["unfavorited_bytes"] += size
 
-        if is_img and ib_mode == "original":
+        if is_img and not is_enc and ib_mode == "original":
             totals["imgbed_original_count"] += 1
             totals["imgbed_original_bytes"] += size
-        elif is_img and ib_mode == "stripped":
+        elif is_img and not is_enc and ib_mode == "stripped":
             totals["imgbed_stripped_count"] += 1
             totals["imgbed_stripped_bytes"] += size
 
@@ -432,6 +563,9 @@ def outputs_storage_summary(
                 "workflow_title": wtitle,
                 "imgbed_mode": ib_mode,
                 "thumbnail_url": row.get("thumbnail_url") or f"/api/gpu/native/outputs/{fid}/thumbnail",
+                "encrypted": is_enc,
+                "readable": bool(row.get("readable", True)),
+                **({"encrypted_status": row.get("encrypted_status"), "key_id": row.get("key_id")} if is_enc else {}),
             }
         )
 
@@ -553,10 +687,21 @@ def build_outputs_preview(
 
         stripped_excluded_count = 0
         stripped_included_count = 0
+        encrypted_excluded_count = 0
 
         for row in raw_items:
             fid = str(row["id"])
             if target_single_id and fid != target_single_id:
+                continue
+            if _is_encrypted_output_row(row):
+                if target_single_id:
+                    raise APIError(
+                        "ENCRYPTED_OUTPUT_OFFLOAD_FORBIDDEN",
+                        "客户端加密作品禁止 offload 到外部图床并释放 Drive 密文原件，以防明文外发与降级风险",
+                        409,
+                    )
+                encrypted_excluded_count += 1
+                protected_skipped_count += 1
                 continue
             mime = str(row.get("mime") or "")
             if not mime.startswith("image/"):
@@ -606,6 +751,11 @@ def build_outputs_preview(
 
         extra_meta["stripped_excluded_count"] = stripped_excluded_count
         extra_meta["stripped_included_count"] = stripped_included_count
+        extra_meta["encrypted_excluded_count"] = encrypted_excluded_count
+        if encrypted_excluded_count > 0:
+            warnings.append(
+                f"已自动排除 {encrypted_excluded_count} 件客户端加密作品：加密作品禁止自动 offload 到外部图床。"
+            )
         if stripped_excluded_count > 0:
             warnings.append(
                 f"另有 {stripped_excluded_count} 张去元数据（stripped）上传的作品已默认排除；如需一并释放请单独勾选确认，且拉回时仅能恢复无工作流副本。"
@@ -859,6 +1009,14 @@ def execute_output_item(
                 item_id,
                 state="skipped",
                 patch={"skip_reason": "作品原图已不在 Drive 活跃目录中"},
+            )
+            return
+        if _is_encrypted_output_row(orig_item):
+            dsg._update_item_state(
+                store,
+                item_id,
+                state="skipped",
+                patch={"skip_reason": "客户端加密作品禁止自动 offload 到外部图床，已保留 Drive 密文原件"},
             )
             return
 
@@ -1195,8 +1353,15 @@ def restore_offloaded_output_to_drive(
     file_id: str,
     *,
     drive: DriveStorage | None = None,
+    vault: DriveVaultStore | None = None,
 ) -> dict[str, Any]:
-    """Idempotently restore a drive_offloaded image from ImgBed back into Google Drive."""
+    """Idempotently restore a drive_offloaded image from ImgBed back into Google Drive.
+
+    Follows the active scope's client-side encryption policy: when encryption is enabled,
+    seals the restored image as a fresh ``.cgsenc`` v1 container under ``output/_enc/YYYY-MM/``
+    using the active vault key and strictly spec-compliant ``appProperties`` (fail-closed on
+    vault errors, never falling back to plaintext).
+    """
     store = _store_of(repo)
 
     with asset_mutation_lock(owner_id, f"native:{file_id}"):
@@ -1231,6 +1396,7 @@ def restore_offloaded_output_to_drive(
                 filename = str(rdata.get("filename") or f"{file_id}.png")
                 subfolder = str(rdata.get("subfolder") or "")
                 imgbed_rec = rdata.get("imgbed") if isinstance(rdata.get("imgbed"), dict) else None
+                saved_target_file_id = str(rdata.get("restore_target_file_id") or "").strip() or None
 
         storage: DriveStorage | None = None
         owns_storage = drive is None
@@ -1244,53 +1410,164 @@ def restore_offloaded_output_to_drive(
                 repo,
                 account_id=resolved_acct,
             )
-            target_folder_id = _ensure_output_subfolder(storage, owner_id, subfolder)
+            effective_acct = resolved_acct if resolved_acct is not None else getattr(storage, "account_id", None)
+            if resolved_acct is not None:
+                assert_drive_account_matches(storage, resolved_acct)
 
-            # Timeout retry deduplication: check if a prior timed-out upload already succeeded!
-            existing_remote = _find_restored_file_by_token(storage, target_folder_id, token)
-            reused = False
-            if existing_remote is not None and existing_remote.get("id"):
-                new_file_id = str(existing_remote["id"])
-                reused = True
-            else:
-                fresh_imgbed = native_outputs.get_native_output_imgbed(store, owner_id, file_id) or imgbed_rec
-                if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("url"):
-                    raise APIError("IMGBED_NOT_UPLOADED", "缺少图床远端链接，无法拉回 Google Drive", 409)
-                with imgbed_routes._open_client(store, owner_id) as (client, cfg):
-                    allow_auth = imgbed_routes._sites_match(fresh_imgbed.get("base_url"), cfg.get("base_url"))
-                    try:
-                        content, _ctype = client.download_file(
-                            str(fresh_imgbed["url"]),
-                            max_bytes=settings.max_upload_bytes,
-                            allow_auth=allow_auth,
-                        )
-                    except ImgBedError as exc:
-                        imgbed_routes._raise_imgbed_error(exc)
-                # Strict Pillow image verification
+            resolved_subdir = native_drive_subdir()
+            scope = VaultScope(owner_id, effective_acct or "default", resolved_subdir)
+            enc_cfg = drive_encryption_config.load_encryption_config(store, scope)
+            encrypt_enabled = bool(enc_cfg.get("enabled"))
+            active_key_id: str | None = None
+            active_mk: bytes | None = None
+
+            if encrypt_enabled:
+                vstore = vault if vault is not None else DriveVaultStore()
                 try:
-                    with Image.open(io.BytesIO(content)) as im:
-                        im.verify()
-                    with Image.open(io.BytesIO(content)) as im:
-                        detected_mime = Image.MIME.get(im.format)
-                except Exception as exc:
-                    raise APIError("IMGBED_INVALID_IMAGE", f"拉回文件不是有效图片：{exc}", 422) from exc
-                if not detected_mime or detected_mime not in ALLOWED_MEDIA_MIMES or not detected_mime.startswith("image/"):
-                    raise APIError("IMGBED_INVALID_IMAGE", f"不支持的图片格式：{detected_mime or 'unknown'}", 422)
+                    active_key_id, active_mk = vstore.get_active_key(scope)
+                except (DriveVaultError, drive_crypto.InvalidKeyError) as exc:
+                    raise drive_encryption_config._translate_vault_error(exc) from exc
 
-                uploaded = _upload_image_multipart_with_app_properties(
-                    storage,
-                    parent_folder_id=target_folder_id,
-                    filename=filename,
-                    mime=detected_mime,
-                    content=content,
-                    app_properties={
-                        "studio_restore_token": token,
-                        "studio_origin_file_id": file_id,
-                    },
-                )
-                new_file_id = str(uploaded.get("id") or "")
+            reused = False
+            new_file_id = ""
+
+            if encrypt_enabled:
+                assert active_key_id is not None and active_mk is not None
+                target_folder_id, _nc_fid, owner_fid = _ensure_encrypted_output_month_folder(storage, owner_id)
+                if saved_target_file_id:
+                    st_remote, meta_remote = dsg._probe_drive_file_state(
+                        storage, saved_target_file_id, owner_folder_id=owner_fid
+                    )
+                    if st_remote == "active" and meta_remote is not None:
+                        under_owner, rel_path = dsg._verify_parent_chain_under_folder(
+                            storage, meta_remote, owner_fid
+                        )
+                        if under_owner and rel_path.startswith(f"{resolved_subdir}/output/_enc/"):
+                            new_file_id = saved_target_file_id
+                            reused = True
+
                 if not new_file_id:
-                    raise APIError("DRIVE_UPLOAD_FAILED", "拉回 Google Drive 未返回新文件 ID", 502)
+                    fresh_imgbed = native_outputs.get_native_output_imgbed(store, owner_id, file_id) or imgbed_rec
+                    if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("url"):
+                        raise APIError("IMGBED_NOT_UPLOADED", "缺少图床远端链接，无法拉回 Google Drive", 409)
+                    with imgbed_routes._open_client(store, owner_id) as (client, cfg):
+                        allow_auth = imgbed_routes._sites_match(fresh_imgbed.get("base_url"), cfg.get("base_url"))
+                        try:
+                            content, _ctype = client.download_file(
+                                str(fresh_imgbed["url"]),
+                                max_bytes=settings.max_upload_bytes,
+                                allow_auth=allow_auth,
+                            )
+                        except ImgBedError as exc:
+                            imgbed_routes._raise_imgbed_error(exc)
+                    # Strict Pillow image verification
+                    try:
+                        with Image.open(io.BytesIO(content)) as im:
+                            im.verify()
+                        with Image.open(io.BytesIO(content)) as im:
+                            width, height = im.size
+                            detected_mime = Image.MIME.get(im.format)
+                    except Exception as exc:
+                        raise APIError("IMGBED_INVALID_IMAGE", f"拉回文件不是有效图片：{exc}", 422) from exc
+                    if not detected_mime or detected_mime not in ALLOWED_MEDIA_MIMES or not detected_mime.startswith("image/"):
+                        raise APIError("IMGBED_INVALID_IMAGE", f"不支持的图片格式：{detected_mime or 'unknown'}", 422)
+
+                    relpath = _build_canonical_output_relpath(subfolder, filename, file_id)
+                    thumb_webp = drive_crypto.generate_webp_thumbnail(content)
+                    extra_meta: dict[str, Any] = {
+                        "created_at": utc_isoformat(utcnow()),
+                        "width": int(width),
+                        "height": int(height),
+                    }
+                    ciphertext = drive_crypto.encrypt_bytes(
+                        content,
+                        mk=active_mk,
+                        cat="output",
+                        relpath=relpath,
+                        mime=detected_mime,
+                        thumb_webp=thumb_webp,
+                        extra_meta=extra_meta,
+                    )
+                    opened, verified_plain = drive_crypto.decrypt_bytes(ciphertext, {active_key_id: active_mk})
+                    expected_sha = hashlib.sha256(content).hexdigest()
+                    if (
+                        opened.metadata.cat != "output"
+                        or opened.metadata.relpath != relpath
+                        or opened.metadata.plain_sha256 != expected_sha
+                        or verified_plain != content
+                    ):
+                        raise APIError("OUTPUT_ENCRYPT_VERIFY_FAILED", "拉回作品加密容器自检失败，已中止上传", 500)
+
+                    prealloc_id = saved_target_file_id or _try_generate_drive_file_id(storage)
+                    if prealloc_id and prealloc_id != saved_target_file_id:
+                        with store.db_lock():
+                            with store.Session.begin() as session:
+                                store.begin_immediate(session)
+                                rec_upd = session.get(NativeOffloadedOutputRow, row_id)
+                                if rec_upd is not None:
+                                    rec_upd.data = {**(rec_upd.data or {}), "restore_target_file_id": prealloc_id}
+                                    rec_upd.version += 1
+                                    rec_upd.updated_at = utcnow()
+
+                    enc_filename = f"{uuid.uuid4().hex}{drive_crypto.DRIVE_ENCRYPTED_EXT}"
+                    uploaded = _upload_encrypted_output_multipart(
+                        storage,
+                        parent_folder_id=target_folder_id,
+                        filename=enc_filename,
+                        ciphertext=ciphertext,
+                        app_properties=drive_crypto.build_drive_app_properties("output", active_key_id),
+                        file_id=prealloc_id,
+                    )
+                    new_file_id = str(uploaded.get("id") or "")
+                    if not new_file_id:
+                        raise APIError("DRIVE_UPLOAD_FAILED", "拉回 Google Drive 未返回新文件 ID", 502)
+            else:
+                target_folder_id = _ensure_output_subfolder(storage, owner_id, subfolder)
+
+                # Timeout retry deduplication: check if a prior timed-out upload already succeeded!
+                existing_remote = _find_restored_file_by_token(storage, target_folder_id, token)
+                if existing_remote is not None and existing_remote.get("id"):
+                    new_file_id = str(existing_remote["id"])
+                    reused = True
+                else:
+                    fresh_imgbed = native_outputs.get_native_output_imgbed(store, owner_id, file_id) or imgbed_rec
+                    if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("url"):
+                        raise APIError("IMGBED_NOT_UPLOADED", "缺少图床远端链接，无法拉回 Google Drive", 409)
+                    with imgbed_routes._open_client(store, owner_id) as (client, cfg):
+                        allow_auth = imgbed_routes._sites_match(fresh_imgbed.get("base_url"), cfg.get("base_url"))
+                        try:
+                            content, _ctype = client.download_file(
+                                str(fresh_imgbed["url"]),
+                                max_bytes=settings.max_upload_bytes,
+                                allow_auth=allow_auth,
+                            )
+                        except ImgBedError as exc:
+                            imgbed_routes._raise_imgbed_error(exc)
+                    # Strict Pillow image verification
+                    try:
+                        with Image.open(io.BytesIO(content)) as im:
+                            im.verify()
+                        with Image.open(io.BytesIO(content)) as im:
+                            detected_mime = Image.MIME.get(im.format)
+                    except Exception as exc:
+                        raise APIError("IMGBED_INVALID_IMAGE", f"拉回文件不是有效图片：{exc}", 422) from exc
+                    if not detected_mime or detected_mime not in ALLOWED_MEDIA_MIMES or not detected_mime.startswith("image/"):
+                        raise APIError("IMGBED_INVALID_IMAGE", f"不支持的图片格式：{detected_mime or 'unknown'}", 422)
+
+                    uploaded = _upload_image_multipart_with_app_properties(
+                        storage,
+                        parent_folder_id=target_folder_id,
+                        filename=filename,
+                        mime=detected_mime,
+                        content=content,
+                        app_properties={
+                            "studio_restore_token": token,
+                            "studio_origin_file_id": file_id,
+                        },
+                    )
+                    new_file_id = str(uploaded.get("id") or "")
+                    if not new_file_id:
+                        raise APIError("DRIVE_UPLOAD_FAILED", "拉回 Google Drive 未返回新文件 ID", 502)
 
             # Atomic migration of metadata + redirect + delete offloaded row
             _migrate_output_metadata_atomic(
@@ -1311,6 +1588,8 @@ def restore_offloaded_output_to_drive(
                 "new_file_id": new_file_id,
                 "reused_existing_upload": reused,
                 "upload_mode": _imgbed_upload_mode(imgbed_rec),
+                "encrypted": encrypt_enabled,
+                **({"key_id": active_key_id} if encrypt_enabled and active_key_id else {}),
             }
         except Exception:
             # Revert state from 'restoring' back to 'offloaded' while preserving restore_attempt_token for idempotent retry!

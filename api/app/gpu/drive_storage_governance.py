@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import uuid
@@ -31,6 +32,7 @@ from .model_library import ACTIVE as ACTIVE_MODEL_DOWNLOAD_STATES
 from .model_library import ModelLibrary, external_source
 from .model_sources import ModelError, Sources
 from .native_drive_scope import (
+    assert_drive_account_matches,
     is_canary_drive_subdir,
     native_drive_subdir,
     protected_drive_roots,
@@ -266,10 +268,15 @@ def analyze_model_references(
     drive: DriveStorage | None = None,
     workflow_docs: list[dict[str, Any]] | None = None,
     force_refresh: bool = False,
+    vault: Any = None,
+    reader: Any = None,
 ) -> dict[str, Any]:
     """Compute 3-state model reference status (referenced | unreferenced | unknown).
 
-    Never treats incomplete/failed workflow scans or manual_review nodes as 'unreferenced'.
+    Covers canvas (``comfy``), archived (``archived``), and API/bound (``warmup``) workflows
+    across both plaintext and ``.cgsenc`` v1 encrypted containers.
+    Never treats incomplete/failed/missing-key/corrupt/conflicted workflow scans or manual_review
+    nodes as 'unreferenced'.
     """
     if models is None:
         lib = ModelLibrary(repo, owner_id)
@@ -295,6 +302,9 @@ def analyze_model_references(
     active_refs: dict[str, list[dict[str, Any]]] = {str(m["id"]): [] for m in models if m.get("id")}
     archived_refs: dict[str, list[dict[str, Any]]] = {str(m["id"]): [] for m in models if m.get("id")}
     failed_workflows: list[dict[str, str]] = []
+    missing_key_workflows: list[dict[str, Any]] = []
+    corrupt_workflows: list[dict[str, Any]] = []
+    conflict_workflows: list[dict[str, Any]] = []
     manual_review_workflows: list[str] = []
     scan_truncated = False
     scan_error: str | None = None
@@ -321,6 +331,28 @@ def analyze_model_references(
         for wf in workflow_docs:
             wf_path = str(wf.get("path") or wf.get("id") or "workflow.json")
             wf_source = str(wf.get("source") or "comfy")
+            enc_status = str(wf.get("encryption_status") or "")
+            if wf.get("conflict") or enc_status == "conflict":
+                reason = str(wf.get("conflict_reason") or wf.get("parse_error") or "工作流存在明密文或路径冲突")
+                conflict_workflows.append({"path": wf_path, "source": wf_source, "reason": reason})
+                failed_workflows.append({"path": wf_path, "reason": reason})
+                continue
+            if wf.get("missing_key") or enc_status == "missing_key":
+                kid = wf.get("key_id")
+                reason = str(
+                    wf.get("parse_error")
+                    or (f"缺少加密工作流解密密钥（指纹 {str(kid)[:12]}）" if kid else "缺少加密工作流解密密钥")
+                )
+                missing_key_workflows.append({"path": wf_path, "source": wf_source, "key_id": kid, "reason": reason})
+                failed_workflows.append({"path": wf_path, "reason": reason})
+                continue
+            if wf.get("readable") is False or (
+                wf.get("encrypted") and enc_status not in {"", "ok", "plaintext"}
+            ):
+                reason = str(wf.get("parse_error") or f"加密工作流不可读（{enc_status or 'corrupt'}）")
+                corrupt_workflows.append({"path": wf_path, "source": wf_source, "status": enc_status or "corrupt", "reason": reason})
+                failed_workflows.append({"path": wf_path, "reason": reason})
+                continue
             if wf.get("parse_error"):
                 failed_workflows.append({"path": wf_path, "reason": str(wf["parse_error"])})
                 continue
@@ -347,7 +379,12 @@ def analyze_model_references(
                 if mid in target_map:
                     target_map[mid].append(ref_entry)
     else:
-        from . import native_workspace
+        from . import drive_crypto, native_workspace
+        from .drive_encrypted_reader import (
+            STATUS_MISSING_KEY,
+            EncryptedObjectUnavailableError,
+            EncryptedReaderError,
+        )
 
         resolved_account_id: str | None = None
         if drive is not None:
@@ -380,40 +417,106 @@ def analyze_model_references(
             try:
                 owner_folder = drive_usage._find_owner_folder_readonly(storage, owner_id)
                 resolved_subdir = native_drive_subdir()
+                scope = native_workspace._workspace_vault_scope(owner_id, resolved_account_id, resolved_subdir)
+                vault_sig = native_workspace._vault_cache_signature(
+                    repo, owner_id, resolved_account_id, resolved_subdir
+                )
+                enc_reader = (
+                    reader
+                    if reader is not None
+                    else native_workspace._get_workspace_encrypted_reader(vault=vault)
+                )
                 if owner_folder:
                     children_map, scan_truncated = drive_usage._bulk_list_app_entries(storage)
                     native_comfy = native_workspace._tree_find_child(
                         children_map, owner_folder, resolved_subdir, is_folder=True
                     )
-                    tasks: list[tuple[str, dict[str, Any]]] = []
+                    wdrive = native_workspace._WorkspaceDrive(storage, owner_id, native_subdir=resolved_subdir)
+                    tasks: list[tuple[str, Any]] = []
+                    digest_entries: list[tuple[Any, ...]] = []
                     if native_comfy:
                         nc_id = native_comfy["id"]
-                        user_dir = native_workspace._tree_find_child(children_map, nc_id, "user", is_folder=True)
-                        default_dir = (
-                            native_workspace._tree_find_child(children_map, user_dir["id"], "default", is_folder=True)
-                            if user_dir
-                            else None
-                        )
-                        comfy_wf_dir = (
-                            native_workspace._tree_find_child(children_map, default_dir["id"], "workflows", is_folder=True)
-                            if default_dir
-                            else None
-                        )
-                        archived_dir = native_workspace._tree_find_child(children_map, nc_id, "workflows-archived", is_folder=True)
-                        warmup_dir = native_workspace._tree_find_child(children_map, nc_id, "warmup", is_folder=True)
-                        for meta in native_workspace._tree_walk_json(children_map, comfy_wf_dir["id"] if comfy_wf_dir else None):
-                            tasks.append(("comfy", meta))
-                        for meta in native_workspace._tree_walk_json(children_map, warmup_dir["id"] if warmup_dir else None):
-                            tasks.append(("warmup", meta))
-                        for meta in native_workspace._tree_walk_json(children_map, archived_dir["id"] if archived_dir else None):
-                            tasks.append(("archived", meta))
+                        for src in ("comfy", "archived", "warmup"):
+                            view = native_workspace.build_workflow_logical_view(
+                                wdrive,
+                                scope,
+                                source=src,
+                                nc_fid=nc_id,
+                                children_map=children_map,
+                                reader=enc_reader,
+                                vault=vault,
+                            )
+                            for iso in view.isolated:
+                                iso_status = str(iso.get("encryption_status") or "corrupt")
+                                iso_path = str(iso.get("name") or iso.get("file_id") or "")
+                                iso_kid = iso.get("key_id")
+                                iso_reason = str(iso.get("reason") or f"加密工作流不可读（{iso_status}）")
+                                digest_entries.append(("iso", src, str(iso.get("file_id") or ""), iso_status, str(iso_kid or "")))
+                                if iso_status == STATUS_MISSING_KEY:
+                                    missing_key_workflows.append(
+                                        {"path": iso_path, "source": src, "file_id": iso.get("file_id"), "key_id": iso_kid, "reason": iso_reason}
+                                    )
+                                else:
+                                    corrupt_workflows.append(
+                                        {"path": iso_path, "source": src, "file_id": iso.get("file_id"), "status": iso_status, "reason": iso_reason}
+                                    )
+                                failed_workflows.append({"path": iso_path, "reason": iso_reason})
+                            for res_conf in view.reserved_conflicts:
+                                cpath = str(res_conf.get("reserved_path") or res_conf.get("name") or res_conf.get("file_id") or "")
+                                creason = str(res_conf.get("reason") or "存在受管加密保留目录重名冲突")
+                                digest_entries.append(("res_conf", src, str(res_conf.get("file_id") or ""), cpath))
+                                conflict_workflows.append({"path": cpath, "source": src, "reason": creason})
+                                failed_workflows.append({"path": cpath, "reason": creason})
+                            seen_conflict_paths: set[str] = set()
+                            for entry in view.entries:
+                                digest_entries.append(
+                                    (
+                                        "entry",
+                                        src,
+                                        entry.file_id,
+                                        entry.relpath,
+                                        entry.remote_version,
+                                        int(entry.size_bytes or 0),
+                                        bool(entry.encrypted),
+                                        str(entry.key_id or ""),
+                                        entry.encryption_status,
+                                        bool(entry.conflict),
+                                    )
+                                )
+                                if entry.conflict:
+                                    seen_conflict_paths.add(entry.relpath)
+                                    creason = f"工作流存在明密文或路径冲突（{entry.conflict_reason}）"
+                                    conflict_workflows.append({"path": entry.relpath, "source": src, "reason": creason})
+                                    failed_workflows.append({"path": entry.relpath, "reason": creason})
+                                    continue
+                                if not entry.readable:
+                                    if entry.encryption_status == STATUS_MISSING_KEY:
+                                        reason = (
+                                            f"缺少加密工作流解密密钥（指纹 {entry.key_id[:12]}）"
+                                            if entry.key_id
+                                            else "缺少加密工作流解密密钥"
+                                        )
+                                        missing_key_workflows.append(
+                                            {"path": entry.relpath, "source": src, "file_id": entry.file_id, "key_id": entry.key_id, "reason": reason}
+                                        )
+                                    else:
+                                        reason = f"加密工作流不可读（{entry.encryption_status}）"
+                                        corrupt_workflows.append(
+                                            {"path": entry.relpath, "source": src, "file_id": entry.file_id, "status": entry.encryption_status, "reason": reason}
+                                        )
+                                    failed_workflows.append({"path": entry.relpath, "reason": reason})
+                                    continue
+                                tasks.append((src, entry))
+                            for conf in view.conflicts:
+                                cpath = str(conf.get("path") or "")
+                                if cpath in seen_conflict_paths:
+                                    continue
+                                creason = str(conf.get("reason") or "工作流存在明密文或路径冲突")
+                                digest_entries.append(("conf", src, cpath, creason))
+                                conflict_workflows.append({"path": cpath, "source": src, "reason": creason})
+                                failed_workflows.append({"path": cpath, "reason": creason})
 
-                    wf_digest = digest(
-                        sorted(
-                            (src, str(m.get("id") or ""), str(m.get("modified_at") or ""), int(m.get("size_bytes") or 0))
-                            for src, m in tasks
-                        )
-                    )
+                    wf_digest = digest(sorted(digest_entries))
                     cache_key = (
                         owner_id,
                         str(resolved_account_id or "default"),
@@ -421,45 +524,74 @@ def analyze_model_references(
                         models_digest,
                         training_refs_digest,
                         resolved_subdir,
+                        vault_sig,
                     )
-                    if not force_refresh and not scan_truncated:
+                    if not force_refresh and not scan_truncated and vault is None and reader is None:
                         with _REF_CACHE_LOCK:
                             cached = _REF_CACHE.get(cache_key)
                             if cached is not None:
                                 return cached
 
-                    wdrive = native_workspace._WorkspaceDrive(storage, owner_id)
-
-                    def _inspect_one(pair: tuple[str, dict[str, Any]]):
-                        src, meta = pair
+                    def _inspect_one(pair: tuple[str, Any]):
+                        src, entry = pair
                         try:
-                            doc = wdrive.download_json(
-                                meta["id"],
-                                max_bytes=native_workspace.MAX_WORKFLOW_JSON_BYTES,
-                                known_size=meta.get("size_bytes"),
-                            )
+                            if entry.encrypted:
+                                _, raw_plain = enc_reader.read_decrypted_bytes(
+                                    storage,
+                                    scope,
+                                    entry.remote_meta or entry.file_id,
+                                    max_bytes=native_workspace.MAX_WORKFLOW_JSON_BYTES,
+                                    parent_relpath=entry.parent_relpath or native_workspace._WORKFLOW_ENC_PARENT_RELPATH[src],
+                                    expected_category=entry.category,
+                                    use_cache=True,
+                                )
+                                try:
+                                    doc = json.loads(raw_plain.decode("utf-8"))
+                                except (UnicodeDecodeError, ValueError) as exc:
+                                    raise ValueError("加密工作流 JSON 解析失败") from exc
+                                if not isinstance(doc, dict):
+                                    raise ValueError("加密工作流 JSON 格式无效")
+                            else:
+                                doc = wdrive.download_json(
+                                    entry.file_id,
+                                    max_bytes=native_workspace.MAX_WORKFLOW_JSON_BYTES,
+                                    known_size=entry.size_bytes,
+                                )
                             inspected = model_dependencies.inspect_workflow(doc, models)
                             hits, has_manual = _extract_model_hits_from_inspect(inspected)
-                            return src, meta, hits, has_manual, None
+                            return src, entry, hits, has_manual, None, None, None
+                        except EncryptedObjectUnavailableError as exc:
+                            return src, entry, set(), False, f"加密工作流不可读（{exc.status}）：{exc.reason}", exc.status, exc.key_id
+                        except (EncryptedReaderError, drive_crypto.DriveCryptoError) as exc:
+                            return src, entry, set(), False, f"加密工作流验解失败：{exc}", "corrupt", entry.key_id
                         except APIError as exc:
-                            return src, meta, set(), False, exc.message
+                            return src, entry, set(), False, exc.message, "parse_error", entry.key_id
                         except Exception as exc:
-                            return src, meta, set(), False, str(exc)[:160]
+                            return src, entry, set(), False, str(exc)[:160], "parse_error", entry.key_id
 
                     if tasks:
                         with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(tasks))) as pool:
-                            for src, meta, hits, has_manual, err in pool.map(_inspect_one, tasks):
-                                wf_path = str(meta.get("path") or meta.get("id") or "")
+                            for src, entry, hits, has_manual, err, err_kind, err_kid in pool.map(_inspect_one, tasks):
+                                wf_path = str(entry.relpath or entry.file_id or "")
                                 if err:
+                                    if err_kind == STATUS_MISSING_KEY:
+                                        missing_key_workflows.append(
+                                            {"path": wf_path, "source": src, "file_id": entry.file_id, "key_id": err_kid, "reason": err}
+                                        )
+                                    elif err_kind and err_kind != "parse_error":
+                                        corrupt_workflows.append(
+                                            {"path": wf_path, "source": src, "file_id": entry.file_id, "status": err_kind, "reason": err}
+                                        )
                                     failed_workflows.append({"path": wf_path, "reason": err})
                                     continue
                                 scanned_workflow_count += 1
                                 if has_manual and src != "archived":
                                     manual_review_workflows.append(wf_path)
                                 ref_entry = {
-                                    "workflow_id": str(meta.get("id") or wf_path),
+                                    "workflow_id": str(entry.file_id or wf_path),
                                     "source": src,
                                     "path": wf_path,
+                                    **({"encrypted": True} if entry.encrypted else {}),
                                 }
                                 target_map = archived_refs if src == "archived" else active_refs
                                 for mid in hits:
@@ -475,8 +607,11 @@ def analyze_model_references(
                         scan_error=scan_error,
                         failed_workflows=failed_workflows,
                         manual_review_workflows=manual_review_workflows,
+                        missing_key_workflows=missing_key_workflows,
+                        corrupt_workflows=corrupt_workflows,
+                        conflict_workflows=conflict_workflows,
                     )
-                    if not scan_truncated and not scan_error:
+                    if not scan_truncated and not scan_error and vault is None and reader is None:
                         with _REF_CACHE_LOCK:
                             if len(_REF_CACHE) >= _REF_CACHE_MAX_ENTRIES:
                                 _REF_CACHE.pop(next(iter(_REF_CACHE)))
@@ -497,6 +632,9 @@ def analyze_model_references(
         scan_error=scan_error,
         failed_workflows=failed_workflows,
         manual_review_workflows=manual_review_workflows,
+        missing_key_workflows=missing_key_workflows,
+        corrupt_workflows=corrupt_workflows,
+        conflict_workflows=conflict_workflows,
     )
 
 
@@ -510,18 +648,47 @@ def _build_reference_result(
     scan_error: str | None,
     failed_workflows: list[dict[str, str]],
     manual_review_workflows: list[str],
+    missing_key_workflows: list[dict[str, Any]] | None = None,
+    corrupt_workflows: list[dict[str, Any]] | None = None,
+    conflict_workflows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    missing_list = list(missing_key_workflows or [])
+    corrupt_list = list(corrupt_workflows or [])
+    conflict_list = list(conflict_workflows or [])
+    missing_key_ids = sorted(
+        {
+            str(item["key_id"])
+            for item in missing_list
+            if isinstance(item.get("key_id"), str) and item["key_id"]
+        }
+    )
+
     unknown_reasons: list[str] = []
     if scan_error:
         unknown_reasons.append(scan_error)
     if scan_truncated:
         unknown_reasons.append("Drive 目录扫描达到分页上限，可能存在未遍历工作流")
-    if failed_workflows:
+    if missing_list:
+        kid_hint = (
+            f"（指纹：{', '.join(kid[:12] for kid in missing_key_ids[:3])}）"
+            if missing_key_ids
+            else ""
+        )
+        unknown_reasons.append(f"{len(missing_list)} 个加密工作流缺少解密密钥{kid_hint}")
+    if conflict_list:
+        unknown_reasons.append(f"{len(conflict_list)} 个工作流存在明密文或保留目录冲突")
+    if corrupt_list:
+        unknown_reasons.append(f"{len(corrupt_list)} 个加密工作流损坏或不可读")
+    other_failed_count = max(0, len(failed_workflows) - len(missing_list) - len(conflict_list) - len(corrupt_list))
+    if other_failed_count > 0:
+        unknown_reasons.append(f"{other_failed_count} 个工作流解析失败或超出大小上限")
+    elif failed_workflows and not (missing_list or conflict_list or corrupt_list):
         unknown_reasons.append(f"{len(failed_workflows)} 个工作流解析失败或超出大小上限")
     if manual_review_workflows:
         unknown_reasons.append(f"{len(manual_review_workflows)} 个活跃工作流包含无法自动解析的自定义加载节点")
 
     scan_complete = len(unknown_reasons) == 0
+    reference_analysis_incomplete = not scan_complete
     unknown_reason = "；".join(unknown_reasons) if unknown_reasons else None
 
     by_model: dict[str, dict[str, Any]] = {}
@@ -550,11 +717,17 @@ def _build_reference_result(
 
     return {
         "scan_complete": scan_complete,
+        "reference_analysis_incomplete": reference_analysis_incomplete,
         "unknown_reason": unknown_reason,
+        "incomplete_reasons": unknown_reasons,
         "scanned_workflow_count": scanned_workflow_count,
         "truncated": scan_truncated,
         "failed_workflows": failed_workflows,
         "manual_review_workflows": manual_review_workflows,
+        "missing_key_ids": missing_key_ids,
+        "missing_key_workflows": missing_list,
+        "corrupt_workflows": corrupt_list,
+        "conflict_workflows": conflict_list,
         "by_model": by_model,
     }
 
@@ -712,7 +885,16 @@ def list_models_governance(
             "connected": False,
             "account_id": None,
             "account_alias": None,
-            "reference_scan": {"scan_complete": False, "unknown_reason": "尚未连接 Google Drive"},
+            "reference_scan": {
+                "scan_complete": False,
+                "reference_analysis_incomplete": True,
+                "unknown_reason": "尚未连接 Google Drive",
+                "incomplete_reasons": ["尚未连接 Google Drive"],
+                "missing_key_ids": [],
+                "missing_key_count": 0,
+                "corrupt_count": 0,
+                "conflict_count": 0,
+            },
             "models": [],
             "models_other": [],
             "summary": {
@@ -839,11 +1021,22 @@ def list_models_governance(
         "scanned_at": usage_report.get("scanned_at") or usage_report.get("cached_at"),
         "reference_scan": {
             "scan_complete": bool(ref_analysis.get("scan_complete")),
+            "reference_analysis_incomplete": bool(
+                ref_analysis.get("reference_analysis_incomplete", not ref_analysis.get("scan_complete"))
+            ),
             "unknown_reason": ref_analysis.get("unknown_reason"),
+            "incomplete_reasons": ref_analysis.get("incomplete_reasons") or [],
             "scanned_workflow_count": int(ref_analysis.get("scanned_workflow_count") or 0),
             "truncated": bool(ref_analysis.get("truncated")),
             "failed_workflows": ref_analysis.get("failed_workflows") or [],
             "manual_review_workflows": ref_analysis.get("manual_review_workflows") or [],
+            "missing_key_ids": ref_analysis.get("missing_key_ids") or [],
+            "missing_key_count": len(ref_analysis.get("missing_key_workflows") or []),
+            "corrupt_count": len(ref_analysis.get("corrupt_workflows") or []),
+            "conflict_count": len(ref_analysis.get("conflict_workflows") or []),
+            "missing_key_workflows": ref_analysis.get("missing_key_workflows") or [],
+            "corrupt_workflows": ref_analysis.get("corrupt_workflows") or [],
+            "conflict_workflows": ref_analysis.get("conflict_workflows") or [],
         },
         "models": items,
         "models_other": models_other,
@@ -1086,11 +1279,15 @@ def preview_cleanup(
                 f"Canary 隔离模式（{resolved_subdir}）下生产 models/ 目录严格只读，禁止修改或清理模型文件",
                 403,
             )
+        only_unreferenced = bool(params.get("only_unreferenced") or params.get("unreferenced_only"))
         raw_ids = params.get("model_ids")
-        if not isinstance(raw_ids, list) or not raw_ids:
+        if not only_unreferenced and (not isinstance(raw_ids, list) or not raw_ids):
             raise APIError("VALIDATION_ERROR", "请至少指定一个模型 ID", 422)
-        selected_ids = list(dict.fromkeys(str(i).strip() for i in raw_ids if str(i).strip()))
-        selected_id_set = set(selected_ids)
+        selected_ids = (
+            list(dict.fromkeys(str(i).strip() for i in raw_ids if str(i).strip()))
+            if isinstance(raw_ids, list)
+            else []
+        )
 
         report = drive_usage.collect_drive_usage(
             repo,
@@ -1116,10 +1313,29 @@ def preview_cleanup(
                 models=all_models,
                 drive=drive,
             )
+            ref_incomplete = bool(
+                ref_analysis.get("reference_analysis_incomplete", not ref_analysis.get("scan_complete"))
+            )
+            if only_unreferenced and ref_incomplete:
+                reason_text = ref_analysis.get("unknown_reason") or "存在缺钥、损坏、冲突或未完成索引的工作流"
+                raise APIError(
+                    "REFERENCE_ANALYSIS_INCOMPLETE",
+                    f"工作流引用分析不完整（{reason_text}），已阻断基于「未引用」的模型自动清理",
+                    409,
+                )
             ref_by_model = ref_analysis.get("by_model") or {}
             from .accounts import AccountService
 
             default_acct = AccountService.default_account_id(owner_id)
+            if only_unreferenced and not selected_ids:
+                selected_ids = [
+                    str(m["id"])
+                    for m in all_models
+                    if m.get("drive_file_id")
+                    and (not resolved_account_id or str(m.get("drive_account_id") or default_acct or "") == str(resolved_account_id))
+                    and (ref_by_model.get(str(m["id"])) or {}).get("reference_state") == "unreferenced"
+                ]
+            selected_id_set = set(selected_ids)
 
             blocked_details: list[dict[str, str]] = []
             for mid in selected_ids:
@@ -1138,6 +1354,12 @@ def preview_cleanup(
                     protected_skipped_count += 1
                     blocked_details.append({"id": mid, "reason": "模型存在活跃下载/校验任务"})
                     continue
+                if only_unreferenced:
+                    ref_info = ref_by_model.get(mid) or {}
+                    if ref_info.get("reference_state") != "unreferenced":
+                        protected_skipped_count += 1
+                        blocked_details.append({"id": mid, "reason": "模型并非确认无引用状态，已保护跳过"})
+                        continue
                 if action == "models_offload_remote":
                     ok_elig, reason = evaluate_model_offload_eligibility(
                         row,
@@ -1173,6 +1395,15 @@ def preview_cleanup(
                     if ref_info.get("reference_state") == "referenced" and not confirm_references:
                         protected_skipped_count += 1
                         blocked_details.append({"id": mid, "reason": f"被 {ref_info.get('reference_count', 1)} 个活跃工作流引用，需确认忽略引用"})
+                        continue
+                    if ref_info.get("reference_state") == "unknown" and ref_incomplete and not confirm_references:
+                        protected_skipped_count += 1
+                        blocked_details.append(
+                            {
+                                "id": mid,
+                                "reason": f"工作流引用分析不完整（{ref_info.get('reference_unknown_reason') or ref_analysis.get('unknown_reason') or '存在不可读工作流'}），无法确认模型未被引用，已阻断自动清理",
+                            }
+                        )
                         continue
 
                 size = int(row.get("size") or row.get("expected_size") or 0)
@@ -1628,6 +1859,7 @@ def _execute_single_item(
             repo,
             account_id=account_id,
         )
+        assert_drive_account_matches(storage, account_id)
         if action in {"trash_empty", "trash_delete", "trash_restore"}:
             # Re-verify live Drive metadata before touching any trash item!
             state, meta = _probe_drive_file_state(storage, drive_file_id, owner_folder_id=owner_folder_id)

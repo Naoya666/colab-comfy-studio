@@ -139,6 +139,108 @@ def _boundary_error(message: str) -> Exception:
         return PermissionError(message)
 
 
+def _scope_mismatch_error(message: str) -> Exception:
+    try:
+        from app.common import APIError
+
+        return APIError("DRIVE_SCOPE_MISMATCH", message, 403)
+    except Exception:
+        return PermissionError(message)
+
+
+def normalize_drive_account_scope(account_id: str | None) -> str:
+    """Normalize an optional Drive account identifier to a canonical scope string."""
+    if isinstance(account_id, str) and account_id.strip():
+        return account_id.strip()
+    return "default"
+
+
+def assert_drive_account_matches(
+    storage: Any,
+    expected_account_id: str | None,
+) -> None:
+    """Fail-closed check ensuring ``storage`` is bound to ``expected_account_id``."""
+    if expected_account_id is None:
+        return
+    actual = normalize_drive_account_scope(getattr(storage, "account_id", None))
+    expected = normalize_drive_account_scope(expected_account_id)
+    if actual != expected:
+        raise _scope_mismatch_error(
+            f"拒绝跨账号访问 Google Drive：当前存储绑定账号（{actual}）与目标作用域账号（{expected}）不匹配"
+        )
+
+
+def verify_drive_object_scope(
+    storage: Any,
+    *,
+    item_id: str,
+    expected_account_id: str | None = None,
+    expected_ancestor_id: str | None = None,
+    expected_prefix: tuple[str, ...] | list[str] | None = None,
+    max_depth: int = 16,
+    allow_trashed: bool = False,
+    require_folder_ancestors: bool = True,
+) -> tuple[bool, list[str]]:
+    """Verify both Drive account binding and parent chain (+ optional relative prefix) for ``item_id``.
+
+    Fails closed (returns ``(False, [])``) on account mismatch, missing ancestor, broken/ambiguous
+    parent chain, trashed object (unless allowed), or prefix mismatch.
+    """
+    if expected_account_id is not None:
+        actual = normalize_drive_account_scope(getattr(storage, "account_id", None))
+        expected = normalize_drive_account_scope(expected_account_id)
+        if actual != expected:
+            return False, []
+    if not expected_ancestor_id or not item_id:
+        return False, []
+    ok, segments = verify_drive_id_under_folder(
+        storage,
+        item_id,
+        expected_ancestor_id,
+        max_depth=max_depth,
+        allow_trashed=allow_trashed,
+        require_folder_ancestors=require_folder_ancestors,
+    )
+    if not ok:
+        return False, []
+    if expected_prefix:
+        prefix = [str(seg) for seg in expected_prefix if str(seg)]
+        if len(segments) < len(prefix) or segments[: len(prefix)] != prefix:
+            return False, []
+    return True, segments
+
+
+def assert_drive_object_in_scope(
+    storage: Any,
+    *,
+    item_id: str,
+    expected_account_id: str | None = None,
+    expected_ancestor_id: str | None = None,
+    expected_prefix: tuple[str, ...] | list[str] | None = None,
+    max_depth: int = 16,
+    allow_trashed: bool = False,
+    require_folder_ancestors: bool = True,
+) -> list[str]:
+    """Assert ``item_id`` matches account binding and resides under ``expected_ancestor_id`` (+ prefix)."""
+    assert_drive_account_matches(storage, expected_account_id)
+    ok, segments = verify_drive_object_scope(
+        storage,
+        item_id=item_id,
+        expected_account_id=expected_account_id,
+        expected_ancestor_id=expected_ancestor_id,
+        expected_prefix=expected_prefix,
+        max_depth=max_depth,
+        allow_trashed=allow_trashed,
+        require_folder_ancestors=require_folder_ancestors,
+    )
+    if not ok:
+        prefix_hint = "/".join(str(seg) for seg in (expected_prefix or ()))
+        if prefix_hint:
+            raise _boundary_error(f"拒绝越界操作：目标 {item_id} 不在受管路径 {prefix_hint}/ 内")
+        raise _boundary_error(f"拒绝越界操作：无法验证目标 {item_id} 属于当前账号受管目录")
+    return segments
+
+
 def assert_drive_write_in_native_subdir(
     storage: Any,
     *,

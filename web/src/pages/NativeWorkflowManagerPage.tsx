@@ -5,10 +5,12 @@ import {
   ChevronRight,
   Cloud,
   FolderOpen,
+  KeyRound,
   LayoutGrid,
   Link2,
   List,
   Loader2,
+  Lock,
   MoreHorizontal,
   Puzzle,
   RefreshCw,
@@ -20,6 +22,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { describeEncryptionBadge } from '../lib/drive-encryption-api';
 import { apiMessage, backfillNativeOutputAttributions } from '../lib/gpu-api';
 import {
   formatRelativePreparedAt,
@@ -586,6 +589,7 @@ export function NativeWorkflowManagerPage({
     const isRowBusy = busyKey === `fav:${prefKey}` || busyKey === `hide:${prefKey}` || busyKey === `act:${wf.id}`;
     const isRunnable = wf.source === 'warmup' || Boolean(wf.bound_api_exists) || Boolean(wf.api_runnable);
     const canBind = wf.source === 'comfy' && adminRole;
+    const encBadge = describeEncryptionBadge(wf);
 
     return (
       <article
@@ -713,6 +717,22 @@ export function NativeWorkflowManagerPage({
                 )}
                 {wf.hidden && (
                   <span className={orgStyles.miniBadge} data-tone="hidden">已隐藏</span>
+                )}
+                {encBadge && (
+                  <span
+                    className={orgStyles.miniBadge}
+                    data-tone={encBadge.tone}
+                    title={encBadge.title}
+                  >
+                    {encBadge.kind === 'missing_key' ? (
+                      <KeyRound size={10} aria-hidden />
+                    ) : encBadge.kind === 'encrypted' ? (
+                      <Lock size={10} aria-hidden />
+                    ) : (
+                      <AlertTriangle size={10} aria-hidden />
+                    )}
+                    {encBadge.label}
+                  </span>
                 )}
                 <span className={orgStyles.miniBadge}>{wf.node_count} 节点</span>
                 {wf.plugins.length > 0 && (
@@ -1115,6 +1135,53 @@ export function NativeWorkflowManagerPage({
         </div>
 
         {error && <p className="status error" role="alert" style={{ marginTop: 12 }}>{error}</p>}
+
+        {(() => {
+          const encSummary = overview?.workflows?.encryption_summary;
+          if (!encSummary) return null;
+          const hasIssues =
+            encSummary.missing_key_count > 0
+            || encSummary.corrupt_count > 0
+            || encSummary.conflict_count > 0
+            || encSummary.reserved_conflict_count > 0
+            || encSummary.isolated_count > 0;
+          if (!hasIssues) return null;
+          const parts: string[] = [];
+          if (encSummary.missing_key_count > 0) {
+            const kids = (encSummary.missing_key_ids || []).map((k) => k.slice(0, 12)).join(', ');
+            parts.push(`${encSummary.missing_key_count} 个加密工作流缺钥${kids ? `（指纹：${kids}）` : ''}`);
+          }
+          if (encSummary.corrupt_count > 0) {
+            parts.push(`${encSummary.corrupt_count} 个加密工作流损坏或不兼容`);
+          }
+          if (encSummary.conflict_count > 0) {
+            parts.push(`${encSummary.conflict_count} 个工作流存在明密文冲突`);
+          }
+          if (encSummary.reserved_conflict_count > 0) {
+            parts.push(`${encSummary.reserved_conflict_count} 个保留目录重名冲突`);
+          }
+          const isolatedList = overview?.workflows?.isolated || [];
+          return (
+            <div className="status warn" role="status" style={{ marginTop: 12, display: 'grid', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <AlertTriangle size={15} aria-hidden />
+                <strong>检测到受保护工作流异常（已隔离）：{parts.join('；')}</strong>
+              </div>
+              {isolatedList.length > 0 && (
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12 }}>
+                  {isolatedList.slice(0, 5).map((iso) => (
+                    <li key={iso.file_id}>
+                      <code>{iso.name || iso.file_id}</code>（{iso.encryption_status}
+                      {iso.key_id ? ` · 指纹 ${iso.key_id.slice(0, 12)}` : ''}
+                      {iso.reason ? ` · ${iso.reason}` : ''}）
+                    </li>
+                  ))}
+                  {isolatedList.length > 5 && <li>… 共 {isolatedList.length} 个已隔离加密对象</li>}
+                </ul>
+              )}
+            </div>
+          );
+        })()}
 
         {!loading && overview && !driveConnected && (
           <div className="status" style={{ marginTop: 12 }}>

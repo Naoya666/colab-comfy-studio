@@ -5,6 +5,7 @@ import {
   Cloud,
   CloudUpload,
   Copy,
+  Lock,
   Trash2,
   X,
 } from 'lucide-react';
@@ -22,6 +23,7 @@ import {
   type ImgBedUploadMode,
   type NativeOutputAsset,
 } from '../lib/gpu-api';
+import { requiresImgBedPlaintextExportConfirmation } from '../lib/drive-encryption-api';
 import { isStrippableImageMime } from '../lib/download-prefs';
 import {
   formatImgBedFullPath,
@@ -66,6 +68,7 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
   const [subFolder, setSubFolder] = useState('');
 
   const [confirmDataLoss, setConfirmDataLoss] = useState(false);
+  const [confirmPlaintextExport, setConfirmPlaintextExport] = useState(false);
   const [forceUnlink, setForceUnlink] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -81,10 +84,11 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
 
     for (const a of assets) {
       const offloaded = !isNative && Boolean((a as GalleryAsset).local_offloaded);
+      const unreadableEncrypted = isNative && Boolean((a as NativeOutputAsset).encrypted) && (a as NativeOutputAsset).readable === false;
       if (a.imgbed?.remote_id) {
         alreadyUploaded.push(a);
         if (offloaded) offloadedUploaded.push(a as GalleryAsset);
-      } else if (!a.mime.startsWith('image/') || offloaded) {
+      } else if (!a.mime.startsWith('image/') || offloaded || unreadableEncrypted) {
         nonUploadable.push(a);
       } else {
         uploadable.push(a);
@@ -93,6 +97,9 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
     const hasDriveSubfolders = isNative
       && uploadable.some((a) => Boolean((a as NativeOutputAsset).subfolder));
     const hasStrippable = uploadable.some((a) => isStrippableImageMime(a.mime));
+    const plaintextExportCheck = isNative
+      ? requiresImgBedPlaintextExportConfirmation(uploadable as NativeOutputAsset[])
+      : { required: false, encryptedCount: 0 };
     return {
       uploadable,
       alreadyUploaded,
@@ -100,6 +107,8 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
       offloadedUploaded,
       hasDriveSubfolders,
       hasStrippable,
+      encryptedUploadableCount: plaintextExportCheck.encryptedCount,
+      requiresPlaintextExportConfirm: plaintextExportCheck.required,
     };
   }, [assets, isNative]);
 
@@ -111,6 +120,7 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
     setUploadResult(null);
     setDeleteResult(null);
     setConfirmDataLoss(false);
+    setConfirmPlaintextExport(false);
     setForceUnlink(false);
     setUploadMode('original');
 
@@ -149,6 +159,10 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
 
   async function handleBatchUpload() {
     if (busy || !stats.uploadable.length) return;
+    if (stats.requiresPlaintextExportConfirm && !confirmPlaintextExport) {
+      setError('所选作品包含客户端加密文件，请先勾选明文外发二次确认后再上传外部图床。');
+      return;
+    }
     setBusy(true);
     setError('');
     try {
@@ -159,6 +173,7 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
           mode: uploadMode,
           folder_mode: nativeFolderMode,
           sub_folder: nativeFolderMode === 'custom' ? subFolder.trim() : undefined,
+          ...(stats.requiresPlaintextExportConfirm ? { confirm_plaintext_export: true } : {}),
         });
         setUploadResult(res);
         if (res.assets.length > 0) props.onAssetsUpdated(res.assets);
@@ -448,6 +463,27 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
                 </>
               )}
 
+              {stats.requiresPlaintextExportConfirm && (
+                <div className={styles.inlinePanel} role="note" style={{ borderColor: 'var(--warn, #d97706)' }}>
+                  <strong className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--warn, #d97706)' }}>
+                    <Lock size={14} aria-hidden />
+                    包含 {stats.encryptedUploadableCount} 件客户端加密作品 · 明文外发二次确认
+                  </strong>
+                  <p className="muted small" style={{ margin: '4px 0 6px' }}>
+                    上传外部图床将在 VPS 解密这些加密作品并以明文图片外发至第三方图床；加密作品禁止自动 offload 释放 Drive 密文原件。
+                  </p>
+                  <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={confirmPlaintextExport}
+                      disabled={busy}
+                      onChange={(e) => setConfirmPlaintextExport(e.target.checked)}
+                    />
+                    <span>我已知晓并确认将上述加密作品解密后以明文外发至外部图床</span>
+                  </label>
+                </div>
+              )}
+
               {error && <p className="status error" role="alert">{error}</p>}
 
               <div className="actions">
@@ -457,7 +493,12 @@ export function ImgBedBatchModal(props: ImgBedBatchModalProps) {
                 <button
                   type="button"
                   className="button"
-                  disabled={busy || !config?.configured || stats.uploadable.length === 0}
+                  disabled={
+                    busy
+                    || !config?.configured
+                    || stats.uploadable.length === 0
+                    || (stats.requiresPlaintextExportConfirm && !confirmPlaintextExport)
+                  }
                   onClick={() => void handleBatchUpload()}
                 >
                   <CloudUpload size={15} aria-hidden />

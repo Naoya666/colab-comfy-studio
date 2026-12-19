@@ -19,6 +19,7 @@ import {
   type ImageDownloadMode,
 } from '../lib/download-prefs';
 import type { ImageActionMode } from '../lib/reference-action-prefs';
+import { describeEncryptionBadge } from '../lib/drive-encryption-api';
 import { formatImgBedFullPath } from '../lib/imgbed';
 import { formatInstanceTime } from '../lib/instance-time';
 import { paramRows, promptCompositionRows } from '../lib/job-detail-copy';
@@ -1240,6 +1241,19 @@ export function GalleryViewer({
               <dt>文件大小</dt><dd>{bytesLabel(item.asset.size)}</dd>
               {item.asset.modified_at && <><dt>修改时间</dt><dd>{formatInstanceTime(item.asset.modified_at)}</dd></>}
               {item.asset.account_alias && <><dt>Drive 账号</dt><dd>{item.asset.account_alias}</dd></>}
+              {(() => {
+                const badge = describeEncryptionBadge(item.asset);
+                if (!badge) return null;
+                return (
+                  <>
+                    <dt>加密状态</dt>
+                    <dd title={badge.title}>
+                      {badge.label}
+                      {badge.keyId ? <> · <code>{badge.keyId.slice(0, 12)}</code></> : null}
+                    </dd>
+                  </>
+                );
+              })()}
               {nativeImgBed && (
                 <>
                   <dt>图床状态</dt>
@@ -1410,7 +1424,7 @@ export function GalleryViewer({
                 {restoringDrive ? '拉回中…' : '拉回 Google Drive'}
               </button>
             )}
-            {isImage && !nativeOffloaded && nativeImgBed?.remote_id && (
+            {isImage && !nativeOffloaded && nativeImgBed?.remote_id && !item.asset.encrypted && (
               <button
                 className="button secondary small"
                 type="button"

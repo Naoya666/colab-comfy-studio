@@ -8,8 +8,10 @@ import {
   Eye,
   EyeOff,
   FileSearch,
+  KeyRound,
   Link2,
   Loader2,
+  Lock,
   Network,
   Pencil,
   Puzzle,
@@ -20,6 +22,7 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react';
+import { describeEncryptionBadge } from '../lib/drive-encryption-api';
 import { isCoveredByOtherModal } from '../lib/clipboard-paste';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { formatRelativePreparedAt } from '../lib/native-model-prep';
@@ -218,6 +221,26 @@ export function NativeWorkflowDetailDrawer({
               {workflow.hidden && (
                 <span className={orgStyles.miniBadge} data-tone="hidden">已隐藏</span>
               )}
+              {(() => {
+                const encBadge = describeEncryptionBadge(workflow);
+                if (!encBadge) return null;
+                return (
+                  <span
+                    className={orgStyles.miniBadge}
+                    data-tone={encBadge.tone}
+                    title={encBadge.title}
+                  >
+                    {encBadge.kind === 'missing_key' ? (
+                      <KeyRound size={10} aria-hidden />
+                    ) : encBadge.kind === 'encrypted' ? (
+                      <Lock size={10} aria-hidden />
+                    ) : (
+                      <AlertTriangle size={10} aria-hidden />
+                    )}
+                    {encBadge.label}
+                  </span>
+                );
+              })()}
             </div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>

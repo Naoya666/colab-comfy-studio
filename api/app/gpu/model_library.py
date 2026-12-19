@@ -128,6 +128,14 @@ class ModelLibrary:
                 session_count = train_repo.count_active_fizgig_sessions(self.owner)
                 if session_count > 0:
                     raise ModelError(f"已有 {session_count} 个活跃的原生 Fizgig 会话绑定当前 Drive，不能直接切换存储账号")
+                from .account_lifecycle import _find_active_drive_encryption_protections
+
+                old_acct = old.get("account_id") or AccountService.default_account_id(self.owner)
+                if old_acct:
+                    with self.repo.store.db_lock(), self.repo.store.Session() as session:
+                        enc_subdirs, enc_jobs = _find_active_drive_encryption_protections(session, self.owner, old_acct)
+                    if enc_subdirs or enc_jobs:
+                        raise ModelError("当前 Drive 账号已启用客户端加密或存在进行中的加密迁移任务，不能直接切换存储账号")
         ident = hashlib.sha256(f"model-storage:{self.owner}".encode()).hexdigest()
         data = {"kind": "model_library_storage", "account_id": resolved}
         if old.get("id"):

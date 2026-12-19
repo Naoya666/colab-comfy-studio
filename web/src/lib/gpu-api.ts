@@ -2252,6 +2252,12 @@ export interface NativeOutputAsset {
   storage_state?: 'on_drive' | 'drive_offloaded';
   offloaded_at?: string | null;
   offload_upload_mode?: 'original' | 'stripped' | null;
+  encrypted?: boolean;
+  readable?: boolean;
+  encrypted_status?: string;
+  key_id?: string | null;
+  encrypted_error?: string | null;
+  encrypted_error_code?: string | null;
 }
 
 export interface NativeOutputsPage {
@@ -2353,6 +2359,12 @@ export interface NativeOutputBackfillResult {
   storage_state?: 'on_drive' | 'drive_offloaded';
   offloaded_at?: string | null;
   offload_upload_mode?: 'original' | 'stripped' | null;
+  encrypted?: boolean;
+  readable?: boolean;
+  encrypted_status?: string;
+  key_id?: string | null;
+  encrypted_error?: string | null;
+  encrypted_error_code?: string | null;
 }
 
 export const backfillNativeOutputAttributions = (body: {
@@ -2893,7 +2905,7 @@ export const batchDeleteAssetsFromImgBed = (body: {
 
 export const uploadNativeOutputToImgBed = (
   fileId: string,
-  body: { mode: ImgBedUploadMode; sub_folder: string },
+  body: { mode: ImgBedUploadMode; sub_folder: string; confirm_plaintext_export?: boolean },
 ) =>
   apiFetch<{ asset: NativeOutputAsset }>(
     `/api/gpu/native/outputs/${encodeURIComponent(fileId)}/imgbed/upload`,
@@ -2930,6 +2942,7 @@ export const batchUploadNativeOutputsToImgBed = (body: {
   mode: ImgBedUploadMode;
   folder_mode: 'custom' | 'by_subfolder';
   sub_folder?: string;
+  confirm_plaintext_export?: boolean;
 }) =>
   apiFetch<ImgBedBatchUploadResponse<NativeOutputAsset>>(
     '/api/gpu/native/outputs/batch-imgbed-upload',

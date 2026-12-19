@@ -500,9 +500,16 @@ def _upload_single_native_output_sync(
     mode: str,
     sub_folder: str,
     drive_token: str | None = None,
+    confirm_plaintext_export: bool = False,
 ) -> dict[str, Any]:
     file_id = str(item["id"])
     native_outputs.assert_readable_output_item(item)
+    if item.get("encrypted") and confirm_plaintext_export is not True:
+        raise APIError(
+            "PLAINTEXT_EXPORT_CONFIRMATION_REQUIRED",
+            "该作品在 Google Drive 中为客户端加密存储；上传到外部图床将解密并以明文形式外发，请完成独立明文外发二次确认（confirm_plaintext_export=true）后重试",
+            409,
+        )
     with asset_mutation_lock(owner_id, f"native:{file_id}"):
         if native_outputs.get_native_output_imgbed(st, owner_id, file_id):
             raise APIError("IMGBED_ALREADY_UPLOADED", "该图片已上传到图床", 409)
@@ -590,6 +597,10 @@ async def batch_upload_native_outputs_to_imgbed(
     if folder_mode not in {"custom", "by_subfolder"}:
         raise APIError("VALIDATION_ERROR", "folder_mode 必须为 custom 或 by_subfolder", 422)
     custom_sub = str(body.get("sub_folder") if body.get("sub_folder") is not None else "")
+    raw_confirm_export = body.get("confirm_plaintext_export", False)
+    if not isinstance(raw_confirm_export, bool):
+        raise APIError("VALIDATION_ERROR", "confirm_plaintext_export 必须为布尔值", 422)
+    confirm_plaintext_export = raw_confirm_export
     unique_ids = _validate_native_batch_imgbed_ids(body.get("file_ids"))
 
     def _run():
@@ -635,6 +646,13 @@ async def batch_upload_native_outputs_to_imgbed(
                     )
                     actionable.append((idx, item, sub))
 
+                if any(entry_item.get("encrypted") for _, entry_item, _ in actionable) and not confirm_plaintext_export:
+                    raise APIError(
+                        "PLAINTEXT_EXPORT_CONFIRMATION_REQUIRED",
+                        "所选作品包含客户端加密文件；上传到外部图床将解密并以明文形式外发，请完成独立明文外发二次确认（confirm_plaintext_export=true）后重试",
+                        409,
+                    )
+
                 updated_assets: list[dict[str, Any]] = []
                 drive_token = storage.google.access_token("drive") if actionable else None
 
@@ -652,6 +670,7 @@ async def batch_upload_native_outputs_to_imgbed(
                             mode=mode,
                             sub_folder=sub,
                             drive_token=drive_token,
+                            confirm_plaintext_export=confirm_plaintext_export,
                         )
                         ib = updated.get("imgbed") or {}
                         return idx, {
@@ -1487,6 +1506,10 @@ async def upload_native_output_to_imgbed(
         raise APIError("VALIDATION_ERROR", "请求体格式无效", 422)
     mode = imgbed_routes._validate_upload_mode(body.get("mode", "original"))
     explicit_sub = body.get("sub_folder")
+    raw_confirm_export = body.get("confirm_plaintext_export", False)
+    if not isinstance(raw_confirm_export, bool):
+        raise APIError("VALIDATION_ERROR", "confirm_plaintext_export 必须为布尔值", 422)
+    confirm_plaintext_export = raw_confirm_export
 
     def _run():
         item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], file_id)
@@ -1506,6 +1529,7 @@ async def upload_native_output_to_imgbed(
                     client,
                     mode=mode,
                     sub_folder=sub_folder,
+                    confirm_plaintext_export=confirm_plaintext_export,
                 )
         finally:
             if owns and storage._owns_client:

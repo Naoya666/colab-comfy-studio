@@ -6,7 +6,7 @@ import time
 
 from sqlalchemy import func, select
 
-from app.db import SettingRow, utc_isoformat, utcnow
+from app.db import DriveEncryptionJobRow, SettingRow, utc_isoformat, utcnow
 from app.errors import APIError
 
 from .account_health import (
@@ -45,6 +45,57 @@ from .train_repository import (
 
 _COMPUTE_BINDINGS = {"native_api", "model_transfer"}
 _COPY_FIELDS = {"drive_account_id", "allow_allocation", "workflows"}
+_ACTIVE_ENCRYPTION_JOB_STATES = ("queued", "running", "paused")
+
+
+def _encryption_account_matches(owner: str, account_id: str, candidate: str | None) -> bool:
+    cand = str(candidate or "").strip()
+    if not cand:
+        return False
+    if cand == account_id:
+        return True
+    return cand == "default" and account_id == AccountService.default_account_id(owner)
+
+
+def _find_active_drive_encryption_protections(
+    session,
+    owner: str,
+    account_id: str,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Return ``(enabled_subdirs, active_migration_jobs)`` protecting ``account_id``."""
+    enabled_subdirs: list[str] = []
+    seen_subdirs: set[str] = set()
+    for srow in session.scalars(select(SettingRow).where(SettingRow.owner_id == owner)).all():
+        sdata = srow.data if isinstance(srow.data, dict) else None
+        if not sdata or sdata.get("kind") != "drive_encryption_config":
+            continue
+        if sdata.get("enabled") is not True:
+            continue
+        scope_obj = sdata.get("scope") if isinstance(sdata.get("scope"), dict) else {}
+        if not _encryption_account_matches(owner, account_id, scope_obj.get("drive_account_id")):
+            continue
+        subdir = str(scope_obj.get("native_drive_subdir") or "native-comfy")
+        if subdir not in seen_subdirs:
+            seen_subdirs.add(subdir)
+            enabled_subdirs.append(subdir)
+
+    active_jobs: list[dict[str, str]] = []
+    for jrow in session.scalars(
+        select(DriveEncryptionJobRow).where(
+            DriveEncryptionJobRow.owner_id == owner,
+            DriveEncryptionJobRow.state.in_(_ACTIVE_ENCRYPTION_JOB_STATES),
+        )
+    ).all():
+        if _encryption_account_matches(owner, account_id, jrow.account_id):
+            active_jobs.append(
+                {
+                    "id": str(jrow.id),
+                    "direction": str(jrow.direction),
+                    "state": str(jrow.state),
+                    "subdir": str(jrow.subdir),
+                }
+            )
+    return enabled_subdirs, active_jobs
 
 
 def _owned(session, model, owner, ident):
@@ -217,6 +268,25 @@ def _inventory(session, owner, account_id, accounts):
             "blocking": True,
             "block_reason": f"此算力账号仍有 {'、'.join(parts)} 正在运行或排队，请先停止后再归档",
         })
+    enc_subdirs, enc_jobs = _find_active_drive_encryption_protections(session, owner, account_id)
+    if enc_subdirs or enc_jobs:
+        enc_reasons: list[str] = []
+        if enc_subdirs:
+            enc_reasons.append(f"已启用 Google Drive 客户端加密（目录：{'、'.join(enc_subdirs)}）")
+        if enc_jobs:
+            enc_reasons.append(f"存在 {len(enc_jobs)} 个进行中或暂停中的加密迁移任务")
+        bindings.append({
+            "kind": "drive_encryption",
+            "label": "Google Drive 客户端加密保护",
+            "storage": "settings",
+            "record_id": enc_jobs[0]["id"] if enc_jobs else f"drive-encryption:{account_id}",
+            "purpose": "drive",
+            "encryption_enabled_subdirs": enc_subdirs,
+            "active_migration_jobs": enc_jobs,
+            "supports_auto_pool": False,
+            "blocking": True,
+            "block_reason": f"该 Drive 账号{'且'.join(enc_reasons)}，请先完成或取消迁移任务并关闭客户端加密后再归档、断开或切换账号",
+        })
     dependents = [
         {"account_id": row.id, "alias": (row.data or {}).get("alias") or row.id}
         for row in accounts.values()
@@ -258,7 +328,35 @@ def protect_library_storage(service, account_id):
     _check_library(bindings(service, account_id))
 
 
+def protect_encryption_account_mutation(service, account_id: str) -> None:
+    """Block disabling, delegating, or switching away from a Drive account with active encryption/migration."""
+    if not hasattr(service.repo, "store") or not account_id:
+        return
+    repo, owner = service.repo, service.owner_id
+    with repo.store.db_lock(), repo.store.Session() as session:
+        enc_subdirs, enc_jobs = _find_active_drive_encryption_protections(session, owner, account_id)
+    if enc_subdirs or enc_jobs:
+        parts: list[str] = []
+        if enc_subdirs:
+            parts.append(f"已启用 Google Drive 客户端加密（目录：{'、'.join(enc_subdirs)}）")
+        if enc_jobs:
+            parts.append(f"存在 {len(enc_jobs)} 个进行中或暂停中的加密迁移任务")
+        raise APIError(
+            "DRIVE_ENCRYPTION_ACCOUNT_IN_USE",
+            f"该 Drive 账号{'且'.join(parts)}，请先完成或取消迁移任务并关闭客户端加密后再修改或切换 Drive 账号",
+            409,
+        )
+
+
+def _check_drive_encryption(inventory):
+    for item in inventory["bindings"]:
+        if item["kind"] == "drive_encryption" and item.get("blocking"):
+            reason = item.get("block_reason") or "该 Drive 账号存在活动客户端加密配置或迁移任务，禁止静默归档或切换"
+            raise APIError("DRIVE_ENCRYPTION_ACCOUNT_IN_USE", reason, 409)
+
+
 def _check_library(inventory):
+    _check_drive_encryption(inventory)
     for item in inventory["bindings"]:
         if item["kind"] in {"model_library_storage", "train_datasets", "train_runs", "fizgig_sessions"} and item.get("blocking"):
             reason = item.get("block_reason") or "模型库已有模型索引，请先迁移文件与索引"
@@ -358,6 +456,8 @@ def _validate_body(action, body):
 def _replace_in_tx(session, repo, owner, source, target, inventory, records, accounts, credentials, body):
     kinds = set(body.get("migrate_kinds", []))
     copy = body.get("copy_account_settings", {})
+    if kinds & {"model_library_storage", "drive_dependents"}:
+        _check_drive_encryption(inventory)
     if "model_library_storage" in kinds:
         _check_library(inventory)
     if target:

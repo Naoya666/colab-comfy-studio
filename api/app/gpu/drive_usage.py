@@ -186,9 +186,15 @@ def _classify_path(
         if sub in {"plugins", "custom_nodes"}:
             return "native_plugins"
         if sub == "output":
+            # Covers both plaintext output/ and encrypted output/_enc/YYYY-MM/<uuid>.cgsenc
             return "native_outputs"
         if sub == "input":
+            # Covers both plaintext input/ and encrypted input/_enc/<uuid>.cgsenc
             return "native_input"
+        if sub in {"user", "warmup", "workflows-archived", "_enc", "_enc_workflows"}:
+            # Covers user/default/workflows/, user/_enc_workflows/, user/_enc/,
+            # warmup/_enc/, workflows-archived/_enc/, and managed workspace roots
+            return "native_workspace"
         return "native_workspace"
     if top == "datasets":
         return "train_datasets"
@@ -714,6 +720,35 @@ def _collect_historical_studio_ids(repo, owner_id: str, indexed_model_ids: set[s
                     known.add(fid)
         except Exception:
             pass
+    if hasattr(store, "Session") and hasattr(store, "db_lock"):
+        try:
+            from sqlalchemy import select
+
+            from app.db import DriveEncryptionItemRow, DriveEncryptionJobRow, DriveWorkspaceEntryRow
+
+            with store.db_lock(), store.Session() as session:
+                for ws_row in session.scalars(
+                    select(DriveWorkspaceEntryRow).where(DriveWorkspaceEntryRow.owner_id == owner_id)
+                ).all():
+                    if ws_row.file_id:
+                        known.add(str(ws_row.file_id))
+                    if ws_row.supersedes_file_id:
+                        known.add(str(ws_row.supersedes_file_id))
+                job_ids = list(
+                    session.scalars(
+                        select(DriveEncryptionJobRow.id).where(DriveEncryptionJobRow.owner_id == owner_id)
+                    ).all()
+                )
+                if job_ids:
+                    for item_row in session.scalars(
+                        select(DriveEncryptionItemRow).where(DriveEncryptionItemRow.job_id.in_(job_ids))
+                    ).all():
+                        if item_row.old_file_id:
+                            known.add(str(item_row.old_file_id))
+                        if item_row.new_file_id:
+                            known.add(str(item_row.new_file_id))
+        except Exception:
+            pass
     return known
 
 
@@ -1103,13 +1138,22 @@ def collect_drive_usage(
                     seen_files.add(fid)
                     size, quota_bytes = _item_bytes(item)
                     rel_parts = (*prefix, name)
-                    bucket = _classify_path(rel_parts, fid, indexed_ids)
+                    bucket = _classify_path(rel_parts, fid, indexed_ids, native_subdir=resolved_subdir)
                     totals[bucket]["bytes"] += size
                     totals[bucket]["quota_bytes"] += quota_bytes
                     totals[bucket]["count"] += 1
 
                     if bucket in {"models_other", "native_input", "studio_other"}:
                         caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+                        app_props = item.get("appProperties") if isinstance(item.get("appProperties"), dict) else {}
+                        is_enc_input = (
+                            bucket == "native_input"
+                            and (
+                                (len(rel_parts) >= 3 and rel_parts[2] == "_enc")
+                                or app_props.get("cgs_enc") == "1"
+                                or name.lower().endswith(".cgsenc")
+                            )
+                        )
                         entry = {
                             "id": fid,
                             "name": name,
@@ -1123,6 +1167,7 @@ def collect_drive_usage(
                             "owned_by_me": item.get("ownedByMe"),
                             "can_trash": caps.get("canTrash"),
                             "can_delete": caps.get("canDelete"),
+                            **({"encrypted": True, "key_id": app_props.get("cgs_kid")} if is_enc_input else {}),
                         }
                         if bucket == "models_other":
                             models_other_items.append(entry)

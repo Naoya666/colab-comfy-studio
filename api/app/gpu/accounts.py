@@ -456,6 +456,13 @@ class AccountService:
             raise APIError("VALIDATION_ERROR", "workflows必须为数组", 422)
         if "drive_account_id" in patch:
             patch["drive_account_id"], _ = self._validate_drive_account(patch["drive_account_id"], self_account_id=account_id)
+        if (
+            ("drive_account_id" in patch and patch["drive_account_id"] != row.get("drive_account_id"))
+            or (patch.get("enabled") is False and row.get("enabled", True) is not False)
+        ):
+            from .account_lifecycle import protect_encryption_account_mutation
+
+            protect_encryption_account_mutation(self, account_id)
         updated = self.repo.update("accounts", account_id, patch, self.owner_id)
         if "drive_account_id" in patch or "enabled" in patch:
             from .drive_usage import invalidate_drive_usage_cache

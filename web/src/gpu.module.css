@@ -7091,6 +7091,31 @@
 .tileCloudBadge[data-offloaded="true"] {
   background: rgba(120, 82, 20, 0.9);
 }
+.tileEncBadge {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: var(--r-full);
+  background: rgba(24, 34, 52, 0.88);
+  color: #fff;
+  font-size: 0.66rem;
+  font-weight: 550;
+  pointer-events: none;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tileEncBadge[data-tone="warn"] {
+  background: rgba(161, 88, 12, 0.92);
+}
+.tileEncBadge[data-tone="danger"] {
+  background: rgba(178, 34, 34, 0.92);
+}
 .offloadedBanner {
   display: flex;
   align-items: center;

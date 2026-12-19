@@ -353,11 +353,20 @@ export interface DriveModelsGovernanceResponse {
   scanned_at?: number | null;
   reference_scan: {
     scan_complete: boolean;
+    reference_analysis_incomplete?: boolean;
     unknown_reason?: string | null;
+    incomplete_reasons?: string[];
     scanned_workflow_count?: number;
     truncated?: boolean;
     failed_workflows?: Array<{ path: string; reason: string }>;
     manual_review_workflows?: string[];
+    missing_key_ids?: string[];
+    missing_key_count?: number;
+    corrupt_count?: number;
+    conflict_count?: number;
+    missing_key_workflows?: Array<{ path: string; source?: string; key_id?: string | null; reason: string }>;
+    corrupt_workflows?: Array<{ path: string; source?: string; status?: string; reason: string }>;
+    conflict_workflows?: Array<{ path: string; source?: string; reason: string }>;
   };
   models: DriveModelGovernanceItem[];
   models_other: DriveWildFileItem[];
@@ -393,6 +402,7 @@ export interface DriveCleanupPreview {
   protected_skipped_count: number;
   stripped_excluded_count?: number;
   stripped_included_count?: number;
+  encrypted_excluded_count?: number;
   warnings: string[];
   samples: Array<{ id: string; label: string; bytes: number; upload_mode?: string }>;
   blocked_items?: Array<{ id: string; reason: string }>;

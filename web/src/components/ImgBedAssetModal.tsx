@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FolderSync,
   Link2,
+  Lock,
   Trash2,
   X,
 } from 'lucide-react';
@@ -61,6 +62,8 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
   const isNative = props.kind === 'native';
   const nativeSubfolder = props.kind === 'native' ? sanitizeDriveSubfolder(props.asset.subfolder) : '';
   const localOffloaded = !isNative && Boolean(props.asset.local_offloaded);
+  const nativeEncrypted = isNative && Boolean(props.asset.encrypted);
+  const nativeUnreadable = isNative && Boolean(props.asset.encrypted) && props.asset.readable === false;
   useBodyScrollLock(open);
 
   const [config, setConfig] = useState<ImgBedSettings | null>(null);
@@ -73,6 +76,7 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
   const [error, setError] = useState('');
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [confirmDataLoss, setConfirmDataLoss] = useState(false);
+  const [confirmPlaintextExport, setConfirmPlaintextExport] = useState(false);
   const [forceUnlink, setForceUnlink] = useState(false);
 
   const imgbed = asset.imgbed || null;
@@ -86,6 +90,7 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
     setError('');
     setConfirmDeleteOpen(false);
     setConfirmDataLoss(false);
+    setConfirmPlaintextExport(false);
     setForceUnlink(false);
     setUploadMode('original');
 
@@ -141,6 +146,14 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
 
   async function handleUpload() {
     if (busy) return;
+    if (nativeUnreadable) {
+      setError('该加密作品当前不可读（缺钥或损坏），无法解密上传到图床。');
+      return;
+    }
+    if (nativeEncrypted && !confirmPlaintextExport) {
+      setError('该作品为客户端加密文件，请先勾选下方明文外发二次确认后再上传外部图床。');
+      return;
+    }
     setBusy('upload');
     setError('');
     try {
@@ -148,6 +161,7 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
         const res = await uploadNativeOutputToImgBed(props.asset.id, {
           mode: uploadMode,
           sub_folder: subFolder.trim(),
+          ...(nativeEncrypted ? { confirm_plaintext_export: true } : {}),
         });
         props.onAssetUpdated(res.asset);
         setMoveSubFolder(
@@ -293,6 +307,10 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
               <p className="status error" role="alert">
                 该图片本地原图已清理且无图床记录，无法上传。
               </p>
+            ) : nativeUnreadable ? (
+              <p className="status error" role="alert">
+                该客户端加密作品当前处于缺钥、损坏或冲突隔离态，无法解密上传到外部图床。
+              </p>
             ) : (
               <>
                 <div className={styles.inlinePanel}>
@@ -364,6 +382,27 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
                   </p>
                 </div>
 
+                {nativeEncrypted && (
+                  <div className={styles.inlinePanel} role="note" style={{ borderColor: 'var(--warn, #d97706)' }}>
+                    <strong className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--warn, #d97706)' }}>
+                      <Lock size={14} aria-hidden />
+                      客户端加密作品 · 明文外发二次确认
+                    </strong>
+                    <p className="muted small" style={{ margin: '4px 0 6px' }}>
+                      该作品在 Google Drive 中以客户端加密（<code>.cgsenc</code>）存储。上传到外部图床将在 VPS 解密并以明文图片外发至第三方图床，且加密作品禁止自动 offload 释放 Drive 密文原件。
+                    </p>
+                    <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={confirmPlaintextExport}
+                        disabled={Boolean(busy)}
+                        onChange={(e) => setConfirmPlaintextExport(e.target.checked)}
+                      />
+                      <span>我已知晓并确认将此加密作品解密后以明文外发至外部图床</span>
+                    </label>
+                  </div>
+                )}
+
                 {error && <p className="status error" role="alert">{error}</p>}
 
                 <div className="actions">
@@ -373,7 +412,7 @@ export function ImgBedAssetModal(props: ImgBedAssetModalProps) {
                   <button
                     type="button"
                     className="button"
-                    disabled={Boolean(busy)}
+                    disabled={Boolean(busy) || (nativeEncrypted && !confirmPlaintextExport)}
                     onClick={() => void handleUpload()}
                   >
                     <CloudUpload size={15} aria-hidden />

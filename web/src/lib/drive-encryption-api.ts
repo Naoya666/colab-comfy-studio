@@ -314,3 +314,117 @@ export function triggerKeyFileDownload(filename: string, content: string): void 
     URL.revokeObjectURL(url);
   }
 }
+
+export type EncryptionBadgeKind = 'encrypted' | 'missing_key' | 'corrupt' | 'conflict';
+export type EncryptionBadgeTone = 'encrypted' | 'warn' | 'danger';
+
+export interface EncryptionBadgeInfo {
+  kind: EncryptionBadgeKind;
+  tone: EncryptionBadgeTone;
+  label: string;
+  shortLabel: string;
+  title: string;
+  keyId?: string | null;
+}
+
+export function describeEncryptionBadge(item: {
+  encrypted?: boolean;
+  readable?: boolean;
+  encrypted_status?: string | null;
+  encryption_status?: string | null;
+  key_id?: string | null;
+  encrypted_error?: string | null;
+  conflict?: boolean;
+  conflict_reason?: string | null;
+  parse_error?: string | null;
+}): EncryptionBadgeInfo | null {
+  const status = String(item.encryption_status ?? item.encrypted_status ?? '').trim().toLowerCase();
+  const keyId = typeof item.key_id === 'string' && item.key_id.trim() ? item.key_id.trim() : null;
+  const shortKid = keyId ? keyId.slice(0, 8) : null;
+
+  if (
+    item.conflict
+    || status === 'conflict'
+    || status === 'property_conflict'
+    || status === 'category_conflict'
+  ) {
+    const detail = item.conflict_reason || item.encrypted_error || item.parse_error || '存在明密文或属性冲突，已隔离保护';
+    return {
+      kind: 'conflict',
+      tone: 'danger',
+      label: '冲突',
+      shortLabel: '冲突',
+      title: detail,
+      keyId,
+    };
+  }
+
+  if (status === 'missing_key') {
+    const label = shortKid ? `缺钥 · ${shortKid}` : '缺钥';
+    const detail = item.encrypted_error
+      || item.parse_error
+      || (keyId ? `缺少解密密钥（指纹：${keyId}），请在「设置 → Google Drive 客户端加密」导入对应 .key 备份` : '缺少解密密钥');
+    return {
+      kind: 'missing_key',
+      tone: 'warn',
+      label,
+      shortLabel: label,
+      title: detail,
+      keyId,
+    };
+  }
+
+  if (
+    item.readable === false
+    || (status !== '' && status !== 'ok' && status !== 'plaintext')
+  ) {
+    const isLegacy = status === 'legacy_x25519' || status === 'unsupported_version';
+    const label = isLegacy ? '不兼容密文' : '损坏';
+    const detail = item.encrypted_error
+      || item.parse_error
+      || (isLegacy ? `密文版本或格式不兼容（${status}），已隔离保护` : '密文头部或内容验解失败，已隔离保护');
+    return {
+      kind: 'corrupt',
+      tone: 'danger',
+      label,
+      shortLabel: label,
+      title: detail,
+      keyId,
+    };
+  }
+
+  if (item.encrypted) {
+    return {
+      kind: 'encrypted',
+      tone: 'encrypted',
+      label: '已加密',
+      shortLabel: '已加密',
+      title: keyId ? `Google Drive 客户端加密（密钥指纹：${keyId}）` : 'Google Drive 客户端加密',
+      keyId,
+    };
+  }
+
+  return null;
+}
+
+export function isReferenceAnalysisIncomplete(
+  scan?: { scan_complete?: boolean; reference_analysis_incomplete?: boolean } | null,
+): boolean {
+  if (!scan) return false;
+  if (typeof scan.reference_analysis_incomplete === 'boolean') {
+    return scan.reference_analysis_incomplete;
+  }
+  return scan.scan_complete === false;
+}
+
+export function requiresImgBedPlaintextExportConfirmation(
+  assets: Array<{ encrypted?: boolean; readable?: boolean }>,
+): { required: boolean; encryptedCount: number } {
+  let encryptedCount = 0;
+  for (const item of assets) {
+    if (item.encrypted && item.readable !== false) {
+      encryptedCount += 1;
+    }
+  }
+  return { required: encryptedCount > 0, encryptedCount };
+}
