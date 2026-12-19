@@ -46,6 +46,7 @@ from .drive_usage import (
 )
 from .drive_vault import DriveVaultError, DriveVaultStore, VaultScope
 from .google import GoogleError
+from .native_drive_client import supersedes_version_matches
 from .native_drive_scope import (
     DEFAULT_NATIVE_DRIVE_SUBDIR,
     assert_drive_write_in_native_subdir,
@@ -1743,18 +1744,12 @@ def _verify_supersedes_match(
     if sup.get("category") is not None and str(sup["category"]) != cat:
         return False
 
-    has_anchor = False
-    if sup.get("version") is not None:
-        has_anchor = True
-        if plain.version is None or str(plain.version) != str(sup["version"]):
-            return False
+    if not supersedes_version_matches(plain.raw, sup):
+        return False
+    has_anchor = sup.get("version") is not None or sup.get("remote_version") not in (None, "", "unversioned")
     if sup.get("md5") is not None:
         has_anchor = True
         if plain.md5_checksum is None or plain.md5_checksum.lower() != str(sup["md5"]).lower():
-            return False
-    if sup.get("remote_version") is not None and str(sup["remote_version"]) != "unversioned":
-        has_anchor = True
-        if plain.remote_version != str(sup["remote_version"]):
             return False
     if sup.get("size") is not None:
         try:

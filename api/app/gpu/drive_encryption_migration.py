@@ -75,6 +75,7 @@ from .drive_encryption_jobs_db import (
     JOB_STATE_PAUSED,
     JOB_STATE_QUEUED,
     JOB_STATE_RUNNING,
+    remove_staging_directory,
     staging_root_dir,
 )
 from .drive_encryption_jobs_db import (
@@ -99,6 +100,7 @@ from .drive_encryption_jobs_db import (
     reclaim_stale_migration_jobs as reclaim_stale_migration_jobs,
 )
 from .drive_vault import DriveVaultError, DriveVaultStore, VaultScope
+from .native_drive_client import supersedes_version_matches
 from .native_drive_scope import (
     assert_drive_account_matches,
     assert_drive_object_in_scope,
@@ -218,24 +220,15 @@ def _item_staging_dir(scope: VaultScope, job_id: str, item_id: str) -> Path:
     return _ensure_secure_dir(job_dir / item_id)
 
 
-def _cleanup_item_staging(staged_path: str | None, item_dir: Path | None = None) -> None:
+def _cleanup_item_staging(staged_path: str | None) -> None:
     if staged_path:
-        p = Path(staged_path)
         with contextlib.suppress(OSError):
-            if not p.is_symlink():
-                p.unlink(missing_ok=True)
-        if item_dir is None:
-            item_dir = p.parent
-    if item_dir is not None and item_dir.exists() and not item_dir.is_symlink():
-        with contextlib.suppress(OSError):
-            shutil.rmtree(item_dir, ignore_errors=True)
+            remove_staging_directory(Path(staged_path).parent)
 
 
 def _cleanup_job_staging(scope: VaultScope, job_id: str) -> None:
-    job_dir = staging_root_dir() / scope.digest[:24] / job_id
-    if job_dir.exists() and not job_dir.is_symlink():
-        with contextlib.suppress(OSError):
-            shutil.rmtree(job_dir, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        remove_staging_directory(staging_root_dir() / scope.digest[:24] / job_id)
 
 
 def _hash_file_streaming(path: Path) -> tuple[int, str, str]:
@@ -934,15 +927,15 @@ def _supersedes_matches_plaintext(
         return False
     # Verify version / md5 / size proof has not drifted externally!
     sup_ver = sup.get("version") or sup.get("remote_version")
-    if sup_ver is not None and plain.version is not None and str(sup_ver) != str(plain.version):
+    if not supersedes_version_matches(plain.raw_meta, sup):
         return False
     sup_md5 = sup.get("md5") or sup.get("remote_md5")
-    if sup_md5 and plain.md5 and str(sup_md5).lower() != plain.md5.lower():
+    if sup_md5 and str(sup_md5).lower() != (plain.md5 or "").lower():
         return False
     sup_size = sup.get("size")
     if sup_size is not None and int(sup_size) != plain.size:
         return False
-    return bool(sup_ver is not None or sup_md5)
+    return bool(sup_ver not in (None, "", "unversioned") or sup_md5)
 
 
 # ---------------------------------------------------------------------------
@@ -2003,7 +1996,7 @@ def control_migration_job(
             select(DriveEncryptionJobRow).where(
                 DriveEncryptionJobRow.id == job_id,
                 DriveEncryptionJobRow.owner_id == owner_id,
-            )
+            ).with_for_update()
         )
         if job is None:
             raise APIError("NOT_FOUND", "找不到指定的加密迁移任务", 404)
@@ -2021,6 +2014,10 @@ def control_migration_job(
                 job.state = JOB_STATE_PAUSED
                 job.lease_token = None
                 job.lease_until = None
+                for it in items:
+                    if it.state == ITEM_STATE_IN_PROGRESS:
+                        it.state = ITEM_STATE_PENDING
+                        it.updated_at = now
                 prog["pause_reason"] = "USER_PAUSED"
                 prog["pause_message"] = "用户已暂停迁移任务"
             elif job.state == JOB_STATE_PAUSED:
@@ -2137,7 +2134,7 @@ class _MigrationLockGuard:
         now_dt = utcnow()
         with self.store.db_lock(), self.store.Session.begin() as session:
             self.store.begin_immediate(session)
-            job = session.get(DriveEncryptionJobRow, self.job_id)
+            job = session.get(DriveEncryptionJobRow, self.job_id, with_for_update=True)
             if job is None:
                 raise _PauseJobSignal("JOB_NOT_FOUND", "迁移任务不存在", target_job_state=JOB_STATE_CANCELLED)
             if job.state == JOB_STATE_CANCELLED:
@@ -2526,6 +2523,12 @@ def _build_embedded_attribution_for_output(store: Store, owner_id: str, old_file
         return None
 
 
+def _verify_target_name(item: DriveEncryptionItemRow, remote: dict[str, Any]) -> None:
+    expected = (item.meta_json or {}).get("target_filename") or posixpath.basename(item.target_path or "")
+    if not expected or remote.get("name") != expected:
+        raise _ItemConflictError("TARGET_NAME_CHANGED", "目标文件名与预期不符，已保留原件并标记冲突")
+
+
 def _trash_source_file_strict(
     storage: DriveStorage,
     scope: VaultScope,
@@ -2546,6 +2549,7 @@ def _trash_source_file_strict(
         t_status, t_meta = _fetch_drive_file_meta(storage, item.new_file_id)
         if t_status != 200 or t_meta is None or t_meta.get("trashed") is True:
             raise _ItemConflictError("TARGET_UNAVAILABLE_BEFORE_TRASH", "目标文件不可用或已被移除，已保留原件并标记冲突")
+        _verify_target_name(item, t_meta)
         assert_drive_object_in_scope(
             storage,
             item_id=item.new_file_id,
@@ -2981,6 +2985,7 @@ def _advance_single_item(
         t_status, t_meta = _fetch_drive_file_meta(storage, item.new_file_id)
         if t_status != 200 or t_meta is None or t_meta.get("trashed") is True:
             raise _ItemFailedError("VERIFY_TARGET_MISSING", "远端目标文件不存在或已被移除")
+        _verify_target_name(item, t_meta)
         assert_drive_object_in_scope(
             storage,
             item_id=item.new_file_id,
@@ -3072,6 +3077,7 @@ def _advance_single_item(
         t_status, t_meta = _fetch_drive_file_meta(storage, item.new_file_id)
         if t_status != 200 or t_meta is None or t_meta.get("trashed") is True:
             raise _ItemConflictError("TARGET_MISSING_BEFORE_METADATA", "切换关联前目标对象不可用")
+        _verify_target_name(item, t_meta)
         s_status, _ = _verify_source_unchanged(storage, scope, subdir_fid, item, allow_trashed=True)
         if s_status == 404:
             raise _ItemConflictError("SOURCE_MISSING_BEFORE_METADATA", "切换关联前原件不可见")
@@ -3232,7 +3238,7 @@ def run_migration_job(
     # 1. Atomically claim queued job
     with store.db_lock(), store.Session.begin() as session:
         store.begin_immediate(session)
-        job = session.get(DriveEncryptionJobRow, job_id)
+        job = session.get(DriveEncryptionJobRow, job_id, with_for_update=True)
         if job is None:
             raise APIError("NOT_FOUND", "找不到指定的加密迁移任务", 404)
         if job.state != JOB_STATE_QUEUED or (stopping is not None and stopping()):
@@ -3263,20 +3269,22 @@ def run_migration_job(
     def _pause_job(code: str, message: str, *, target_state: str = JOB_STATE_PAUSED) -> dict[str, Any]:
         with store.db_lock(), store.Session.begin() as session:
             store.begin_immediate(session)
-            j = session.get(DriveEncryptionJobRow, job_id)
+            j = session.get(DriveEncryptionJobRow, job_id, with_for_update=True)
             assert j is not None
             items = session.scalars(
                 select(DriveEncryptionItemRow)
                 .where(DriveEncryptionItemRow.job_id == job_id)
                 .order_by(DriveEncryptionItemRow.created_at.asc(), DriveEncryptionItemRow.id.asc())
             ).all()
+            # A pause, cancellation or new lease takes precedence over worker shutdown.
+            if j.state != JOB_STATE_RUNNING or j.lease_token != lease_token:
+                return serialize_migration_job(j, items)
             for it in items:
                 if it.state == ITEM_STATE_IN_PROGRESS:
                     it.state = ITEM_STATE_PENDING
                     it.updated_at = utcnow()
             prog = dict(j.progress_json or {})
-            if j.state != JOB_STATE_CANCELLED:
-                j.state = target_state
+            j.state = target_state
             j.lease_token = None
             j.lease_until = None
             if target_state == JOB_STATE_PAUSED:
@@ -3408,15 +3416,12 @@ def run_migration_job(
             # Refresh job progress snapshot after each item
             with store.db_lock(), store.Session.begin() as session:
                 store.begin_immediate(session)
-                j_upd = session.get(DriveEncryptionJobRow, job_id)
-                if j_upd is not None:
+                j_upd = session.get(DriveEncryptionJobRow, job_id, with_for_update=True)
+                if j_upd is not None and j_upd.lease_token == lease_token:
                     all_its = session.scalars(
                         select(DriveEncryptionItemRow).where(DriveEncryptionItemRow.job_id == job_id)
                     ).all()
-                    j_upd.progress_json = _compute_progress(all_its, extra={
-                        k: v for k, v in (j_upd.progress_json or {}).items()
-                        if k not in {"total_items", "pending_items", "in_progress_items", "completed_items", "failed_items", "conflict_items", "skipped_items", "cancelled_items", "total_plain_bytes", "completed_plain_bytes"}
-                    })
+                    j_upd.progress_json = _compute_progress(all_its, extra=j_upd.progress_json)
                     j_upd.updated_at = utcnow()
 
         # 5. Optional authorized empty-dir trashing after all items finished
@@ -3431,21 +3436,21 @@ def run_migration_job(
         # 6. Finalize terminal job state & completion notices
         with store.db_lock(), store.Session.begin() as session:
             store.begin_immediate(session)
-            j_fin = session.get(DriveEncryptionJobRow, job_id)
+            j_fin = session.get(DriveEncryptionJobRow, job_id, with_for_update=True)
             assert j_fin is not None
             items = session.scalars(
                 select(DriveEncryptionItemRow)
                 .where(DriveEncryptionItemRow.job_id == job_id)
                 .order_by(DriveEncryptionItemRow.created_at.asc(), DriveEncryptionItemRow.id.asc())
             ).all()
+            if j_fin.state != JOB_STATE_RUNNING or j_fin.lease_token != lease_token:
+                return serialize_migration_job(j_fin, items)
             prog = _compute_progress(items)
             failed_n = prog["failed_items"]
             conflict_n = prog["conflict_items"]
             done_n = prog["completed_items"]
 
-            if j_fin.state == JOB_STATE_CANCELLED:
-                final_state = JOB_STATE_CANCELLED
-            elif failed_n == 0 and conflict_n == 0:
+            if failed_n == 0 and conflict_n == 0:
                 final_state = JOB_STATE_COMPLETED
             elif done_n > 0:
                 final_state = JOB_STATE_PARTIAL

@@ -572,6 +572,9 @@ def test_supersedes_lifecycle_external_edit_conflict_and_legacy_trash_guard(
     assert ed1["supersedes"]["version"] == plain_v1
     assert ed1["supersedes"]["scope_digest"] == scope.digest
 
+    # Legacy proof predates headRevisionId. A metadata-only version bump must not break it.
+    assert ed1["supersedes"]["remote_version"].startswith("v=")
+    mock_drive.files[plain_fid].update(headRevisionId="plain-rev-1", version="2")
     # Logical view auto-selects ciphertext via supersedes & reports has_legacy_plaintext=True.
     ov = native_workspace.get_workspace_overview(repo, "owner-1", refresh=True, drive=storage)
     assert len(ov["workflows"]["active"]) == 1

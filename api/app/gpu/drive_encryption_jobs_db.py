@@ -8,6 +8,9 @@ pulling heavy dependencies into memory.
 
 from __future__ import annotations
 
+import os
+import shutil
+from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,27 @@ def staging_root_dir() -> Path:
     return settings.data_dir / "drive-encryption-staging"
 
 
+def remove_staging_directory(path: Path, *, prune_scope: bool = False) -> None:
+    """Remove one job or item without following links, including swapped parent directories."""
+    root = staging_root_dir()
+    if not path.is_relative_to(root):
+        raise OSError("Invalid migration staging directory")
+    parts = path.relative_to(root).parts
+    if len(parts) not in (2, 3) or ".." in parts or not shutil.rmtree.avoids_symlink_attacks:
+        raise OSError("Unsafe migration staging directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent_fd = root_fd = os.open(root, flags)
+        stack.callback(os.close, root_fd)
+        for component in parts[:-1]:
+            parent_fd = os.open(component, flags, dir_fd=parent_fd)
+            stack.callback(os.close, parent_fd)
+        shutil.rmtree(parts[-1], dir_fd=parent_fd)
+        if prune_scope and len(parts) == 2:
+            with suppress(OSError):
+                os.rmdir(parts[0], dir_fd=root_fd)
+
+
 def compute_migration_progress(
     items: list[DriveEncryptionItemRow],
     extra: dict[str, Any] | None = None,
@@ -79,9 +103,8 @@ def compute_migration_progress(
             counts["cancelled_items"] += 1
         else:
             counts["pending_items"] += 1
-    if extra:
-        counts.update(extra)
-    return counts
+    # A previous snapshot may supply notices, but its counters are stale after state changes.
+    return {**(extra or {}), **counts}
 
 
 def active_staging_job_ids(store: Store) -> set[str]:
@@ -136,7 +159,7 @@ def reclaim_stale_migration_jobs(
                 DriveEncryptionJobRow.state == JOB_STATE_RUNNING,
                 DriveEncryptionJobRow.lease_until.is_not(None),
                 DriveEncryptionJobRow.lease_until < current,
-            )
+            ).with_for_update()
         ).all()
         for job in stale_jobs:
             items = list(

@@ -266,6 +266,7 @@ export interface DriveEncryptionMigrationJob {
 }
 
 export interface DriveEncryptionMigrationPreviewRequest extends DriveEncryptionScopeOptions {
+  signal?: AbortSignal;
   direction: DriveEncryptionMigrationDirection;
   categories?: DriveEncryptionMigrationCategory[];
   history_input_mode?: DriveEncryptionHistoryInputMode;
@@ -395,7 +396,7 @@ export function previewDriveEncryptionMigration(
     direction: req.direction,
     history_input_mode: req.history_input_mode || 'keep',
   };
-  if (req.categories && req.categories.length > 0) {
+  if (req.categories !== undefined) {
     body.categories = req.categories;
   }
   return apiFetch<DriveEncryptionMigrationPreview>(
@@ -404,7 +405,10 @@ export function previewDriveEncryptionMigration(
       method: 'POST',
       cache: 'no-store',
       body: JSON.stringify(withScopeBody(body, req)),
+      signal: req.signal,
     },
+    // Recursive listing and header reads can take minutes for a large workspace.
+    30 * 60 * 1000,
   );
 }
 
@@ -419,7 +423,7 @@ export function startDriveEncryptionMigration(
   if (req.confirm_trash_history_input) body.confirm_trash_history_input = true;
   if (req.confirm_trash_empty_dirs) body.confirm_trash_empty_dirs = true;
   if (req.empty_dir_ids && req.empty_dir_ids.length > 0) body.empty_dir_ids = req.empty_dir_ids;
-  if (req.selected_file_ids && req.selected_file_ids.length > 0) {
+  if (req.selected_file_ids !== undefined) {
     body.selected_file_ids = req.selected_file_ids;
   }
   return apiFetch<DriveEncryptionMigrationJob>(
@@ -830,6 +834,8 @@ export function canPreviewMigrationDirection(
 export function canStartMigrationFromPreview(options: {
   status: DriveEncryptionStatus | null;
   preview: DriveEncryptionMigrationPreview | null;
+  selectedCategories?: DriveEncryptionMigrationCategory[];
+  historyInputMode?: DriveEncryptionHistoryInputMode;
   confirmed: boolean;
   confirmPlaintextExposure: boolean;
   confirmTrashHistoryInput: boolean;
@@ -846,6 +852,18 @@ export function canStartMigrationFromPreview(options: {
     confirmTrashEmptyDirs,
   } = options;
   if (!status || !preview) return { allowed: false, reason: '请先运行迁移预览' };
+  const { selectedCategories, historyInputMode } = options;
+  if (
+    status.scope?.scope_digest !== preview.scope.scope_digest
+    || status.policy_version !== preview.policy_version
+    || (selectedCategories && (
+      selectedCategories.length !== preview.categories.length
+      || selectedCategories.some((cat) => !preview.categories.includes(cat))
+    ))
+    || (preview.direction === 'encrypt' && historyInputMode && historyInputMode !== preview.history_input_mode)
+  ) {
+    return { allowed: false, reason: '迁移范围或策略已变化，请重新预览并确认' };
+  }
   const dirGate = canPreviewMigrationDirection(status, preview.direction);
   if (!dirGate.allowed) return dirGate;
   if (!status.idle) {

@@ -242,6 +242,7 @@ def test_watchdog_reclaims_stale_drive_encryption_migration_without_heavy_import
                 policy_version=1,
                 target_key_id="a" * 32,
                 state="running",
+                progress_json={"in_progress_items": 1, "pending_items": 0},
                 lease_token="stale-lease-tok",
                 lease_until=expired_dt,
                 created_at=created_dt,
@@ -324,6 +325,8 @@ def test_watchdog_reclaims_stale_drive_encryption_migration_without_heavy_import
         assert stale_j.lease_token is None and stale_j.lease_until is None
         assert (stale_j.progress_json or {}).get("pause_reason") == "LEASE_EXPIRED_RECOVERED"
         assert stale_i is not None and stale_i.state == "pending"
+        assert stale_j.progress_json["in_progress_items"] == 0
+        assert stale_j.progress_json["pending_items"] == 1
         assert fresh_j is not None and fresh_j.state == "running"
         assert fresh_j.lease_token == "fresh-lease-tok"
     verify_store.engine.dispose()
@@ -400,4 +403,3 @@ def test_worker_drive_encryption_migration_dispatch_concurrency_and_stopping(tmp
     res_stop = real_run(Repository(store), "mjob_q2", stopping=lambda: True)
     assert res_stop["state"] == "queued"
     store.engine.dispose()
-

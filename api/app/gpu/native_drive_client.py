@@ -434,10 +434,10 @@ def _remote_version_matches(remote_meta: dict[str, Any], expected_version: str |
             parts = dict(p.split("=", 1) for p in exp.split("|") if "=" in p)
             exp_md5 = (parts.get("md5") or "").lower()
             exp_sz = parts.get("sz") or ""
-            act_md5 = str(remote_meta.get("md5Checksum") or "").strip().lower()
-            act_sz = str(remote_meta.get("size") or "").strip()
-            if exp_md5 and act_md5 and exp_md5 == act_md5 and (not exp_sz or exp_sz == act_sz):
-                return True
+            actual_md5 = str(remote_meta.get("md5Checksum") or "").strip().lower()
+            actual_size = remote_meta.get("size")
+            if exp_md5 and exp_md5 == actual_md5 and exp_sz and actual_size is not None:
+                return exp_sz == str(actual_size).strip()
         return False
     actual_rev = str(remote_meta.get("headRevisionId") or "").strip()
     if actual_rev and exp == actual_rev:
@@ -446,6 +446,31 @@ def _remote_version_matches(remote_meta: dict[str, Any], expected_version: str |
     if actual_ver in (None, ""):
         return True
     return str(actual_ver).strip() == exp
+
+
+def supersedes_version_matches(meta: dict[str, Any], proof: dict[str, Any]) -> bool:
+    """Compare a stored plaintext version proof with live Drive metadata.
+
+    Prefer a canonical revision when available. A legacy v= token can cross the
+    upgrade only with matching checksum and size. Without a revision, continue
+    to require the stored Drive version, including for older raw-only proofs.
+    """
+    token = str(proof.get("remote_version") or "").strip()
+    if proof.get("remote_version") is not None and not token:
+        return False
+    if token and token != "unversioned":
+        if token.startswith(("v=", "rev=", "mt=")):
+            if not _remote_version_matches(meta, token):
+                return False
+            if meta.get("headRevisionId") and token.startswith(("v=", "rev=")):
+                return True
+        elif str(meta.get("version") or "").strip() != token:
+            return False
+    expected = proof.get("version")
+    if expected is None:
+        return True
+    expected = str(expected).strip()
+    return bool(expected) and meta.get("version") is not None and str(meta["version"]).strip() == expected
 
 
 def _parse_range_end(headers: dict[str, str]) -> int | None:

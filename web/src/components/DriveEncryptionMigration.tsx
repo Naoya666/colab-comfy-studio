@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -53,7 +53,7 @@ export function DriveEncryptionMigration({
   effectiveAccountId?: string;
   onRefreshStatus: () => Promise<void>;
 }) {
-  const scopeDigest = statusData.scope?.scope_digest || '';
+  const previewRequest = useRef<AbortController | null>(null);
 
   // Preview options
   const [selectedCategories, setSelectedCategories] = useState<DriveEncryptionMigrationCategory[]>([
@@ -80,8 +80,9 @@ export function DriveEncryptionMigration({
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
-  // Clear preview & selections whenever scope changes
-  useEffect(() => {
+  useEffect(() => () => previewRequest.current?.abort(), []);
+
+  function clearPreview() {
     setPreview(null);
     setPreviewIdemKey('');
     setConfirmed(false);
@@ -89,11 +90,8 @@ export function DriveEncryptionMigration({
     setConfirmTrashHistoryInput(false);
     setSelectedEmptyDirIds([]);
     setConfirmTrashEmptyDirs(false);
-    setSelectedJobId('');
-    setSelectedJobDetail(null);
     setNotice('');
-    setError('');
-  }, [scopeDigest]);
+  }
 
   const loadJobs = useCallback(
     async (preferredJobId?: string) => {
@@ -180,6 +178,8 @@ export function DriveEncryptionMigration({
       canStartMigrationFromPreview({
         status: statusData,
         preview,
+        selectedCategories,
+        historyInputMode,
         confirmed,
         confirmPlaintextExposure,
         confirmTrashHistoryInput,
@@ -189,6 +189,8 @@ export function DriveEncryptionMigration({
     [
       statusData,
       preview,
+      selectedCategories,
+      historyInputMode,
       confirmed,
       confirmPlaintextExposure,
       confirmTrashHistoryInput,
@@ -198,9 +200,10 @@ export function DriveEncryptionMigration({
   );
 
   function toggleCategory(cat: DriveEncryptionMigrationCategory) {
+    if (selectedCategories.length === 1 && selectedCategories.includes(cat)) return;
+    clearPreview();
     setSelectedCategories((prev) => {
       if (prev.includes(cat)) {
-        if (prev.length <= 1) return prev;
         return prev.filter((item) => item !== cat);
       }
       return [...prev, cat];
@@ -215,29 +218,29 @@ export function DriveEncryptionMigration({
 
   async function handleRunPreview(direction: DriveEncryptionMigrationDirection) {
     if (!canEdit || busyAction) return;
+    clearPreview();
+    const controller = new AbortController();
+    previewRequest.current = controller;
     setBusyAction(`preview:${direction}`);
     setError('');
-    setNotice('');
     try {
       const res = await previewDriveEncryptionMigration({
+        signal: controller.signal,
         accountId: effectiveAccountId,
         direction,
         categories: selectedCategories,
         history_input_mode: direction === 'encrypt' ? historyInputMode : 'keep',
       });
+      if (controller.signal.aborted) return;
       setPreview(res);
       setPreviewIdemKey(generateMigrationIdempotencyKey(direction));
-      setConfirmed(false);
-      setConfirmPlaintextExposure(false);
-      setConfirmTrashHistoryInput(false);
-      setSelectedEmptyDirIds([]);
-      setConfirmTrashEmptyDirs(false);
       setNotice(
         `已完成「${migrationDirectionLabel(direction)}」预检：共 ${res.total_files} 个待处理文件（明文 ${formatMigrationBytes(res.total_plain_bytes)}）。`,
       );
     } catch (cause) {
-      setError(apiMessage(cause));
+      if (!controller.signal.aborted) setError(apiMessage(cause));
     } finally {
+      previewRequest.current = null;
       setBusyAction('');
     }
   }
@@ -262,13 +265,7 @@ export function DriveEncryptionMigration({
         confirm_trash_empty_dirs: selectedEmptyDirIds.length > 0 ? confirmTrashEmptyDirs : false,
         empty_dir_ids: selectedEmptyDirIds.length > 0 ? selectedEmptyDirIds : undefined,
       });
-      setPreview(null);
-      setPreviewIdemKey('');
-      setConfirmed(false);
-      setConfirmPlaintextExposure(false);
-      setConfirmTrashHistoryInput(false);
-      setSelectedEmptyDirIds([]);
-      setConfirmTrashEmptyDirs(false);
+      clearPreview();
       setSelectedJobId(job.id);
       setSelectedJobDetail(job);
       setNotice(`已提交「${migrationDirectionLabel(job.direction)}」任务 ${job.id}，后台正以并发 1 逐文件流式执行。`);
@@ -372,6 +369,15 @@ export function DriveEncryptionMigration({
           </button>
         </div>
 
+        {busyAction.startsWith('preview:') && (
+          <div className="small muted" role="status">
+            正在扫描 Drive，大型目录可能需要几分钟。
+            <button type="button" className="button ghost small" onClick={() => previewRequest.current?.abort()}>
+              停止等待
+            </button>
+          </div>
+        )}
+
         {!encryptGate.allowed && encryptGate.reason && (
           <p className="muted small" style={{ margin: 0 }}>
             迁移前提：{encryptGate.reason}
@@ -410,7 +416,10 @@ export function DriveEncryptionMigration({
           <Segmented<DriveEncryptionHistoryInputMode>
             ariaLabel="历史明文参考图处理策略"
             value={historyInputMode}
-            onChange={setHistoryInputMode}
+            onChange={(mode) => {
+              if (mode !== historyInputMode) clearPreview();
+              setHistoryInputMode(mode);
+            }}
             options={[
               {
                 value: 'keep',
@@ -470,7 +479,7 @@ export function DriveEncryptionMigration({
               type="button"
               className="button ghost small"
               disabled={Boolean(busyAction)}
-              onClick={() => setPreview(null)}
+              onClick={clearPreview}
             >
               关闭预览
             </button>

@@ -567,8 +567,8 @@ def _scan_temp_and_orphans(
         staging_root_dir as drive_enc_staging_root_dir,
     )
 
-    enc_staging_root = drive_enc_staging_root_dir().resolve()
-    if enc_staging_root.is_dir() and not enc_staging_root.is_symlink():
+    enc_staging_root = drive_enc_staging_root_dir()
+    if not enc_staging_root.is_symlink() and enc_staging_root.is_dir():
         active_enc_jobs: set[str] | None = None
         if st is not None:
             try:
@@ -1314,11 +1314,8 @@ def execute_local_storage_cleanup(
             from .gpu.drive_encryption_jobs_db import (
                 active_staging_job_ids as active_drive_enc_staging_job_ids,
             )
-            from .gpu.drive_encryption_jobs_db import (
-                staging_root_dir as drive_enc_staging_root_dir,
-            )
+            from .gpu.drive_encryption_jobs_db import remove_staging_directory
 
-            enc_staging_root = drive_enc_staging_root_dir().resolve()
             try:
                 fresh_active_enc_jobs = active_drive_enc_staging_job_ids(st)
             except Exception:
@@ -1328,10 +1325,9 @@ def execute_local_storage_cleanup(
                     skipped_count += cnt
                     continue
                 try:
-                    shutil.rmtree(dp)
+                    remove_staging_directory(dp, prune_scope=True)
                     deleted_count += cnt
                     freed_bytes += sz
-                    _prune_empty_dirs(dp.parent, stop_at=enc_staging_root)
                 except OSError:
                     skipped_count += cnt
 

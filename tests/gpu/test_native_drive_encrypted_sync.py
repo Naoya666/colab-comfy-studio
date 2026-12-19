@@ -1129,7 +1129,9 @@ def test_online_supersedes_coexistence_merge_and_protected_conflict_copy(tmp_pat
         assert opened2.header.salt != opened1.header.salt
         assert opened2.metadata.raw.get("supersedes") == sup1
 
-        # 3. Fresh session hydrate with BOTH legacy plaintext & superseding ciphertext -> auto-merges to ciphertext!
+        # 3. A fresh session now sees headRevisionId for the original v= proof.
+        assert sup1["remote_version"].startswith("v=")
+        mock_drive.files[legacy_fid].update(headRevisionId="plain-rev-1", version="2")
         root2 = tmp_path / "root2"
         p2, ks2 = _make_policy_and_keys(keys={kid: mk}, active_key_id=kid)
         daemon2 = NativeDriveSyncDaemon(

@@ -75,6 +75,7 @@ try:
         conflict_relpath,
         normalize_relpath,
         redact_sensitive_text,
+        supersedes_version_matches,
         validate_app_properties,
         validate_file_id,
         validate_subdir_name,
@@ -98,6 +99,7 @@ except ImportError:  # Standalone deployment under /content/ai-studio/native
         conflict_relpath,
         normalize_relpath,
         redact_sensitive_text,
+        supersedes_version_matches,
         validate_app_properties,
         validate_file_id,
         validate_subdir_name,
@@ -2674,20 +2676,13 @@ class NativeDriveSyncDaemon:
         if sup.get("category") is not None and str(sup["category"]) != str(enc.get("container_cat") or ""):
             return False
 
-        has_anchor = False
-        if sup.get("version") is not None:
-            has_anchor = True
-            p_ver = plain.get("version")
-            if p_ver in (None, "") or str(p_ver).strip() != str(sup["version"]).strip():
-                return False
+        if not supersedes_version_matches(plain, sup):
+            return False
+        has_anchor = sup.get("version") is not None or sup.get("remote_version") not in (None, "", "unversioned")
         if sup.get("md5") is not None:
             has_anchor = True
             p_md5 = str(plain.get("md5Checksum") or "").strip().lower()
             if not p_md5 or p_md5 != str(sup["md5"]).strip().lower():
-                return False
-        if sup.get("remote_version") is not None and str(sup["remote_version"]) != "unversioned":
-            has_anchor = True
-            if _canonical_remote_version(plain) != str(sup["remote_version"]):
                 return False
         if sup.get("size") is not None:
             try:
@@ -3923,6 +3918,8 @@ class NativeDriveSyncDaemon:
                 raw_v = rv.split("|", 1)[0][2:]
                 if raw_v:
                     sup_meta["version"] = raw_v
+            elif isinstance(rv, str) and rv.startswith("rev="):
+                sup_meta["headRevisionId"] = rv.split("|", 1)[0][4:]
             sup_dict = self._build_supersedes_dict(
                 container_cat=container_cat,
                 cat_relpath=cat_relpath,
@@ -4405,10 +4402,8 @@ class NativeDriveSyncDaemon:
                 if live_plain is not None and live_plain.get("trashed") is not True:
                     exp_p_md5 = str(supersedes_dict.get("md5") or "").lower()
                     live_p_md5 = str(live_plain.get("md5Checksum") or "").lower()
-                    exp_p_ver = supersedes_dict.get("version")
-                    live_p_ver = live_plain.get("version")
-                    if (exp_p_md5 and live_p_md5 and live_p_md5 != exp_p_md5) or (
-                        exp_p_ver is not None and live_p_ver not in (None, "") and str(live_p_ver).strip() != str(exp_p_ver).strip()
+                    if (exp_p_md5 and live_p_md5 != exp_p_md5) or not supersedes_version_matches(
+                        live_plain, supersedes_dict
                     ):
                         # Legacy plaintext was modified externally before we superseded it -> create protected conflict copy!
                         force_conflict_copy = True

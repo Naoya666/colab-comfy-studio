@@ -1060,3 +1060,19 @@ def test_canonical_remote_version_prefers_head_revision_id():
     assert _remote_version_matches(meta_v2_async, "v=1|md5=aaaa|sz=123") is True
     assert _remote_version_matches({"version": "2", "headRevisionId": "rev-2", "md5Checksum": "bbbb", "size": "123"}, "v=1|md5=aaaa|sz=123") is False
 
+
+def test_supersedes_version_upgrade_requires_matching_content_and_rejects_new_revisions():
+    from app.gpu.native_drive_client import supersedes_version_matches
+
+    live = {"version": "2", "headRevisionId": "r1", "md5Checksum": "aaaa", "size": "0"}
+    old = {"version": "1", "remote_version": "v=1|md5=aaaa|sz=0"}
+    assert supersedes_version_matches(live, old)
+    assert not supersedes_version_matches({**live, "size": "1"}, old)
+    assert not supersedes_version_matches({**live, "md5Checksum": "bbbb"}, old)
+    assert not supersedes_version_matches({**live, "headRevisionId": None}, old)
+    assert not supersedes_version_matches(live, {"version": "1"})
+    assert not supersedes_version_matches(live, {"remote_version": " "})
+    assert not supersedes_version_matches(live, {"remote_version": "v=1|md5=aaaa|sz="})
+    current = {"version": "1", "remote_version": "rev=r1|md5=aaaa|sz=0"}
+    assert supersedes_version_matches(live, current)
+    assert not supersedes_version_matches({**live, "headRevisionId": "r2"}, current)

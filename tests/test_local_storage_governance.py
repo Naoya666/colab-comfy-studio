@@ -747,3 +747,44 @@ def test_local_storage_protects_active_drive_encryption_staging_and_reclaims_ter
     assert scope_shared.exists()
     assert vault_file.is_file()
 
+
+@pytest.mark.parametrize("swap", ["root", "root_after_scan", "scope_after_scan"])
+def test_drive_migration_cleanup_never_follows_staging_links(file_db_client, monkeypatch, swap):
+    from app import local_storage
+
+    _, store, data_dir, _, _ = file_db_client
+    root = data_dir / "drive-encryption-staging"
+    scope = "a" * 24
+    other = data_dir / "other-data"
+
+    def seed(base):
+        job = base / scope / "mjob_orphan"
+        job.mkdir(parents=True)
+        file = job / "unrelated.txt"
+        file.write_text("preserve me")
+        old = time.time() - 3600
+        for path in (file, job):
+            os.utime(path, (old, old))
+        return file
+
+    protected = seed(other)
+    if swap == "root":
+        root.symlink_to(other, target_is_directory=True)
+    else:
+        seed(root)
+        original_scan = local_storage._scan_temp_and_orphans
+
+        def scan_then_replace(*args, **kwargs):
+            result = original_scan(*args, **kwargs)
+            if result["drive_enc_staging_orphan_dirs"]:
+                path, dest = (root, other) if swap == "root_after_scan" else (root / scope, other / scope)
+                path.rename(data_dir / "moved")
+                path.symlink_to(dest, target_is_directory=True)
+            return result
+
+        monkeypatch.setattr(local_storage, "_scan_temp_and_orphans", scan_then_replace)
+
+    result = local_storage.execute_local_storage_cleanup(store, "owner", action="temp_and_orphans")
+    assert protected.read_text() == "preserve me"
+    assert result["deleted_count"] == 0
+    assert result["skipped_count"] == int(swap != "root")

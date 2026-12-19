@@ -473,6 +473,7 @@ def test_preview_guards_pagination_supersedes_conflicts_reserved_dir_and_history
                 "relpath": "sup.json",
                 "file_id": plain_sup_id,
                 "version": sup_meta["version"],
+                "remote_version": f"v={sup_meta['version']}|md5={sup_meta['md5Checksum']}|sz={sup_meta['size']}",
                 "md5": sup_meta["md5Checksum"],
             }
         },
@@ -483,6 +484,7 @@ def test_preview_guards_pagination_supersedes_conflicts_reserved_dir_and_history
         ct_sup,
         app_properties=drive_crypto.build_drive_app_properties("workflow", kid),
     )
+    sup_meta.update(headRevisionId="plain-rev-1", version="2")
     # 3. Coexistence conflict (no supersedes proof)
     mock_drive.put_file("conflict.json", dirs["workflows"], b'{"plain":true}', mime="application/json")
     ct_conf = drive_crypto.encrypt_bytes(b'{"enc":true}', mk=mk, cat="workflow", relpath="conflict.json", mime="application/json")
@@ -1171,3 +1173,86 @@ def test_real_drive_async_version_bump_with_stable_head_revision_id_and_real_rev
         store.engine.dispose()
 
 
+@pytest.fixture
+def workflow_migration(tmp_path, monkeypatch):
+    store, repo, vault, _ = _setup_env(tmp_path, monkeypatch)
+    _init_key_and_enable(repo, vault)
+    drive = MockDriveV3()
+    dirs = drive.seed_native_layout(OWNER, subdir=SUBDIR)
+    drive.put_file("example.json", dirs["workflows"], b'{"nodes":[]}', mime="application/json")
+    storage = _make_storage(repo, drive)
+    opts = dict(account_id=ACCOUNT_ID, subdir=SUBDIR, vault=vault)
+
+    def start(direction="encrypt", **selection):
+        preview = dem.create_migration_preview(
+            repo, OWNER, direction=direction, categories=["workflow"], drive=storage, **opts
+        )
+        job, _ = dem.start_migration_job(
+            repo, OWNER, preview_id=preview["preview_id"], confirmed=True,
+            idempotency_key=f"idem-{direction}", confirm_plaintext_exposure=direction == "decrypt",
+            **selection, **opts,
+        )
+        return job
+
+    def run(job, **kwargs):
+        return dem.run_migration_job(
+            repo, job["id"], drive=storage, vault=vault, disk_safety_margin_bytes=0, **kwargs
+        )
+
+    try:
+        yield repo, drive, start, run
+    finally:
+        storage.client.close()
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("direction", ["encrypt", "decrypt"])
+@pytest.mark.parametrize("when", ["before_verified", "before_metadata_migrated", "before_source_trashed"])
+def test_renamed_target_preserves_source_at_each_boundary(workflow_migration, direction, when):
+    _, drive, start, run = workflow_migration
+    if direction == "decrypt":
+        assert run(start())["state"] == "completed"
+    job = start(direction)
+
+    def rename(stage, item):
+        if stage == "after_uploaded":
+            drive.files[item.new_file_id]["headRevisionId"] = "rev-1"
+        if stage == when:
+            drive.files[item.new_file_id].update(name="renamed.bin", version="2")
+
+    result = run(job, checkpoint_hook=rename)
+    item = result["items"][0]
+    assert item["state"] == "conflict"
+    assert item["error_code"] == "TARGET_NAME_CHANGED"
+    assert drive.files[item["old_file_id"]]["trashed"] is False
+
+
+@pytest.mark.parametrize("action,expected", [(None, "queued"), ("pause", "paused"), ("cancel", "cancelled")])
+def test_shutdown_respects_user_control_and_persists_counts(workflow_migration, action, expected):
+    repo, _, start, run = workflow_migration
+    job = start()
+    stopped = False
+
+    def stop(stage, item):
+        nonlocal stopped
+        if stage == "after_id_allocated":
+            if action:
+                dem.control_migration_job(repo, OWNER, item.job_id, action=action)
+            stopped = True
+
+    result = run(job, checkpoint_hook=stop, stopping=lambda: stopped)
+    assert result["state"] == expected
+    if action == "pause":
+        assert result["progress"]["pause_reason"] == "USER_PAUSED"
+    summary = dem.list_migration_jobs(repo, OWNER)[0]
+    assert summary["state"] == expected
+    assert summary["progress"] == result["progress"]
+    assert summary["progress"]["cancelled_items"] == int(action == "cancel")
+    assert summary["progress"]["pending_items"] == int(action != "cancel")
+
+
+def test_explicit_empty_selection_does_not_migrate_files(workflow_migration):
+    _, _, start, _ = workflow_migration
+    job = start(selected_file_ids=[])
+    assert job["items"] == []
+    assert job["progress"]["total_items"] == 0

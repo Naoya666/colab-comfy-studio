@@ -231,14 +231,41 @@ test('Phase 4d: migration direction and start gates enforce backup confirmation,
   assert.equal(api.formatMigrationBytes(1024 * 1024), '1.00 MiB');
 });
 
+test('migration confirmation is bound to preview scope, policy, categories and input handling', async () => {
+  const api = await loadDriveEncryptionApi();
+  const preview = makePreview();
+  const opts = {
+    status: makeStatus(),
+    preview,
+    selectedCategories: [...preview.categories].reverse(),
+    historyInputMode: 'keep',
+    confirmed: true,
+    confirmPlaintextExposure: true,
+    confirmTrashHistoryInput: true,
+    selectedEmptyDirIds: [],
+    confirmTrashEmptyDirs: false,
+  };
+  const allowed = (changes) => api.canStartMigrationFromPreview({ ...opts, ...changes }).allowed;
+  assert.equal(allowed({}), true);
+  assert.equal(allowed({ selectedCategories: ['output'] }), false);
+  assert.equal(allowed({ historyInputMode: 'trash' }), false);
+  assert.equal(allowed({ status: makeStatus({ policy_version: 3 }) }), false);
+  assert.equal(allowed({ status: makeStatus({ scope: { ...preview.scope, scope_digest: 'b'.repeat(64) } }) }), false);
+  assert.equal(allowed({ preview: makePreview({ direction: 'decrypt' }), historyInputMode: 'trash' }), true);
+});
+
 test('Phase 4d: migration API functions call exact backend routes with Idempotency-Key and cache no-store', async () => {
   const api = await loadDriveEncryptionApi();
   const calls = [];
+  const timeouts = [];
   const origFetch = globalThis.fetch;
   const origWindow = globalThis.window;
 
   globalThis.window = {
-    setTimeout: globalThis.setTimeout.bind(globalThis),
+    setTimeout: (fn, ms) => {
+      timeouts.push(ms);
+      return globalThis.setTimeout(fn, ms);
+    },
     clearTimeout: globalThis.clearTimeout.bind(globalThis),
     dispatchEvent: () => true,
   };
@@ -275,12 +302,25 @@ test('Phase 4d: migration API functions call exact backend routes with Idempoten
     await api.controlDriveEncryptionMigrationJob('mjob_1', 'resume');
     await api.controlDriveEncryptionMigrationJob('mjob_1', 'retry-failed');
     await api.controlDriveEncryptionMigrationJob('mjob_1', 'cancel');
+    await api.previewDriveEncryptionMigration({ direction: 'encrypt', categories: [] });
+    await api.startDriveEncryptionMigration({
+      preview_id: 'mprev_2',
+      confirmed: true,
+      idempotency_key: 'idem-4d-2',
+      selected_file_ids: [],
+      empty_dir_ids: ['folder-only'],
+      confirm_trash_empty_dirs: true,
+    });
   } finally {
     globalThis.fetch = origFetch;
     globalThis.window = origWindow;
   }
 
-  assert.equal(calls.length, 8);
+  assert.equal(calls.length, 10);
+  assert.equal(timeouts[0], 30 * 60 * 1000);
+  assert.equal(timeouts[1], 15000);
+  assert.deepEqual(JSON.parse(calls[8].body).categories, []);
+  assert.deepEqual(JSON.parse(calls[9].body).selected_file_ids, []);
   assert.equal(calls[0].url, '/api/drive/encryption/migrate/preview');
   assert.equal(calls[0].method, 'POST');
   assert.deepEqual(JSON.parse(calls[0].body), {
@@ -337,4 +377,25 @@ test('Phase 4d: DriveEncryptionMigration enforces zero browser secret persistenc
   assert.match(settingsSrc, /import \{ DriveEncryptionMigration \} from '\.\/DriveEncryptionMigration'/);
   assert.match(settingsSrc, /<DriveEncryptionMigration/);
   assert.doesNotMatch(settingsSrc, /将在 Phase 4 解锁/);
+});
+
+test('stopping a long migration preview aborts its HTTP request', async (t) => {
+  const api = await loadDriveEncryptionApi();
+  const controller = new AbortController();
+  const origWindow = globalThis.window;
+  globalThis.window = { setTimeout, clearTimeout };
+  t.after(() => { globalThis.window = origWindow; });
+  let requestSignal;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    requestSignal = init.signal;
+    controller.abort();
+    if (requestSignal.aborted) throw requestSignal.reason;
+    return new Response('{}');
+  });
+
+  await assert.rejects(
+    api.previewDriveEncryptionMigration({ direction: 'encrypt', signal: controller.signal }),
+    { message: '请求已取消' },
+  );
+  assert.equal(requestSignal.aborted, true);
 });

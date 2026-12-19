@@ -746,6 +746,7 @@ export function DriveEncryptionSettings({
         {/* 3. 存量加密迁移、换钥重加密与明文解密回滚（Phase 4d） */}
         {statusData && statusData.connected && (
           <DriveEncryptionMigration
+            key={statusData.scope?.scope_digest}
             statusData={statusData}
             canEdit={canEdit}
             effectiveAccountId={effectiveAccountId}
