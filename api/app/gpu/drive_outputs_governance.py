@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -17,6 +19,7 @@ from app.common import APIError
 from app.config import settings
 from app.db import (
     DriveCleanupPreviewRow,
+    DriveWorkspaceEntryRow,
     NativeOffloadedOutputRow,
     NativeOutputRedirectRow,
     SettingRow,
@@ -1234,117 +1237,932 @@ def _ensure_output_subfolder(storage: DriveStorage, owner_id: str, subfolder: st
     return current
 
 
+@contextmanager
+def _reference_migration_locks(store, *, dispatch_timeout: float = 2.0):
+    """Acquire in-process and cross-process locks in canonical deadlock-free order."""
+    with (
+        native_outputs._FAVORITES_LOCK,
+        native_outputs._IMGBED_MAP_LOCK,
+        native_output_attribution._LOCK,
+    ):
+        already_in_dispatch = bool(getattr(getattr(store, "_dispatch_state", None), "depth", 0))
+        if already_in_dispatch or not hasattr(store, "dispatch_lock"):
+            yield
+            return
+        deadline = time.monotonic() + max(0.0, float(dispatch_timeout))
+        while True:
+            with store.dispatch_lock() as acquired:
+                if acquired:
+                    yield
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise APIError(
+                    "SCHEDULER_BUSY",
+                    "服务短暂繁忙，无法提交元数据迁移事务，请稍后重试",
+                    503,
+                    True,
+                )
+            time.sleep(min(0.02, remaining))
+
+
+def _has_rich_attribution(rec: Any) -> bool:
+    return isinstance(rec, dict) and bool(rec.get("workflow_key") or rec.get("origin"))
+
+
+def _merge_workflow_pref_item(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge legacy workflow pref fields into an already-present target entry without clobbering newer edits."""
+    merged = dict(existing)
+    for field, val in incoming.items():
+        if field == "presets":
+            cur_presets = list(merged.get("presets") or []) if isinstance(merged.get("presets"), list) else []
+            seen_ids = {p.get("id") for p in cur_presets if isinstance(p, dict) and p.get("id")}
+            for preset in val if isinstance(val, list) else []:
+                if isinstance(preset, dict) and preset.get("id") and preset["id"] not in seen_ids:
+                    cur_presets.append(dict(preset))
+                    seen_ids.add(preset["id"])
+            merged["presets"] = cur_presets
+        elif field == "form_fields":
+            if not merged.get("form_fields") and isinstance(val, list) and val:
+                merged["form_fields"] = list(val)
+        elif merged.get(field) in (None, False, "", []):
+            if val not in (None, False, "", []):
+                merged[field] = val
+    return merged
+
+
+def _pick_source_record(mapping: dict[str, Any], old_file_id: str, extra_source_ids: list[str]) -> tuple[Any, bool]:
+    """Pop all superseded IDs from ``mapping`` and return ``(best_record, popped_any)``."""
+    found = False
+    chosen: Any = None
+    if old_file_id in mapping:
+        chosen = mapping.pop(old_file_id)
+        found = True
+    for sid in extra_source_ids:
+        if sid in mapping:
+            cand = mapping.pop(sid)
+            if not found:
+                chosen = cand
+                found = True
+            elif not _has_rich_attribution(chosen) and _has_rich_attribution(cand):
+                chosen = cand
+    return chosen, found
+
+
+def migrate_output_references_atomic(
+    store_or_repo,
+    owner_id: str,
+    *,
+    old_file_id: str | None = None,
+    new_file_id: str | None = None,
+    category: str = "output",
+    drive_account_id: str | None = None,
+    native_subdir: str | None = None,
+    delete_offloaded_row_id: str | None = None,
+    create_redirect: bool | None = None,
+    redirect_metadata: dict[str, Any] | None = None,
+    workflow_migration: dict[str, Any] | None = None,
+    workspace_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically migrate output/workflow references in one DB transaction without requiring offloaded rows.
+
+    Shared by ImgBed Drive restore and Drive client-side encryption migration (encrypt / rekey / decrypt).
+    Handles:
+    - Favorites (`native-output-favorites:*`, dict and legacy list shapes)
+    - ImgBed mappings (`native-output-imgbed:*`)
+    - Output attributions (`native-output-attribution:*` `by_file_id` + legacy `items`, plus workflow_key rewrites)
+    - Workflow covers (`cover_asset_id` and `presets[*].cover_asset_id` across `native-workflow-prefs-*`)
+    - `native_output_redirects` insertion and full redirect chain compression (with self-loop / cycle removal)
+    - Workflow preferences, canvas↔API bindings (`bound_api_path`), local warmup API cache (`file_id` & path),
+      and captured canvas API cache updates
+    - Optional atomic `drive_workspace_entries` upsert/move
+    - Optional `native_offloaded_outputs` deletion (only when ``delete_offloaded_row_id`` is explicitly passed)
+
+    Idempotent and re-entrant: repeated calls with the same arguments produce zero duplicate rows and
+    avoid unnecessary version bumps.
+    """
+    owner = str(owner_id or "").strip()
+    if not owner:
+        raise ValueError("owner_id must be a non-empty string")
+    store = _store_of(store_or_repo)
+
+    old_fid = str(old_file_id).strip() if old_file_id is not None and str(old_file_id).strip() else None
+    new_fid = str(new_file_id).strip() if new_file_id is not None and str(new_file_id).strip() else None
+    if (old_fid is None) != (new_fid is None):
+        raise ValueError("old_file_id and new_file_id must both be provided when migrating a file ID")
+    id_changed = bool(old_fid and new_fid and old_fid != new_fid)
+
+    norm_category = str(category or "output").strip().lower() or "output"
+    should_redirect = (norm_category == "output") if create_redirect is None else bool(create_redirect)
+    scoped_account = str(drive_account_id).strip() if isinstance(drive_account_id, str) and drive_account_id.strip() else None
+    extra_redir_meta = (
+        {str(k): v for k, v in redirect_metadata.items() if str(k) not in {"old_file_id", "new_file_id"}}
+        if isinstance(redirect_metadata, dict)
+        else {}
+    )
+
+    # Validate workflow_migration and workspace_entry BEFORE entering the DB transaction.
+    from . import native_workflow_prefs
+
+    wf_spec: dict[str, Any] | None = None
+    if workflow_migration is not None:
+        if not isinstance(workflow_migration, dict):
+            raise ValueError("workflow_migration must be a dict")
+        raw_src = str(workflow_migration.get("source") or norm_category).strip().lower()
+        if raw_src in {"comfy", "workflow", "archived"}:
+            pref_source = "comfy"
+        elif raw_src == "warmup":
+            pref_source = "warmup"
+        else:
+            raise ValueError(f"Unsupported workflow_migration source: {raw_src!r}")
+
+        raw_old_path = workflow_migration.get("old_path")
+        raw_new_path = workflow_migration.get("new_path")
+        old_wf_path: str | None = None
+        new_wf_path: str | None = None
+        if raw_old_path is not None and str(raw_old_path).strip():
+            _, old_wf_path = native_workflow_prefs.validate_workflow_ref(pref_source, str(raw_old_path))
+        if raw_new_path is not None and str(raw_new_path).strip():
+            _, new_wf_path = native_workflow_prefs.validate_workflow_ref(pref_source, str(raw_new_path))
+        if old_wf_path is None and new_wf_path is not None:
+            old_wf_path = new_wf_path
+        elif new_wf_path is None and old_wf_path is not None:
+            new_wf_path = old_wf_path
+
+        has_bound_api_update = "bound_api_path" in workflow_migration
+        explicit_bound_api_path: str | None = None
+        if has_bound_api_update:
+            if pref_source != "comfy":
+                raise ValueError("bound_api_path update is only valid for comfy/workflow/archived sources")
+            raw_bpath = workflow_migration.get("bound_api_path")
+            if raw_bpath is not None and str(raw_bpath).strip():
+                _, explicit_bound_api_path = native_workflow_prefs.validate_workflow_ref("warmup", str(raw_bpath))
+
+        wf_spec = {
+            "pref_source": pref_source,
+            "old_path": old_wf_path,
+            "new_path": new_wf_path,
+            "path_changed": bool(old_wf_path and new_wf_path and old_wf_path != new_wf_path),
+            "old_key": native_workflow_prefs.workflow_key(pref_source, old_wf_path) if old_wf_path else None,
+            "new_key": native_workflow_prefs.workflow_key(pref_source, new_wf_path) if new_wf_path else None,
+            "has_bound_api_update": has_bound_api_update,
+            "bound_api_path": explicit_bound_api_path,
+            "bound_api_canvas_mtime": native_workflow_prefs._clean_optional_timestamp(
+                workflow_migration.get("bound_api_canvas_mtime")
+            ),
+            "bound_api_canvas_digest": native_workflow_prefs._clean_optional_digest(
+                workflow_migration.get("bound_api_canvas_digest")
+            ),
+            "bound_api_updated_at": native_workflow_prefs._clean_optional_timestamp(
+                workflow_migration.get("bound_api_updated_at")
+            ),
+            "modified_at": native_workflow_prefs._clean_optional_timestamp(workflow_migration.get("modified_at")),
+            "size_bytes": (
+                int(workflow_migration["size_bytes"])
+                if isinstance(workflow_migration.get("size_bytes"), int)
+                and not isinstance(workflow_migration.get("size_bytes"), bool)
+                and int(workflow_migration["size_bytes"]) >= 0
+                else None
+            ),
+            "invalidate_api_cache": bool(workflow_migration.get("invalidate_api_cache")),
+        }
+
+    ws_spec: dict[str, Any] | None = None
+    if workspace_entry is not None:
+        if not isinstance(workspace_entry, dict):
+            raise ValueError("workspace_entry must be a dict")
+        ws_cat = str(workspace_entry.get("category") or norm_category).strip().lower()
+        ws_rel = str(workspace_entry.get("relpath") or "").strip()
+        if not ws_cat or not ws_rel:
+            raise ValueError("workspace_entry requires non-empty category and relpath")
+        ws_acct = str(workspace_entry.get("account_id") or scoped_account or "").strip()
+        if not ws_acct:
+            raise ValueError("workspace_entry requires drive_account_id or workspace_entry.account_id")
+        ws_subdir = str(workspace_entry.get("subdir") or native_subdir or native_drive_subdir()).strip()
+        ws_old_rel = str(workspace_entry.get("old_relpath") or "").strip() or None
+        ws_fid = str(workspace_entry.get("file_id") or new_fid or "").strip() or None
+        ws_encrypted = bool(workspace_entry.get("encrypted", False))
+        ws_sup_fid = (
+            str(workspace_entry["supersedes_file_id"]).strip()
+            if workspace_entry.get("supersedes_file_id")
+            else None
+        )
+        ws_sup_ver = (
+            str(workspace_entry["supersedes_version"]).strip()
+            if workspace_entry.get("supersedes_version")
+            else None
+        )
+        ws_state = str(workspace_entry.get("state") or "active").strip() or "active"
+        ws_meta = (
+            dict(workspace_entry["meta_json"])
+            if isinstance(workspace_entry.get("meta_json"), dict)
+            else {"encryption_status": "ok" if ws_encrypted else "plaintext"}
+        )
+        ws_spec = {
+            "account_id": ws_acct,
+            "subdir": ws_subdir,
+            "category": ws_cat,
+            "relpath": ws_rel,
+            "old_relpath": ws_old_rel,
+            "file_id": ws_fid,
+            "remote_version": (
+                str(workspace_entry["remote_version"]) if workspace_entry.get("remote_version") is not None else None
+            ),
+            "remote_md5": (
+                str(workspace_entry["remote_md5"]) if workspace_entry.get("remote_md5") is not None else None
+            ),
+            "plain_size": (
+                int(workspace_entry["plain_size"]) if workspace_entry.get("plain_size") is not None else None
+            ),
+            "plain_sha256": (
+                str(workspace_entry["plain_sha256"]) if workspace_entry.get("plain_sha256") is not None else None
+            ),
+            "encrypted": ws_encrypted,
+            "key_id": str(workspace_entry["key_id"]) if workspace_entry.get("key_id") is not None else None,
+            "supersedes_file_id": ws_sup_fid,
+            "supersedes_version": ws_sup_ver,
+            "state": ws_state,
+            "conflict_json": (
+                dict(workspace_entry["conflict_json"])
+                if isinstance(workspace_entry.get("conflict_json"), dict)
+                else None
+            ),
+            "deleted_at": workspace_entry.get("deleted_at"),
+            "meta_json": ws_meta,
+        }
+
+    now = utcnow()
+    now_ts = round(time.time(), 3)
+    fav_key = native_outputs._favorites_key(owner)
+    imgbed_key = native_outputs._imgbed_map_key(owner)
+    target_prefs_key = (
+        native_workflow_prefs.prefs_settings_key(owner, scoped_account) if scoped_account is not None else None
+    )
+    target_api_cache_key = (
+        native_workflow_prefs.api_cache_key(owner, scoped_account) if scoped_account is not None else None
+    )
+    target_captured_key = (
+        native_workflow_prefs.captured_api_cache_key(owner, scoped_account) if scoped_account is not None else None
+    )
+
+    summary: dict[str, Any] = {
+        "old_file_id": old_fid,
+        "new_file_id": new_fid,
+        "category": norm_category,
+        "changed": False,
+        "favorites_migrated": False,
+        "imgbed_migrated": False,
+        "attribution_migrated": False,
+        "workflow_covers_updated": 0,
+        "workflow_prefs_updated": 0,
+        "workflow_bindings_updated": 0,
+        "workflow_api_cache_updated": 0,
+        "captured_canvas_api_updated": 0,
+        "redirect_created": False,
+        "redirect_updated": False,
+        "redirects_compressed": 0,
+        "redirects_deleted_cycle": 0,
+        "offloaded_deleted": False,
+        "workspace_entry_updated": False,
+    }
+
+    with _reference_migration_locks(store):
+        with store.db_lock():
+            with store.Session.begin() as session:
+                store.begin_immediate(session)
+
+                # 1. Redirect insertion + full incoming redirect chain compression (prevents multi-hop & cycles)
+                incoming_old_ids: list[str] = []
+                if id_changed and should_redirect:
+                    assert old_fid is not None and new_fid is not None
+                    incoming_rows: list[NativeOutputRedirectRow] = []
+                    seen_old_ids: set[str] = {old_fid}
+                    frontier: set[str] = {old_fid}
+                    for _ in range(32):
+                        if not frontier:
+                            break
+                        batch = session.scalars(
+                            select(NativeOutputRedirectRow).where(
+                                NativeOutputRedirectRow.owner_id == owner,
+                                NativeOutputRedirectRow.new_file_id.in_(sorted(frontier)),
+                            )
+                        ).all()
+                        next_frontier: set[str] = set()
+                        for r in batch:
+                            if r.old_file_id not in seen_old_ids:
+                                seen_old_ids.add(r.old_file_id)
+                                incoming_rows.append(r)
+                                next_frontier.add(r.old_file_id)
+                        frontier = next_frontier
+
+                    # Ensure new_fid never has an outgoing redirect (prevents self-loops / cycles).
+                    stale_self = session.scalar(
+                        select(NativeOutputRedirectRow).where(
+                            NativeOutputRedirectRow.owner_id == owner,
+                            NativeOutputRedirectRow.old_file_id == new_fid,
+                        )
+                    )
+                    deleted_ids: set[str] = set()
+                    if stale_self is not None:
+                        deleted_ids.add(stale_self.id)
+                        session.delete(stale_self)
+                        summary["redirects_deleted_cycle"] += 1
+                        summary["changed"] = True
+
+                    for r in incoming_rows:
+                        if r.old_file_id == new_fid:
+                            if r.id not in deleted_ids:
+                                deleted_ids.add(r.id)
+                                session.delete(r)
+                                summary["redirects_deleted_cycle"] += 1
+                                summary["changed"] = True
+                            continue
+                        incoming_old_ids.append(r.old_file_id)
+                        if r.new_file_id != new_fid or r.state != "active":
+                            r.new_file_id = new_fid
+                            r.state = "active"
+                            r.data = {
+                                **(r.data if isinstance(r.data, dict) else {}),
+                                "old_file_id": r.old_file_id,
+                                "new_file_id": new_fid,
+                                "compressed_via": old_fid,
+                                **extra_redir_meta,
+                            }
+                            r.version += 1
+                            r.updated_at = now
+                            summary["redirects_compressed"] += 1
+                            summary["changed"] = True
+
+                    existing_redir = session.scalar(
+                        select(NativeOutputRedirectRow).where(
+                            NativeOutputRedirectRow.owner_id == owner,
+                            NativeOutputRedirectRow.old_file_id == old_fid,
+                        )
+                    )
+                    if existing_redir is None:
+                        session.add(
+                            NativeOutputRedirectRow(
+                                id=redirect_row_id(owner, old_fid),
+                                owner_id=owner,
+                                old_file_id=old_fid,
+                                new_file_id=new_fid,
+                                state="active",
+                                data={
+                                    "old_file_id": old_fid,
+                                    "new_file_id": new_fid,
+                                    **extra_redir_meta,
+                                },
+                                version=0,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                        summary["redirect_created"] = True
+                        summary["changed"] = True
+                    elif existing_redir.new_file_id != new_fid or existing_redir.state != "active":
+                        existing_redir.new_file_id = new_fid
+                        existing_redir.state = "active"
+                        existing_redir.data = {
+                            **(existing_redir.data if isinstance(existing_redir.data, dict) else {}),
+                            "old_file_id": old_fid,
+                            "new_file_id": new_fid,
+                            **extra_redir_meta,
+                        }
+                        existing_redir.version += 1
+                        existing_redir.updated_at = now
+                        summary["redirect_updated"] = True
+                        summary["changed"] = True
+
+                extra_source_ids = sorted(set(incoming_old_ids))
+                all_source_ids = ({old_fid} | set(extra_source_ids)) if (id_changed and old_fid) else set()
+                old_cover_refs = {f"native:{sid}" for sid in all_source_ids}
+                new_cover_ref = f"native:{new_fid}" if new_fid else None
+
+                # 2. Favorites (supports dict and legacy list formats)
+                if id_changed and old_fid and new_fid:
+                    fav_row = session.scalar(
+                        select(SettingRow).where(SettingRow.id == fav_key, SettingRow.owner_id == owner)
+                    )
+                    if fav_row is not None and isinstance(fav_row.data, dict):
+                        raw_ids = fav_row.data.get("ids")
+                        if isinstance(raw_ids, dict):
+                            if any(sid in raw_ids for sid in all_source_ids):
+                                next_ids = dict(raw_ids)
+                                was_fav = False
+                                for sid in all_source_ids:
+                                    if sid in next_ids:
+                                        if next_ids.pop(sid, False):
+                                            was_fav = True
+                                if was_fav:
+                                    next_ids[new_fid] = True
+                                if next_ids != raw_ids:
+                                    fav_row.data = {**fav_row.data, "ids": next_ids}
+                                    fav_row.version += 1
+                                    fav_row.updated_at = now
+                                    summary["favorites_migrated"] = True
+                                    summary["changed"] = True
+                        elif isinstance(raw_ids, list):
+                            if any(sid in raw_ids for sid in all_source_ids):
+                                next_set = {str(x) for x in raw_ids if isinstance(x, str)}
+                                for sid in all_source_ids:
+                                    next_set.discard(sid)
+                                next_set.add(new_fid)
+                                fav_row.data = {
+                                    **fav_row.data,
+                                    "ids": {fid: True for fid in sorted(next_set)},
+                                }
+                                fav_row.version += 1
+                                fav_row.updated_at = now
+                                summary["favorites_migrated"] = True
+                                summary["changed"] = True
+
+                    # 3. ImgBed mapping
+                    ib_row = session.scalar(
+                        select(SettingRow).where(SettingRow.id == imgbed_key, SettingRow.owner_id == owner)
+                    )
+                    if ib_row is not None and isinstance(ib_row.data, dict):
+                        items = ib_row.data.get("items")
+                        if isinstance(items, dict) and any(sid in items for sid in all_source_ids):
+                            next_items = dict(items)
+                            chosen_rec, popped_any = _pick_source_record(next_items, old_fid, extra_source_ids)
+                            if popped_any:
+                                if new_fid not in next_items and chosen_rec is not None:
+                                    next_items[new_fid] = chosen_rec
+                                if next_items != items:
+                                    ib_row.data = {**ib_row.data, "items": next_items}
+                                    ib_row.version += 1
+                                    ib_row.updated_at = now
+                                    summary["imgbed_migrated"] = True
+                                    summary["changed"] = True
+
+                # 4. Settings scan: attributions, pending prompts, workflow prefs/covers/bindings, API caches
+                owner_settings = session.scalars(select(SettingRow).where(SettingRow.owner_id == owner)).all()
+                matched_target_prefs_row = False
+                for srow in owner_settings:
+                    sid = str(srow.id or "")
+                    sdata = srow.data if isinstance(srow.data, dict) else {}
+
+                    if sid.startswith("native-output-attribution"):
+                        next_sdata = dict(sdata)
+                        attr_changed = False
+
+                        # Primary storage: by_file_id
+                        if id_changed and old_fid and new_fid:
+                            by_fid = next_sdata.get("by_file_id")
+                            if isinstance(by_fid, dict) and any(sid_k in by_fid for sid_k in all_source_ids):
+                                next_by_fid = dict(by_fid)
+                                chosen_attr, popped_any = _pick_source_record(next_by_fid, old_fid, extra_source_ids)
+                                if popped_any:
+                                    existing_target = next_by_fid.get(new_fid)
+                                    if new_fid not in next_by_fid or (
+                                        not _has_rich_attribution(existing_target)
+                                        and _has_rich_attribution(chosen_attr)
+                                    ):
+                                        next_by_fid[new_fid] = chosen_attr
+                                    if next_by_fid != by_fid:
+                                        next_sdata["by_file_id"] = next_by_fid
+                                        attr_changed = True
+                                        summary["attribution_migrated"] = True
+
+                            # Backward-compat legacy "items" dict if present
+                            legacy_items = next_sdata.get("items")
+                            if isinstance(legacy_items, dict) and any(sid_k in legacy_items for sid_k in all_source_ids):
+                                next_legacy = dict(legacy_items)
+                                chosen_leg, popped_leg = _pick_source_record(next_legacy, old_fid, extra_source_ids)
+                                if popped_leg:
+                                    if new_fid not in next_legacy and chosen_leg is not None:
+                                        next_legacy[new_fid] = chosen_leg
+                                    if next_legacy != legacy_items:
+                                        next_sdata["items"] = next_legacy
+                                        attr_changed = True
+                                        summary["attribution_migrated"] = True
+
+                        # Rewrite workflow_key across attribution buckets when a workflow path changed
+                        if wf_spec and wf_spec["path_changed"] and wf_spec["old_key"] and wf_spec["new_key"]:
+                            old_wk = wf_spec["old_key"]
+                            new_wk = wf_spec["new_key"]
+                            for bucket_name in ("by_file_id", "by_relpath", "by_lease_relhash"):
+                                bucket = next_sdata.get(bucket_name)
+                                if not isinstance(bucket, dict):
+                                    continue
+                                bucket_changed = False
+                                next_bucket = dict(bucket)
+                                for bk, bval in bucket.items():
+                                    if not isinstance(bval, dict) or bval.get("workflow_key") != old_wk:
+                                        continue
+                                    rec_acc = bval.get("drive_account_id")
+                                    if scoped_account and rec_acc and str(rec_acc) != scoped_account:
+                                        continue
+                                    next_bucket[bk] = {**bval, "workflow_key": new_wk}
+                                    bucket_changed = True
+                                if bucket_changed:
+                                    next_sdata[bucket_name] = next_bucket
+                                    attr_changed = True
+                                    summary["attribution_migrated"] = True
+
+                        if attr_changed:
+                            next_sdata["updated_at"] = now_ts
+                            srow.data = next_sdata
+                            srow.version += 1
+                            srow.updated_at = now
+                            summary["changed"] = True
+
+                    elif sid.startswith("native-output-pending-prompts"):
+                        if wf_spec and wf_spec["path_changed"] and wf_spec["old_key"] and wf_spec["new_key"]:
+                            prompts = sdata.get("prompts")
+                            if isinstance(prompts, dict):
+                                p_changed = False
+                                next_prompts = dict(prompts)
+                                for pid, pval in prompts.items():
+                                    if not isinstance(pval, dict) or pval.get("workflow_key") != wf_spec["old_key"]:
+                                        continue
+                                    rec_acc = pval.get("drive_account_id")
+                                    if scoped_account and rec_acc and str(rec_acc) != scoped_account:
+                                        continue
+                                    next_prompts[pid] = {**pval, "workflow_key": wf_spec["new_key"]}
+                                    p_changed = True
+                                if p_changed:
+                                    srow.data = {**sdata, "prompts": next_prompts, "updated_at": now_ts}
+                                    srow.version += 1
+                                    srow.updated_at = now
+                                    summary["attribution_migrated"] = True
+                                    summary["changed"] = True
+
+                    elif sid.startswith("native-workflow-prefs-"):
+                        items = sdata.get("items") if isinstance(sdata.get("items"), dict) else {}
+                        row_changed = False
+                        next_items: dict[str, Any] = {}
+
+                        # 4a. Output cover references across all of owner's workflow prefs
+                        for k, val in items.items():
+                            if isinstance(val, dict):
+                                vcopy = dict(val)
+                                if old_cover_refs and new_cover_ref:
+                                    if vcopy.get("cover_asset_id") in old_cover_refs:
+                                        vcopy["cover_asset_id"] = new_cover_ref
+                                        summary["workflow_covers_updated"] += 1
+                                        row_changed = True
+                                    if isinstance(vcopy.get("presets"), list):
+                                        new_presets = []
+                                        for p in vcopy["presets"]:
+                                            if isinstance(p, dict) and p.get("cover_asset_id") in old_cover_refs:
+                                                new_presets.append({**p, "cover_asset_id": new_cover_ref})
+                                                summary["workflow_covers_updated"] += 1
+                                                row_changed = True
+                                            else:
+                                                new_presets.append(p)
+                                        vcopy["presets"] = new_presets
+                                next_items[k] = vcopy
+                            else:
+                                next_items[k] = val
+
+                        # 4b. Scoped workflow pref key rename & API binding updates
+                        is_target_prefs = (target_prefs_key is None) or (sid == target_prefs_key)
+                        if is_target_prefs and wf_spec is not None:
+                            matched_target_prefs_row = True
+                            if wf_spec["path_changed"] and wf_spec["old_key"] and wf_spec["new_key"]:
+                                old_wk = wf_spec["old_key"]
+                                new_wk = wf_spec["new_key"]
+                                if old_wk in next_items:
+                                    moved = next_items.pop(old_wk)
+                                    if new_wk in next_items and isinstance(next_items[new_wk], dict) and isinstance(moved, dict):
+                                        next_items[new_wk] = _merge_workflow_pref_item(next_items[new_wk], moved)
+                                    else:
+                                        next_items[new_wk] = moved
+                                    summary["workflow_prefs_updated"] += 1
+                                    row_changed = True
+                                if wf_spec["pref_source"] == "warmup":
+                                    for k, val in list(next_items.items()):
+                                        if (
+                                            k.startswith("comfy:")
+                                            and isinstance(val, dict)
+                                            and val.get("bound_api_path") == wf_spec["old_path"]
+                                        ):
+                                            next_items[k] = {**val, "bound_api_path": wf_spec["new_path"]}
+                                            summary["workflow_bindings_updated"] += 1
+                                            row_changed = True
+
+                            if wf_spec["has_bound_api_update"] and wf_spec["new_key"]:
+                                target_wk = wf_spec["new_key"]
+                                existing_item = next_items.get(target_wk)
+                                cur = dict(existing_item) if isinstance(existing_item, dict) else native_workflow_prefs._empty_item()
+                                before_item = dict(cur)
+                                bpath = wf_spec["bound_api_path"]
+                                if bpath:
+                                    cur["bound_api_path"] = bpath
+                                    if wf_spec["bound_api_canvas_mtime"] is not None:
+                                        cur["bound_api_canvas_mtime"] = wf_spec["bound_api_canvas_mtime"]
+                                    if wf_spec["bound_api_canvas_digest"] is not None:
+                                        cur["bound_api_canvas_digest"] = wf_spec["bound_api_canvas_digest"]
+                                    if wf_spec["bound_api_updated_at"] is not None:
+                                        cur["bound_api_updated_at"] = wf_spec["bound_api_updated_at"]
+                                    elif cur.get("bound_api_updated_at") is None:
+                                        cur["bound_api_updated_at"] = now_ts
+                                    if existing_item is None or cur != before_item:
+                                        next_items[target_wk] = cur
+                                        summary["workflow_bindings_updated"] += 1
+                                        row_changed = True
+                                else:
+                                    if cur.get("bound_api_path") is not None:
+                                        cur["bound_api_path"] = None
+                                        cur["bound_api_canvas_mtime"] = None
+                                        cur["bound_api_canvas_digest"] = None
+                                        cur["bound_api_updated_at"] = None
+                                        if native_workflow_prefs._is_default_item(cur):
+                                            next_items.pop(target_wk, None)
+                                        else:
+                                            next_items[target_wk] = cur
+                                        summary["workflow_bindings_updated"] += 1
+                                        row_changed = True
+
+                        if row_changed:
+                            srow.data = {**sdata, "items": next_items, "updated_at": now_ts}
+                            srow.version += 1
+                            srow.updated_at = now
+                            summary["changed"] = True
+
+                    elif sid.startswith("native-workflow-api-cache-"):
+                        is_target_cache = (target_api_cache_key is None) or (sid == target_api_cache_key)
+                        is_warmup_op = (norm_category == "warmup") or (
+                            wf_spec is not None and wf_spec["pref_source"] == "warmup"
+                        )
+                        if not is_target_cache or not is_warmup_op:
+                            continue
+                        items = sdata.get("items")
+                        if not isinstance(items, dict):
+                            continue
+                        next_items = dict(items)
+                        cache_changed = False
+
+                        if wf_spec and wf_spec["path_changed"] and wf_spec["old_path"] and wf_spec["new_path"]:
+                            old_p = wf_spec["old_path"]
+                            new_p = wf_spec["new_path"]
+                            if old_p in next_items:
+                                moved_doc = next_items.pop(old_p)
+                                if isinstance(moved_doc, dict) and new_p not in next_items:
+                                    next_items[new_p] = {**moved_doc, "path": new_p}
+                                cache_changed = True
+                                summary["workflow_api_cache_updated"] += 1
+
+                        if wf_spec and wf_spec["invalidate_api_cache"] and wf_spec["new_path"]:
+                            if wf_spec["new_path"] in next_items:
+                                next_items.pop(wf_spec["new_path"], None)
+                                cache_changed = True
+                                summary["workflow_api_cache_updated"] += 1
+                        else:
+                            for k, val in list(next_items.items()):
+                                if not isinstance(val, dict):
+                                    continue
+                                matches_fid = bool(id_changed and val.get("file_id") in all_source_ids)
+                                matches_path = bool(wf_spec and wf_spec["new_path"] and k == wf_spec["new_path"])
+                                if not (matches_fid or matches_path):
+                                    continue
+                                updated_entry = dict(val)
+                                entry_changed = False
+                                if new_fid and updated_entry.get("file_id") != new_fid:
+                                    updated_entry["file_id"] = new_fid
+                                    entry_changed = True
+                                if wf_spec and wf_spec["modified_at"] is not None and updated_entry.get("modified_at") != wf_spec["modified_at"]:
+                                    updated_entry["modified_at"] = wf_spec["modified_at"]
+                                    entry_changed = True
+                                if wf_spec and wf_spec["size_bytes"] is not None and updated_entry.get("size_bytes") != wf_spec["size_bytes"]:
+                                    updated_entry["size_bytes"] = wf_spec["size_bytes"]
+                                    entry_changed = True
+                                if entry_changed:
+                                    updated_entry["updated_at"] = now_ts
+                                    next_items[k] = updated_entry
+                                    cache_changed = True
+                                    summary["workflow_api_cache_updated"] += 1
+
+                        if cache_changed:
+                            srow.data = {**sdata, "items": next_items, "updated_at": now_ts}
+                            srow.version += 1
+                            srow.updated_at = now
+                            summary["changed"] = True
+
+                    elif sid.startswith("native-captured-canvas-api-"):
+                        is_target_cap = (target_captured_key is None) or (sid == target_captured_key)
+                        if (
+                            is_target_cap
+                            and wf_spec is not None
+                            and wf_spec["pref_source"] == "comfy"
+                            and wf_spec["path_changed"]
+                            and wf_spec["old_path"]
+                            and wf_spec["new_path"]
+                        ):
+                            items = sdata.get("items")
+                            if isinstance(items, dict) and wf_spec["old_path"] in items:
+                                next_items = dict(items)
+                                moved_cap = next_items.pop(wf_spec["old_path"])
+                                if isinstance(moved_cap, dict) and wf_spec["new_path"] not in next_items:
+                                    next_items[wf_spec["new_path"]] = {**moved_cap, "canvas_path": wf_spec["new_path"]}
+                                srow.data = {**sdata, "items": next_items, "updated_at": now_ts}
+                                srow.version += 1
+                                srow.updated_at = now
+                                summary["captured_canvas_api_updated"] += 1
+                                summary["changed"] = True
+
+                # Create prefs row if an explicit non-null bound_api_path was requested and no prefs row existed yet
+                if (
+                    not matched_target_prefs_row
+                    and wf_spec is not None
+                    and wf_spec["has_bound_api_update"]
+                    and wf_spec["bound_api_path"]
+                    and wf_spec["new_key"]
+                ):
+                    new_prefs_id = target_prefs_key or native_workflow_prefs.prefs_settings_key(owner, scoped_account)
+                    cur = native_workflow_prefs._empty_item()
+                    cur["bound_api_path"] = wf_spec["bound_api_path"]
+                    cur["bound_api_canvas_mtime"] = wf_spec["bound_api_canvas_mtime"]
+                    cur["bound_api_canvas_digest"] = wf_spec["bound_api_canvas_digest"]
+                    cur["bound_api_updated_at"] = wf_spec["bound_api_updated_at"] or now_ts
+                    prefs_doc = {
+                        "schema": native_workflow_prefs.SCHEMA_VERSION,
+                        "drive_account_id": scoped_account,
+                        "categories": [],
+                        "items": {wf_spec["new_key"]: cur},
+                        "updated_at": now_ts,
+                    }
+                    session.add(
+                        SettingRow(
+                            id=new_prefs_id,
+                            owner_id=owner,
+                            data=prefs_doc,
+                            version=0,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    summary["workflow_bindings_updated"] += 1
+                    summary["changed"] = True
+
+                # 5. Optional atomic DriveWorkspaceEntryRow upsert / path move
+                if ws_spec is not None:
+                    ws_row = session.scalar(
+                        select(DriveWorkspaceEntryRow).where(
+                            DriveWorkspaceEntryRow.owner_id == owner,
+                            DriveWorkspaceEntryRow.account_id == ws_spec["account_id"],
+                            DriveWorkspaceEntryRow.subdir == ws_spec["subdir"],
+                            DriveWorkspaceEntryRow.category == ws_spec["category"],
+                            DriveWorkspaceEntryRow.relpath == ws_spec["relpath"],
+                        )
+                    )
+                    ws_moved = False
+                    if ws_spec["old_relpath"] and ws_spec["old_relpath"] != ws_spec["relpath"]:
+                        old_ws_row = session.scalar(
+                            select(DriveWorkspaceEntryRow).where(
+                                DriveWorkspaceEntryRow.owner_id == owner,
+                                DriveWorkspaceEntryRow.account_id == ws_spec["account_id"],
+                                DriveWorkspaceEntryRow.subdir == ws_spec["subdir"],
+                                DriveWorkspaceEntryRow.category == ws_spec["category"],
+                                DriveWorkspaceEntryRow.relpath == ws_spec["old_relpath"],
+                            )
+                        )
+                        if old_ws_row is not None:
+                            if ws_row is None:
+                                old_ws_row.relpath = ws_spec["relpath"]
+                                ws_row = old_ws_row
+                                ws_moved = True
+                            else:
+                                session.delete(old_ws_row)
+                                summary["workspace_entry_updated"] = True
+                                summary["changed"] = True
+
+                    if ws_row is None:
+                        session.add(
+                            DriveWorkspaceEntryRow(
+                                id=uuid.uuid4().hex,
+                                owner_id=owner,
+                                account_id=ws_spec["account_id"],
+                                subdir=ws_spec["subdir"],
+                                category=ws_spec["category"],
+                                relpath=ws_spec["relpath"],
+                                file_id=ws_spec["file_id"],
+                                remote_version=ws_spec["remote_version"],
+                                remote_md5=ws_spec["remote_md5"],
+                                plain_size=ws_spec["plain_size"],
+                                plain_sha256=ws_spec["plain_sha256"],
+                                encrypted=ws_spec["encrypted"],
+                                key_id=ws_spec["key_id"],
+                                supersedes_file_id=ws_spec["supersedes_file_id"],
+                                supersedes_version=ws_spec["supersedes_version"],
+                                state=ws_spec["state"],
+                                conflict_json=ws_spec["conflict_json"],
+                                deleted_at=ws_spec["deleted_at"],
+                                meta_json=ws_spec["meta_json"],
+                                version=0,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                        summary["workspace_entry_updated"] = True
+                        summary["changed"] = True
+                    else:
+                        desired_cols = {
+                            "file_id": ws_spec["file_id"],
+                            "remote_version": ws_spec["remote_version"],
+                            "remote_md5": ws_spec["remote_md5"],
+                            "plain_size": ws_spec["plain_size"],
+                            "plain_sha256": ws_spec["plain_sha256"],
+                            "encrypted": ws_spec["encrypted"],
+                            "key_id": ws_spec["key_id"],
+                            "supersedes_file_id": ws_spec["supersedes_file_id"],
+                            "supersedes_version": ws_spec["supersedes_version"],
+                            "state": ws_spec["state"],
+                            "conflict_json": ws_spec["conflict_json"],
+                            "deleted_at": ws_spec["deleted_at"],
+                            "meta_json": ws_spec["meta_json"],
+                        }
+                        ws_changed = ws_moved or any(
+                            getattr(ws_row, col) != val for col, val in desired_cols.items()
+                        )
+                        if ws_changed:
+                            for col, val in desired_cols.items():
+                                setattr(ws_row, col, val)
+                            ws_row.version = int(ws_row.version or 0) + 1
+                            ws_row.updated_at = now
+                            summary["workspace_entry_updated"] = True
+                            summary["changed"] = True
+
+                # 6. Optional NativeOffloadedOutputRow deletion (only when explicitly requested by ImgBed restore)
+                if delete_offloaded_row_id:
+                    off_row = session.get(NativeOffloadedOutputRow, delete_offloaded_row_id)
+                    if off_row is not None and off_row.owner_id == owner:
+                        session.delete(off_row)
+                        summary["offloaded_deleted"] = True
+                        summary["changed"] = True
+
+    return summary
+
+
+def invalidate_migrated_references_caches(
+    store_or_repo,
+    owner_id: str,
+    *,
+    old_file_id: str | None = None,
+    new_file_id: str | None = None,
+    category: str = "output",
+    drive_account_id: str | None = None,
+    native_subdir: str | None = None,
+) -> None:
+    """Post-commit cache and thumbnail cleanup after ``migrate_output_references_atomic`` succeeds."""
+    owner = str(owner_id or "").strip()
+    if not owner:
+        return
+    store = _store_of(store_or_repo)
+    norm_category = str(category or "output").strip().lower() or "output"
+    resolved_subdir = str(native_subdir or native_drive_subdir()).strip()
+
+    for raw_fid in (old_file_id, new_file_id):
+        fid = str(raw_fid or "").strip()
+        if not fid:
+            continue
+        if norm_category == "output":
+            native_outputs._clear_thumbs(owner, fid)
+            native_outputs._clear_previews(owner, fid)
+        if drive_account_id:
+            try:
+                from . import drive_encrypted_reader
+
+                scope = VaultScope(owner, drive_account_id, resolved_subdir)
+                drive_encrypted_reader.EncryptedMetadataCache().invalidate_file(scope, fid)
+            except Exception:
+                pass
+
+    if norm_category == "output":
+        native_outputs.invalidate_native_outputs_cache(
+            owner, store=store, account_id=drive_account_id, subdir=resolved_subdir
+        )
+    elif norm_category in {"workflow", "archived", "warmup", "user", "input"}:
+        try:
+            from . import native_workspace
+
+            native_workspace.invalidate_workspace_cache(
+                owner, repo=store_or_repo if hasattr(store_or_repo, "store") else None, drive_account_id=drive_account_id
+            )
+        except Exception:
+            pass
+
+    drive_usage.invalidate_drive_usage_cache(owner, drive_account_id, store=store)
+
+
 def _migrate_output_metadata_atomic(
     store,
     owner_id: str,
     *,
     old_file_id: str,
     new_file_id: str,
-    offloaded_row_id_val: str,
-) -> None:
-    """Atomically migrate favorites, imgbed, attribution, workflow covers and insert redirect in one transaction."""
-    now = utcnow()
-    fav_key = native_outputs._favorites_key(owner_id)
-    imgbed_key = native_outputs._imgbed_map_key(owner_id)
-    old_cover_ref = f"native:{old_file_id}"
-    new_cover_ref = f"native:{new_file_id}"
-
-    with store.db_lock():
-        with store.Session.begin() as session:
-            store.begin_immediate(session)
-
-            # 1. Favorites
-            fav_row = session.scalar(select(SettingRow).where(SettingRow.id == fav_key, SettingRow.owner_id == owner_id))
-            if fav_row is not None and isinstance(fav_row.data, dict):
-                ids = fav_row.data.get("ids")
-                if isinstance(ids, dict) and ids.get(old_file_id):
-                    next_ids = dict(ids)
-                    next_ids.pop(old_file_id, None)
-                    next_ids[new_file_id] = True
-                    fav_row.data = {**fav_row.data, "ids": next_ids}
-                    fav_row.version += 1
-                    fav_row.updated_at = now
-
-            # 2. ImgBed mapping
-            ib_row = session.scalar(select(SettingRow).where(SettingRow.id == imgbed_key, SettingRow.owner_id == owner_id))
-            if ib_row is not None and isinstance(ib_row.data, dict):
-                items = ib_row.data.get("items")
-                if isinstance(items, dict) and old_file_id in items:
-                    next_items = dict(items)
-                    rec = next_items.pop(old_file_id)
-                    next_items[new_file_id] = rec
-                    ib_row.data = {**ib_row.data, "items": next_items}
-                    ib_row.version += 1
-                    ib_row.updated_at = now
-
-            # 3. Attributions & workflow covers stored in settings
-            owner_settings = session.scalars(select(SettingRow).where(SettingRow.owner_id == owner_id)).all()
-            for srow in owner_settings:
-                sid = str(srow.id or "")
-                sdata = srow.data if isinstance(srow.data, dict) else None
-                if not sdata:
-                    continue
-                if sid.startswith("native-output-attribution"):
-                    items = sdata.get("items")
-                    if isinstance(items, dict) and old_file_id in items:
-                        next_items = dict(items)
-                        next_items[new_file_id] = next_items.pop(old_file_id)
-                        srow.data = {**sdata, "items": next_items}
-                        srow.version += 1
-                        srow.updated_at = now
-                elif sid.startswith("native-workflow-prefs-"):
-                    items = sdata.get("items")
-                    if isinstance(items, dict):
-                        changed = False
-                        next_items = {}
-                        for k, val in items.items():
-                            if isinstance(val, dict):
-                                vcopy = dict(val)
-                                if vcopy.get("cover_asset_id") == old_cover_ref:
-                                    vcopy["cover_asset_id"] = new_cover_ref
-                                    changed = True
-                                if isinstance(vcopy.get("presets"), list):
-                                    new_presets = []
-                                    for p in vcopy["presets"]:
-                                        if isinstance(p, dict) and p.get("cover_asset_id") == old_cover_ref:
-                                            new_presets.append({**p, "cover_asset_id": new_cover_ref})
-                                            changed = True
-                                        else:
-                                            new_presets.append(p)
-                                    vcopy["presets"] = new_presets
-                                next_items[k] = vcopy
-                            else:
-                                next_items[k] = val
-                        if changed:
-                            srow.data = {**sdata, "items": next_items}
-                            srow.version += 1
-                            srow.updated_at = now
-
-            # 4. Insert/update native_output_redirects(old_file_id -> new_file_id)
-            rid = redirect_row_id(owner_id, old_file_id)
-            existing_redir = session.get(NativeOutputRedirectRow, rid)
-            if existing_redir is None:
-                session.add(
-                    NativeOutputRedirectRow(
-                        id=rid,
-                        owner_id=owner_id,
-                        old_file_id=old_file_id,
-                        new_file_id=new_file_id,
-                        state="active",
-                        data={"old_file_id": old_file_id, "new_file_id": new_file_id},
-                        version=0,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                )
-            else:
-                existing_redir.new_file_id = new_file_id
-                existing_redir.updated_at = now
-
-            # 5. Delete native_offloaded_outputs row
-            off_row = session.get(NativeOffloadedOutputRow, offloaded_row_id_val)
-            if off_row is not None:
-                session.delete(off_row)
+    offloaded_row_id_val: str | None = None,
+) -> dict[str, Any]:
+    """Backward-compatible wrapper around ``migrate_output_references_atomic``."""
+    return migrate_output_references_atomic(
+        store,
+        owner_id,
+        old_file_id=old_file_id,
+        new_file_id=new_file_id,
+        category="output",
+        delete_offloaded_row_id=offloaded_row_id_val,
+    )
 
 
 def restore_offloaded_output_to_drive(
@@ -1569,17 +2387,28 @@ def restore_offloaded_output_to_drive(
                     if not new_file_id:
                         raise APIError("DRIVE_UPLOAD_FAILED", "拉回 Google Drive 未返回新文件 ID", 502)
 
-            # Atomic migration of metadata + redirect + delete offloaded row
-            _migrate_output_metadata_atomic(
+            # Atomic migration of metadata + redirect compression + delete offloaded row
+            migrate_output_references_atomic(
                 store,
                 owner_id,
                 old_file_id=file_id,
                 new_file_id=new_file_id,
-                offloaded_row_id_val=row_id,
+                category="output",
+                drive_account_id=resolved_acct,
+                native_subdir=resolved_subdir,
+                delete_offloaded_row_id=row_id,
+                redirect_metadata={"reason": "imgbed_restore"},
             )
             delete_native_pinned_thumb(owner_id, file_id)
-            native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=resolved_acct)
-            drive_usage.invalidate_drive_usage_cache(owner_id, resolved_acct, store=store)
+            invalidate_migrated_references_caches(
+                repo,
+                owner_id,
+                old_file_id=file_id,
+                new_file_id=new_file_id,
+                category="output",
+                drive_account_id=resolved_acct,
+                native_subdir=resolved_subdir,
+            )
 
             return {
                 "restored": True,
