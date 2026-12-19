@@ -682,3 +682,334 @@ def test_cross_scope_isolation_and_vault_missing_or_corrupt_fail_closed(enc_clie
         == 409
     )
     assert vpath.read_bytes() == corrupt_bytes
+
+
+# ---------------------------------------------------------------------------
+# 6. Migration HTTP Routes, Idempotency, Reauth on Rollback, Secret Redaction (Commit 4c)
+# ---------------------------------------------------------------------------
+
+
+def test_migration_routes_preview_start_control_rollback_reauth_and_secret_redaction(enc_client, monkeypatch):
+    from app.db import DriveEncryptionItemRow, utcnow
+    from app.gpu import drive_encryption_migration as dem
+    from app.gpu.drive import DriveStorage
+    from app.security import encrypt_secret
+    from cryptography.fernet import Fernet
+
+    from tests.gpu.mock_drive_v3 import MockDriveV3
+
+    client, store, repo, tmp_path, admin_headers, user_headers, api_headers = enc_client
+    monkeypatch.setattr(settings, "encryption_key", Fernet.generate_key().decode())
+    _seed_drive_account(repo, "acc-1", "Main Drive")
+    _seed_drive_account(repo, "acc-2", "Second Drive")
+
+    # Setup mock Drive with plaintext files under AI-Studio/owner/native-comfy/
+    mock_drive = MockDriveV3()
+    out_dir = mock_drive.ensure_path(["AI-Studio", "owner", "native-comfy", "output"])
+    wf_dir = mock_drive.ensure_path(["AI-Studio", "owner", "native-comfy", "user", "default", "workflows"])
+    mock_drive.put_file("sample.txt", out_dir, b"hello migration 4c", mime="text/plain")
+    mock_drive.put_file("demo.json", wf_dir, b'{"nodes": []}', mime="application/json")
+
+    class _FakeGoogle:
+        def access_token(self, *_args, **_kwargs) -> str:
+            return "mock-token-4c"
+
+    def _fake_drive_storage(job, repo_arg, *, owner_id=None, account_id=None, **_kwargs):
+        return DriveStorage(
+            job,
+            repo_arg,
+            owner_id=owner_id or job.get("owner_id") or "owner",
+            account_id=account_id or "acc-1",
+            client=mock_drive.httpx_client(),
+            google=_FakeGoogle(),
+            sleeper=lambda _s: None,
+        )
+
+    monkeypatch.setattr(dem, "DriveStorage", _fake_drive_storage)
+
+    # Generate, confirm backup, and enable encryption on acc-1
+    g1 = client.post(
+        "/api/drive/encryption/keys/generate",
+        json={"account_id": "acc-1"},
+        headers=admin_headers,
+    ).json()["data"]
+    v1_kid = g1["key"]["key_id"]
+    v1_backup = g1["backup_content"]
+    assert (
+        client.post(
+            "/api/drive/encryption/keys/confirm-backup",
+            json={"account_id": "acc-1", "key_id": v1_kid, "backup_content": v1_backup},
+            headers=admin_headers,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.patch(
+            "/api/drive/encryption/config",
+            json={
+                "account_id": "acc-1",
+                "expected_policy_version": 0,
+                "confirmed": True,
+                "enabled": True,
+                "active_key_id": v1_kid,
+            },
+            headers=admin_headers,
+        ).status_code
+        == 200
+    )
+
+    # 1. RBAC & CSRF guards on migration write endpoints
+    assert (
+        client.post(
+            "/api/drive/encryption/migrate/preview",
+            json={"account_id": "acc-1", "direction": "encrypt"},
+            headers=user_headers,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/drive/encryption/migrate/preview",
+            json={"account_id": "acc-1", "direction": "encrypt"},
+            headers={**admin_headers, "Origin": "https://evil.example"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/drive/encryption/migrate/preview",
+            json={"account_id": "acc-1", "direction": "invalid_dir"},
+            headers=admin_headers,
+        ).status_code
+        == 422
+    )
+
+    # 2. Preview encrypt -> confirmable, Cache-Control: no-store
+    r_prev = client.post(
+        "/api/drive/encryption/migrate/preview",
+        json={"account_id": "acc-1", "direction": "encrypt"},
+        headers=admin_headers,
+    )
+    assert r_prev.status_code == 200, r_prev.text
+    _assert_no_store(r_prev)
+    prev_data = r_prev.json()["data"]
+    assert prev_data["confirmable"] is True
+    assert prev_data["total_files"] == 2
+    preview_id = prev_data["preview_id"]
+
+    # 3. Start validation: missing Idempotency-Key & unconfirmed rejected
+    r_no_idem = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={"account_id": "acc-1", "preview_id": preview_id, "confirmed": True},
+        headers=admin_headers,
+    )
+    assert r_no_idem.status_code == 422
+    assert r_no_idem.json()["code"] == "IDEMPOTENCY_KEY_REQUIRED"
+
+    r_no_conf = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={"account_id": "acc-1", "preview_id": preview_id, "confirmed": False},
+        headers={**admin_headers, "Idempotency-Key": "idem-enc-1"},
+    )
+    assert r_no_conf.status_code == 422
+    assert r_no_conf.json()["code"] == "CONFIRMATION_REQUIRED"
+
+    # 4. Start encrypt -> 202 queued; idempotent replay -> 200 same job; mismatched preview -> 409
+    r_start = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={"account_id": "acc-1", "preview_id": preview_id, "confirmed": True},
+        headers={**admin_headers, "Idempotency-Key": "idem-enc-1"},
+    )
+    assert r_start.status_code == 202, r_start.text
+    _assert_no_store(r_start)
+    job = r_start.json()["data"]
+    job_id = job["id"]
+    assert job["state"] == "queued"
+    assert len(job["items"]) == 2
+
+    r_replay = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={"account_id": "acc-1", "preview_id": preview_id, "confirmed": True},
+        headers={**admin_headers, "Idempotency-Key": "idem-enc-1"},
+    )
+    assert r_replay.status_code == 200
+    assert r_replay.json()["data"]["id"] == job_id
+
+    r_idem_conflict = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={"account_id": "acc-1", "preview_id": "mprev_different_preview", "confirmed": True},
+        headers={**admin_headers, "Idempotency-Key": "idem-enc-1"},
+    )
+    assert r_idem_conflict.status_code == 409
+    assert r_idem_conflict.json()["code"] == "IDEMPOTENCY_CONFLICT"
+
+    # 5. Inject encrypted upload_session_ref & lease_token in DB -> NEVER exposed via any API endpoint
+    secret_session_uri = "https://www.googleapis.com/upload/drive/v3/files?upload_id=SUPER_SECRET_SESSION_4C"
+    encrypted_session_ref = encrypt_secret(secret_session_uri)
+    secret_lease_tok = "lease-tok-secret-4c-xyz"
+    first_item_id = job["items"][0]["id"]
+    with store.Session.begin() as session:
+        jrow = session.get(DriveEncryptionJobRow, job_id)
+        irow = session.get(DriveEncryptionItemRow, first_item_id)
+        assert jrow is not None and irow is not None
+        jrow.lease_token = secret_lease_tok
+        irow.upload_session_ref = encrypted_session_ref
+
+    r_list = client.get("/api/drive/encryption/migrate/jobs?account_id=acc-1", headers=admin_headers)
+    assert r_list.status_code == 200
+    _assert_no_store(r_list)
+    assert [j["id"] for j in r_list.json()["data"]["jobs"]] == [job_id]
+
+    # Scope isolation on list endpoint: acc-2 and canary subdir must not see acc-1's job
+    assert (
+        client.get("/api/drive/encryption/migrate/jobs?account_id=acc-2", headers=admin_headers).json()["data"]["jobs"]
+        == []
+    )
+    assert (
+        client.get(
+            "/api/drive/encryption/migrate/jobs?account_id=acc-1&subdir=native-comfy-canary",
+            headers=admin_headers,
+        ).json()["data"]["jobs"]
+        == []
+    )
+
+    r_detail = client.get(f"/api/drive/encryption/migrate/jobs/{job_id}", headers=admin_headers)
+    assert r_detail.status_code == 200
+    _assert_no_store(r_detail)
+    r_status = client.get("/api/drive/encryption/status?account_id=acc-1", headers=admin_headers)
+    assert r_status.status_code == 200
+    for resp_text in (r_list.text, r_detail.text, r_status.text):
+        assert "upload_session_ref" not in resp_text
+        assert secret_session_uri not in resp_text
+        assert encrypted_session_ref not in resp_text
+        assert secret_lease_tok not in resp_text
+
+    # 6. Cross-owner isolation & non-admin control rejection
+    other_token = issue_test_studio_session(store, "other-owner", "admin")
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+    assert client.get(f"/api/drive/encryption/migrate/jobs/{job_id}", headers=other_headers).status_code == 404
+    assert (
+        client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/pause", headers=other_headers).status_code
+        == 404
+    )
+    assert (
+        client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/pause", headers=user_headers).status_code
+        == 403
+    )
+
+    # 7. Job control state transitions: pause -> resume -> retry-failed -> cancel
+    r_pause = client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/pause", headers=admin_headers)
+    assert r_pause.status_code == 200
+    _assert_no_store(r_pause)
+    assert r_pause.json()["data"]["state"] == "paused"
+
+    # retry-failed when no failed items -> 409 NO_FAILED_ITEMS
+    r_no_fail = client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/retry-failed", headers=admin_headers)
+    assert r_no_fail.status_code == 409
+    assert r_no_fail.json()["code"] == "NO_FAILED_ITEMS"
+
+    # Mark an item failed -> retry-failed transitions back to queued and clears item error
+    with store.Session.begin() as session:
+        irow = session.get(DriveEncryptionItemRow, first_item_id)
+        assert irow is not None
+        irow.state = "failed"
+        irow.error_code = "TRANSIENT_503"
+        irow.updated_at = utcnow()
+    r_retry = client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/retry-failed", headers=admin_headers)
+    assert r_retry.status_code == 200
+    assert r_retry.json()["data"]["state"] == "queued"
+    assert r_retry.json()["data"]["progress"]["failed_items"] == 0
+
+    r_pause2 = client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/pause", headers=admin_headers)
+    assert r_pause2.status_code == 200
+    r_resume = client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/resume", headers=admin_headers)
+    assert r_resume.status_code == 200
+    assert r_resume.json()["data"]["state"] == "queued"
+
+    r_bad_act = client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/explode", headers=admin_headers)
+    assert r_bad_act.status_code == 422
+
+    # Execute the queued encrypt job so we have real encrypted objects for decrypt rollback test
+    done_enc = dem.run_migration_job(repo, job_id, disk_safety_margin_bytes=0)
+    assert done_enc["state"] == "completed"
+
+    # Cannot pause/cancel a completed job -> 409
+    assert (
+        client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/pause", headers=admin_headers).status_code == 409
+    )
+    assert (
+        client.post(f"/api/drive/encryption/migrate/jobs/{job_id}/cancel", headers=admin_headers).status_code == 409
+    )
+
+    # 8. Decrypt rollback requires BOTH recent interactive reauth AND confirm_plaintext_exposure=true
+    r_dec_prev = client.post(
+        "/api/drive/encryption/migrate/preview",
+        json={"account_id": "acc-1", "direction": "decrypt"},
+        headers=admin_headers,
+    )
+    assert r_dec_prev.status_code == 200, r_dec_prev.text
+    dec_prev_id = r_dec_prev.json()["data"]["preview_id"]
+    assert r_dec_prev.json()["data"]["total_files"] == 2
+
+    # Stale interactive session -> 403 REAUTH_REQUIRED
+    stale_token, _ = issue_studio_session(store, reauth_at=int(time.time()) - 900)
+    stale_headers = {"Authorization": f"Bearer {stale_token}"}
+    r_dec_stale = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={
+            "account_id": "acc-1",
+            "preview_id": dec_prev_id,
+            "confirmed": True,
+            "confirm_plaintext_exposure": True,
+        },
+        headers={**stale_headers, "Idempotency-Key": "idem-dec-1"},
+    )
+    assert r_dec_stale.status_code == 403
+    assert r_dec_stale.json()["code"] == "REAUTH_REQUIRED"
+
+    # Static API token -> 403 REAUTH_REQUIRED (even without passing confirm_plaintext_exposure!)
+    r_dec_api = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={"account_id": "acc-1", "preview_id": dec_prev_id, "confirmed": True},
+        headers={**api_headers, "Idempotency-Key": "idem-dec-1"},
+    )
+    assert r_dec_api.status_code == 403
+    assert r_dec_api.json()["code"] == "REAUTH_REQUIRED"
+
+    # Fresh interactive session without confirm_plaintext_exposure -> 422 PLAINTEXT_EXPOSURE_CONFIRMATION_REQUIRED
+    r_dec_unconf = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={
+            "account_id": "acc-1",
+            "preview_id": dec_prev_id,
+            "confirmed": True,
+            "confirm_plaintext_exposure": False,
+        },
+        headers={**admin_headers, "Idempotency-Key": "idem-dec-1"},
+    )
+    assert r_dec_unconf.status_code == 422
+    assert r_dec_unconf.json()["code"] == "PLAINTEXT_EXPOSURE_CONFIRMATION_REQUIRED"
+
+    # Fresh interactive session WITH confirm_plaintext_exposure=true -> 202 queued, then cancel cleanly
+    r_dec_ok = client.post(
+        "/api/drive/encryption/migrate/start",
+        json={
+            "account_id": "acc-1",
+            "preview_id": dec_prev_id,
+            "confirmed": True,
+            "confirm_plaintext_exposure": True,
+        },
+        headers={**admin_headers, "Idempotency-Key": "idem-dec-1"},
+    )
+    assert r_dec_ok.status_code == 202, r_dec_ok.text
+    _assert_no_store(r_dec_ok)
+    dec_job_id = r_dec_ok.json()["data"]["id"]
+    assert r_dec_ok.json()["data"]["direction"] == "decrypt"
+
+    r_dec_cancel = client.post(
+        f"/api/drive/encryption/migrate/jobs/{dec_job_id}/cancel",
+        headers=admin_headers,
+    )
+    assert r_dec_cancel.status_code == 200
+    assert r_dec_cancel.json()["data"]["state"] == "cancelled"
+

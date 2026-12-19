@@ -557,12 +557,54 @@ def _scan_temp_and_orphans(
                 dir_bytes = sum(sz for _, sz, _ in nested)
                 train_import_orphan_dirs.append((entry, dir_bytes, max(1, len(nested))))
 
+    # 5. Orphaned/terminal drive-encryption-staging/<scope>/<job_id> directories
+    # (never touch queued/running/paused migration jobs; fail closed on DB error)
+    drive_enc_staging_orphan_dirs: list[tuple[Path, int, int]] = []
+    from .gpu.drive_encryption_jobs_db import (
+        active_staging_job_ids as active_drive_enc_staging_job_ids,
+    )
+    from .gpu.drive_encryption_jobs_db import (
+        staging_root_dir as drive_enc_staging_root_dir,
+    )
+
+    enc_staging_root = drive_enc_staging_root_dir().resolve()
+    if enc_staging_root.is_dir() and not enc_staging_root.is_symlink():
+        active_enc_jobs: set[str] | None = None
+        if st is not None:
+            try:
+                active_enc_jobs = active_drive_enc_staging_job_ids(st)
+            except Exception:
+                active_enc_jobs = None
+        if active_enc_jobs is not None:
+            for scope_dir in enc_staging_root.iterdir():
+                if scope_dir.is_symlink() or not scope_dir.is_dir() or scope_dir.name.startswith("."):
+                    continue
+                for job_dir in scope_dir.iterdir():
+                    if job_dir.is_symlink() or not job_dir.is_dir() or job_dir.name.startswith("."):
+                        continue
+                    if job_dir.name in active_enc_jobs:
+                        continue
+                    try:
+                        st_info = job_dir.lstat()
+                        newest_mtime = float(st_info.st_mtime)
+                    except OSError:
+                        continue
+                    nested = _iter_regular_files(job_dir)
+                    for _, _, f_mtime in nested:
+                        if f_mtime > newest_mtime:
+                            newest_mtime = f_mtime
+                    if (now - newest_mtime) < _SCRATCH_GRACE_SECONDS:
+                        continue
+                    dir_bytes = sum(sz for _, sz, _ in nested)
+                    drive_enc_staging_orphan_dirs.append((job_dir, dir_bytes, max(1, len(nested))))
+
     total_bytes = (
         sum(sz for _, sz in orphan_files)
         + sum(sz for _, sz in artifact_files)
         + sum(sz for _, sz, _ in scratch_dirs)
         + sum(sz for _, sz in llm_stage_files)
         + sum(sz for _, sz, _ in train_import_orphan_dirs)
+        + sum(sz for _, sz, _ in drive_enc_staging_orphan_dirs)
     )
     total_count = (
         len(orphan_files)
@@ -570,6 +612,7 @@ def _scan_temp_and_orphans(
         + sum(cnt for _, _, cnt in scratch_dirs)
         + len(llm_stage_files)
         + sum(cnt for _, _, cnt in train_import_orphan_dirs)
+        + sum(cnt for _, _, cnt in drive_enc_staging_orphan_dirs)
     )
     return {
         "orphan_files": orphan_files,
@@ -578,6 +621,7 @@ def _scan_temp_and_orphans(
         "scratch_dirs": scratch_dirs,
         "llm_stage_files": llm_stage_files,
         "train_import_orphan_dirs": train_import_orphan_dirs,
+        "drive_enc_staging_orphan_dirs": drive_enc_staging_orphan_dirs,
         "total_bytes": total_bytes,
         "total_count": total_count,
     }
@@ -757,7 +801,7 @@ def _build_local_storage_state(st, owner_id: str, *, now: float | None = None) -
         {
             "key": "temp_and_orphans",
             "label": "临时与孤立残留",
-            "description": "已结束任务的产物中转分块、过期 LLM 临时附图、非活跃模型传输临时目录与孤立磁盘文件",
+            "description": "已结束任务的产物中转分块、过期 LLM 临时附图、非活跃模型传输/加密迁移临时目录与孤立磁盘文件",
             "bytes": temp_bytes,
             "count": temp_orphans["total_count"],
             "cleanable": True,
@@ -950,6 +994,8 @@ def preview_local_storage_cleanup(
             samples.append({"name": fp.name, "bytes": sz, "kind": "llm_stage"})
         for dp, sz, _ in temp["scratch_dirs"][:2]:
             samples.append({"name": dp.name, "bytes": sz, "kind": "scratch"})
+        for dp, sz, _ in temp.get("drive_enc_staging_orphan_dirs", [])[:2]:
+            samples.append({"name": dp.name, "bytes": sz, "kind": "drive_encryption_staging"})
     elif action == "diagnostics":
         diag_assets = state["diagnostic_assets"]
         gpu_files = state["gpu_result_files"]
@@ -1260,6 +1306,32 @@ def execute_local_storage_cleanup(
                     shutil.rmtree(dp)
                     deleted_count += cnt
                     freed_bytes += sz
+                except OSError:
+                    skipped_count += cnt
+
+        enc_staging_orphan_dirs = temp.get("drive_enc_staging_orphan_dirs") or []
+        if enc_staging_orphan_dirs:
+            from .gpu.drive_encryption_jobs_db import (
+                active_staging_job_ids as active_drive_enc_staging_job_ids,
+            )
+            from .gpu.drive_encryption_jobs_db import (
+                staging_root_dir as drive_enc_staging_root_dir,
+            )
+
+            enc_staging_root = drive_enc_staging_root_dir().resolve()
+            try:
+                fresh_active_enc_jobs = active_drive_enc_staging_job_ids(st)
+            except Exception:
+                fresh_active_enc_jobs = None
+            for dp, sz, cnt in enc_staging_orphan_dirs:
+                if dp.is_symlink() or fresh_active_enc_jobs is None or dp.name in fresh_active_enc_jobs:
+                    skipped_count += cnt
+                    continue
+                try:
+                    shutil.rmtree(dp)
+                    deleted_count += cnt
+                    freed_bytes += sz
+                    _prune_empty_dirs(dp.parent, stop_at=enc_staging_root)
                 except OSError:
                     skipped_count += cnt
 

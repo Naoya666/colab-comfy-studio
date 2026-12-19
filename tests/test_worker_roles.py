@@ -31,7 +31,8 @@ def _run_worker_probe(tmp_path: Path, mode: str) -> dict:
         "loaded = sorted(m for m in sys.modules if m.startswith('app.gpu.'))\n"
         "heavy = {k: (k in sys.modules) for k in ("
         "'app.gpu.scheduler', 'app.gpu.scheduler_train', 'app.gpu.scheduler_reverse', "
-        "'app.gpu.scheduler_caption', 'app.gpu.model_library', 'PIL', 'uvicorn', 'asyncssh', 'fastapi'"
+        "'app.gpu.scheduler_caption', 'app.gpu.model_library', 'app.gpu.drive_encryption_migration', "
+        "'PIL', 'uvicorn', 'asyncssh', 'fastapi'"
         ")}\n"
         "print(json.dumps({'loaded': loaded, 'heavy': heavy}))\n"
     )
@@ -59,6 +60,7 @@ def test_model_worker_empty_queue_does_not_import_scheduler(tmp_path):
     assert probe["heavy"]["asyncssh"] is False
     assert probe["heavy"]["fastapi"] is False
     assert probe["heavy"]["app.gpu.model_library"] is True
+    assert probe["heavy"]["app.gpu.drive_encryption_migration"] is False
 
 
 def test_watchdog_idle_tick_avoids_heavy_scheduler_dependencies(tmp_path):
@@ -69,6 +71,7 @@ def test_watchdog_idle_tick_avoids_heavy_scheduler_dependencies(tmp_path):
     assert probe["heavy"]["app.gpu.scheduler_reverse"] is False
     assert probe["heavy"]["app.gpu.scheduler_caption"] is False
     assert probe["heavy"]["app.gpu.model_library"] is False
+    assert probe["heavy"]["app.gpu.drive_encryption_migration"] is False
     assert probe["heavy"]["PIL"] is False
     assert probe["heavy"]["uvicorn"] is False
     assert probe["heavy"]["asyncssh"] is False
@@ -208,3 +211,193 @@ def test_model_worker_preserves_scratch_cleanup_and_stop_flag(tmp_path, monkeypa
     # Normal empty-queue tick cleans up cancelled scratch directory
     assert transfer_tick(repo, stopping=lambda: False) == {"advanced": False}
     assert not stale_dir.exists()
+
+
+def test_watchdog_reclaims_stale_drive_encryption_migration_without_heavy_imports(tmp_path):
+    """Commit 4c: watchdog reclaims expired running migration jobs to paused without importing heavy modules."""
+    from datetime import datetime, timezone
+
+    from app.db import DriveEncryptionItemRow, DriveEncryptionJobRow
+
+    db_path = tmp_path / "watchdog-mig.db"
+    data_dir = tmp_path / "watchdog-mig-data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    store = Store(f"sqlite:///{db_path}")
+
+    now_epoch = 1_800_000_000.0
+    expired_dt = datetime.fromtimestamp(now_epoch - 30.0, tz=timezone.utc)
+    fresh_dt = datetime.fromtimestamp(now_epoch + 60.0, tz=timezone.utc)
+    created_dt = datetime.fromtimestamp(now_epoch - 120.0, tz=timezone.utc)
+
+    with store.Session.begin() as session:
+        session.add(
+            DriveEncryptionJobRow(
+                id="mjob_stale_1",
+                owner_id="owner-1",
+                account_id="acc-1",
+                subdir="native-comfy",
+                direction="encrypt",
+                preview_id="mprev_1",
+                idempotency_key="idem-stale-1",
+                policy_version=1,
+                target_key_id="a" * 32,
+                state="running",
+                lease_token="stale-lease-tok",
+                lease_until=expired_dt,
+                created_at=created_dt,
+                updated_at=created_dt,
+            )
+        )
+        session.add(
+            DriveEncryptionItemRow(
+                id="mitm_stale_1",
+                job_id="mjob_stale_1",
+                category="output",
+                old_file_id="old-1",
+                plain_size=1024,
+                checkpoint="staged",
+                state="in_progress",
+                created_at=created_dt,
+                updated_at=created_dt,
+            )
+        )
+        session.add(
+            DriveEncryptionJobRow(
+                id="mjob_fresh_1",
+                owner_id="owner-1",
+                account_id="acc-2",
+                subdir="native-comfy",
+                direction="encrypt",
+                preview_id="mprev_2",
+                idempotency_key="idem-fresh-1",
+                policy_version=1,
+                target_key_id="b" * 32,
+                state="running",
+                lease_token="fresh-lease-tok",
+                lease_until=fresh_dt,
+                created_at=created_dt,
+                updated_at=created_dt,
+            )
+        )
+    store.engine.dispose()
+
+    # Run WatchdogScheduler in a fresh subprocess to guarantee zero heavy imports even during reclaim!
+    env = dict(os.environ)
+    env["DATABASE_URL"] = f"sqlite:///{db_path}"
+    env["DATA_DIR"] = str(data_dir)
+    env["PYTHONPATH"] = str(API_DIR)
+    code = (
+        "import json, sys\n"
+        "from app.db import Store\n"
+        "from app.gpu.repository import Repository\n"
+        "from app.gpu.scheduler_watchdog import WatchdogScheduler\n"
+        f"store = Store({f'sqlite:///{db_path}'!r})\n"
+        f"wd = WatchdogScheduler(Repository(store), clock=lambda: {now_epoch!r})\n"
+        "res = wd.watchdog()\n"
+        "heavy = {k: (k in sys.modules) for k in ("
+        "'app.gpu.scheduler', 'app.gpu.model_library', 'app.gpu.drive_encryption_migration', "
+        "'PIL', 'uvicorn', 'asyncssh', 'fastapi'"
+        ")}\n"
+        "store.engine.dispose()\n"
+        "print(json.dumps({'res': res, 'heavy': heavy}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["res"]["acquired"] is True
+    assert out["res"]["recovered"] >= 1
+    assert not any(out["heavy"].values()), out["heavy"]
+
+    # Verify DB state: stale job paused with reset item & cleared lease; fresh job untouched
+    verify_store = Store(f"sqlite:///{db_path}")
+    with verify_store.Session() as session:
+        stale_j = session.get(DriveEncryptionJobRow, "mjob_stale_1")
+        stale_i = session.get(DriveEncryptionItemRow, "mitm_stale_1")
+        fresh_j = session.get(DriveEncryptionJobRow, "mjob_fresh_1")
+        assert stale_j is not None and stale_j.state == "paused"
+        assert stale_j.lease_token is None and stale_j.lease_until is None
+        assert (stale_j.progress_json or {}).get("pause_reason") == "LEASE_EXPIRED_RECOVERED"
+        assert stale_i is not None and stale_i.state == "pending"
+        assert fresh_j is not None and fresh_j.state == "running"
+        assert fresh_j.lease_token == "fresh-lease-tok"
+    verify_store.engine.dispose()
+
+
+def test_worker_drive_encryption_migration_dispatch_concurrency_and_stopping(tmp_path, monkeypatch):
+    """Commit 4c: worker runs queued migration at concurrency 1 and honors stopping flag cleanly."""
+    from app import worker
+    from app.db import DriveEncryptionJobRow, utcnow
+    from app.gpu import drive_encryption_migration as dem
+
+    store = Store(f"sqlite:///{tmp_path / 'worker-mig.db'}")
+    now = utcnow()
+    with store.Session.begin() as session:
+        session.add(
+            DriveEncryptionJobRow(
+                id="mjob_q1",
+                owner_id="owner-1",
+                account_id="acc-1",
+                subdir="native-comfy",
+                direction="encrypt",
+                preview_id="mprev_q1",
+                idempotency_key="idem-q1",
+                policy_version=1,
+                target_key_id="a" * 32,
+                state="queued",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    called: list[tuple[str, bool]] = []
+    real_run = dem.run_migration_job
+
+    def _fake_run(repo_arg, job_id, *, stopping=None):
+        called.append((job_id, bool(stopping and stopping())))
+        return {"id": job_id, "state": "completed", "progress": {"completed_items": 1, "total_items": 1}}
+
+    monkeypatch.setattr(dem, "run_migration_job", _fake_run)
+    monkeypatch.setattr(worker, "running", True)
+    assert worker._run_drive_encryption_migration(store) is True
+    assert called == [("mjob_q1", False)]
+
+    # When a job is already running, concurrency-1 gate prevents picking another job
+    with store.Session.begin() as session:
+        j = session.get(DriveEncryptionJobRow, "mjob_q1")
+        assert j is not None
+        j.state = "running"
+        session.add(
+            DriveEncryptionJobRow(
+                id="mjob_q2",
+                owner_id="owner-1",
+                account_id="acc-2",
+                subdir="native-comfy",
+                direction="encrypt",
+                preview_id="mprev_q2",
+                idempotency_key="idem-q2",
+                policy_version=1,
+                target_key_id="b" * 32,
+                state="queued",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    called.clear()
+    assert worker._run_drive_encryption_migration(store) is False
+    assert called == []
+
+    # Real run_migration_job short-circuits cleanly without claiming when stopping() is True
+    with store.Session.begin() as session:
+        j1 = session.get(DriveEncryptionJobRow, "mjob_q1")
+        assert j1 is not None
+        j1.state = "completed"
+    res_stop = real_run(Repository(store), "mjob_q2", stopping=lambda: True)
+    assert res_stop["state"] == "queued"
+    store.engine.dispose()
+

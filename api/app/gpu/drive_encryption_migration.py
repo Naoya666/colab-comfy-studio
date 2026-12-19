@@ -36,7 +36,6 @@ from urllib.parse import quote, urlsplit
 import httpx
 from sqlalchemy import select
 
-from ..config import settings
 from ..db import (
     DriveEncryptionItemRow,
     DriveEncryptionJobRow,
@@ -59,6 +58,46 @@ from . import (
 )
 from .drive import FOLDER_MIME, DriveError, DriveStorage, _DriveTransportError
 from .drive_encrypted_reader import DriveEncryptedReader, RemoteObjectMeta
+from .drive_encryption_jobs_db import (
+    ACTIVE_JOB_STATES as ACTIVE_JOB_STATES,
+)
+from .drive_encryption_jobs_db import (
+    ITEM_STATE_CANCELLED,
+    ITEM_STATE_CONFLICT,
+    ITEM_STATE_DONE,
+    ITEM_STATE_FAILED,
+    ITEM_STATE_IN_PROGRESS,
+    ITEM_STATE_PENDING,
+    JOB_STATE_CANCELLED,
+    JOB_STATE_COMPLETED,
+    JOB_STATE_FAILED,
+    JOB_STATE_PARTIAL,
+    JOB_STATE_PAUSED,
+    JOB_STATE_QUEUED,
+    JOB_STATE_RUNNING,
+    staging_root_dir,
+)
+from .drive_encryption_jobs_db import (
+    ITEM_STATE_SKIPPED as ITEM_STATE_SKIPPED,
+)
+from .drive_encryption_jobs_db import (
+    TERMINAL_ITEM_STATES as TERMINAL_ITEM_STATES,
+)
+from .drive_encryption_jobs_db import (
+    TERMINAL_JOB_STATES as TERMINAL_JOB_STATES,
+)
+from .drive_encryption_jobs_db import (
+    active_staging_job_ids as active_staging_job_ids,
+)
+from .drive_encryption_jobs_db import (
+    compute_migration_progress as _compute_progress,
+)
+from .drive_encryption_jobs_db import (
+    pick_next_queued_migration_job_id as pick_next_queued_migration_job_id,
+)
+from .drive_encryption_jobs_db import (
+    reclaim_stale_migration_jobs as reclaim_stale_migration_jobs,
+)
 from .drive_vault import DriveVaultError, DriveVaultStore, VaultScope
 from .native_drive_scope import (
     assert_drive_account_matches,
@@ -98,26 +137,6 @@ CHECKPOINTS: tuple[str, ...] = (
     "done",
 )
 CHECKPOINT_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(CHECKPOINTS)}
-
-JOB_STATE_QUEUED = "queued"
-JOB_STATE_RUNNING = "running"
-JOB_STATE_PAUSED = "paused"
-JOB_STATE_COMPLETED = "completed"
-JOB_STATE_PARTIAL = "partial"
-JOB_STATE_FAILED = "failed"
-JOB_STATE_CANCELLED = "cancelled"
-
-ACTIVE_JOB_STATES = frozenset({JOB_STATE_QUEUED, JOB_STATE_RUNNING, JOB_STATE_PAUSED})
-TERMINAL_JOB_STATES = frozenset({JOB_STATE_COMPLETED, JOB_STATE_PARTIAL, JOB_STATE_FAILED, JOB_STATE_CANCELLED})
-
-ITEM_STATE_PENDING = "pending"
-ITEM_STATE_IN_PROGRESS = "in_progress"
-ITEM_STATE_DONE = "done"
-ITEM_STATE_FAILED = "failed"
-ITEM_STATE_CONFLICT = "conflict"
-ITEM_STATE_SKIPPED = "skipped"
-ITEM_STATE_CANCELLED = "cancelled"
-TERMINAL_ITEM_STATES = frozenset({ITEM_STATE_DONE, ITEM_STATE_FAILED, ITEM_STATE_CONFLICT, ITEM_STATE_SKIPPED, ITEM_STATE_CANCELLED})
 
 PREVIEW_KEY_PREFIX = "drive-enc-prev:"
 PREVIEW_TTL_SECONDS = 30 * 60
@@ -179,22 +198,6 @@ class _ItemFailedError(Exception):
 # ---------------------------------------------------------------------------
 # Staging Paths & Safe Filesystem Helpers
 # ---------------------------------------------------------------------------
-
-
-def staging_root_dir() -> Path:
-    """Root directory under DATA_DIR holding active migration temporary staging files."""
-    return settings.data_dir / "drive-encryption-staging"
-
-
-def active_staging_job_ids(store: Store) -> set[str]:
-    """Return job IDs whose staging directories must be protected from orphan cleanup."""
-    with store.db_lock(), store.Session() as session:
-        rows = session.scalars(
-            select(DriveEncryptionJobRow.id).where(
-                DriveEncryptionJobRow.state.in_(tuple(ACTIVE_JOB_STATES))
-            )
-        ).all()
-        return {str(jid) for jid in rows if jid}
 
 
 def _ensure_secure_dir(path: Path) -> Path:
@@ -1600,42 +1603,6 @@ def _serialize_item(row: DriveEncryptionItemRow) -> dict[str, Any]:
     }
 
 
-def _compute_progress(items: list[DriveEncryptionItemRow], extra: dict[str, Any] | None = None) -> dict[str, Any]:
-    counts = {
-        "total_items": len(items),
-        "pending_items": 0,
-        "in_progress_items": 0,
-        "completed_items": 0,
-        "failed_items": 0,
-        "conflict_items": 0,
-        "skipped_items": 0,
-        "cancelled_items": 0,
-        "total_plain_bytes": 0,
-        "completed_plain_bytes": 0,
-    }
-    for it in items:
-        ps = max(0, int(it.plain_size or 0))
-        counts["total_plain_bytes"] += ps
-        if it.state == ITEM_STATE_DONE:
-            counts["completed_items"] += 1
-            counts["completed_plain_bytes"] += ps
-        elif it.state == ITEM_STATE_IN_PROGRESS:
-            counts["in_progress_items"] += 1
-        elif it.state == ITEM_STATE_FAILED:
-            counts["failed_items"] += 1
-        elif it.state == ITEM_STATE_CONFLICT:
-            counts["conflict_items"] += 1
-        elif it.state == ITEM_STATE_SKIPPED:
-            counts["skipped_items"] += 1
-        elif it.state == ITEM_STATE_CANCELLED:
-            counts["cancelled_items"] += 1
-        else:
-            counts["pending_items"] += 1
-    if extra:
-        counts.update(extra)
-    return counts
-
-
 def serialize_migration_job(
     job: DriveEncryptionJobRow,
     items: list[DriveEncryptionItemRow] | None = None,
@@ -2111,65 +2078,6 @@ def control_migration_job(
 
 
 # ---------------------------------------------------------------------------
-# Watchdog Stale-Lease Recovery (for Commit 4c `scheduler_watchdog.py`)
-# ---------------------------------------------------------------------------
-
-
-def reclaim_stale_migration_jobs(store: Store, *, now: datetime | None = None) -> int:
-    """Safely pause running migration jobs whose lease expired so they re-acquire locks cleanly on resume."""
-    current = now or utcnow()
-    recovered = 0
-    with store.db_lock(), store.Session.begin() as session:
-        store.begin_immediate(session)
-        stale_jobs = session.scalars(
-            select(DriveEncryptionJobRow).where(
-                DriveEncryptionJobRow.state == JOB_STATE_RUNNING,
-                DriveEncryptionJobRow.lease_until.is_not(None),
-                DriveEncryptionJobRow.lease_until < current,
-            )
-        ).all()
-        for job in stale_jobs:
-            items = session.scalars(
-                select(DriveEncryptionItemRow).where(DriveEncryptionItemRow.job_id == job.id)
-            ).all()
-            for it in items:
-                if it.state == ITEM_STATE_IN_PROGRESS:
-                    it.state = ITEM_STATE_PENDING
-                    it.updated_at = current
-            prog = dict(job.progress_json or {})
-            prog["pause_reason"] = "LEASE_EXPIRED_RECOVERED"
-            prog["pause_message"] = "迁移任务租约已过期，已安全收敛为暂停态，恢复后将重新取锁并核对版本继续"
-            job.state = JOB_STATE_PAUSED
-            job.lease_token = None
-            job.lease_until = None
-            job.progress_json = _compute_progress(items, extra=prog)
-            job.version += 1
-            job.updated_at = current
-            recovered += 1
-    return recovered
-
-
-def pick_next_queued_migration_job_id(store: Store) -> str | None:
-    """Return the oldest queued migration job ID for background worker dispatch (concurrency 1)."""
-    with store.db_lock(), store.Session() as session:
-        # Enforce concurrency 1 globally for large-file migrations on 1 GiB VPS.
-        running = session.scalar(
-            select(DriveEncryptionJobRow.id)
-            .where(DriveEncryptionJobRow.state == JOB_STATE_RUNNING)
-            .limit(1)
-        )
-        if running is not None:
-            return None
-        queued = session.scalar(
-            select(DriveEncryptionJobRow.id)
-            .where(DriveEncryptionJobRow.state == JOB_STATE_QUEUED)
-            .order_by(DriveEncryptionJobRow.created_at.asc())
-            .limit(1)
-        )
-        return str(queued) if queued else None
-
-
-# ---------------------------------------------------------------------------
 # 8-State Per-File Execution Engine (§6.2)
 # ---------------------------------------------------------------------------
 
@@ -2188,6 +2096,7 @@ class _MigrationLockGuard:
         lease_ttl_seconds: float = DEFAULT_JOB_LEASE_SECONDS,
         workspace_lock_ttl_seconds: float = DEFAULT_WORKSPACE_LOCK_TTL_SECONDS,
         clock: Callable[[], float] | None = None,
+        stopping: Callable[[], bool] | None = None,
     ) -> None:
         self.repo = repo
         self.store = repo.store
@@ -2198,9 +2107,16 @@ class _MigrationLockGuard:
         self.lease_ttl_seconds = float(lease_ttl_seconds)
         self.workspace_lock_ttl_seconds = float(workspace_lock_ttl_seconds)
         self.clock = clock or time.time
+        self.stopping = stopping
 
     def assert_alive_and_renew(self) -> None:
         """Verify job is still running under our lease_token and renew workspace write lock."""
+        if self.stopping is not None and self.stopping():
+            raise _PauseJobSignal(
+                "WORKER_STOPPING",
+                "工作进程正在关闭，迁移任务已安全放回队列等待续跑",
+                target_job_state=JOB_STATE_QUEUED,
+            )
         now_dt = utcnow()
         with self.store.db_lock(), self.store.Session.begin() as session:
             self.store.begin_immediate(session)
@@ -3224,6 +3140,7 @@ def run_migration_job(
     upload_chunk_bytes: int = DEFAULT_UPLOAD_CHUNK_BYTES,
     checkpoint_hook: Callable[[str, DriveEncryptionItemRow], None] | None = None,
     clock: Callable[[], float] | None = None,
+    stopping: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Claim and execute a queued migration job sequentially (concurrency 1) with lock heartbeat & recovery."""
     store = repo.store
@@ -3236,7 +3153,7 @@ def run_migration_job(
         job = session.get(DriveEncryptionJobRow, job_id)
         if job is None:
             raise APIError("NOT_FOUND", "找不到指定的加密迁移任务", 404)
-        if job.state != JOB_STATE_QUEUED:
+        if job.state != JOB_STATE_QUEUED or (stopping is not None and stopping()):
             items = session.scalars(
                 select(DriveEncryptionItemRow)
                 .where(DriveEncryptionItemRow.job_id == job.id)
@@ -3310,6 +3227,7 @@ def run_migration_job(
             lease_ttl_seconds=lease_ttl_seconds,
             workspace_lock_ttl_seconds=workspace_lock_ttl_seconds,
             clock=clock,
+            stopping=stopping,
         )
 
         # 3. Load vault keys into local memory only (never persisted!)

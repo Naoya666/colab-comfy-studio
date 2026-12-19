@@ -75,6 +75,32 @@ def _run_dataset_zip_import(store: Store) -> bool:
     return False
 
 
+def _run_drive_encryption_migration(store: Store) -> bool:
+    try:
+        from .gpu.drive_encryption_jobs_db import pick_next_queued_migration_job_id
+
+        job_id = pick_next_queued_migration_job_id(store)
+        if job_id is None:
+            return False
+        from .gpu.drive_encryption_migration import run_migration_job
+        from .gpu.repository import Repository
+
+        result = run_migration_job(Repository(store), job_id, stopping=lambda: not running)
+        if result is not None:
+            prog = result.get("progress") or {}
+            log.info(
+                "drive_encryption_migration=%s state=%s completed=%s/%s",
+                result.get("id"),
+                result.get("state"),
+                prog.get("completed_items"),
+                prog.get("total_items"),
+            )
+            return True
+    except Exception as exc:  # noqa: BLE001 - isolate encryption migration failures from GPU worker
+        log.warning("drive encryption migration tick failed: %s", type(exc).__name__)
+    return False
+
+
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["worker", "watchdog", "model-worker"], default="worker", nargs="?")
@@ -97,6 +123,7 @@ def main(argv: list[str] | None = None):
     ccu_pool = None
     tg_pool = None
     zip_import_pool = None
+    drive_migration_pool = None
     if args.mode == "model-worker":
         from .gpu.model_library import transfer_tick as transfer_tick_fn
     elif args.mode == "watchdog":
@@ -114,6 +141,7 @@ def main(argv: list[str] | None = None):
             ccu_pool = ThreadPoolExecutor(max_workers=1)
             tg_pool = ThreadPoolExecutor(max_workers=1)
             zip_import_pool = ThreadPoolExecutor(max_workers=1)
+            drive_migration_pool = ThreadPoolExecutor(max_workers=1)
     last_ccu_tick = 0.0
     last_tg_dispatch = 0.0
     last_tg_periodic = 0.0
@@ -121,6 +149,7 @@ def main(argv: list[str] | None = None):
     ccu_future = None
     tg_future = None
     zip_import_future = None
+    drive_migration_future = None
     while running:
         advanced = False
         fast_control = env_flag("NATIVE_FAST_CONTROL_PLANE", True)
@@ -194,6 +223,22 @@ def main(argv: list[str] | None = None):
                         zip_import_future = zip_import_pool.submit(_run_dataset_zip_import, store)
                     else:
                         _run_dataset_zip_import(store)
+                if drive_migration_future is not None and drive_migration_future.done():
+                    completed_mig, drive_migration_future = drive_migration_future, None
+                    try:
+                        completed_mig.result()
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "drive encryption migration background tick failed: %s",
+                            type(exc).__name__,
+                        )
+                if drive_migration_future is None:
+                    if drive_migration_pool is not None:
+                        drive_migration_future = drive_migration_pool.submit(
+                            _run_drive_encryption_migration, store
+                        )
+                    else:
+                        _run_drive_encryption_migration(store)
             advanced = bool(result.get("advanced"))
             if advanced:
                 log.info("job=%s state=%s", result.get("job_id"), result.get("state"))
@@ -212,6 +257,8 @@ def main(argv: list[str] | None = None):
         tg_pool.shutdown()
     if zip_import_pool:
         zip_import_pool.shutdown()
+    if drive_migration_pool:
+        drive_migration_pool.shutdown()
 
 
 if __name__ == "__main__":

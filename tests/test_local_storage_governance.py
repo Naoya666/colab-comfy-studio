@@ -626,3 +626,124 @@ def test_local_storage_counts_native_thumbs_pinned_and_protects_from_thumb_cache
     assert not cache_file.exists()
     assert pinned.is_file()
     assert res["overview"]["pinned_thumb_bytes"] >= pinned_size
+
+
+def test_local_storage_protects_active_drive_encryption_staging_and_reclaims_terminal_orphans(file_db_client, monkeypatch):
+    """Commit 4c: temp_and_orphans protects queued/running/paused migration staging and vault, reclaims terminal/orphan staging."""
+    from app import local_storage
+    from app.db import DriveEncryptionJobRow, utcnow
+
+    client, store, data_dir, headers, _user_headers = file_db_client
+    now = utcnow()
+    old_mtime = time.time() - 3600
+
+    # Seed jobs across active (queued/running/paused) and terminal (completed/cancelled/failed) states
+    states = {
+        "mjob_queued": "queued",
+        "mjob_running": "running",
+        "mjob_paused": "paused",
+        "mjob_completed": "completed",
+        "mjob_cancelled": "cancelled",
+        "mjob_failed_reclaim": "failed",
+        "mjob_failed_race": "failed",
+    }
+    with store.Session.begin() as session:
+        for idx, (jid, st_val) in enumerate(states.items()):
+            session.add(
+                DriveEncryptionJobRow(
+                    id=jid,
+                    owner_id="owner",
+                    account_id="acc-1",
+                    subdir="native-comfy",
+                    direction="encrypt",
+                    preview_id=f"mprev_{idx}",
+                    idempotency_key=f"idem_{idx}",
+                    policy_version=1,
+                    target_key_id="a" * 32,
+                    state=st_val,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
+    staging_root = data_dir / "drive-encryption-staging"
+    scope_shared = staging_root / ("a" * 24)
+    scope_orphan_only = staging_root / ("b" * 24)
+
+    def _seed_stage(scope_dir, job_id: str, *, payload: bytes = b"X" * 512, age_old: bool = True):
+        item_dir = scope_dir / job_id / "mitm_1"
+        item_dir.mkdir(parents=True, exist_ok=True)
+        f = item_dir / "staged.cgsenc"
+        f.write_bytes(payload)
+        if age_old:
+            os.utime(f, (old_mtime, old_mtime))
+            os.utime(item_dir, (old_mtime, old_mtime))
+            os.utime(scope_dir / job_id, (old_mtime, old_mtime))
+        return scope_dir / job_id
+
+    d_queued = _seed_stage(scope_shared, "mjob_queued")
+    d_running = _seed_stage(scope_shared, "mjob_running")
+    d_paused = _seed_stage(scope_shared, "mjob_paused")
+    d_completed = _seed_stage(scope_shared, "mjob_completed")
+    d_cancelled = _seed_stage(scope_shared, "mjob_cancelled")
+    d_failed_reclaim = _seed_stage(scope_shared, "mjob_failed_reclaim")
+    d_failed_race = _seed_stage(scope_shared, "mjob_failed_race")
+    d_orphan_stale = _seed_stage(scope_orphan_only, "mjob_unknown_orphan_old")
+    d_orphan_fresh = _seed_stage(scope_shared, "mjob_unknown_orphan_fresh", age_old=False)
+
+    # Vault file must NEVER be touched by local storage cleanup
+    vault_file = data_dir / "vault" / ("a" * 64) / "drive-vault.json"
+    vault_file.parent.mkdir(parents=True, exist_ok=True)
+    vault_file.write_text('{"version": 1}', encoding="utf-8")
+
+    # Preview lists only terminal + stale orphan dirs
+    prev = client.post(
+        "/api/gpu/storage/local/cleanup/preview",
+        json={"action": "temp_and_orphans"},
+        headers=headers,
+    ).json()["data"]
+    assert prev["item_count"] == 5  # completed, cancelled, failed_reclaim, failed_race, orphan_stale
+    assert prev["reclaimable_bytes"] == 5 * 512
+    assert any(s.get("kind") == "drive_encryption_staging" for s in prev["samples"])
+
+    # Simulate race: mjob_failed_race transitions back to queued (retry-failed) right before deletion!
+    orig_scan = local_storage._scan_temp_and_orphans
+    raced = {"done": False}
+
+    def _racing_scan(*args, **kwargs):
+        res = orig_scan(*args, **kwargs)
+        if not raced["done"]:
+            raced["done"] = True
+            with store.Session.begin() as session:
+                row = session.get(DriveEncryptionJobRow, "mjob_failed_race")
+                assert row is not None
+                row.state = "queued"
+        return res
+
+    monkeypatch.setattr(local_storage, "_scan_temp_and_orphans", _racing_scan)
+
+    res = client.post(
+        "/api/gpu/storage/local/cleanup",
+        json={"action": "temp_and_orphans", "confirmed": True},
+        headers=headers,
+    ).json()["data"]
+    assert res["deleted_count"] == 4
+    assert res["freed_bytes"] == 4 * 512
+    assert res["skipped_count"] >= 1
+
+    # Reclaimed terminal/stale orphan staging dirs deleted; empty orphan scope dir pruned
+    assert not d_completed.exists()
+    assert not d_cancelled.exists()
+    assert not d_failed_reclaim.exists()
+    assert not d_orphan_stale.exists()
+    assert not scope_orphan_only.exists()
+
+    # Protected active (queued/running/paused), raced retry-failed, fresh orphan, shared scope & vault untouched!
+    assert d_queued.exists()
+    assert d_running.exists()
+    assert d_paused.exists()
+    assert d_failed_race.exists()
+    assert d_orphan_fresh.exists()
+    assert scope_shared.exists()
+    assert vault_file.is_file()
+
