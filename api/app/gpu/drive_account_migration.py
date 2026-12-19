@@ -33,14 +33,33 @@ from app.db import (
 )
 from app.errors import APIError
 
-from . import account_lifecycle, drive_encryption_config, drive_outputs_governance, drive_usage
+from . import (
+    account_lifecycle,
+    drive_crypto,
+    drive_encrypted_reader,
+    drive_encryption_config,
+    drive_outputs_governance,
+    drive_usage,
+)
 from .accounts import AccountService
 from .credential_lifecycle import invalidate_drive_caches, patch_row
 from .drive import FOLDER_MIME, DriveError, DriveStorage
-from .drive_crypto import DRIVE_ENCRYPTED_EXT
-from .drive_encryption_migration import estimate_encrypted_container_size_conservative
-from .drive_vault import DriveVaultStore, VaultScope
+from .drive_encrypted_reader import DriveEncryptedReader, RemoteObjectMeta
+from .drive_encryption_migration import (
+    _is_excluded_plaintext_name,
+    estimate_encrypted_container_size_conservative,
+    estimate_rekey_container_size_conservative,
+)
+from .drive_vault import (
+    KEY_STATE_ACTIVE,
+    KEY_STATE_DECRYPT_ONLY,
+    KEY_STATE_PENDING,
+    DriveVaultError,
+    DriveVaultStore,
+    VaultScope,
+)
 from .model_library import ModelLibrary
+from .native_drive_client import supersedes_version_matches
 from .native_drive_scope import native_drive_subdir
 from .repository import GpuFileRow, ModelLibraryRow, Repository
 from .train_repository import (
@@ -53,7 +72,7 @@ from .train_repository import (
 # ---------------------------------------------------------------------------
 
 MIGRATION_STAGE_ENV = "DRIVE_ACCOUNT_MIGRATION_STAGE"
-DEFAULT_MIGRATION_STAGE = "phase0"
+DEFAULT_MIGRATION_STAGE = "phase1a"
 STAGING_RESERVED_DIR = "_migration_staging"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
@@ -738,6 +757,25 @@ def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, 
         else []
     )
 
+    exclude_unreadable_opt = opts.get(
+        "exclude_unreadable_optional",
+        raw_scope.get("exclude_unreadable_optional", False),
+    )
+    if not isinstance(exclude_unreadable_opt, bool):
+        raise APIError("VALIDATION_ERROR", "exclude_unreadable_optional 必须为布尔值", 422)
+
+    raw_excluded_ids = opts.get("excluded_file_ids", raw_scope.get("excluded_file_ids"))
+    if raw_excluded_ids is not None and (
+        not isinstance(raw_excluded_ids, list)
+        or not all(isinstance(fid, str) for fid in raw_excluded_ids)
+    ):
+        raise APIError("VALIDATION_ERROR", "excluded_file_ids 必须为字符串数组", 422)
+    excluded_file_ids = (
+        sorted({fid.strip() for fid in raw_excluded_ids if fid.strip()})
+        if isinstance(raw_excluded_ids, list)
+        else []
+    )
+
     return {
         "encryption_mode": encryption_mode,
         "transport": transport,
@@ -745,6 +783,8 @@ def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, 
         "rebind_source_account_delegation": rebind_source,
         "switch_default_storage": switch_default_storage,
         "target_new_write_encryption": raw_target_write_policy,
+        "exclude_unreadable_optional": exclude_unreadable_opt,
+        "excluded_file_ids": excluded_file_ids,
         "small_file_local_threshold_mb": max(0, int(opts.get("small_file_local_threshold_mb", 4))),
         "include_scope": {
             "native_workspace": True,  # Mandatory (§2.2)
@@ -758,6 +798,123 @@ def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, 
             "dataset_ids": dataset_ids,
         },
     }
+
+
+ENCRYPTABLE_CATEGORIES: frozenset[str] = frozenset(
+    {"output", "workflow", "archived", "warmup", "input", "user"}
+)
+
+
+def _encrypted_category_target_dir(category: str, created_time: str | None = None) -> str:
+    if category == "output":
+        month = None
+        if isinstance(created_time, str) and len(created_time) >= 7 and created_time[4] == "-":
+            cand = created_time[:7]
+            if cand[:4].isdigit() and cand[5:7].isdigit() and 1 <= int(cand[5:7]) <= 12:
+                month = cand
+        if not month:
+            month = datetime.now(timezone.utc).strftime("%Y-%m")
+        return f"output/_enc/{month}"
+    if category == "workflow":
+        return "user/_enc_workflows"
+    if category == "archived":
+        return "workflows-archived/_enc"
+    if category == "warmup":
+        return "warmup/_enc"
+    if category == "input":
+        return "input/_enc"
+    if category == "user":
+        return "user/_enc"
+    raise APIError("VALIDATION_ERROR", f"不支持的加密目录类别：{category}", 422)
+
+
+def _classify_native_relpath(relpath: str, fallback_category: str) -> tuple[str, bool, str]:
+    """Map a ``<subdir>``-relative path to ``(category, in_managed_enc_dir, category_relpath)``."""
+    parts = [seg for seg in relpath.strip("/").split("/") if seg]
+    if len(parts) < 2:
+        return fallback_category, False, relpath.strip("/")
+    head = parts[0]
+    rest = parts[1:]
+
+    if head == "output":
+        if rest[0] == "_enc" and len(rest) >= 2:
+            return "output", True, "/".join(rest[1:])
+        return "output", False, "/".join(rest)
+
+    if head == "workflows-archived":
+        if rest[0] == "_enc" and len(rest) >= 2:
+            return "archived", True, "/".join(rest[1:])
+        return "archived", False, "/".join(rest)
+
+    if head == "warmup":
+        if rest[0] == "_enc" and len(rest) >= 2:
+            return "warmup", True, "/".join(rest[1:])
+        return "warmup", False, "/".join(rest)
+
+    if head == "input":
+        if rest[0] == "_enc" and len(rest) >= 2:
+            return "input", True, "/".join(rest[1:])
+        return "input", False, "/".join(rest)
+
+    if head == "user":
+        if rest[0] == "_enc_workflows" and len(rest) >= 2:
+            return "workflow", True, "/".join(rest[1:])
+        if rest[0] == "_enc" and len(rest) >= 2:
+            return "user", True, "/".join(rest[1:])
+        if len(rest) >= 3 and rest[0] == "default" and rest[1] == "workflows":
+            return "workflow", False, "/".join(rest[2:])
+        return "user", False, "/".join(rest)
+
+    return fallback_category, False, "/".join(rest)
+
+
+def _is_native_reserved_collision(parent_rel: str, file_name: str) -> bool:
+    segs = [s for s in parent_rel.strip("/").split("/") if s]
+    if not segs and file_name == STAGING_RESERVED_DIR:
+        return True
+    if len(segs) == 1:
+        top = segs[0]
+        if top in {"output", "workflows-archived", "warmup", "input"} and file_name == "_enc":
+            return True
+        if top == "user" and file_name in {"_enc", "_enc_workflows"}:
+            return True
+    return False
+
+
+def _supersedes_matches_plain_entry(
+    sup: Any,
+    plain_entry: dict[str, Any],
+    *,
+    scope: VaultScope,
+) -> bool:
+    if not isinstance(sup, dict):
+        return False
+    if str(sup.get("file_id") or "") != str(plain_entry.get("old_file_id") or ""):
+        return False
+    sup_scope = sup.get("scope_digest")
+    if sup_scope and str(sup_scope) != scope.digest:
+        return False
+    sup_cat = sup.get("cat") or sup.get("category")
+    if sup_cat and str(sup_cat) != str(plain_entry.get("category") or ""):
+        return False
+    sup_rel = sup.get("relpath")
+    if sup_rel and str(sup_rel) != str(plain_entry.get("logical_relpath") or ""):
+        return False
+    raw_meta = (plain_entry.get("meta_json") or {}).get("raw_drive_meta") or {
+        "version": plain_entry.get("source_version"),
+        "headRevisionId": plain_entry.get("source_revision"),
+    }
+    if not supersedes_version_matches(raw_meta, sup):
+        return False
+    sup_md5 = sup.get("md5") or sup.get("remote_md5")
+    actual_md5 = (plain_entry.get("meta_json") or {}).get("md5")
+    if sup_md5 and str(sup_md5).lower() != str(actual_md5 or "").lower():
+        return False
+    sup_size = sup.get("size")
+    if sup_size is not None and int(sup_size) != int(plain_entry.get("source_size") or 0):
+        return False
+    sup_ver = sup.get("version") or sup.get("remote_version")
+    return bool(sup_ver not in (None, "", "unversioned") or sup_md5)
 
 
 def _walk_subtree_files_readonly(
@@ -838,6 +995,27 @@ def _walk_subtree_files_readonly(
                 )
                 continue
 
+            if _is_native_reserved_collision(rel_prefix, cname):
+                blockers.append(
+                    {
+                        "code": "CONFLICTING_NON_FOLDER_ENTRY",
+                        "message": f"用户文件与受管保留目录重名：{child_rel}",
+                        "file_id": cid,
+                        "path": child_rel,
+                    }
+                )
+                continue
+
+            resolved_cat, in_enc_dir, logical_rel = _classify_native_relpath(child_rel, category)
+            app_props = child.get("appProperties") if isinstance(child.get("appProperties"), dict) else {}
+            is_enc = in_enc_dir or drive_encrypted_reader.is_encrypted_drive_candidate(
+                name=cname,
+                parent_relpath=rel_prefix,
+                app_properties=app_props,
+            )
+            if not is_enc and resolved_cat in ENCRYPTABLE_CATEGORIES and _is_excluded_plaintext_name(cname):
+                continue
+
             file_names.setdefault(cname, []).append(cid)
             if child.get("ownedByMe") is False:
                 blockers.append(
@@ -858,13 +1036,14 @@ def _walk_subtree_files_readonly(
                         "path": child_rel,
                     }
                 )
-            app_props = child.get("appProperties") if isinstance(child.get("appProperties"), dict) else {}
-            is_enc = cname.lower().endswith(DRIVE_ENCRYPTED_EXT) or app_props.get("cgs_enc") == "1"
             files_out.append(
                 {
                     "old_file_id": cid,
                     "bucket": bucket,
-                    "category": category,
+                    "category": resolved_cat,
+                    "in_managed_enc_dir": in_enc_dir,
+                    "logical_relpath": logical_rel,
+                    "parent_relpath": rel_prefix,
                     "source_parent_id": folder_id,
                     "source_name": cname,
                     "source_relpath": child_rel,
@@ -879,9 +1058,15 @@ def _walk_subtree_files_readonly(
                         "mime_type": cmime,
                         "md5": child.get("md5Checksum"),
                         "sha256": child.get("sha256Checksum"),
+                        "logical_relpath": logical_rel,
+                        "parent_relpath": rel_prefix,
+                        "created_time": child.get("createdTime"),
+                        "modified_time": child.get("modifiedTime"),
+                        "app_properties": dict(app_props),
                         "can_download": (child.get("capabilities") or {}).get("canDownload", True),
                         "can_trash": (child.get("capabilities") or {}).get("canTrash", True),
                     },
+                    "_raw_drive_meta": dict(child),
                 }
             )
 
@@ -1147,35 +1332,82 @@ def preview_account_migration(
                 }
             )
 
-        # Inspect encryption configs & vaults read-only
+        # Inspect encryption configs & vaults read-only (§3.1)
         src_enc = drive_encryption_config.load_encryption_config(store, src_scope)
         dst_enc = drive_encryption_config.load_encryption_config(store, dst_scope)
 
         vault_store = vault or DriveVaultStore()
         src_key_ids: list[str] = []
+        src_usable_key_ids: set[str] = set()
         dst_key_ids: list[str] = []
+        dst_usable_key_ids: set[str] = set()
+        dst_pending_key_ids: set[str] = set()
+        dst_active_key_id: str | None = None
         dst_active_confirmed = False
         try:
-            if vault_store.exists(src_scope):
-                src_vmeta = vault_store.inspect(src_scope)
-                src_key_ids = [str(k.get("key_id")) for k in (src_vmeta.get("keys") or []) if k.get("key_id")]
-        except Exception as exc:
-            warnings.append({"code": "SOURCE_VAULT_INSPECT_WARN", "message": f"源端密钥环检查异常：{str(exc)[:120]}"})
+            src_vst = vault_store.get_status(src_scope)
+            if src_vst.vault_present:
+                for k in src_vst.keys:
+                    src_key_ids.append(k.key_id)
+                    if k.state in {KEY_STATE_ACTIVE, KEY_STATE_DECRYPT_ONLY}:
+                        src_usable_key_ids.add(k.key_id)
+        except (DriveVaultError, drive_crypto.InvalidKeyError) as exc:
+            blockers.append(
+                {
+                    "code": "VAULT_CORRUPT",
+                    "message": f"源账号密钥环损坏或安全校验失败：{str(exc)[:140]}",
+                }
+            )
         try:
-            if vault_store.exists(dst_scope):
-                dst_vmeta = vault_store.inspect(dst_scope)
-                for k in dst_vmeta.get("keys") or []:
-                    kid = k.get("key_id")
-                    if kid:
-                        dst_key_ids.append(str(kid))
-                    if kid == dst_enc.get("active_key_id") and k.get("backup_confirmed") is True:
+            dst_vst = vault_store.get_status(dst_scope)
+            if dst_vst.vault_present:
+                dst_active_key_id = dst_vst.active_key_id
+                for k in dst_vst.keys:
+                    dst_key_ids.append(k.key_id)
+                    if k.state in {KEY_STATE_ACTIVE, KEY_STATE_DECRYPT_ONLY}:
+                        dst_usable_key_ids.add(k.key_id)
+                    elif k.state == KEY_STATE_PENDING:
+                        dst_pending_key_ids.add(k.key_id)
+                    if k.key_id == dst_vst.active_key_id and k.backup_confirmed:
                         dst_active_confirmed = True
-        except Exception as exc:
-            warnings.append({"code": "TARGET_VAULT_INSPECT_WARN", "message": f"目标端密钥环检查异常：{str(exc)[:120]}"})
+        except (DriveVaultError, drive_crypto.InvalidKeyError) as exc:
+            blockers.append(
+                {
+                    "code": "VAULT_CORRUPT",
+                    "message": f"目标账号密钥环损坏或安全校验失败：{str(exc)[:140]}",
+                }
+            )
 
+        if src_id != dst_id and not any(b["code"] == "VAULT_CORRUPT" for b in blockers):
+            try:
+                overlap = vault_store.inspect_scope_overlap(src_scope, dst_scope)
+                if overlap["conflicting_key_ids"]:
+                    blockers.append(
+                        {
+                            "code": "KEY_FINGERPRINT_CONFLICT",
+                            "message": (
+                                "源与目标密钥环存在指纹相同但密钥内容不一致的条目，已阻断迁移："
+                                f"{', '.join(overlap['conflicting_key_ids'][:5])}"
+                            ),
+                            "key_ids": overlap["conflicting_key_ids"],
+                        }
+                    )
+            except DriveVaultError as exc:
+                blockers.append(
+                    {
+                        "code": "VAULT_CORRUPT",
+                        "message": f"对比两端密钥环失败：{str(exc)[:140]}",
+                    }
+                )
+
+        effective_dst_active_kid = dst_active_key_id or dst_enc.get("active_key_id")
         enc_mode = opts["encryption_mode"]
         if enc_mode in {"encrypt_plaintext_only", "reencrypt_all"}:
-            if not dst_enc.get("active_key_id") or not dst_active_confirmed:
+            if (
+                not effective_dst_active_kid
+                or not dst_active_confirmed
+                or (dst_enc.get("active_key_id") and dst_enc["active_key_id"] != dst_active_key_id)
+            ):
                 blockers.append(
                     {
                         "code": "MISSING_KEY",
@@ -1183,7 +1415,7 @@ def preview_account_migration(
                     }
                 )
         if enc_mode == "reencrypt_all":
-            if dst_enc.get("active_key_id") and dst_enc["active_key_id"] in set(src_key_ids):
+            if effective_dst_active_kid and effective_dst_active_kid in set(src_key_ids):
                 blockers.append(
                     {
                         "code": "KEY_ISOLATION_VIOLATION",
@@ -1216,9 +1448,12 @@ def preview_account_migration(
                     )
 
         # Enumerate source A managed files read-only
-        items_to_persist: list[dict[str, Any]] = []
+        scanned_raw_items: list[dict[str, Any]] = []
         refs_to_persist: list[dict[str, Any]] = []
         unscanned_scopes: list[str] = []
+        superseded_plaintexts: list[dict[str, Any]] = []
+        retained_unreadable: list[dict[str, Any]] = []
+        retained_outputs_ids: list[str] = []
 
         src_subdir_id = src_identity["folders"].get("subdir_folder_id")
         if src_subdir_id:
@@ -1269,9 +1504,361 @@ def preview_account_migration(
                         prefix=folder_name,
                         self_permission_id=src_identity["permission_id"],
                     )
-                    items_to_persist.extend(f_list)
+                    scanned_raw_items.extend(f_list)
                     blockers.extend(f_blockers)
                     warnings.extend(f_warnings)
+
+        # Authenticate headers of ALL encrypted candidates via DriveEncryptedReader (§3.1 rule 4-5)
+        enc_candidates = [it for it in scanned_raw_items if it.get("source_encrypted")]
+        plain_candidates = [it for it in scanned_raw_items if not it.get("source_encrypted")]
+
+        reader = DriveEncryptedReader(vault=vault_store)
+        header_results = (
+            reader.inspect_headers_batch(
+                src_drive,
+                src_scope,
+                [
+                    RemoteObjectMeta.from_drive_dict(
+                        it["_raw_drive_meta"],
+                        parent_relpath=str(it.get("parent_relpath") or ""),
+                    )
+                    for it in enc_candidates
+                ],
+                use_cache=False,
+            )
+            if enc_candidates
+            else []
+        )
+
+        excluded_ids_set = set(opts["excluded_file_ids"])
+        readable_enc_items: list[tuple[dict[str, Any], Any]] = []
+        seen_source_file_kids: set[str] = set()
+
+        for enc_it, hres in zip(enc_candidates, header_results, strict=True):
+            if hres.key_id:
+                seen_source_file_kids.add(str(hres.key_id))
+            expected_cat = enc_it["category"] if enc_it.get("in_managed_enc_dir") else None
+            cat_mismatch = (
+                hres.readable
+                and hres.metadata is not None
+                and expected_cat is not None
+                and hres.metadata.cat != expected_cat
+            )
+            if hres.readable and hres.metadata is not None and not cat_mismatch:
+                enc_it["category"] = hres.metadata.cat
+                enc_it["logical_relpath"] = hres.metadata.relpath
+                enc_it["source_key_id"] = hres.key_id
+                enc_it["plain_size"] = int(hres.metadata.plain_size)
+                enc_it["plain_sha256"] = str(hres.metadata.plain_sha256)
+                enc_it["meta_json"]["mime_type"] = hres.metadata.mime
+                enc_it["meta_json"]["logical_relpath"] = hres.metadata.relpath
+                enc_it["meta_json"]["plain_size"] = int(hres.metadata.plain_size)
+                enc_it["meta_json"]["plain_sha256"] = str(hres.metadata.plain_sha256)
+                if "created_at" in hres.metadata.raw:
+                    enc_it["meta_json"]["embedded_created_at"] = hres.metadata.raw["created_at"]
+                readable_enc_items.append((enc_it, hres))
+                continue
+
+            # Unreadable or corrupt encrypted candidate — NEVER downgrade to plaintext (§3.1 rule 4)
+            is_missing_key = hres.status == drive_encrypted_reader.STATUS_MISSING_KEY and not cat_mismatch
+            unreadable_status = "blocked_missing_key" if is_missing_key else "corrupt"
+            err_code = "MISSING_KEY" if is_missing_key else "CORRUPT_CIPHERTEXT"
+            bucket_name = str(enc_it.get("bucket") or "")
+            is_optional_bucket = bucket_name == "native_outputs"
+            explicitly_excluded = is_optional_bucket and (
+                opts["exclude_unreadable_optional"] or enc_it["old_file_id"] in excluded_ids_set
+            )
+            if explicitly_excluded:
+                retained_unreadable.append(
+                    {
+                        "old_file_id": enc_it["old_file_id"],
+                        "bucket": bucket_name,
+                        "category": enc_it.get("category"),
+                        "source_relpath": enc_it.get("source_relpath"),
+                        "status": unreadable_status,
+                        "key_id": hres.key_id,
+                        "error_code": "CATEGORY_CONFLICT" if cat_mismatch else (hres.error_code or err_code),
+                    }
+                )
+                continue
+
+            blockers.append(
+                {
+                    "code": err_code,
+                    "status": unreadable_status,
+                    "file_id": enc_it["old_file_id"],
+                    "bucket": bucket_name,
+                    "category": enc_it.get("category"),
+                    "key_id": hres.key_id,
+                    "path": enc_it.get("source_relpath"),
+                    "excludable": is_optional_bucket,
+                    "message": (
+                        f"文件「{enc_it.get('source_relpath')}」缺少解密读钥（key_id={hres.key_id}）"
+                        if is_missing_key
+                        else f"文件「{enc_it.get('source_relpath')}」密文头损坏或类别标记冲突（{hres.status}）"
+                    ),
+                }
+            )
+
+        if retained_unreadable:
+            warnings.append(
+                {
+                    "code": "OPTIONAL_UNREADABLE_EXCLUDED",
+                    "message": (
+                        f"已按确认排除 {len(retained_unreadable)} 个不可读可选作品，原件保留在源端 A，"
+                        "不会进入目标账号 B 目录或回收候选"
+                    ),
+                    "count": len(retained_unreadable),
+                }
+            )
+
+        if enc_mode == "reencrypt_all" and effective_dst_active_kid and effective_dst_active_kid in seen_source_file_kids:
+            if not any(b["code"] == "KEY_ISOLATION_VIOLATION" for b in blockers):
+                blockers.append(
+                    {
+                        "code": "KEY_ISOLATION_VIOLATION",
+                        "message": "reencrypt_all 要求目标 B 活动密钥指纹不在源 A 已加密文件的密钥集合内",
+                    }
+                )
+
+        # Validate plaintext logical relpaths, case/Unicode collisions, and supersedes coexistence (§5.1)
+        plain_by_canon: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for pf in plain_candidates:
+            cat = str(pf.get("category") or "")
+            if cat not in ENCRYPTABLE_CATEGORIES:
+                continue
+            try:
+                norm_rel = drive_crypto.validate_relpath(cat, str(pf.get("logical_relpath") or ""))
+                pf["logical_relpath"] = norm_rel
+                pf["meta_json"]["logical_relpath"] = norm_rel
+                pf["meta_json"]["raw_drive_meta"] = {
+                    "version": pf.get("source_version"),
+                    "headRevisionId": pf.get("source_revision"),
+                }
+                ckey = (cat, drive_crypto.canonical_collision_key(norm_rel))
+                plain_by_canon.setdefault(ckey, []).append(pf)
+            except drive_crypto.FormatError as exc:
+                blockers.append(
+                    {
+                        "code": "INVALID_LOGICAL_PATH",
+                        "file_id": pf["old_file_id"],
+                        "path": pf.get("source_relpath"),
+                        "message": f"源文件路径不符合规范：{exc}",
+                    }
+                )
+
+        enc_by_canon: dict[tuple[str, str], list[tuple[dict[str, Any], Any]]] = {}
+        for ef, hres in readable_enc_items:
+            cat = str(ef.get("category") or "")
+            ckey = (cat, drive_crypto.canonical_collision_key(str(ef.get("logical_relpath") or "")))
+            enc_by_canon.setdefault(ckey, []).append((ef, hres))
+
+        superseded_plain_ids: set[str] = set()
+        for ckey, p_list in plain_by_canon.items():
+            if len(p_list) > 1:
+                blockers.append(
+                    {
+                        "code": "PATH_COLLISION_CONFLICT",
+                        "category": ckey[0],
+                        "file_ids": [p["old_file_id"] for p in p_list],
+                        "message": f"存在大小写或 Unicode 规范化同路径冲突：{p_list[0].get('source_relpath')}",
+                    }
+                )
+            e_list = enc_by_canon.get(ckey) or []
+            if not e_list:
+                continue
+            if ckey[0] != "output" and len(e_list) > 1:
+                blockers.append(
+                    {
+                        "code": "MULTIPLE_ENCRYPTED_CONFLICT",
+                        "category": ckey[0],
+                        "file_ids": [ef["old_file_id"] for ef, _ in e_list],
+                        "message": f"同一逻辑路径存在多份密文冲突：{e_list[0][0].get('logical_relpath')}",
+                    }
+                )
+                continue
+            for pf in p_list:
+                matched_ef = next(
+                    (
+                        ef
+                        for ef, hres in e_list
+                        if _supersedes_matches_plain_entry(
+                            hres.metadata.raw.get("supersedes"), pf, scope=src_scope
+                        )
+                    ),
+                    None,
+                )
+                if matched_ef is not None:
+                    superseded_plain_ids.add(pf["old_file_id"])
+                    superseded_plaintexts.append(
+                        {
+                            "old_file_id": pf["old_file_id"],
+                            "category": pf["category"],
+                            "source_relpath": pf["source_relpath"],
+                            "superseded_by_file_id": matched_ef["old_file_id"],
+                        }
+                    )
+                elif ckey[0] != "output":
+                    blockers.append(
+                        {
+                            "code": "COEXISTENCE_CONFLICT",
+                            "category": ckey[0],
+                            "plaintext_file_id": pf["old_file_id"],
+                            "encrypted_file_id": e_list[0][0]["old_file_id"],
+                            "message": f"同一逻辑路径同时存在明文与密文且无有效 supersedes 证据：{pf['source_relpath']}",
+                        }
+                    )
+
+        for ckey, e_list in enc_by_canon.items():
+            if ckey[0] != "output" and ckey not in plain_by_canon and len(e_list) > 1:
+                blockers.append(
+                    {
+                        "code": "MULTIPLE_ENCRYPTED_CONFLICT",
+                        "category": ckey[0],
+                        "file_ids": [ef["old_file_id"] for ef, _ in e_list],
+                        "message": f"同一逻辑路径存在多份密文冲突：{e_list[0][0].get('logical_relpath')}",
+                    }
+                )
+
+        if superseded_plaintexts:
+            warnings.append(
+                {
+                    "code": "SUPERSEDED_PLAINTEXT_RETAINED",
+                    "message": (
+                        f"发现 {len(superseded_plaintexts)} 个已被密文替代的历史旧明文，默认保留在源端 A，"
+                        "不会覆盖目标权威版本，也不会随权威版本自动进入回收"
+                    ),
+                    "count": len(superseded_plaintexts),
+                }
+            )
+
+        # Assemble authoritative items & apply outputs_filter / optional exclusions (§2.2, §5.2)
+        candidate_items: list[dict[str, Any]] = []
+        for pf in plain_candidates:
+            if pf["old_file_id"] in superseded_plain_ids:
+                continue
+            pf["plain_size"] = int(pf.get("source_size") or 0)
+            candidate_items.append(pf)
+        for ef, _hres in readable_enc_items:
+            candidate_items.append(ef)
+
+        # Reject attempting to exclude mandatory workspace files via excluded_file_ids
+        if excluded_ids_set:
+            mandatory_hit = [
+                it["old_file_id"]
+                for it in candidate_items
+                if it["old_file_id"] in excluded_ids_set and it["bucket"] == "native_workspace"
+            ]
+            if mandatory_hit:
+                blockers.append(
+                    {
+                        "code": "DEPENDENCY_BLOCKED",
+                        "file_ids": mandatory_hit,
+                        "message": "必需工作区文件（native_workspace）不允许跳过或排除",
+                    }
+                )
+
+        outputs_filter = opts["include_scope"]["outputs_filter"]
+        frozen_fav_ids: set[str] = set()
+        if outputs_filter == "favorites":
+            from . import native_outputs
+
+            frozen_fav_ids = native_outputs._load_favorites(store, owner_id)
+            fav_stems: set[tuple[str, str]] = set()
+            for it in candidate_items:
+                if it["bucket"] == "native_outputs" and it["old_file_id"] in frozen_fav_ids:
+                    lrel = str(it.get("logical_relpath") or "")
+                    parent_dir = lrel.rsplit("/", 1)[0] if "/" in lrel else ""
+                    base_name = lrel.rsplit("/", 1)[-1]
+                    stem = base_name.rsplit(".", 1)[0] if "." in base_name else base_name
+                    if stem:
+                        fav_stems.add((parent_dir, drive_crypto.canonical_collision_key(stem)))
+
+            filtered_items: list[dict[str, Any]] = []
+            for it in candidate_items:
+                if it["old_file_id"] in excluded_ids_set and it["bucket"] != "native_workspace":
+                    if it["bucket"] == "native_outputs":
+                        retained_outputs_ids.append(it["old_file_id"])
+                    continue
+                if it["bucket"] != "native_outputs":
+                    filtered_items.append(it)
+                    continue
+                if it["old_file_id"] in frozen_fav_ids:
+                    filtered_items.append(it)
+                    continue
+                lrel = str(it.get("logical_relpath") or "")
+                parent_dir = lrel.rsplit("/", 1)[0] if "/" in lrel else ""
+                base_name = lrel.rsplit("/", 1)[-1]
+                dot_idx = base_name.rfind(".")
+                ext = base_name[dot_idx:].lower() if dot_idx > 0 else ""
+                stem = base_name[:dot_idx] if dot_idx > 0 else ""
+                if (
+                    ext in {".json", ".txt", ".caption", ".webp"}
+                    and stem
+                    and (parent_dir, drive_crypto.canonical_collision_key(stem)) in fav_stems
+                ):
+                    it["meta_json"]["affiliated_favorite_sidecar"] = True
+                    filtered_items.append(it)
+                else:
+                    retained_outputs_ids.append(it["old_file_id"])
+            items_to_persist = filtered_items
+        else:
+            items_to_persist = []
+            for it in candidate_items:
+                if it["old_file_id"] in excluded_ids_set and it["bucket"] != "native_workspace":
+                    if it["bucket"] == "native_outputs":
+                        retained_outputs_ids.append(it["old_file_id"])
+                    continue
+                items_to_persist.append(it)
+
+        for it in items_to_persist:
+            it.pop("_raw_drive_meta", None)
+            it.get("meta_json", {}).pop("raw_drive_meta", None)
+
+        # Compute required historical keys & controlled key import plan (§2.1, §3.1)
+        required_source_key_ids: set[str] = set()
+        if enc_mode in {"preserve", "encrypt_plaintext_only"}:
+            for it in items_to_persist:
+                if it.get("source_encrypted") and it.get("source_key_id"):
+                    required_source_key_ids.add(str(it["source_key_id"]))
+
+        pending_required_on_b = sorted(required_source_key_ids & dst_pending_key_ids)
+        if pending_required_on_b:
+            blockers.append(
+                {
+                    "code": "TARGET_KEY_PENDING",
+                    "key_ids": pending_required_on_b,
+                    "message": (
+                        "目标账号 B 存在待确认备份（pending）的同指纹密钥，请先确认备份或丢弃待定密钥后再预演："
+                        f"{', '.join(pending_required_on_b)}"
+                    ),
+                }
+            )
+        missing_in_src_vault = sorted(required_source_key_ids - src_usable_key_ids)
+        if missing_in_src_vault:
+            blockers.append(
+                {
+                    "code": "MISSING_KEY",
+                    "key_ids": missing_in_src_vault,
+                    "message": f"源账号密钥环缺少所需历史读钥：{', '.join(missing_in_src_vault)}",
+                }
+            )
+        keys_to_import = (
+            sorted(required_source_key_ids - dst_usable_key_ids)
+            if enc_mode in {"preserve", "encrypt_plaintext_only"}
+            else []
+        )
+        if keys_to_import:
+            warnings.append(
+                {
+                    "code": "KEY_IMPORT_IRREVERSIBLE_READONLY",
+                    "message": (
+                        f"启动作业后将向目标账号 B 导入 {len(keys_to_import)} 把历史只读密钥（decrypt_only）；"
+                        "若中途取消或回滚，已导入的只读密钥将保留在 B 的密钥环中，不会自动删除或影响活动密钥"
+                    ),
+                    "key_ids": keys_to_import,
+                }
+            )
 
         # Compute delegation topology & default storage snapshot (§1.2, §2.3)
         all_accts = repo.list("accounts", owner_id)
@@ -1322,24 +1909,88 @@ def preview_account_migration(
                 }
             )
 
-        # Quota & staging peak budget checks (§6.1)
+        # Quota, plaintext landing & staging peak budget checks (§2.1, §6.1)
         total_source_bytes = 0
         estimated_target_bytes = 0
         max_single_target_bytes = 0
+        plaintext_landing_bytes = 0
+        plaintext_landing_by_bucket: dict[str, int] = {}
+
         for item in items_to_persist:
             src_sz = int(item.get("source_size") or 0)
+            plain_sz = int(item.get("plain_size") if item.get("plain_size") is not None else src_sz)
             total_source_bytes += src_sz
-            will_seal = (
-                (enc_mode == "reencrypt_all" and item.get("category") in {"output", "workflow", "archived", "warmup", "input", "user"})
-                or (
-                    enc_mode == "encrypt_plaintext_only"
-                    and not item.get("source_encrypted")
-                    and item.get("category") in {"output", "workflow", "archived", "warmup", "input", "user"}
-                )
-            )
-            tgt_sz = estimate_encrypted_container_size_conservative(src_sz) if will_seal else src_sz
+            cat = str(item.get("category") or "user")
+            lrel = str(item.get("logical_relpath") or item.get("source_relpath") or "")
+            item_mime = str((item.get("meta_json") or {}).get("mime_type") or "application/octet-stream")
+            created_ts = (item.get("meta_json") or {}).get("embedded_created_at") or (
+                item.get("meta_json") or {}
+            ).get("created_time") or (item.get("meta_json") or {}).get("modified_time")
+
+            is_encryptable = cat in ENCRYPTABLE_CATEGORIES
+            src_is_enc = bool(item.get("source_encrypted"))
+
+            if not is_encryptable:
+                crypto_op = "plain_copy"
+                tgt_sz = src_sz
+                target_kid = None
+                target_path = str(item.get("source_relpath") or "")
+            elif enc_mode == "preserve":
+                if src_is_enc:
+                    crypto_op = "cipher_passthrough"
+                    tgt_sz = src_sz
+                    target_kid = item.get("source_key_id")
+                    enc_dir = _encrypted_category_target_dir(cat, created_ts)
+                    target_path = f"{enc_dir}/{drive_crypto.generate_encrypted_filename()}"
+                else:
+                    crypto_op = "plain_copy"
+                    tgt_sz = src_sz
+                    target_kid = None
+                    target_path = str(item.get("source_relpath") or "")
+            elif enc_mode == "encrypt_plaintext_only":
+                if src_is_enc:
+                    crypto_op = "cipher_passthrough"
+                    tgt_sz = src_sz
+                    target_kid = item.get("source_key_id")
+                    enc_dir = _encrypted_category_target_dir(cat, created_ts)
+                    target_path = f"{enc_dir}/{drive_crypto.generate_encrypted_filename()}"
+                else:
+                    crypto_op = "seal_plaintext"
+                    tgt_sz = estimate_encrypted_container_size_conservative(
+                        plain_sz, category=cat, mime=item_mime, relpath=lrel
+                    )
+                    target_kid = effective_dst_active_kid
+                    enc_dir = _encrypted_category_target_dir(cat, created_ts)
+                    target_path = f"{enc_dir}/{drive_crypto.generate_encrypted_filename()}"
+            else:  # reencrypt_all
+                if src_is_enc:
+                    crypto_op = "reencrypt_ciphertext"
+                    tgt_sz = estimate_rekey_container_size_conservative(
+                        plain_size=plain_sz,
+                        known_source_cipher_size=src_sz,
+                        category=cat,
+                        mime=item_mime,
+                        relpath=lrel,
+                    )
+                else:
+                    crypto_op = "seal_plaintext"
+                    tgt_sz = estimate_encrypted_container_size_conservative(
+                        plain_sz, category=cat, mime=item_mime, relpath=lrel
+                    )
+                target_kid = effective_dst_active_kid
+                enc_dir = _encrypted_category_target_dir(cat, created_ts)
+                target_path = f"{enc_dir}/{drive_crypto.generate_encrypted_filename()}"
+
+            if crypto_op == "plain_copy":
+                b_key = str(item["bucket"])
+                plaintext_landing_bytes += tgt_sz
+                plaintext_landing_by_bucket[b_key] = plaintext_landing_by_bucket.get(b_key, 0) + tgt_sz
+
+            item["target_path"] = target_path
             item["target_size"] = tgt_sz
+            item["target_key_id"] = target_kid
             item["effective_transport"] = opts["transport"]
+            item.setdefault("meta_json", {})["crypto_op"] = crypto_op
             estimated_target_bytes += tgt_sz
             max_single_target_bytes = max(max_single_target_bytes, tgt_sz)
 
@@ -1415,6 +2066,13 @@ def preview_account_migration(
             "target_encryption": dst_enc,
             "source_key_ids": sorted(src_key_ids),
             "target_key_ids": sorted(dst_key_ids),
+            "target_active_key_id": effective_dst_active_kid,
+            "target_active_key_confirmed": dst_active_confirmed,
+            "required_source_key_ids": sorted(required_source_key_ids),
+            "keys_to_import": keys_to_import,
+            "superseded_plaintexts": superseded_plaintexts,
+            "retained_unreadable": retained_unreadable,
+            "retained_outputs_ids": sorted(retained_outputs_ids),
             "topology": topology_snapshot,
             "unscanned_scopes": unscanned_scopes,
         }
@@ -1431,6 +2089,8 @@ def preview_account_migration(
             "total_source_bytes": total_source_bytes,
             "estimated_target_bytes": estimated_target_bytes,
             "required_target_bytes_with_headroom": required_target_bytes,
+            "plaintext_landing_bytes": plaintext_landing_bytes,
+            "plaintext_landing_by_bucket": plaintext_landing_by_bucket,
             "staging_peak_bytes": staging_peak_bytes,
             "vps_disk_free_bytes": disk_free,
             "estimated_download_bytes": total_source_bytes,
@@ -1464,12 +2124,14 @@ def preview_account_migration(
                 {
                     "old_file_id": it["old_file_id"],
                     "bucket": it["bucket"],
+                    "category": it.get("category"),
                     "source_parent_id": it["source_parent_id"],
                     "source_version": it["source_version"],
                     "source_revision": it["source_revision"],
                     "source_digest": it["source_digest"],
                     "source_size": it["source_size"],
-                    "target_path": it["target_path"],
+                    "source_encrypted": bool(it.get("source_encrypted")),
+                    "source_key_id": it.get("source_key_id"),
                 }
                 for it in sorted(items_to_persist, key=lambda x: x["old_file_id"])
             ],
@@ -1487,6 +2149,10 @@ def preview_account_migration(
             "estimates": estimates,
             "topology": topology_snapshot,
             "unscanned_scopes": unscanned_scopes,
+            "superseded_plaintexts": superseded_plaintexts,
+            "retained_unreadable": retained_unreadable,
+            "retained_outputs_count": len(retained_outputs_ids),
+            "keys_to_import": keys_to_import,
         }
 
         with store.db_lock(), store.Session.begin() as session:
@@ -1530,6 +2196,9 @@ def preview_account_migration(
                         source_encrypted=bool(it.get("source_encrypted")),
                         target_path=it.get("target_path"),
                         target_size=it.get("target_size"),
+                        target_key_id=it.get("target_key_id"),
+                        plain_sha256=it.get("plain_sha256"),
+                        plain_size=it.get("plain_size"),
                         effective_transport=it.get("effective_transport"),
                         checkpoint="pending",
                         state="pending",
@@ -1591,6 +2260,7 @@ def consume_preview_and_create_job(
     idempotency_key: str,
     request_payload: dict[str, Any] | None = None,
     phase_mode: str = "standard",
+    vault: DriveVaultStore | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically check idempotency, consume an immutable preview, acquire owner guard, and create a job.
@@ -1662,6 +2332,62 @@ def consume_preview_and_create_job(
             if not src_id or not dst_id:
                 raise APIError("PREVIEW_CORRUPT", "预演快照缺少源或目标物理账号信息", 409)
 
+            # 2b. Verify explicit key-import consent & policy/key version stability since preview (§3.1, §6.1)
+            payload_dict = dict(request_payload or {})
+            keys_to_import = list(scope_doc.get("keys_to_import") or [])
+            if keys_to_import and payload_dict.get("confirm_key_import") is not True:
+                raise APIError(
+                    "KEY_IMPORT_CONFIRMATION_REQUIRED",
+                    "本次迁移需从源账号向目标账号导入历史只读密钥，必须显式确认 confirm_key_import=true",
+                    422,
+                )
+
+            src_scope = VaultScope(owner, src_id, subdir)
+            dst_scope = VaultScope(owner, dst_id, subdir)
+            src_cfg_row = session.get(SettingRow, drive_encryption_config.config_setting_id(src_scope))
+            dst_cfg_row = session.get(SettingRow, drive_encryption_config.config_setting_id(dst_scope))
+            cur_src_pv = int((src_cfg_row.data or {}).get("policy_version") or 0) if src_cfg_row else 0
+            cur_dst_pv = int((dst_cfg_row.data or {}).get("policy_version") or 0) if dst_cfg_row else 0
+            exp_src_pv = int((scope_doc.get("source_encryption") or {}).get("policy_version") or 0)
+            exp_dst_pv = int((scope_doc.get("target_encryption") or {}).get("policy_version") or 0)
+            if cur_src_pv != exp_src_pv or cur_dst_pv != exp_dst_pv:
+                raise APIError(
+                    "POLICY_VERSION_CONFLICT",
+                    "源或目标账号的加密策略版本在预演后已发生变化，请重新执行预演",
+                    409,
+                )
+
+            expected_dst_kid = scope_doc.get("target_active_key_id")
+            opts_doc = prow.options_json if isinstance(prow.options_json, dict) else {}
+            enc_mode = str(opts_doc.get("encryption_mode") or "preserve")
+            if expected_dst_kid or enc_mode in {"encrypt_plaintext_only", "reencrypt_all"}:
+                vstore = vault or DriveVaultStore()
+                try:
+                    dst_vst = vstore.get_status(dst_scope)
+                except (DriveVaultError, drive_crypto.InvalidKeyError) as exc:
+                    raise APIError("VAULT_CORRUPT", f"目标密钥环检查失败：{str(exc)[:140]}", 409) from exc
+                if dst_vst.active_key_id != expected_dst_kid:
+                    raise APIError(
+                        "KEY_VERSION_CHANGED",
+                        "目标账号活动密钥在预演后已发生变化（轮换或失效），请重新执行预演",
+                        409,
+                    )
+                if enc_mode in {"encrypt_plaintext_only", "reencrypt_all"}:
+                    active_entry = next((k for k in dst_vst.keys if k.key_id == dst_vst.active_key_id), None)
+                    if active_entry is None or not active_entry.backup_confirmed:
+                        raise APIError(
+                            "MISSING_KEY",
+                            "目标账号活动密钥尚未确认备份，禁止启动迁移",
+                            409,
+                        )
+
+            frozen_items = list(
+                session.scalars(
+                    select(DriveAccountMigrationItemRow).where(DriveAccountMigrationItemRow.preview_id == pid)
+                ).all()
+            )
+            total_src_bytes = sum(max(0, int(r.source_size or 0)) for r in frozen_items)
+
             job_id = f"migjob-{uuid.uuid4().hex[:24]}"
 
             # 3. Create job row & acquire cross-process owner guard (PK owner_id enforces <= 1 active job)
@@ -1677,9 +2403,29 @@ def consume_preview_and_create_job(
                 source_identity_json=scope_doc.get("source_identity") or {},
                 target_identity_json=scope_doc.get("target_identity") or {},
                 topology_json=topology,
-                options_json=prow.options_json or {},
-                progress_json={"stage": "queued"},
-                key_prep_json={},
+                options_json=opts_doc,
+                progress_json={
+                    "stage": "queued",
+                    "total_items": len(frozen_items),
+                    "pending_items": len(frozen_items),
+                    "in_progress_items": 0,
+                    "completed_items": 0,
+                    "failed_items": 0,
+                    "conflict_items": 0,
+                    "cancelled_items": 0,
+                    "source_bytes_total": total_src_bytes,
+                    "source_bytes_completed": 0,
+                    "download_bytes": 0,
+                    "upload_bytes": 0,
+                    "readback_bytes": 0,
+                    "retry_count": 0,
+                },
+                key_prep_json={
+                    "keys_ready": False,
+                    "planned_import_key_ids": keys_to_import,
+                    "required_source_key_ids": list(scope_doc.get("required_source_key_ids") or []),
+                    "expected_target_active_key_id": expected_dst_kid,
+                },
                 publish_guard_json={},
                 cutover_summary_json={},
                 cutover_committed_at=None,
@@ -1714,9 +2460,7 @@ def consume_preview_and_create_job(
             prow.job_id = job_id
             prow.updated_at = current
 
-            for item_row in session.scalars(
-                select(DriveAccountMigrationItemRow).where(DriveAccountMigrationItemRow.preview_id == pid)
-            ).all():
+            for item_row in frozen_items:
                 item_row.job_id = job_id
                 item_row.updated_at = current
 
@@ -2017,6 +2761,12 @@ def execute_cross_account_cutover(
             )
             if job is None:
                 raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+            if job.phase_mode == "copy_only":
+                raise APIError(
+                    "MIGRATION_PHASE_DISABLED",
+                    "隔离复制验证作业（Phase 1A）禁止升级或执行业务切流",
+                    409,
+                )
             if job.cutover_committed_at is not None:
                 raise APIError("CUTOVER_ALREADY_COMMITTED", "该迁移作业已完成切流提交，禁止重复切流", 409)
             if job.state not in {"publishing", "cutting_over"}:
@@ -2488,7 +3238,40 @@ def validate_migration_source_trash_candidates(
 # ---------------------------------------------------------------------------
 
 
+def _compute_available_actions(row: DriveAccountMigrationJobRow) -> list[str]:
+    caps = get_migration_capabilities()
+    st = str(row.state or "")
+    actions: list[str] = []
+    if not caps.get("copy_enabled"):
+        return actions
+    if st in {"queued", "preparing", "running"}:
+        actions.extend(["pause", "cancel"])
+    elif st == "paused":
+        actions.extend(["resume", "retry-failed", "cancel"])
+    elif st == "awaiting_cutover":
+        actions.append("cancel")
+        if row.phase_mode != "copy_only" and caps.get("cutover_enabled"):
+            actions.extend(["cutover-preview", "cutover"])
+    elif st in {"copy_verified", "cancelled"}:
+        actions.append("cleanup-preview")
+    elif st == "failed" and row.cutover_committed_at is None:
+        actions.extend(["retry-failed", "cleanup-preview"])
+    elif st == "validating" and caps.get("cutover_enabled"):
+        actions.extend(["validate", "accept"])
+    elif st == "awaiting_cleanup" and caps.get("source_trash_enabled"):
+        actions.append("cleanup-preview")
+    return actions
+
+
 def public_migration_job(row: DriveAccountMigrationJobRow) -> dict[str, Any]:
+    kp = dict(row.key_prep_json or {})
+    redacted_key_prep = {
+        "keys_ready": bool(kp.get("keys_ready")),
+        "planned_import_key_ids": list(kp.get("planned_import_key_ids") or []),
+        "imported_key_ids": list(kp.get("imported_key_ids") or []),
+        "added_readonly_key_ids": list(kp.get("added_readonly_key_ids") or []),
+        "target_active_key_id": kp.get("expected_target_active_key_id"),
+    }
     return {
         "id": row.id,
         "owner_id": row.owner_id,
@@ -2501,9 +3284,11 @@ def public_migration_job(row: DriveAccountMigrationJobRow) -> dict[str, Any]:
         "paused_from_state": row.paused_from_state,
         "version": int(row.version or 0),
         "lease_epoch": int(row.lease_epoch or 0),
+        "available_actions": _compute_available_actions(row),
         "options": dict(row.options_json or {}),
         "topology": dict(row.topology_json or {}),
         "progress": dict(row.progress_json or {}),
+        "key_prep": redacted_key_prep,
         "cutover_committed_at": utc_isoformat(row.cutover_committed_at),
         "cutover_summary": dict(row.cutover_summary_json or {}),
         "validation": dict(row.validation_json or {}),
@@ -2514,6 +3299,7 @@ def public_migration_job(row: DriveAccountMigrationJobRow) -> dict[str, Any]:
 
 
 def public_migration_item(row: DriveAccountMigrationItemRow) -> dict[str, Any]:
+    meta = dict(row.meta_json or {})
     return {
         "id": row.id,
         "preview_id": row.preview_id,
@@ -2530,11 +3316,14 @@ def public_migration_item(row: DriveAccountMigrationItemRow) -> dict[str, Any]:
         "new_file_id": row.new_file_id,
         "target_size": row.target_size,
         "target_key_id": row.target_key_id,
+        "plain_size": row.plain_size,
+        "plain_sha256": row.plain_sha256,
         "target_origin": row.target_origin,
         "effective_transport": row.effective_transport,
         "checkpoint": row.checkpoint,
         "state": row.state,
         "error_code": row.error_code,
+        "error_message": meta.get("error_message"),
         "cleanup_eligible": bool(row.cleanup_eligible),
         "created_at": utc_isoformat(row.created_at),
         "updated_at": utc_isoformat(row.updated_at),
@@ -2636,3 +3425,20 @@ def list_migration_job_items(
             "offset": safe_offset,
             "items": [public_migration_item(r) for r in rows],
         }
+
+
+# ---------------------------------------------------------------------------
+# Phase 1A Execution, Control & Target Staged Cleanup Re-Exports
+# ---------------------------------------------------------------------------
+
+from .drive_account_migration_copy import (  # noqa: E402, F401
+    cancel_migration_job,
+    execute_migration_cleanup,
+    pause_migration_job,
+    prepare_job_keys,
+    preview_migration_cleanup,
+    resume_migration_job,
+    retry_failed_migration_items,
+    run_account_migration_job,
+    verify_job_scope_and_verified_targets,
+)

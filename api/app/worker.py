@@ -101,6 +101,38 @@ def _run_drive_encryption_migration(store: Store) -> bool:
     return False
 
 
+def _run_drive_account_migration(store: Store) -> bool:
+    try:
+        from .gpu.drive_account_migration_jobs_db import pick_next_queued_account_migration_job_id
+
+        job_id = pick_next_queued_account_migration_job_id(store)
+        if job_id is None:
+            return False
+        from .gpu.drive_account_migration import get_migration_capabilities, run_account_migration_job
+        from .gpu.repository import Repository
+
+        if not get_migration_capabilities().get("copy_enabled"):
+            return False
+        result = run_account_migration_job(Repository(store), job_id, stopping=lambda: not running)
+        if result is not None:
+            prog = result.get("progress") or {}
+            log.info(
+                "drive_account_migration=%s state=%s completed=%s/%s",
+                result.get("id"),
+                result.get("state"),
+                prog.get("completed_items"),
+                prog.get("total_items"),
+            )
+            return True
+    except Exception as exc:  # noqa: BLE001 - isolate account migration failures from GPU worker
+        log.warning("drive account migration tick failed: %s", type(exc).__name__)
+    return False
+
+
+def _run_drive_migrations_step(store: Store) -> bool:
+    return _run_drive_encryption_migration(store) or _run_drive_account_migration(store)
+
+
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["worker", "watchdog", "model-worker"], default="worker", nargs="?")
@@ -235,10 +267,10 @@ def main(argv: list[str] | None = None):
                 if drive_migration_future is None:
                     if drive_migration_pool is not None:
                         drive_migration_future = drive_migration_pool.submit(
-                            _run_drive_encryption_migration, store
+                            _run_drive_migrations_step, store
                         )
                     else:
-                        _run_drive_encryption_migration(store)
+                        _run_drive_migrations_step(store)
             advanced = bool(result.get("advanced"))
             if advanced:
                 log.info("job=%s state=%s", result.get("job_id"), result.get("state"))

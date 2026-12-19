@@ -191,6 +191,9 @@ def _classify_path(
         if sub == "input":
             # Covers both plaintext input/ and encrypted input/_enc/<uuid>.cgsenc
             return "native_input"
+        if sub == "_migration_staging":
+            # Explicitly excluded from business categories and accounted separately (§4.2)
+            return "_migration_staging"
         if sub in {"user", "warmup", "workflows-archived", "_enc", "_enc_workflows"}:
             # Covers user/default/workflows/, user/_enc_workflows/, user/_enc/,
             # warmup/_enc/, workflows-archived/_enc/, and managed workspace roots
@@ -795,7 +798,12 @@ def _collect_historical_studio_ids(repo, owner_id: str, indexed_model_ids: set[s
         try:
             from sqlalchemy import select
 
-            from app.db import DriveEncryptionItemRow, DriveEncryptionJobRow, DriveWorkspaceEntryRow
+            from app.db import (
+                DriveAccountMigrationItemRow,
+                DriveEncryptionItemRow,
+                DriveEncryptionJobRow,
+                DriveWorkspaceEntryRow,
+            )
 
             with store.db_lock(), store.Session() as session:
                 for ws_row in session.scalars(
@@ -805,6 +813,15 @@ def _collect_historical_studio_ids(repo, owner_id: str, indexed_model_ids: set[s
                         known.add(str(ws_row.file_id))
                     if ws_row.supersedes_file_id:
                         known.add(str(ws_row.supersedes_file_id))
+                for acct_item in session.scalars(
+                    select(DriveAccountMigrationItemRow).where(
+                        DriveAccountMigrationItemRow.owner_id == owner_id
+                    )
+                ).all():
+                    if acct_item.old_file_id:
+                        known.add(str(acct_item.old_file_id))
+                    if acct_item.new_file_id:
+                        known.add(str(acct_item.new_file_id))
                 job_ids = list(
                     session.scalars(
                         select(DriveEncryptionJobRow.id).where(DriveEncryptionJobRow.owner_id == owner_id)
@@ -986,6 +1003,7 @@ def _build_diagnostics(
     *,
     categories: list[dict[str, Any]],
     trash_summary: dict[str, Any],
+    migration_staging: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     by_key = {cat["key"]: cat for cat in categories}
     env_cache = by_key.get("native_env_cache") or {}
@@ -994,6 +1012,7 @@ def _build_diagnostics(
     native_input = by_key.get("native_input") or {}
     studio_other = by_key.get("studio_other") or {}
     native_outputs = by_key.get("native_outputs") or {}
+    mig_stg = migration_staging or {}
     return {
         "cleanable_trash_bytes": int(trash_summary.get("verified_cleanable_bytes") or 0),
         "cleanable_trash_quota_bytes": int(trash_summary.get("verified_cleanable_quota_bytes") or 0),
@@ -1008,6 +1027,8 @@ def _build_diagnostics(
         "env_and_plugins_count": int(env_cache.get("count") or 0) + int(plugins.get("count") or 0),
         "studio_other_bytes": int(studio_other.get("bytes") or 0),
         "studio_other_count": int(studio_other.get("count") or 0),
+        "migration_staging_bytes": int(mig_stg.get("bytes") or 0),
+        "migration_staging_count": int(mig_stg.get("count") or 0),
     }
 
 
@@ -1169,6 +1190,7 @@ def collect_drive_usage(
         totals: dict[str, dict[str, int]] = {
             key: {"bytes": 0, "quota_bytes": 0, "count": 0} for key, _, _ in _CATEGORY_META
         }
+        migration_staging_totals = {"bytes": 0, "quota_bytes": 0, "count": 0}
         seen_files: set[str] = set()
         seen_folders: set[str] = set()
         active_folder_paths: dict[str, tuple[str, ...]] = {}
@@ -1210,6 +1232,11 @@ def collect_drive_usage(
                     size, quota_bytes = _item_bytes(item)
                     rel_parts = (*prefix, name)
                     bucket = _classify_path(rel_parts, fid, indexed_ids, native_subdir=resolved_subdir)
+                    if bucket == "_migration_staging":
+                        migration_staging_totals["bytes"] += size
+                        migration_staging_totals["quota_bytes"] += quota_bytes
+                        migration_staging_totals["count"] += 1
+                        continue
                     totals[bucket]["bytes"] += size
                     totals[bucket]["quota_bytes"] += quota_bytes
                     totals[bucket]["count"] += 1
@@ -1299,6 +1326,7 @@ def collect_drive_usage(
                     0,
                     int(quota["usage"])
                     - studio_total_quota_bytes
+                    - int(migration_staging_totals["quota_bytes"])
                     - int(trash_summary["verified_cleanable_quota_bytes"]),
                 )
             if quota.get("usage") is not None and quota.get("usage_in_drive") is not None:
@@ -1319,6 +1347,7 @@ def collect_drive_usage(
             "studio_total_bytes": studio_total_bytes,
             "studio_total_quota_bytes": studio_total_quota_bytes,
             "studio_file_count": studio_file_count,
+            "migration_staging": migration_staging_totals,
             "unclassified_usage_bytes": unclassified_usage_bytes,
             "other_google_services_bytes": other_google_services_bytes,
             "truncated": truncated,
@@ -1326,7 +1355,11 @@ def collect_drive_usage(
             "trash_truncated": trash_truncated,
             "categories": categories,
             "trash_summary": trash_summary,
-            "diagnostics": _build_diagnostics(categories=categories, trash_summary=trash_summary),
+            "diagnostics": _build_diagnostics(
+                categories=categories,
+                trash_summary=trash_summary,
+                migration_staging=migration_staging_totals,
+            ),
             "details": {
                 "models_other": models_other_items[:MAX_DETAIL_ITEMS_PER_BUCKET],
                 "native_input": native_input_items[:MAX_DETAIL_ITEMS_PER_BUCKET],

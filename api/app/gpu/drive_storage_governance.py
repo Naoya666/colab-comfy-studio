@@ -1072,6 +1072,7 @@ def list_misc_governance(
                 "studio_other": {"total_count": 0, "total_bytes": 0, "by_subdir": [], "items": []},
                 "env_cache": {"count": 0, "bytes": 0},
                 "plugins": {"count": 0, "bytes": 0},
+                "migration_staging": {"count": 0, "bytes": 0, "quota_bytes": 0},
             }
 
     usage_report = drive_usage.collect_drive_usage(
@@ -1128,6 +1129,9 @@ def list_misc_governance(
             "bytes": int(plg_cat.get("bytes") or 0),
             "quota_bytes": int(plg_cat.get("quota_bytes") or plg_cat.get("bytes") or 0),
         },
+        "migration_staging": dict(
+            usage_report.get("migration_staging") or {"count": 0, "bytes": 0, "quota_bytes": 0}
+        ),
     }
 
 

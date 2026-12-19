@@ -922,3 +922,168 @@ class DriveVaultStore:
             doc.active_key_id = target_kid
             self._save_unlocked(doc)
             return target.to_info()
+
+    @contextlib.contextmanager
+    def _dual_scope_locks(
+        self,
+        src_scope: VaultScope,
+        dst_scope: VaultScope,
+        *,
+        create_dst_dirs: bool,
+    ) -> Iterator[None]:
+        """Acquire two scope locks ordered strictly by ``scope.digest`` to prevent deadlocks (§3.1)."""
+        if src_scope == dst_scope:
+            raise ValueError("Source and target VaultScope must be distinct")
+        ordered = sorted(
+            [(src_scope, False), (dst_scope, create_dst_dirs)],
+            key=lambda pair: pair[0].digest,
+        )
+        first_scope, first_create = ordered[0]
+        second_scope, second_create = ordered[1]
+        with self._scope_lock(first_scope, create_dirs=first_create):
+            with self._scope_lock(second_scope, create_dirs=second_create):
+                yield
+
+    def inspect_scope_overlap(
+        self,
+        src_scope: VaultScope,
+        dst_scope: VaultScope,
+    ) -> dict[str, list[str]]:
+        """Read-only comparison of overlapping key fingerprints between two scopes (§3.1).
+
+        Never returns raw key material. Detects identical vs conflicting key bytes and
+        any overlapping ``pending`` keys on the target scope.
+        """
+        with self._dual_scope_locks(src_scope, dst_scope, create_dst_dirs=False):
+            try:
+                src_doc = self._load_unlocked(src_scope)
+            except VaultMissingError:
+                src_doc = None
+            try:
+                dst_doc = self._load_unlocked(dst_scope)
+            except VaultMissingError:
+                dst_doc = None
+
+            if src_doc is None or dst_doc is None:
+                return {
+                    "conflicting_key_ids": [],
+                    "target_pending_overlap_key_ids": [],
+                    "shared_identical_key_ids": [],
+                }
+
+            conflicting: list[str] = []
+            target_pending: list[str] = []
+            shared_identical: list[str] = []
+            for s_entry in src_doc.entries:
+                d_entry = dst_doc.find(s_entry.key_id)
+                if d_entry is None:
+                    continue
+                if not hmac.compare_digest(s_entry.raw_key, d_entry.raw_key):
+                    conflicting.append(s_entry.key_id)
+                elif d_entry.state == KEY_STATE_PENDING:
+                    target_pending.append(s_entry.key_id)
+                else:
+                    shared_identical.append(s_entry.key_id)
+            return {
+                "conflicting_key_ids": sorted(conflicting),
+                "target_pending_overlap_key_ids": sorted(target_pending),
+                "shared_identical_key_ids": sorted(shared_identical),
+            }
+
+    def copy_keys_as_decrypt_only(
+        self,
+        src_scope: VaultScope,
+        dst_scope: VaultScope,
+        key_ids: Iterable[str],
+    ) -> dict[str, Any]:
+        """Atomically copy specified usable keys from ``src_scope`` to ``dst_scope`` as ``decrypt_only`` (§3.1).
+
+        Invariants:
+        - Locks both scopes in deterministic ``scope.digest`` order and holds locks only for local disk I/O.
+        - Never copies ``pending`` keys from source.
+        - Newly imported keys in ``dst_scope`` are strictly ``decrypt_only`` with ``backup_confirmed_at=None``.
+        - Identical keys already in ``dst_scope`` keep their existing ``state`` and ``backup_confirmed_at``
+          untouched; ``pending`` target collisions raise ``VaultStateError``; differing key bytes raise
+          ``VaultKeyConflictError``.
+        - ``dst_scope.active_key_id`` is never overwritten or modified.
+        """
+        requested = sorted({_validate_key_id(kid) for kid in key_ids})
+        if not requested:
+            st = self.get_status(dst_scope)
+            return {
+                "imported_key_ids": [],
+                "already_present_key_ids": [],
+                "target_active_key_id": st.active_key_id,
+                "target_key_ids": sorted(
+                    k.key_id for k in st.keys if k.state in {KEY_STATE_ACTIVE, KEY_STATE_DECRYPT_ONLY}
+                ),
+            }
+
+        with self._dual_scope_locks(src_scope, dst_scope, create_dst_dirs=True):
+            src_doc = self._load_unlocked(src_scope)
+            dst_doc = self._load_or_init_unlocked(dst_scope, allow_create=True)
+            orig_active_kid = dst_doc.active_key_id
+
+            # Fail closed if ANY overlapping key_id across the two vaults has conflicting key material.
+            for s_entry in src_doc.entries:
+                d_existing = dst_doc.find(s_entry.key_id)
+                if d_existing is not None and not hmac.compare_digest(s_entry.raw_key, d_existing.raw_key):
+                    raise VaultKeyConflictError(
+                        f"Key fingerprint {s_entry.key_id} exists in both vaults with different key material"
+                    )
+
+            imported: list[str] = []
+            already_present: list[str] = []
+
+            for kid in requested:
+                src_entry = src_doc.find(kid)
+                if src_entry is None:
+                    raise VaultKeyNotFoundError(f"Key {kid} not found in source scope {src_scope.digest}")
+                if src_entry.state == KEY_STATE_PENDING:
+                    raise VaultStateError(f"Source key {kid} is pending backup confirmation and cannot be exported")
+
+                dst_entry = dst_doc.find(kid)
+                if dst_entry is not None:
+                    if not hmac.compare_digest(dst_entry.raw_key, src_entry.raw_key):
+                        raise VaultKeyConflictError(
+                            f"Key fingerprint {kid} already exists in target vault with different key material"
+                        )
+                    if dst_entry.state == KEY_STATE_PENDING:
+                        raise VaultStateError(
+                            f"Target vault has pending key {kid}; confirm or discard it before migration"
+                        )
+                    already_present.append(kid)
+                    continue
+
+                dst_doc.entries.append(
+                    _VaultEntry(
+                        key_id=kid,
+                        raw_key=src_entry.raw_key,
+                        state=KEY_STATE_DECRYPT_ONLY,
+                        created_at=_utcnow_iso(),
+                        backup_confirmed_at=None,
+                    )
+                )
+                imported.append(kid)
+
+            if imported:
+                self._save_unlocked(dst_doc)
+
+            verified_doc = self._load_unlocked(dst_scope)
+            if verified_doc.active_key_id != orig_active_kid:
+                raise VaultCorruptError("Target vault active_key_id unexpectedly changed during key import")
+            for kid in requested:
+                v_entry = verified_doc.find(kid)
+                if v_entry is None or v_entry.state not in {KEY_STATE_ACTIVE, KEY_STATE_DECRYPT_ONLY}:
+                    raise VaultCorruptError(f"Readback verification failed for imported key {kid}")
+
+            return {
+                "imported_key_ids": imported,
+                "already_present_key_ids": already_present,
+                "target_active_key_id": verified_doc.active_key_id,
+                "target_key_ids": sorted(
+                    e.key_id
+                    for e in verified_doc.entries
+                    if e.state in {KEY_STATE_ACTIVE, KEY_STATE_DECRYPT_ONLY}
+                ),
+            }

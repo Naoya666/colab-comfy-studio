@@ -2,16 +2,18 @@
 
 Specification: ``docs/specs/GOOGLE_DRIVE_CROSS_ACCOUNT_MIGRATION.md`` (§7.2, §8).
 
-Phase 0 exposes ONLY read-only eligibility, read-only preview, and read-only job inspection.
-All mutating endpoints enforce phase capability gates, admin role, CSRF, and recent reauth
-where required so direct API calls can never bypass phased rollout controls.
+Phase rollout gates:
+- Phase 0: read-only eligibility, preview, and job inspection only.
+- Phase 1A: local isolated copy (``copy_only`` -> ``copy_verified``), controlled readonly key import,
+  pause / resume / retry-failed / cancel, and confirmed ``target_staged`` cleanup on B.
+  Publish/cutover, delegation rebinding, Colab CPU relay, and source disposal remain strictly disabled (403).
 """
 
 from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Body, Depends, Header, Request
 from fastapi.responses import JSONResponse
 
 from .common import APIError, admin, current_user, get_store, ok, require_recent_reauth
@@ -32,6 +34,15 @@ def _require_json_object(body: object) -> dict:
     if not isinstance(body, dict):
         raise APIError("VALIDATION_ERROR", "请求体必须为 JSON 对象", 422)
     return body
+
+
+def _optional_expected_version(payload: dict) -> int | None:
+    if "expected_version" not in payload or payload["expected_version"] is None:
+        return None
+    val = payload["expected_version"]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise APIError("VALIDATION_ERROR", "expected_version 必须为整数", 422)
+    return val
 
 
 @router.get("/eligibility")
@@ -145,7 +156,7 @@ async def account_migration_list_job_items(
 
 
 # ---------------------------------------------------------------------------
-# Phase-Gated Mutation Endpoints (Blocked in Phase 0 per §8)
+# Phase-Gated Mutation Endpoints (§7.2, §8)
 # ---------------------------------------------------------------------------
 
 
@@ -177,40 +188,81 @@ async def account_migration_create_job(
         request_payload=payload,
         phase_mode=phase_mode,
     )
-    return _no_store(data, request, status=201)
+    return _no_store(data, request, status=200 if data.get("replayed") else 201)
 
 
 @router.post("/jobs/{job_id}/pause")
 async def account_migration_pause_job(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
     dam.require_migration_capability("copy_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放暂停作业接口", 403)
+    payload = _require_json_object({} if body is None else body)
+    expected_version = _optional_expected_version(payload)
+    data = await asyncio.to_thread(
+        dam.pause_migration_job,
+        st,
+        user["id"],
+        job_id,
+        idempotency_key=idempotency_key or "",
+        expected_version=expected_version,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/resume")
 async def account_migration_resume_job(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
     dam.require_migration_capability("copy_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放恢复作业接口", 403)
+    payload = _require_json_object({} if body is None else body)
+    expected_version = _optional_expected_version(payload)
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.resume_migration_job,
+        repo,
+        user["id"],
+        job_id,
+        idempotency_key=idempotency_key or "",
+        expected_version=expected_version,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/retry-failed")
 async def account_migration_retry_failed(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
     dam.require_migration_capability("copy_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放重试失败项接口", 403)
+    payload = _require_json_object({} if body is None else body)
+    expected_version = _optional_expected_version(payload)
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.retry_failed_migration_items,
+        repo,
+        user["id"],
+        job_id,
+        idempotency_key=idempotency_key or "",
+        expected_version=expected_version,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/transport-preview")
@@ -273,31 +325,93 @@ async def account_migration_accept(
 async def account_migration_cancel(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
     dam.require_migration_capability("copy_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放取消作业接口", 403)
+    payload = _require_json_object({} if body is None else body)
+    expected_version = _optional_expected_version(payload)
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.cancel_migration_job,
+        repo,
+        user["id"],
+        job_id,
+        idempotency_key=idempotency_key or "",
+        expected_version=expected_version,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/cleanup-preview")
 async def account_migration_cleanup_preview(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
-    dam.require_migration_capability("source_trash_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放源端或暂存清理预演接口", 403)
+    dam.require_migration_capability("copy_enabled")
+    payload = _require_json_object({} if body is None else body)
+    action = str(payload.get("action") or "target_staged").strip().lower()
+    if action == "source_trash":
+        dam.require_migration_capability("source_trash_enabled")
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.preview_migration_cleanup,
+        repo,
+        user["id"],
+        job_id,
+        action=action,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/cleanup")
 async def account_migration_cleanup(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
-    dam.require_migration_capability("source_trash_enabled")
+    dam.require_migration_capability("copy_enabled")
+    payload = _require_json_object({} if body is None else body)
+    action = str(payload.get("action") or "target_staged").strip().lower()
+    if action == "source_trash":
+        dam.require_migration_capability("source_trash_enabled")
     require_recent_reauth(request, user)
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放清理执行接口", 403)
+
+    preview_id = str(payload.get("preview_id") or "").strip()
+    confirmed = payload.get("confirmed") is True
+    selected_file_ids = payload.get("selected_file_ids")
+    if selected_file_ids is not None and (
+        not isinstance(selected_file_ids, list) or not all(isinstance(x, str) for x in selected_file_ids)
+    ):
+        raise APIError("VALIDATION_ERROR", "selected_file_ids 必须为字符串数组", 422)
+    cleanup_empty_dirs = payload.get("cleanup_empty_created_dirs", True)
+    if not isinstance(cleanup_empty_dirs, bool):
+        raise APIError("VALIDATION_ERROR", "cleanup_empty_created_dirs 必须为布尔值", 422)
+    expected_version = _optional_expected_version(payload)
+
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.execute_migration_cleanup,
+        repo,
+        user["id"],
+        job_id,
+        preview_id=preview_id,
+        confirmed=confirmed,
+        idempotency_key=idempotency_key or "",
+        action=action,
+        selected_file_ids=selected_file_ids,
+        cleanup_empty_created_dirs=cleanup_empty_dirs,
+        expected_version=expected_version,
+    )
+    return _no_store(data, request)

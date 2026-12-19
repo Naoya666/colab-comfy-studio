@@ -227,7 +227,12 @@ def _row_matches_scope_account(row: dict[str, Any], scope: VaultScope) -> bool:
     return str(pinned).strip() == scope.drive_account_id
 
 
-def check_scope_idle(repo: Repository, scope: VaultScope) -> tuple[bool, str | None, str | None]:
+def check_scope_idle(
+    repo: Repository,
+    scope: VaultScope,
+    *,
+    ignore_account_migration_job_id: str | None = None,
+) -> tuple[bool, str | None, str | None]:
     """Verify no active session, lease, job, migration, or cleanup blocks config changes.
 
     Returns ``(is_idle, error_code, human_reason)``.
@@ -289,7 +294,10 @@ def check_scope_idle(repo: Repository, scope: VaultScope) -> tuple[bool, str | N
     from .drive_account_migration import get_active_migration_guard
 
     acct_mig_guard = get_active_migration_guard(store, owner_id)
-    if acct_mig_guard is not None:
+    if acct_mig_guard is not None and (
+        not ignore_account_migration_job_id
+        or str(acct_mig_guard.get("job_id") or "") != str(ignore_account_migration_job_id)
+    ):
         return (
             False,
             "ACCOUNT_MIGRATION_IN_PROGRESS",

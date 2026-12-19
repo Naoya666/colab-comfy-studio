@@ -363,7 +363,13 @@ def active_workspace_write_lock(repo, owner: str = "owner", now: float | None = 
     return row
 
 
-def workspace_offline_status(repo, owner: str = "owner", now: float | None = None) -> tuple[bool, str | None]:
+def workspace_offline_status(
+    repo,
+    owner: str = "owner",
+    now: float | None = None,
+    *,
+    ignore_account_migration_job_id: str | None = None,
+) -> tuple[bool, str | None]:
     """Return (offline_writable, lock_reason) for native offline workspace operations."""
     lease = active_lease(repo, owner)
     if lease:
@@ -422,7 +428,14 @@ def workspace_offline_status(repo, owner: str = "owner", now: float | None = Non
         from .drive_account_migration import get_active_migration_guard
 
         acct_mig_guard = get_active_migration_guard(repo.store, owner)
-        if acct_mig_guard is not None and acct_mig_guard.get("guard_phase") != "paused":
+        if (
+            acct_mig_guard is not None
+            and acct_mig_guard.get("guard_phase") != "paused"
+            and (
+                not ignore_account_migration_job_id
+                or str(acct_mig_guard.get("job_id") or "") != str(ignore_account_migration_job_id)
+            )
+        ):
             return False, (
                 f"当前存在进行中的跨账号 Drive 迁移作业（{acct_mig_guard['job_id']}，阶段：{acct_mig_guard['guard_phase']}），禁止执行离线修改"
             )
@@ -438,10 +451,20 @@ def acquire_workspace_write_lock(
     now: float | None = None,
 ) -> str:
     """Verify native ComfyUI is offline and acquire short-lived write lock mutually exclusive with admit()."""
+    own_mig_job_id = (
+        reason.split(":", 1)[1].strip()
+        if isinstance(reason, str) and reason.startswith("drive_account_migration:")
+        else None
+    )
     with repo.store.dispatch_lock() as acquired:
         if not acquired:
             raise APIError("SCHEDULER_BUSY", "调度正在同步，请稍后重试", 503)
-        writable, lock_reason = workspace_offline_status(repo, owner, now=now)
+        writable, lock_reason = workspace_offline_status(
+            repo,
+            owner,
+            now=now,
+            ignore_account_migration_job_id=own_mig_job_id,
+        )
         if not writable:
             raise APIError("NATIVE_INSTANCE_ACTIVE", lock_reason or "当前原生 ComfyUI 处于活动状态，禁止离线修改", 409)
         current = time.time() if now is None else float(now)
@@ -482,7 +505,18 @@ def _verify_and_renew_workspace_write_lock_locked(
         and row.get("lock_id") == lock_id
         and float(row.get("expires_at") or 0.0) > current
     ):
-        writable, _ = workspace_offline_status(repo, owner, now=current)
+        row_reason = str(row.get("reason") or "")
+        own_mig_job_id = (
+            row_reason.split(":", 1)[1].strip()
+            if row_reason.startswith("drive_account_migration:")
+            else None
+        )
+        writable, _ = workspace_offline_status(
+            repo,
+            owner,
+            now=current,
+            ignore_account_migration_job_id=own_mig_job_id,
+        )
         if not writable:
             return "lost", None
         existing_exp = float(row.get("expires_at") or 0.0)

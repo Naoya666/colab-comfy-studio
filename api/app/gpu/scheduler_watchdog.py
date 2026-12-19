@@ -607,6 +607,12 @@ class SchedulerWatchdogMixin:
             recovered += reclaim_stale_migration_jobs(self.db_store, now_epoch=self.clock())
         except Exception:  # noqa: BLE001 - isolate encryption migration reclaim from GPU watchdog
             pass
+        try:
+            from .drive_account_migration_jobs_db import reclaim_stale_account_migration_jobs
+
+            recovered += reclaim_stale_account_migration_jobs(self.db_store, now_epoch=self.clock())
+        except Exception:  # noqa: BLE001 - isolate account migration reclaim from GPU watchdog
+            pass
         return {"acquired": True, "recovered": recovered}
 
 

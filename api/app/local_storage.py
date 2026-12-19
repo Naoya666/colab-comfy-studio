@@ -598,6 +598,42 @@ def _scan_temp_and_orphans(
                     dir_bytes = sum(sz for _, sz, _ in nested)
                     drive_enc_staging_orphan_dirs.append((job_dir, dir_bytes, max(1, len(nested))))
 
+    # 6. Orphaned/terminal migration-staging/<job_id> directories for cross-account migration
+    # (never touch queued/preparing/running/paused/post-cutover jobs; fail closed on DB error)
+    drive_acct_mig_staging_orphan_dirs: list[tuple[Path, int, int]] = []
+    from .gpu.drive_account_migration_jobs_db import (
+        account_migration_staging_root_dir,
+        active_account_migration_staging_job_ids,
+    )
+
+    acct_mig_staging_root = account_migration_staging_root_dir()
+    if not acct_mig_staging_root.is_symlink() and acct_mig_staging_root.is_dir():
+        active_acct_mig_jobs: set[str] | None = None
+        if st is not None:
+            try:
+                active_acct_mig_jobs = active_account_migration_staging_job_ids(st)
+            except Exception:
+                active_acct_mig_jobs = None
+        if active_acct_mig_jobs is not None:
+            for job_dir in acct_mig_staging_root.iterdir():
+                if job_dir.is_symlink() or not job_dir.is_dir() or job_dir.name.startswith("."):
+                    continue
+                if job_dir.name in active_acct_mig_jobs:
+                    continue
+                try:
+                    st_info = job_dir.lstat()
+                    newest_mtime = float(st_info.st_mtime)
+                except OSError:
+                    continue
+                nested = _iter_regular_files(job_dir)
+                for _, _, f_mtime in nested:
+                    if f_mtime > newest_mtime:
+                        newest_mtime = f_mtime
+                if (now - newest_mtime) < _SCRATCH_GRACE_SECONDS:
+                    continue
+                dir_bytes = sum(sz for _, sz, _ in nested)
+                drive_acct_mig_staging_orphan_dirs.append((job_dir, dir_bytes, max(1, len(nested))))
+
     total_bytes = (
         sum(sz for _, sz in orphan_files)
         + sum(sz for _, sz in artifact_files)
@@ -605,6 +641,7 @@ def _scan_temp_and_orphans(
         + sum(sz for _, sz in llm_stage_files)
         + sum(sz for _, sz, _ in train_import_orphan_dirs)
         + sum(sz for _, sz, _ in drive_enc_staging_orphan_dirs)
+        + sum(sz for _, sz, _ in drive_acct_mig_staging_orphan_dirs)
     )
     total_count = (
         len(orphan_files)
@@ -613,6 +650,7 @@ def _scan_temp_and_orphans(
         + len(llm_stage_files)
         + sum(cnt for _, _, cnt in train_import_orphan_dirs)
         + sum(cnt for _, _, cnt in drive_enc_staging_orphan_dirs)
+        + sum(cnt for _, _, cnt in drive_acct_mig_staging_orphan_dirs)
     )
     return {
         "orphan_files": orphan_files,
@@ -622,6 +660,7 @@ def _scan_temp_and_orphans(
         "llm_stage_files": llm_stage_files,
         "train_import_orphan_dirs": train_import_orphan_dirs,
         "drive_enc_staging_orphan_dirs": drive_enc_staging_orphan_dirs,
+        "drive_acct_mig_staging_orphan_dirs": drive_acct_mig_staging_orphan_dirs,
         "total_bytes": total_bytes,
         "total_count": total_count,
     }
@@ -996,6 +1035,8 @@ def preview_local_storage_cleanup(
             samples.append({"name": dp.name, "bytes": sz, "kind": "scratch"})
         for dp, sz, _ in temp.get("drive_enc_staging_orphan_dirs", [])[:2]:
             samples.append({"name": dp.name, "bytes": sz, "kind": "drive_encryption_staging"})
+        for dp, sz, _ in temp.get("drive_acct_mig_staging_orphan_dirs", [])[:2]:
+            samples.append({"name": dp.name, "bytes": sz, "kind": "drive_account_migration_staging"})
     elif action == "diagnostics":
         diag_assets = state["diagnostic_assets"]
         gpu_files = state["gpu_result_files"]
@@ -1326,6 +1367,32 @@ def execute_local_storage_cleanup(
                     continue
                 try:
                     remove_staging_directory(dp, prune_scope=True)
+                    deleted_count += cnt
+                    freed_bytes += sz
+                except OSError:
+                    skipped_count += cnt
+
+        acct_mig_staging_orphan_dirs = temp.get("drive_acct_mig_staging_orphan_dirs") or []
+        if acct_mig_staging_orphan_dirs:
+            from .gpu.drive_account_migration_jobs_db import (
+                active_account_migration_staging_job_ids,
+                remove_account_migration_staging_directory,
+            )
+
+            try:
+                fresh_active_acct_mig_jobs = active_account_migration_staging_job_ids(st)
+            except Exception:
+                fresh_active_acct_mig_jobs = None
+            for dp, sz, cnt in acct_mig_staging_orphan_dirs:
+                if (
+                    dp.is_symlink()
+                    or fresh_active_acct_mig_jobs is None
+                    or dp.name in fresh_active_acct_mig_jobs
+                ):
+                    skipped_count += cnt
+                    continue
+                try:
+                    remove_account_migration_staging_directory(dp)
                     deleted_count += cnt
                     freed_bytes += sz
                 except OSError:

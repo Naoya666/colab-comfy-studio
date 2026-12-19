@@ -616,7 +616,12 @@ class MockDriveV3:
                 return self._json_response(409, {"error": {"code": 409, "message": "File ID already exists"}})
             parents = meta.get("parents") or ["root"]
             if meta.get("mimeType") == FOLDER_MIME:
-                fid = self.mkdir(meta["name"], parents[0], file_id=requested_id)
+                fid = self.mkdir(
+                    meta["name"],
+                    parents[0],
+                    file_id=requested_id,
+                    app_properties=meta.get("appProperties"),
+                )
                 return self._json_response(200, self._public_meta(self.files[fid]))
             fid = self.put_file(
                 meta["name"],
@@ -794,6 +799,16 @@ class MockDriveV3:
     ) -> MockHTTPResponse:
         upload_type = (qs.get("uploadType") or [""])[0]
         upload_id = (qs.get("upload_id") or [""])[0]
+
+        # Cancel resumable upload session (`DELETE` to session URI)
+        if method == "DELETE" and upload_id:
+            session = self.sessions.get(upload_id)
+            if session is None or session.expired:
+                return self._json_response(410, {"error": {"code": 410, "message": "Resumable upload session expired"}})
+            if session.finalized:
+                return self._json_response(409, {"error": {"code": 409, "message": "Session already finalized"}})
+            session.expired = True
+            return MockHTTPResponse(499, {}, b"")
 
         # Resumable upload chunk / status probe (`PUT` to session URI)
         if method == "PUT" and upload_id:
