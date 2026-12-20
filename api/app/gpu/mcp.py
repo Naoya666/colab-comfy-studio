@@ -204,35 +204,21 @@ def build_bootstrap_code(
     if not isinstance(worker_source, str) or not worker_source:
         raise MCPError("trusted worker source is unavailable")
     is_native = bool((payload.get("snapshot") or {}).get("native_comfy"))
-    lean_bootstrap = env_flag("CREATION_FAST_CONTROL_PLANE", True)
-    extra_modules: dict[str, str] = {
-        "reverse_vm.py": base64.b64encode(Path(__file__).with_name("reverse_vm.py").read_bytes()).decode("ascii"),
+    include_native = is_native or not env_flag("CREATION_FAST_CONTROL_PLANE", True)
+    modules = [Path(__file__).with_name("reverse_vm.py")]
+    native_secrets = payload.get("native_secrets") or {}
+    if include_native or native_secrets:
+        from . import native_runtime
+
+        if include_native:
+            modules.extend(native_runtime.drive_module_paths(require_client=True))
+            modules.append(Path(__file__).with_name("native_runtime.py"))
+        default_mode = native_runtime.DEFAULT_MODEL_STORAGE_MODE if is_native else None
+        if native_secrets.get("model_storage_mode", default_mode) == "local":
+            modules.extend(Path(__file__).with_name(name) for name in native_runtime.LOCAL_MODEL_MODULES)
+    extra_modules = {
+        path.name: base64.b64encode(path.read_bytes()).decode("ascii") for path in modules
     }
-    if is_native or not lean_bootstrap:
-        extra_modules["node_persistence.py"] = base64.b64encode(
-            Path(__file__).with_name("node_persistence.py").read_bytes()
-        ).decode("ascii")
-        extra_modules["native_drive_client.py"] = base64.b64encode(
-            Path(__file__).with_name("native_drive_client.py").read_bytes()
-        ).decode("ascii")
-        sync_module = Path(__file__).with_name("native_drive_sync.py")
-        if sync_module.is_file():
-            extra_modules["native_drive_sync.py"] = base64.b64encode(
-                sync_module.read_bytes()
-            ).decode("ascii")
-        crypto_module = Path(__file__).with_name("drive_crypto.py")
-        if crypto_module.is_file():
-            extra_modules["drive_crypto.py"] = base64.b64encode(
-                crypto_module.read_bytes()
-            ).decode("ascii")
-        extra_modules["native_runtime.py"] = base64.b64encode(
-            Path(__file__).with_name("native_runtime.py").read_bytes()
-        ).decode("ascii")
-    if (payload.get("native_secrets") or {}).get("model_storage_mode") == "local":
-        for name in ("native_models.py", "model_dependencies.py", "model_sources.py"):
-            extra_modules[name] = base64.b64encode(
-                Path(__file__).with_name(name).read_bytes()
-            ).decode("ascii")
 
     enc_policy = payload.get("drive_encryption")
     requires_keys = bool(

@@ -21,6 +21,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+# These names are used both by MCP delivery and by the standalone bootstrap below.
+DEFAULT_MODEL_STORAGE_MODE = "local"
+LOCAL_MODEL_MODULES = ("native_models.py", "model_dependencies.py", "model_sources.py")
+
 ROOT = Path("/content/ai-studio/native")
 SYNC_DEFAULT_ADDR = "127.0.0.1:5573"
 TUNNEL_METRICS_ADDR = "127.0.0.1:20241"
@@ -1222,6 +1226,18 @@ def _sync_log_error(log: Path, secret: dict) -> str:
     return text.strip()[-1200:] or "Drive 同步守护未提供错误详情"
 
 
+def drive_module_paths(*, require_client: bool):
+    """MCP requires the client. Older execution directories can lack the Drive helpers."""
+    yield Path(__file__).with_name("node_persistence.py")
+    client = Path(__file__).with_name("native_drive_client.py")
+    if require_client or client.is_file():
+        yield client
+    for name in ("native_drive_sync.py", "drive_crypto.py"):
+        source = Path(__file__).with_name(name)
+        if source.is_file():
+            yield source
+
+
 def _write_drive_auth(root, secret) -> Path | None:
     required = ("refresh_token", "client_id", "client_secret", "owner_folder_id")
     if not all(secret.get(k) for k in required):
@@ -1722,7 +1738,7 @@ def run(root, payload, stages):
 
     with worker._file_lock(ROOT / ".bootstrap.lock"), ExitStack() as _key_guard:
         _key_guard.callback(_cleanup_runtime_keys)
-        mode = secret.get("model_storage_mode", "local")
+        mode = secret.get("model_storage_mode", DEFAULT_MODEL_STORAGE_MODE)
         local = mode == "local"
         subdir = _validate_subdir(secret.get("native_drive_subdir") or "native-comfy")
         local_min_free_gb = int(secret.get("local_min_free_gb", 20))
@@ -1732,7 +1748,7 @@ def run(root, payload, stages):
             state = json.loads(marker.read_text())
             if state.get("connection_mode", "cloudflare_tunnel") != connection_mode:
                 raise RuntimeError("Native ComfyUI connection mode differs; stop the old service first")
-            if state.get("model_storage_mode", "local") != mode:
+            if state.get("model_storage_mode", DEFAULT_MODEL_STORAGE_MODE) != mode:
                 raise RuntimeError("Native model storage differs; stop the old instance first")
             if state.get("commit") != commit:
                 raise RuntimeError("Native ComfyUI version differs; stop the old session first")
@@ -1763,16 +1779,8 @@ def run(root, payload, stages):
                         install_cloudflared(ROOT, worker)
 
                 stages.start("native_drive")
-                shutil.copyfile(Path(__file__).with_name("node_persistence.py"), ROOT / "node_persistence.py")
-                drive_client_src = Path(__file__).with_name("native_drive_client.py")
-                if drive_client_src.is_file():
-                    shutil.copyfile(drive_client_src, ROOT / "native_drive_client.py")
-                drive_sync_src = Path(__file__).with_name("native_drive_sync.py")
-                if drive_sync_src.is_file():
-                    shutil.copyfile(drive_sync_src, ROOT / "native_drive_sync.py")
-                drive_crypto_src = Path(__file__).with_name("drive_crypto.py")
-                if drive_crypto_src.is_file():
-                    shutil.copyfile(drive_crypto_src, ROOT / "drive_crypto.py")
+                for source in drive_module_paths(require_client=False):
+                    shutil.copyfile(source, ROOT / source.name)
                 auth_path = _write_drive_auth(ROOT, secret)
                 _write_drive_encryption_policy(
                     ROOT,
@@ -1807,7 +1815,7 @@ def run(root, payload, stages):
                 # Comfy auto-loads the checkout-local file independently of CLI flags.
                 if (comfy / "extra_model_paths.yaml").exists() or (comfy / "extra_model_paths.yaml").is_symlink():
                     raise RuntimeError("Remove the ComfyUI checkout extra_model_paths.yaml before starting local mode")
-                for module in ("native_models.py", "model_dependencies.py", "model_sources.py"):
+                for module in LOCAL_MODEL_MODULES:
                     shutil.copyfile(Path(__file__).with_name(module), ROOT / module)
                 shutil.copyfile(Path(__file__).with_name("runtime_worker.py"), ROOT / "runtime_worker.py")
                 _write_secret(local_config, json.dumps({"catalog": secret["catalog"], "channel": secret["model_channel"],
