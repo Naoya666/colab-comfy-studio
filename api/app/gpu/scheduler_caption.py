@@ -18,7 +18,7 @@ from .colab import RUNTIME_MISSING
 from .drive import DriveStorage
 from .mcp import MCPTransient
 from .reverse_models import MODELS
-from .scheduler_core import CAPTION_STAGE_TEXT, borrowed_native_caption, is_caption  # noqa: F401 - re-exported
+from .scheduler_core import CAPTION_STAGE_TEXT, borrowed_native_caption
 from .train_repository import TrainRepository
 
 log = logging.getLogger(__name__)

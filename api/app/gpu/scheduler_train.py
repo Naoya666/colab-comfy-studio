@@ -24,12 +24,7 @@ from .model_library import ModelLibrary
 from .native import close_ssh_session
 from .native_connection import SSH
 from .native_ssh import normalize_host_keys
-from .scheduler_core import (  # noqa: F401 - re-exported
-    TRAIN_STAGE_TEXT,
-    is_fizgig_native,
-    is_lora_train,
-    is_training_job,
-)
+from .scheduler_core import TRAIN_STAGE_TEXT, is_fizgig_native, is_training_job
 from .train_fizgig_backend import FIZGIG_REMOTE_ROOT, FIZGIG_WEB_PORT, FizgigBackend
 from .train_recipes import headless_model_mounts, native_model_mounts, unique_model_mounts
 from .train_repository import (
