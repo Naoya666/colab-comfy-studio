@@ -3,6 +3,8 @@ dependency extraction, and cache / invalidation semantics.
 """
 from __future__ import annotations
 
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,7 @@ import httpx
 import pytest
 from app.common import APIError
 from app.db import Store
-from app.gpu import native_workspace
+from app.gpu import native_workspace, native_workspace_cache, native_workspace_rules
 from app.gpu import node_persistence as np_mod
 from app.gpu.drive import FOLDER_MIME, DriveStorage
 from app.gpu.google import GoogleService
@@ -641,3 +643,131 @@ class TestWorkspaceCacheAndInvalidation:
                     break
             threading.Event().wait(0.01)
         assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Standalone module parity & unidirectional import isolation guards (R3a)
+# ---------------------------------------------------------------------------
+
+
+class TestExtractedModulesParityAndIsolation:
+    def setup_method(self):
+        native_workspace_cache.invalidate_workspace_cache()
+
+    def teardown_method(self):
+        native_workspace_cache.invalidate_workspace_cache()
+
+    def test_reexports_share_exact_single_source_of_truth(self):
+        # Pure rules re-exports
+        assert native_workspace._validate_workflow_relpath is native_workspace_rules.validate_workflow_relpath
+        assert native_workspace._validate_plugin_path is native_workspace_rules.validate_plugin_path
+        assert native_workspace._normalize_alnum is native_workspace_rules.normalize_alnum
+        assert native_workspace._strip_plugin_decorators is native_workspace_rules.strip_plugin_decorators
+        assert native_workspace._build_plugin_lookup is native_workspace_rules.build_plugin_lookup
+        assert native_workspace._match_plugin_by_meta is native_workspace_rules.match_plugin_by_meta
+        assert native_workspace.extract_workflow_dependencies is native_workspace_rules.extract_workflow_dependencies
+        assert native_workspace._validate_manifest_doc is native_workspace_rules.validate_manifest_doc
+        assert native_workspace._parse_disabled_doc is native_workspace_rules.parse_disabled_doc
+        assert native_workspace._disabled_entries_digest is native_workspace_rules.disabled_entries_digest
+        assert native_workspace._compute_orphan_objects is native_workspace_rules.compute_orphan_objects
+
+        # Cache & invalidation re-exports share exact locks, dicts, and functions
+        assert native_workspace._OVERVIEW_LOCK is native_workspace_cache._OVERVIEW_LOCK
+        assert native_workspace._OVERVIEW_CACHE is native_workspace_cache._OVERVIEW_CACHE
+        assert native_workspace._OVERVIEW_GEN is native_workspace_cache._OVERVIEW_GEN
+        assert native_workspace._GLOBAL_OVERVIEW_GEN is native_workspace_cache._GLOBAL_OVERVIEW_GEN
+        assert native_workspace._HISTORY_CACHE_LOCK is native_workspace_cache._HISTORY_CACHE_LOCK
+        assert native_workspace._HISTORY_JSON_CACHE is native_workspace_cache._HISTORY_JSON_CACHE
+        assert native_workspace._BG_REFRESH_LOCK is native_workspace_cache._BG_REFRESH_LOCK
+        assert native_workspace._BG_REFRESH_INFLIGHT is native_workspace_cache._BG_REFRESH_INFLIGHT
+        assert native_workspace.invalidate_workspace_cache is native_workspace_cache.invalidate_workspace_cache
+        assert native_workspace._workspace_cache_key is native_workspace_cache.workspace_cache_key
+        assert native_workspace._load_persisted_workspace_cache is native_workspace_cache.load_persisted_workspace_cache
+        assert native_workspace._save_persisted_workspace_cache is native_workspace_cache.save_persisted_workspace_cache
+        assert native_workspace._mark_persisted_cache_invalidated is native_workspace_cache.mark_persisted_cache_invalidated
+
+    def test_standalone_cache_module_primitives_and_cross_entry_invalidation(self):
+        key = ("owner-standalone", "acc-1", 5, "native-comfy", "sig-a")
+        epoch = native_workspace_cache.capture_overview_epoch("owner-standalone")
+        assert native_workspace_cache.commit_cached_overview_if_fresh(
+            "owner-standalone",
+            key,
+            {"ok": True},
+            build_epoch=epoch,
+            now=100.0,
+        ) is True
+        assert native_workspace_cache.get_cached_overview(key, now=129.9) == {"ok": True}
+        assert native_workspace_cache.get_cached_overview(key, now=130.0) is None
+
+        hist_key = ("owner-standalone", "acc-1", "a" * 64, "native-comfy")
+        native_workspace_cache.set_cached_history_json(hist_key, {"schema": 1})
+        assert native_workspace_cache.get_cached_history_json(hist_key) == {"schema": 1}
+
+        # Invalidating via standalone cache clears state visible through native_workspace
+        native_workspace_cache.invalidate_workspace_cache("owner-standalone")
+        assert native_workspace_cache.get_cached_overview(key, now=101.0) is None
+        assert native_workspace_cache.get_cached_history_json(hist_key) is None
+        # Stale epoch commit must be rejected
+        assert native_workspace_cache.commit_cached_overview_if_fresh(
+            "owner-standalone",
+            key,
+            {"stale": True},
+            build_epoch=epoch,
+            now=102.0,
+        ) is False
+
+    @pytest.mark.parametrize(
+        ("module_name", "forbidden"),
+        [
+            (
+                "app.gpu.native_workspace_rules",
+                {
+                    "app.gpu.native_workspace",
+                    "app.gpu.native_workspace_cache",
+                    "app.gpu.native",
+                    "app.gpu.drive",
+                    "fastapi",
+                    "starlette",
+                    "sqlalchemy",
+                    "httpx",
+                },
+            ),
+            (
+                "app.gpu.native_workspace_cache",
+                {
+                    "app.gpu.native_workspace",
+                    "app.gpu.native_workspace_rules",
+                    "app.gpu.native",
+                    "app.gpu.drive",
+                    "app.gpu.drive_crypto",
+                    "fastapi",
+                    "starlette",
+                    "sqlalchemy",
+                    "httpx",
+                },
+            ),
+        ],
+    )
+    def test_extracted_modules_import_unidirectionally_without_heavy_deps(
+        self, module_name: str, forbidden: set[str]
+    ):
+        repo_root = Path(__file__).resolve().parents[2]
+        code = (
+            "import importlib, json, sys; "
+            f"importlib.import_module({module_name!r}); "
+            f"leaked = sorted(m for m in {sorted(forbidden)!r} if m in sys.modules); "
+            "print(json.dumps(leaked))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(repo_root / "api"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        import json
+
+        leaked = json.loads(proc.stdout.strip())
+        assert leaked == [], f"{module_name} unexpectedly imported: {leaked}"
+
