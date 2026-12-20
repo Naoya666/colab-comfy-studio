@@ -64,6 +64,32 @@ def _collect_route_methods(routes, prefix: str = "") -> Counter[tuple[str, str]]
 
 
 EXPECTED_R3B_OPERATIONS: dict[tuple[str, str], str] = {
+    # Parent (20)
+    ("DELETE", "/api/gpu/native/api-keys/{key_id}"): "revoke_api_key_api_gpu_native_api_keys__key_id__delete",
+    ("GET", "/api/gpu/native/api-settings"): "api_settings_api_gpu_native_api_settings_get",
+    ("GET", "/api/gpu/native/external-runtimes"): "list_external_runtimes_api_gpu_native_external_runtimes_get",
+    ("GET", "/api/gpu/native/model-preparation/{ident}"): "model_preparation_api_gpu_native_model_preparation__ident__get",
+    ("GET", "/api/gpu/native/plugins"): "plugins_api_gpu_native_plugins_get",
+    ("GET", "/api/gpu/native/status"): "status_api_gpu_native_status_get",
+    ("GET", "/api/gpu/native/storage"): "local_storage_overview_api_gpu_native_storage_get",
+    ("GET", "/api/gpu/native/telemetry"): "telemetry_api_gpu_native_telemetry_get",
+    ("PATCH", "/api/gpu/native/api-keys/{key_id}"): "update_api_key_api_gpu_native_api_keys__key_id__patch",
+    ("POST", "/api/gpu/native/adopt"): "adopt_external_runtime_api_gpu_native_adopt_post",
+    ("POST", "/api/gpu/native/api-check"): "check_native_api_workflow_api_gpu_native_api_check_post",
+    ("POST", "/api/gpu/native/api-keys"): "create_api_key_api_gpu_native_api_keys_post",
+    ("POST", "/api/gpu/native/api-settings/reset-code"): "rotate_native_path_code_api_gpu_native_api_settings_reset_code_post",
+    ("POST", "/api/gpu/native/free-memory"): "free_memory_api_gpu_native_free_memory_post",
+    ("POST", "/api/gpu/native/model-preparation"): "prepare_models_api_gpu_native_model_preparation_post",
+    ("POST", "/api/gpu/native/restart"): "restart_api_gpu_native_restart_post",
+    ("POST", "/api/gpu/native/start"): "start_api_gpu_native_start_post",
+    ("POST", "/api/gpu/native/storage/cleanup"): "cleanup_local_storage_api_gpu_native_storage_cleanup_post",
+    ("POST", "/api/gpu/native/ticket"): "ticket_api_gpu_native_ticket_post",
+    ("PUT", "/api/gpu/native/api-settings"): "update_api_settings_api_gpu_native_api_settings_put",
+    # Setup (4)
+    ("DELETE", "/api/gpu/native/setup"): "clear_setup_api_gpu_native_setup_delete",
+    ("GET", "/api/gpu/native/setup"): "get_setup_api_gpu_native_setup_get",
+    ("POST", "/api/gpu/native/setup/diagnose"): "diagnose_setup_api_gpu_native_setup_diagnose_post",
+    ("PUT", "/api/gpu/native/setup"): "save_setup_api_gpu_native_setup_put",
     # Workspace group (6)
     ("GET", "/api/gpu/native/workspace/overview"): "workspace_overview_api_gpu_native_workspace_overview_get",
     ("POST", "/api/gpu/native/workspace/workflows/action"): "workspace_workflows_action_api_gpu_native_workspace_workflows_action_post",
@@ -113,6 +139,7 @@ def test_r3b_routes_registered_once_and_openapi_operation_ids_stable():
     standalone.include_router(native_routes.router)
     standalone_counts = _collect_route_methods(standalone.routes)
 
+    assert {key for key in standalone_counts if key[1].startswith("/api/gpu/native/")} == set(EXPECTED_R3B_OPERATIONS)
     for key in EXPECTED_R3B_OPERATIONS:
         assert app_counts[key] == 1, f"expected {key} registered once on studio_app, got {app_counts[key]}"
         assert standalone_counts[key] == 1, f"expected {key} registered once on standalone router, got {standalone_counts[key]}"
@@ -123,7 +150,7 @@ def test_r3b_routes_registered_once_and_openapi_operation_ids_stable():
         m = method.lower()
         assert path in schema_paths and m in schema_paths[path], f"missing {method} {path} in studio_app OpenAPI"
         assert schema_paths[path][m]["operationId"] == expected_op_id
-        assert standalone_paths[path][m]["operationId"] == expected_op_id
+        assert standalone_paths[path][m] == schema_paths[path][m]
 
 
 def test_r3b_route_groups_work_on_standalone_native_router_and_enforce_auth(tmp_path: Path, monkeypatch):
@@ -149,8 +176,11 @@ def test_r3b_route_groups_work_on_standalone_native_router_and_enforce_auth(tmp_
 
     try:
         with TestClient(standalone, base_url=settings.site_url) as client:
-            # Workspace route: unauth 401, non-admin 403, admin 200 with Cache-Control: no-store
-            assert client.get("/api/gpu/native/workspace/overview").status_code == 401
+            for method, path in EXPECTED_R3B_OPERATIONS:
+                url = path.format(preset_id="preset", key_id="key", ident="prep")
+                assert client.request(method, url).status_code == 401, (method, url)
+
+            # Workspace route: non-admin 403, admin 200 with Cache-Control: no-store
             assert client.get("/api/gpu/native/workspace/overview", headers=user_headers).status_code == 403
             ws_resp = client.get("/api/gpu/native/workspace/overview", headers=admin_headers)
             assert ws_resp.status_code == 200
