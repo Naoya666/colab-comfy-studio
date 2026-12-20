@@ -14,7 +14,10 @@ with ``MockDriveV3`` so every subsequent extraction step can be verified and rol
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import subprocess
+import sys
 import uuid
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
@@ -943,5 +946,240 @@ def test_r4a_cleanup_authorization_boundaries_remain_strictly_independent(tmp_pa
                 target_storage=drive_b.make_physical_drive_storage(repo, OWNER, account_id="acct-b"),
             )
         assert exc_not_val.value.code == "VALIDATION_NOT_PASSED"
+    finally:
+        store.engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 5. Standalone module parity & subprocess import isolation guards (R4a)
+# ---------------------------------------------------------------------------
+
+
+def test_r4a_single_source_of_truth_symbol_identity():
+    from app.gpu import drive_account_migration_cleanup as dam_cleanup
+    from app.gpu import drive_account_migration_controls as dam_controls
+    from app.gpu import drive_account_migration_staging as dam_staging
+    from app.gpu import drive_account_migration_target_cleanup as dam_tclean
+    from app.gpu import drive_account_migration_upload as dam_upload
+
+    # Staging & signals parity
+    for sym in (
+        "STREAM_READ_BYTES",
+        "DEFAULT_VPS_STAGING_SAFETY_MARGIN_BYTES",
+        "_PauseAccountJobSignal",
+        "_ItemDriftConflict",
+        "_ItemTransferFailure",
+        "_RuntimeMetrics",
+        "_prepare_item_staging_dir",
+        "_cleanup_item_staging",
+        "_cleanup_job_staging",
+        "_measure_job_staging_usage",
+        "_reconcile_job_local_staging",
+        "_check_local_disk_budget",
+        "_hash_regular_file_streaming",
+    ):
+        assert getattr(dam_copy, sym) is getattr(dam_staging, sym), f"staging parity mismatch: {sym}"
+
+    # Upload, lease fencing & drift verification parity
+    for sym in (
+        "RESUMABLE_CHUNK_GRANULARITY",
+        "DEFAULT_UPLOAD_CHUNK_BYTES",
+        "DEFAULT_WORKSPACE_LOCK_TTL_SECONDS",
+        "_AccountMigrationLeaseContext",
+        "_fetch_file_meta",
+        "_generate_single_file_id",
+        "_stream_download_to_path",
+        "_stream_readback_hash",
+        "_validate_resumable_session_uri",
+        "_parse_range_confirmed_offset",
+        "_cancel_resumable_session_best_effort",
+        "_create_verified_target_folder",
+        "_verify_source_item_unchanged",
+        "verify_job_scope_and_verified_targets",
+        "_reconcile_remote_target_by_id",
+        "_resumable_upload_attempt",
+    ):
+        assert getattr(dam_copy, sym) is getattr(dam_upload, sym), f"upload parity mismatch: {sym}"
+    assert dam.verify_job_scope_and_verified_targets is dam_upload.verify_job_scope_and_verified_targets
+
+    # Controls parity
+    for sym in (
+        "_require_idempotency_key",
+        "_check_existing_command_in_tx",
+        "_assert_expected_version",
+        "pause_migration_job",
+        "preview_migration_transport",
+        "resume_migration_job",
+        "retry_failed_migration_items",
+        "cancel_migration_job",
+    ):
+        assert getattr(dam_copy, sym) is getattr(dam_controls, sym), f"controls parity mismatch: {sym}"
+    for sym in (
+        "pause_migration_job",
+        "preview_migration_transport",
+        "resume_migration_job",
+        "retry_failed_migration_items",
+        "cancel_migration_job",
+    ):
+        assert getattr(dam, sym) is getattr(dam_controls, sym), f"facade controls mismatch: {sym}"
+
+    # Target staged cleanup vs post-cutover source trash parity & separation
+    for sym in (
+        "_has_any_business_reference_to_file_id",
+        "preview_target_staged_cleanup",
+        "execute_target_staged_cleanup",
+        "preview_migration_cleanup",
+        "execute_migration_cleanup",
+    ):
+        assert getattr(dam_copy, sym) is getattr(dam_tclean, sym), f"target cleanup parity mismatch: {sym}"
+    for sym in (
+        "preview_target_staged_cleanup",
+        "execute_target_staged_cleanup",
+        "preview_migration_cleanup",
+        "execute_migration_cleanup",
+    ):
+        assert getattr(dam, sym) is getattr(dam_tclean, sym), f"facade cleanup mismatch: {sym}"
+
+    assert dam_tclean.preview_target_staged_cleanup is not dam_cleanup.preview_source_trash_cleanup
+    assert dam_tclean.execute_target_staged_cleanup is not dam_cleanup.execute_source_trash_cleanup
+
+
+@pytest.mark.parametrize(
+    ("module_name", "forbidden_loaded"),
+    [
+        (
+            "app.gpu.drive_account_migration_staging",
+            (
+                "app.gpu.drive_account_migration",
+                "app.gpu.drive_account_migration_copy",
+                "app.gpu.drive_account_migration_upload",
+                "app.gpu.drive_account_migration_controls",
+                "app.gpu.drive_account_migration_target_cleanup",
+                "app.gpu.drive_account_migration_cleanup",
+                "app.gpu.drive",
+                "app.gpu.native",
+                "httpx",
+                "fastapi",
+                "starlette",
+                "PIL",
+            ),
+        ),
+        (
+            "app.gpu.drive_account_migration_upload",
+            (
+                "app.gpu.drive_account_migration",
+                "app.gpu.drive_account_migration_copy",
+                "app.gpu.drive_account_migration_controls",
+                "app.gpu.drive_account_migration_target_cleanup",
+                "app.gpu.drive_account_migration_cleanup",
+                "app.gpu.native",
+                "fastapi",
+                "starlette",
+                "PIL",
+            ),
+        ),
+        (
+            "app.gpu.drive_account_migration_controls",
+            (
+                "app.gpu.drive_account_migration",
+                "app.gpu.drive_account_migration_copy",
+                "app.gpu.drive_account_migration_target_cleanup",
+                "app.gpu.drive_account_migration_cleanup",
+                "app.gpu.native",
+                "fastapi",
+                "starlette",
+                "PIL",
+            ),
+        ),
+        (
+            "app.gpu.drive_account_migration_target_cleanup",
+            (
+                "app.gpu.drive_account_migration",
+                "app.gpu.drive_account_migration_copy",
+                "app.gpu.drive_account_migration_cleanup",
+                "app.gpu.native",
+                "fastapi",
+                "starlette",
+                "PIL",
+            ),
+        ),
+        (
+            "app.gpu.drive_account_migration_cleanup",
+            (
+                "app.gpu.drive_account_migration",
+                "app.gpu.drive_account_migration_copy",
+                "app.gpu.drive_account_migration_target_cleanup",
+                "PIL",
+            ),
+        ),
+    ],
+)
+def test_r4a_standalone_subprocess_import_isolation_and_zero_cycles(
+    module_name: str,
+    forbidden_loaded: tuple[str, ...],
+):
+    api_dir = Path(__file__).resolve().parents[2] / "api"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(api_dir)
+    code = (
+        "import importlib, json, sys\n"
+        f"importlib.import_module({module_name!r})\n"
+        f"loaded = {{m: (m in sys.modules) for m in {list(forbidden_loaded)!r}}}\n"
+        "print(json.dumps(loaded))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    loaded = json.loads(proc.stdout.strip().splitlines()[-1])
+    leaked = [m for m, present in loaded.items() if present]
+    assert leaked == [], f"{module_name} unexpectedly imported: {leaked}"
+
+
+def test_r4a_standalone_pure_helpers_and_direct_target_cleanup_guards(tmp_path: Path, monkeypatch):
+    from app.gpu import drive_account_migration_controls as dam_controls
+    from app.gpu import drive_account_migration_staging as dam_staging
+    from app.gpu import drive_account_migration_target_cleanup as dam_tclean
+    from app.gpu import drive_account_migration_upload as dam_upload
+
+    # Standalone staging helper checks
+    assert dam_staging._parse_nonneg_int_or_none(0) == 0
+    assert dam_staging._parse_nonneg_int_or_none("42") == 42
+    assert dam_staging._parse_nonneg_int_or_none(-1) is None
+    assert dam_staging._parse_nonneg_int_or_none(True) is None
+    assert dam_staging._parse_nonneg_int_or_none("abc") is None
+
+    # Standalone upload helper checks
+    assert dam_upload._parse_range_confirmed_offset("bytes=0-0") == 1
+    assert dam_upload._parse_range_confirmed_offset("bytes=0-1048575") == 1048576
+    assert dam_upload._parse_range_confirmed_offset("invalid") == 0
+
+    # Standalone controls idempotency/version guards
+    assert dam_controls._require_idempotency_key("  idem-ok  ", "测试") == "idem-ok"
+    with pytest.raises(APIError) as exc_long:
+        dam_controls._require_idempotency_key("x" * 201, "测试")
+    assert exc_long.value.code == "IDEMPOTENCY_KEY_REQUIRED"
+
+    # Standalone target cleanup rejects unknown action cleanly without falling through
+    store, repo, _vault = _setup_env(tmp_path, monkeypatch, stage="phase4")
+    try:
+        with pytest.raises(APIError) as exc_act_p:
+            dam_tclean.preview_migration_cleanup(repo, OWNER, "job-none", action="permanent_delete")
+        assert exc_act_p.value.code == "VALIDATION_ERROR"
+        with pytest.raises(APIError) as exc_act_e:
+            dam_tclean.execute_migration_cleanup(
+                repo,
+                OWNER,
+                "job-none",
+                preview_id="p1",
+                confirmed=True,
+                idempotency_key="idem-bad-act",
+                action="permanent_delete",
+            )
+        assert exc_act_e.value.code == "VALIDATION_ERROR"
     finally:
         store.engine.dispose()
