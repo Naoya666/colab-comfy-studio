@@ -36,10 +36,26 @@ from .gpu import (
 from .gpu.colab import RUNTIME_MISSING, RUNTIME_MISSING_MESSAGE
 from .job_history import job_timing_details
 from .native_proxy import get_native_gateway
+from .native_setup_routes import (
+    clear_setup as clear_setup,
+)
+from .native_setup_routes import (
+    diagnose_setup as diagnose_setup,
+)
+from .native_setup_routes import (
+    get_setup as get_setup,
+)
+from .native_setup_routes import (
+    router as _native_setup_router,
+)
+from .native_setup_routes import (
+    save_setup as save_setup,
+)
 from .port_listeners import probe_port_available
 from .security import sign_session
 
 router = APIRouter(prefix="/api/gpu/native")
+router.include_router(_native_setup_router)
 log = logging.getLogger(__name__)
 
 _ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -271,43 +287,6 @@ def _access_metadata(store, owner: str, pol: dict) -> tuple[str | None, dict]:
         allow_lan=bool(pol.get("allow_lan")),
     )
     return code, urls
-
-
-@router.get("/setup")
-def get_setup(request: Request, user=Depends(current_user)):
-    admin(user)
-    response = ok(native_config.public_setup(request.app.state.repo, user["id"]), request)
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-@router.put("/setup")
-def save_setup(body: dict, request: Request, user=Depends(current_user)):
-    admin(user)
-    response = ok(native_config.save_setup(request.app.state.repo, user["id"], body), request)
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-@router.delete("/setup")
-def clear_setup(request: Request, user=Depends(current_user)):
-    admin(user)
-    response = ok(native_config.clear_setup(request.app.state.repo, user["id"]), request)
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-@router.post("/setup/diagnose")
-async def diagnose_setup(request: Request, body: dict | None = None, user=Depends(current_user)):
-    admin(user)
-    result = await asyncio.to_thread(
-        native_config.diagnose_setup, request.app.state.repo, user["id"],
-        connection_mode=(body or {}).get("connection_mode"),
-        relay_listening=getattr(request.app.state, "native_ssh_relay_listening", None),
-    )
-    response = ok(result, request)
-    response.headers["Cache-Control"] = "no-store"
-    return response
 
 
 @router.get("/api-settings")
