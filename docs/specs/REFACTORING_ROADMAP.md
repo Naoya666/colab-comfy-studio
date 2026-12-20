@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `c1a5b90`（规模与 `02e7f8e` 一致） · 当前阶段 **R0 已完成，下一步进入 R1a**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R1a 已完成，下一步进入 R1b**
 >
-> **下一步**　进入 R1a：先在 [test_native_setup.py](../../tests/test_native_setup.py) 补齐 `/api/gpu/native/setup` 四项操作的契约测试与路由重复注册检查，再单独提交路由迁移。
+> **下一步**　进入 R1b：先按第 3 节用例表锁定 `effective_idle_deadline` 与 `sync_idle_deadline` 行为，再从 [native.py](../../api/app/gpu/native.py) 提取纯计算模块 `api/app/gpu/native_idle.py`。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -32,7 +32,7 @@
 | 批次 | 状态 | 工作范围 | 完成条件 |
 | --- | --- | --- | --- |
 | R0 基线 | 已完成 | 记录规模、离线测试和既有失败，识别直接读源码的测试 | 有可复跑的完整基线，失败与环境限制逐项列明 |
-| R1a 配置路由 | 待开始 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
+| R1a 配置路由 | 已完成 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
 | R1b 空闲截止时间 | 待开始 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
 | R2 Web | 待开始 | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
 | R3 Native 与调度 | 待开始 | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
@@ -179,6 +179,7 @@ PY
 | --- | --- | --- | --- |
 | 2026-12-20 · `02e7f8e` | R0 | 规模已复测。Python 3.12.16 首批专项 17 通过，1 条 Starlette TestClient 弃用警告。Node 22.23.2 专项 37 通过 | 尚未跑完整离线基线或实施拆分。先补完整结果，再开始 R1a 契约测试 |
 | 2026-12-20 · `c1a5b90` | R0 | 规模复测与 `02e7f8e` 一致；ruff 0 错；pytest 1957 通过 / 1 偶发失败（已定位为 `MockDriveV3` 测试替身缺陷）；Web `test:contract` 6/6、`node --test` 333/333、`vite build` 全部通过；已完成直接读源码测试盘点 | R0 已完成。下一步开始 R1a，首个代码改动只补 `tests/test_native_setup.py` 契约测试 |
+| 2026-12-20 · `1cbb1e4` | R1a | 新增 5 项 setup 路由契约与去重测试（`581ff01`）；迁出 `api/app/native_setup_routes.py`（`1cbb1e4`）；OpenAPI 四项操作完全一致；R1 专项后端 67/67、Web 37/37；全量离线 ruff 0 错、pytest 1,962/1,963（1 项同源 `MockDriveV3` 偶发，单文件 11/11 通过）、Web 全量通过 | R1a 已完成。下一步进入 R1b，先补 `effective_idle_deadline` 与 `sync_idle_deadline` 契约测试 |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -221,3 +222,20 @@ PY
     - 另需在 R3/R4 保留的进程懒导入隔离守护（子进程检查 `sys.modules`，不读源码文本）：`tests/test_worker_roles.py`、`tests/gpu/test_drive_account_migration_phase1a.py`、`tests/gpu/test_drive_encryption_worker_isolation.py`。
 - **回退范围及在途任务风险**：仅更新路线图基线记录，无产品代码或数据库改动，无在途任务风险。
 - **下一步**：启动 R1a，首个代码提交仅在 `tests/test_native_setup.py` 补齐 `/api/gpu/native/setup` 与 `/api/gpu/native/setup/diagnose` 契约测试及路由重复注册检查。
+
+### R1a 实施记录（2026-12-20 · `581ff01` / `1cbb1e4`）
+
+- **日期 / 批次 / 基线与实现提交**：2026-12-20 / R1a / 基线 `c1a5b90`（R0 文档提交 `c3ff742`），契约测试提交 `581ff01`，路由迁移提交 `1cbb1e4`。
+- **变更边界及保留入口**：新建 [native_setup_routes.py](../../api/app/native_setup_routes.py)（49 行），仅声明相对路径 `/setup`（GET/PUT/DELETE）与 `/setup/diagnose`（POST），继续使用 `current_user`、`admin`、会话 `user["id"]`、`Cache-Control: no-store` 与 `asyncio.to_thread`。由 [native_routes.py](../../api/app/native_routes.py) 的 `router`（前缀 `/api/gpu/native`）统一 `include_router` 挂载一次并显式重导出四个处理函数；[main.py](../../api/app/main.py)、独立挂载 `native_routes.router` 的测试入口、[native_config.py](../../api/app/gpu/native_config.py) 与前端均未改动。
+- **同一变更场景前后对照与依赖变化**：
+  - 变更场景：在 `/api/gpu/native/setup` 新增一条配置校验或调整响应头/诊断参数透传。拆分前需进入 4,178 行的 `native_routes.py` 定位配置路由；拆分后仅需阅读和修改 49 行的 `native_setup_routes.py`、`native_config.py` 与 `tests/test_native_setup.py`。
+  - 文件行数：`api/app/native_routes.py` 4,178 → 4,157 行，新增 `api/app/native_setup_routes.py` 49 行（涉及 2 个产品文件）；测试新增 277 行（计入测试，不计入产品）。
+  - 依赖方向：`native_routes` → `native_setup_routes` → `common` / `gpu.native_config`，单向无环，子路由未反向导入父路由；外部调用方（`main.py`、前端 `NativeSetupWizard.tsx`、独立挂载 `native_routes.router` 的测试）零变更。
+- **专项与完整验证结果、既有失败、未验证项**：
+  - OpenAPI 校验：拆分前后 `/api/gpu/native/setup`（GET/PUT/DELETE）与 `/api/gpu/native/setup/diagnose`（POST）的 `summary`、`operationId`、`requestBody` 与响应结构逐字一致；递归遍历 `app.routes`（含 FastAPI `_IncludedRouter.effective_route_contexts()`）及独立 `FastAPI().include_router(native_routes.router)` 确认四项操作均仅注册 1 次。
+  - R1 专项验证：后端 `test_native_setup.py`（11/11）、`test_standalone_release.py`、`test_instance_renewal.py`、`test_native_comfy.py` 3 项空闲截止测试、`test_native_ssh.py`、`test_native_api.py`、`test_worker_roles.py` 共 **67 通过**（0 失败，1 条 Starlette `TestClient` 弃用警告）；前端 R1 专项 **37/37 通过**。
+  - 完整离线验证（`1cbb1e4`）：后端 `ruff check` 0 错；`pytest -q` **1,962 通过，1 失败，0 跳过**（较 R0 多 5 项新增契约测试，262.98s）；前端 `test:contract` 6/6、`node --test` 333/333、`vite build` 5.66s 全部通过。
+  - 既有失败：全量 `pytest` 中 `tests/gpu/test_drive_encrypted_workspace.py::test_encrypted_api_binding_rename_and_companion_trash` 命中与 R0 同源的 `MockDriveV3:947` `.rstrip(b"\r\n")` 偶发缺陷；单独复跑 `tests/gpu/test_drive_encrypted_workspace.py` 11/11 全部通过（1.86s）。
+  - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R1a 无 UI 改动，未跑 `verify_offline.py` 与真机验收。
+- **回退范围及在途任务风险**：回退仅需撤销路由迁移提交 `1cbb1e4`，契约测试提交 `581ff01` 对旧入口同样全部通过；本批不涉及实例调度、账务或云端状态机，无在途任务风险。
+- **下一步**：进入 R1b，先锁定 `effective_idle_deadline` 与 `sync_idle_deadline` 的完整契约测试（固定时钟、回退顺序、owner 隔离与实例写入保护），再从 `api/app/gpu/native.py` 提取 `api/app/gpu/native_idle.py`。
