@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R3b 已完成，下一步进入 R3c（保活、健康判断与停机排空分批隔离）**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R3c 已完成，下一步进入 R3d（Scheduler 规格选择、分配重试与执行/清理拆分）**
 >
-> **下一步**　进入 R3c：先锁定 [native.py](../../api/app/gpu/native.py) 中保活（`keepalive_lease` / `keepalive_active_lease`）、健康判断与停机排空（`ensure_native_drained` / `protect_lease`）的契约测试，再分批隔离；最终释放前按 owner 重读租约，仅排空返回 `allow` 才允许释放，`wait` 延后，`quarantined` 保持隔离。
+> **下一步**　进入 R3d：先锁定 [scheduler.py](../../api/app/gpu/scheduler.py) 中规格选择、分配重试判断与执行/清理边界的契约测试，再沿用现有 `scheduler_*` 分工与注入的时钟/工厂分批拆分；保持每次 tick 的持久化边界不变、不扩大调度锁范围、外部 I/O 仍在锁外执行。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -35,7 +35,7 @@
 | R1a 配置路由 | 已完成 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
 | R1b 空闲截止时间 | 已完成 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
 | R2 Web | 已完成（R2a/R2b/R2c） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
-| R3 Native 与调度 | 进行中（R3a/R3b 已完成） | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
+| R3 Native 与调度 | 进行中（R3a/R3b/R3c 已完成） | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
 | R4 Drive 与远端执行 | 待开始 | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
 | R5 收尾 | 待开始 | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
 
@@ -186,6 +186,7 @@ PY
 | 2026-12-20 · `0b6eee7` | R2c | 先补 5 项 JSDOM 挂载与样式契约测试锁定模型库面板、添加/设置弹窗及详情抽屉的类名与滚动锁（`0831b95`）；从 `gpu.module.css` 迁出模型库家族 87 个专用类（-949 行）至 4 个相邻 CSS Module 并修复 `.modelTransferBanner` 未定义 `var(--surface)`（`9d32a77`）；补 1 项 CSS Module 隔离、主题变量与级联顺序守护测试（`0b6eee7`）；R2c 专项 Web 90/90、Playwright 桌面/移动/深浅主题与弹窗/抽屉滚动实测全过、`scripts/verify_offline.py` 全量离线（ruff 0 错、pytest **1,987/1,987**、`test:contract` 6/6、`node --test` **356/356**、`vite build`、`offline_browser_check` 72 屏 0 错 0 溢出）全部通过 | R2c 已完成（R2 全部收官）。下一步进入 R3a，拆 `native_workspace.py` 路径校验、插件匹配与依赖提取 |
 | 2026-12-20 · `2efaa1c` | R3a | 先补 68 项基线契约测试锁定路径校验、插件匹配、依赖提取及账号切换/TTL/在途失效缓存语义（`954a060`）；提取纯规则与依赖分析模块 `api/app/gpu/native_workspace_rules.py` 并迁移 `drive_account_migration_extended.py`（`1904d2e`）；提取零重依赖缓存与失效模块 `api/app/gpu/native_workspace_cache.py` 并解耦 4 个仅读/清缓存的后端调用方（`043f39e`）；补 4 项独立模块等价与子进程单向导入隔离守护（`2efaa1c`）；R3a 专项后端 138/138、全量离线 ruff 0 错、pytest **2,059/2,059**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3a 已完成。下一步进入 R3b，按 workspace、workflows、create 逐组迁移 `native_routes.py` HTTP 路由并分离准入判定 |
 | 2026-12-20 · `9cfc249` | R3b | 先补 7 项基线契约测试锁定 32 条路由单次注册/OpenAPI `operationId`、独立挂载与并发启动/重复提交/待命重试/SSH 准入（`f9b07de`）；按 workspace（`e210e52`）、workflows（`262503b`）、create（`bf6c2ff`）逐组迁出至 `native_workspace_routes.py`、`native_workflow_routes.py`、`native_create_routes.py` 与共享叶模块 `native_route_helpers.py`（`native_routes.py` 4,157 → 1,311 行）；将启动准入判定抽离至 `native_admission.py` 复用既有 SSH 资格检查并保留 `native.py` 事务/重读/写入顺序（`24afbcd`）；补 7 项独立准入单测与子进程无环隔离守护（`9cfc249`）；R3b 专项后端 296/296、全量离线 ruff 0 错、pytest **2,073/2,073**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3b 已完成。下一步进入 R3c，将保活、健康判断与停机排空分批隔离 |
+| 2026-12-20 · `d830eaa` | R3c | 先补 16 项基线契约测试锁定保活、健康告警、停机排空与最终释放按 owner 重读门禁（`d22f674`）；分批迁出 `native_keepalive.py`（`f6a8219`）、`native_health.py`（`bbce51a`）、`native_drain.py` 并加固 `scheduler.py` / `scheduler_watchdog.py` 最终释放前按 owner 重读租约与仅 `allow` 放行门禁（`a815ba6`，`native.py` 2,836 → 1,761 行）；补 4 项独立单测、非 `allow` 失败关闭守护与子进程无环/懒导入隔离守护（`d830eaa`，既有测试零修改）；R3c 专项后端 51/51（扩展生命周期专项 334/334）、全量离线 ruff 0 错、pytest **2,093/2,093**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3c 已完成。下一步进入 R3d，拆分 `scheduler.py` 规格选择、分配重试判断与执行/清理边界 |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -373,3 +374,23 @@ PY
   - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R3b 无前端 UI 改动，未跑 `scripts/verify_offline.py` 与真机 Colab/Drive 验收。
 - **回退范围及在途任务风险**：回退可按逆序单独撤销 `24afbcd`（准入分离）或按 create → workflows → workspace 逆序撤销 `bf6c2ff`、`262503b`、`e210e52`，基线契约测试提交 `f9b07de` 对原实现全部通过；本批未改变 `dispatch_lock`、事务边界、数据库结构或任何在线任务状态机，无在途任务风险。
 - **下一步**：进入 R3c，先锁定 `native.py` 中保活、健康判断与停机排空的契约测试，再分批隔离，确保最终释放前按 owner 重读租约且仅排空返回 `allow` 才允许释放。
+
+### R3c 实施记录（2026-12-20 · `d22f674` / `f6a8219` / `bbce51a` / `a815ba6` / `d830eaa`）
+
+- **日期 / 批次 / 基线与实现提交**：2026-12-20 / R3c / 基线 `767f599`（R3b 收官），基线契约测试提交 `d22f674`（先用既有 `native` / `Scheduler` / `WatchdogScheduler` 公开入口锁定 16 项保活、健康判断、停机排空与最终释放门禁状态机测试），保活隔离提交 `f6a8219`，健康判断隔离提交 `bbce51a`，停机排空/租约保护隔离与最终释放门禁加固提交 `a815ba6`，独立单测与子进程无环/懒导入隔离守护提交 `d830eaa`。
+- **变更边界及保留入口**：
+  - 新建保活叶模块 [native_keepalive.py](../../api/app/gpu/native_keepalive.py)（323 行），承接 `lease_identity`（`_lease_identity`）、`smart_keepalive_allowed`（`_smart_keepalive_allowed`）、`keepalive_lease`、`keepalive_active_lease` 与 `record_runtime_check_hint`。保持 `.colab` 与 `.instances` 的函数级懒导入，零反向依赖 `native`/`scheduler`/Web/SSH 栈；同步解耦 [scheduler_watchdog.py](../../api/app/gpu/scheduler_watchdog.py)（3 处保活调用，使仅做活跃/待命保活的 watchdog tick 无需导入 `native.py`）、[scheduler.py](../../api/app/gpu/scheduler.py)（`record_runtime_check_hint`）与 [instances.py](../../api/app/gpu/instances.py)（`lease_identity`）。
+  - 新建健康判断叶模块 [native_health.py](../../api/app/gpu/native_health.py)（248 行），承接 `NATIVE_TUNNEL_ALERT_SECONDS`（600s）、`NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS`（300s）、`PluginSyncError`、`runtime_deleted`、`native_proxy_healthy`、`read_runtime_state`、`probe_busy_state`、`log_native_health_failure`、`plugin_sync_health`、纯阈值决策函数 `evaluate_native_health` 与持久化/告警入口 `update_native_health`。继续使用 `studio.native` logger 与懒导入 `.colab` / `app.telegram_notify`。
+  - 新建停机排空与租约保护模块 [native_drain.py](../../api/app/gpu/native_drain.py)（934 行），承接 `NATIVE_DRAIN_TIMEOUT_SECONDS`、`NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS`、`NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS`、`NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS`、`native_sync_potentially_dirty`、`quarantine_native_lease`、`recover_or_quarantine_lost_keys`、`sync_output_completions`、`drain_remote`、`ensure_native_drained` 与 `protect_lease`；同步将 [instance_routes.py](../../api/app/instance_routes.py) 的 `native_sync_potentially_dirty` 切换至 `native_drain`。
+  - [native.py](../../api/app/gpu/native.py) 完整保留全部既有公开与内部符号及常量/异常同一对象绑定，并通过薄转发向三个新模块注入可测试回调（`_drain_remote`、`_runtime_deleted`、`busy`、`busy_state_for`、`sync_plugins`、`backend_target`、`keepalive_lease`、`ensure_native_drained`、`protect_lease`），全部既有测试零修改通过。
+  - 在 [scheduler.py](../../api/app/gpu/scheduler.py)（`_cleanup`）与 [scheduler_watchdog.py](../../api/app/gpu/scheduler_watchdog.py)（`_cleanup_orphan_lease`）两条最终释放路径上加固门禁：在 `provider.inspect` 之后、`close_ssh_session` 与 `provider.delete(handle)` 之前，按 `owner_id` 重读租约；若已转入 `quarantined`（且非 `force_stop`）保持隔离不释放；对 `native_comfy` 租约严格要求 `ensure_native_drained(...) == "allow"` 才允许关闭 SSH 并释放 VM，`quarantined` 保持隔离，`"wait"` 或任意非 `"allow"` 返回值一律失败关闭延后释放。
+- **同一变更场景前后对照与依赖变化**：
+  - 变更场景：① 调整 Colab 活跃/待命保活节流、失败重试间隔或池准入条件；② 调整隧道失联 10 分钟 / 插件未持久化 5 分钟告警阈值；③ 调整停机排空超时、硬熔断 10 秒快速排空、隔离原因或续期锁重检逻辑。拆分前均需在 2,836 行的 `native.py` 中穿梭于隧道代理、凭据加密、插件镜像与启动准入之间；拆分后分别只需修改 323 行的 `native_keepalive.py`、248 行的 `native_health.py` 或 934 行的 `native_drain.py`（全部 `< 1,500` 行）及 [test_native_keepalive_health_drain_r3c.py](../../tests/gpu/test_native_keepalive_health_drain_r3c.py)，且 `native.py` 降至 1,761 行（跌出 `>= 2,000` 行热点清单）。
+  - 文件行数与范围：共涉及 8 个产品文件——`api/app/gpu/native.py` 2,836 → 1,761 行（-1,075 行），新增 `native_keepalive.py`（323 行）、`native_health.py`（248 行）、`native_drain.py`（934 行），`scheduler.py` 3,071 → 3,079 行（+8 行）、`scheduler_watchdog.py` 716 → 719 行（+3 行）、`instances.py` 3,109 → 3,109 行、`instance_routes.py` 532 → 533 行（+1 行）；新增测试 923 行（`tests/gpu/test_native_keepalive_health_drain_r3c.py`，20 项，既有测试文件零修改）。
+  - 依赖方向：`native_keepalive` 与 `native_health` 互不导入；`native_drain` 仅单向依赖 `native_health`、`native_keepalive`、`native_idle`；`native` 单向依赖上述模块；三者均不反向导入 `native`、`native_routes`、`scheduler`、`model_library`、`fastapi`、`starlette`、`asyncssh` 或 `PIL`。独立子进程同时验证：执行活跃 Colab 保活的 `WatchdogScheduler.watchdog()` tick 不再导入 `app.gpu.native` 与 `app.gpu.scheduler`。
+- **专项与完整验证结果、既有失败、未验证项**：
+  - R3c 重点回归（`test_native_keepalive_health_drain_r3c.py` 20 项、`test_native_stop_drain.py`、`test_native_health_alerts.py`、`test_worker_roles.py`）：**51/51 通过**（0 失败，6.46s）；扩展生命周期专项（含 `test_native_comfy.py`、`test_native_ssh.py`、`test_native_adoption_lifecycle.py`、`test_native_external_adoption.py`、`test_instance_renewal.py`、`test_drive_encryption_worker_isolation.py`、`test_auto_recovery.py`、`test_lora_training_foundation.py`、`test_batch3_perf.py`）：**334/334 通过**（0 失败，28.67s）。
+  - 完整离线验证（`d830eaa`）：后端 `ruff check api packages/studio-client/src tests` 0 错；`pytest -q` **2,093 通过，0 失败，0 跳过**（3 subtests 通过，19 条弃用警告，265.49s，较 R3b 新增 20 项）；前端 `test:contract` 6/6、`node --test tests/*.test.mjs` **356 通过，0 失败，0 跳过**（3.18s）、`tsc -b && vite build` 通过（5.53s）。既有失败 0 项。
+  - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R3c 无前端 UI 改动，未跑 `scripts/verify_offline.py` 与真机 Colab/Drive 验收。
+- **回退范围及在途任务风险**：回退可按逆序单独撤销 `d830eaa`（独立单测与隔离守护）、`a815ba6`（停机排空与释放门禁）、`bbce51a`（健康判断）与 `f6a8219`（保活），基线契约测试提交 `d22f674` 对原实现全部通过；本批未改变 `dispatch_lock`/`admission_lock` 锁序、数据库表结构或任何在线任务状态机，仅加固释放前按 owner 重读与严格 `allow` 放行门禁，无新增提前释放或重复扣费风险。
+- **下一步**：进入 R3d，先锁定 [scheduler.py](../../api/app/gpu/scheduler.py) 规格选择、分配重试判断与执行/清理边界的契约测试，再沿用既有 `scheduler_*` 分工分批拆分，保持每次 tick 持久化边界与锁外外部 I/O 约束不变。
