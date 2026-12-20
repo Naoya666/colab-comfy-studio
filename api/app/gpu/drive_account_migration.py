@@ -937,10 +937,26 @@ def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, 
     if source_disposition not in VALID_SOURCE_DISPOSITIONS:
         raise APIError("VALIDATION_ERROR", f"无效的 source_disposition：{source_disposition}", 422)
 
-    raw_scope = opts.get("include_scope") if isinstance(opts.get("include_scope"), dict) else {}
-    outputs_filter = str(raw_scope.get("outputs_filter") or opts.get("outputs_filter") or "all").strip().lower()
-    if outputs_filter not in VALID_OUTPUTS_FILTERS:
-        raise APIError("VALIDATION_ERROR", f"无效的 outputs_filter：{outputs_filter}", 422)
+    raw_scope = opts.get("include_scope", {})
+    if not isinstance(raw_scope, dict):
+        raise APIError("VALIDATION_ERROR", "include_scope 必须为对象", 422)
+    # Older wizards sent the filter as native_outputs. Never expand a supplied
+    # restriction to "all" when reading a legacy or ambiguous request.
+    filters = [
+        str(source["outputs_filter"]).strip().lower()
+        for source in (raw_scope, opts)
+        if "outputs_filter" in source
+    ]
+    legacy_outputs = raw_scope.get("native_outputs")
+    if isinstance(legacy_outputs, str):
+        filters.append(legacy_outputs.strip().lower())
+    elif "native_outputs" in raw_scope and not isinstance(legacy_outputs, bool):
+        raise APIError("VALIDATION_ERROR", "native_outputs 必须为布尔值或作品范围", 422)
+    outputs_filter = filters[0] if filters else ("none" if legacy_outputs is False else "all")
+    if outputs_filter not in VALID_OUTPUTS_FILTERS or len(set(filters)) > 1 or (
+        isinstance(legacy_outputs, bool) and legacy_outputs != (outputs_filter != "none")
+    ):
+        raise APIError("VALIDATION_ERROR", "作品范围无效或存在冲突", 422)
     models_policy = str(
         raw_scope.get("models_with_source_policy")
         or opts.get("models_with_source_policy")
@@ -986,7 +1002,10 @@ def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, 
         else []
     )
 
-    raw_rebind_ids = opts.get("rebind_account_ids")
+    if "rebind_compute_account_ids" in opts and "rebind_account_ids" in opts:
+        if opts["rebind_compute_account_ids"] != opts["rebind_account_ids"]:
+            raise APIError("VALIDATION_ERROR", "算力账号改绑清单存在冲突", 422)
+    raw_rebind_ids = opts.get("rebind_account_ids", opts.get("rebind_compute_account_ids"))
     if raw_rebind_ids is not None and (
         not isinstance(raw_rebind_ids, list)
         or not all(isinstance(aid, str) for aid in raw_rebind_ids)

@@ -388,6 +388,7 @@ export interface DriveModelsGovernanceResponse {
 }
 
 export interface DriveCleanupPreview {
+  migration_job_id?: string;
   preview_id: string;
   expires_at: string;
   ttl_seconds: number;
@@ -501,7 +502,10 @@ export function previewDriveCleanup(body: {
 
 export function executeDriveCleanup(
   previewId: string,
-  opts: string | { idempotencyKey?: string } = {},
+  opts: string | {
+    idempotencyKey?: string;
+    migration?: { migration_job_id: string; account_id: string; selected_file_ids: string[] };
+  } = {},
 ) {
   const explicitKey = typeof opts === 'string' ? opts : opts.idempotencyKey;
   const idem = explicitKey || createIdempotencyKey(`cleanup-${previewId}`);
@@ -510,7 +514,11 @@ export function executeDriveCleanup(
     {
       method: 'POST',
       headers: { 'Idempotency-Key': idem },
-      body: JSON.stringify({ preview_id: previewId, confirmed: true }),
+      body: JSON.stringify({
+        preview_id: previewId,
+        confirmed: true,
+        ...(typeof opts !== 'string' ? opts.migration : undefined),
+      }),
     },
     120000,
   );

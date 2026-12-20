@@ -1,3 +1,4 @@
+import type { MigrationValidation } from '../lib/drive-account-migration-api';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -340,15 +341,19 @@ const NativeStageTimelines = memo(function NativeStageTimelines({
     : null;
 });
 
-export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [], desktop, onOpenSettings, onOpenCompute }: {
+export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidation, accountsLoaded, instances = [], desktop, onOpenSettings, onOpenCompute }: {
   usage: GpuUsageOverview | null;
   accounts: GpuAccount[];
+  migrationValidation?: MigrationValidation;
   accountsLoaded: boolean;
   instances?: GpuInstanceSummary[];
   desktop: boolean;
   onOpenSettings?: () => void;
   onOpenCompute?: () => void;
 }) {
+  const accounts = useMemo(() => migrationValidation
+    ? allAccounts.filter(a => (a.drive_account_id || a.account_id) === migrationValidation.targetAccountId)
+    : allAccounts, [allAccounts, migrationValidation]);
   const initialPrefs = useMemo(() => loadNativePrefs(), []);
   const eligibleAccounts = useMemo(
     () => accounts.filter(a => {
@@ -360,6 +365,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
     [accounts],
   );
   const [account, setAccount] = useState(() => {
+    if (migrationValidation) return '';
     if (initialPrefs.account === AUTO_ACCOUNT_PREF) return '';
     if (initialPrefs.account) {
       if (!accountsLoaded || eligibleAccounts.some(a => a.account_id === initialPrefs.account)) return initialPrefs.account;
@@ -404,11 +410,11 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
     item => (!isSsh || sshEligibility?.[item.account_id]?.eligible) && accountAllowsNativeSpec(item),
   );
   const activeMode = status?.active_connection_mode || status?.connection_mode;
-  const showAutoStrategies = shouldShowAutoStrategies(selectableAccounts.length);
+  const showAutoStrategies = !migrationValidation && shouldShowAutoStrategies(selectableAccounts.length);
   const effectiveAccount = account || (!showAutoStrategies && selectableAccounts.length === 1 ? selectableAccounts[0].account_id : '');
   const isAutoAccount = effectiveAccount === '';
   const accountEligible = isAutoAccount
-    ? selectableAccounts.length > 0
+    ? !migrationValidation && selectableAccounts.length > 0
     : selectableAccounts.some(a => a.account_id === effectiveAccount);
   const autoAccountMixedDrives = isAutoAccount && countDistinctDriveAccounts(selectableAccounts) > 1;
   const nativeSpecBlockedReason = (() => {
@@ -436,6 +442,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
   }, [accountsLoaded, eligibleAccounts, account]);
 
   useEffect(() => {
+    if (migrationValidation) return;
     const next: NativePrefs = {};
     next.account = account || AUTO_ACCOUNT_PREF;
     next.accountStrategy = accountStrategy;
@@ -445,7 +452,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
     if (isPositiveIntText(idleMinutes)) next.idleMinutes = idleMinutes;
     if (isPositiveIntText(runtimeMinutes)) next.runtimeMinutes = runtimeMinutes;
     saveNativePrefs(next);
-  }, [account, accountStrategy, spec, storage, idleMinutes, runtimeMinutes]);
+  }, [account, accountStrategy, spec, storage, idleMinutes, runtimeMinutes, migrationValidation]);
   const key = useRef(crypto.randomUUID());
   const opening = useRef(false);
   const restartDialog = useRef<HTMLDialogElement>(null);
@@ -829,6 +836,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
         headers: { 'Idempotency-Key': key.current },
         body: JSON.stringify({
           account_id: effectiveAccount || null,
+          ...(migrationValidation ? { migration_validation_job_id: migrationValidation.jobId } : {}),
           ...(standbyInstance ? { instance_id: standbyInstance.instance_id } : {}),
           ...(!effectiveAccount ? { account_selection_strategy: accountStrategy } : {}),
           spec: { key: spec },
@@ -957,6 +965,15 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
       </div>
       <p className={styles.nativeSubtitle}>打开官方节点编辑器。可以直接导入工作流 JSON 或拖入带工作流的原图，使用原生保存、扩展和 Manager。</p>
     </div>
+    {migrationValidation && (
+      <div className={styles.wizardBanner} role="status">
+        <div>
+          <strong>跨账号迁移验收 · {migrationValidation.jobId}</strong>
+          <p className="muted small">仅使用写入目标盘 {migrationValidation.targetAccountId} 的算力账号。启动 GPU 可能产生 CU 费用。</p>
+          {accountsLoaded && !eligibleAccounts.length && <p>当前没有可用的目标盘算力账号，请检查授权和委托。</p>}
+        </div>
+      </div>
+    )}
     {status && (!status.configured || status.tunnel_configured === false) && (
       <div className={styles.wizardBanner} role="region" aria-label="原生 ComfyUI 初始配置引导">
         <div>
@@ -1420,7 +1437,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
             }}
           />
         </> : <>
-          {status?.external_adoption_enabled && (
+          {!migrationValidation && status?.external_adoption_enabled && (
             <div className={styles.startModeBar} role="tablist" aria-label="启动方式切换">
               <button
                 type="button"
@@ -1483,7 +1500,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
           ) : (
             <>
               <label className="field">Google 账号<select
-                value={effectiveAccount ? effectiveAccount : encodeAccountSelectValue(null, accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY)}
+                value={effectiveAccount || (migrationValidation ? '' : encodeAccountSelectValue(null, accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY))}
                 onChange={e => {
                   const decoded = decodeAccountSelectValue(e.target.value, accountStrategy);
                   setAccount(decoded.accountId || '');
@@ -1505,6 +1522,7 @@ export function NativeComfyPage({ usage, accounts, accountsLoaded, instances = [
                     };
                   })}
                   eligibleCount={selectableAccounts.length}
+                  explicitOnly={Boolean(migrationValidation)}
                   selectedAccountId={effectiveAccount || null}
                   selectedStrategy={accountStrategy}
                   defaultStrategy={DEFAULT_GPU_ACCOUNT_STRATEGY}

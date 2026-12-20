@@ -601,10 +601,32 @@ def test_t12_target_modified_lost_response_restore_retrash_replay_delete_and_rep
 
             # Fresh reauth executes permanent delete on physical A!
             del_calls_before = list(drive_a.deleted_calls)
+            execute_body = {
+                "preview_id": pd_prev_id,
+                "confirmed": True,
+                "migration_job_id": job["id"],
+                "account_id": "acct-a",
+                "selected_file_ids": [out_fids["out_lost_resp"], out_fids["out_ok"]],
+            }
+            for invalid in (
+                {"preview_id": pd_prev_id, "confirmed": True},
+                {**execute_body, "migration_job_id": "another-job"},
+                {**execute_body, "account_id": "acct-b"},
+                {**execute_body, "selected_file_ids": [out_fids["out_ok"]]},
+            ):
+                refused = client.post(
+                    "/api/gpu/storage/drive/cleanup/execute",
+                    headers={**h_fresh, "Idempotency-Key": "t12-pd-exec-1"},
+                    json=invalid,
+                )
+                assert refused.status_code == 409
+                assert refused.json()["error"]["code"] == "TRASH_SCOPE_RESTRICTED"
+                assert drive_a.deleted_calls == del_calls_before
+
             r_pd_exec = client.post(
                 "/api/gpu/storage/drive/cleanup/execute",
                 headers={**h_fresh, "Idempotency-Key": "t12-pd-exec-1"},
-                json={"preview_id": pd_prev_id, "confirmed": True},
+                json=execute_body,
             )
             assert r_pd_exec.status_code == 200, r_pd_exec.text
             pd_job = r_pd_exec.json()["data"]
@@ -618,7 +640,7 @@ def test_t12_target_modified_lost_response_restore_retrash_replay_delete_and_rep
             r_pd_replay_same = client.post(
                 "/api/gpu/storage/drive/cleanup/execute",
                 headers={**h_fresh, "Idempotency-Key": "t12-pd-exec-1"},
-                json={"preview_id": pd_prev_id, "confirmed": True},
+                json=execute_body,
             )
             assert r_pd_replay_same.status_code == 200
             assert drive_a.deleted_calls == del_calls_after_first
@@ -627,7 +649,7 @@ def test_t12_target_modified_lost_response_restore_retrash_replay_delete_and_rep
             r_pd_replay_new_idem = client.post(
                 "/api/gpu/storage/drive/cleanup/execute",
                 headers={**h_fresh, "Idempotency-Key": "t12-pd-exec-2"},
-                json={"preview_id": pd_prev_id, "confirmed": True},
+                json=execute_body,
             )
             assert r_pd_replay_new_idem.status_code == 409
             assert r_pd_replay_new_idem.json()["error"]["code"] == "PREVIEW_ALREADY_CONSUMED"
@@ -807,4 +829,3 @@ def test_real_machine_regression_native_start_route_accepts_migration_validation
             fastapi_app.dependency_overrides.pop(get_store, None)
     finally:
         store.engine.dispose()
-

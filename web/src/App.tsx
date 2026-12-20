@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { LoginScreen } from './components/LoginScreen';
 import { GpuStatusPopover } from './components/GpuStatusPopover';
+import type { MigrationValidation } from './lib/drive-account-migration-api';
 import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
 import type { LlmGeneration } from './lib/llm-api';
@@ -111,6 +112,10 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(() => !isLoggedIn());
   const [manualLogout, setManualLogout] = useState(hasStudioLogout);
   const [tab, setTab] = useState<MainTab>(initialRoute.tab);
+  const [migrationValidation, setMigrationValidation] = useState<MigrationValidation>();
+  useEffect(() => {
+    if (!loggedIn || tab !== '原生 ComfyUI') setMigrationValidation(undefined);
+  }, [loggedIn, tab]);
   const [assetsSubTab, setAssetsSubTab] = useState<AssetsSubTab>(initialRoute.assetsSubTab);
   const [trainSubTab, setTrainSubTab] = useState<TrainSubTab>(initialRoute.trainSubTab || 'datasets');
   const [trainDatasetId, setTrainDatasetId] = useState<string>(initialRoute.trainDatasetId || '');
@@ -1043,6 +1048,7 @@ export default function App() {
 
           {tab === '原生 ComfyUI' && (
             <NativeComfyPage
+              migrationValidation={migrationValidation}
               usage={usage}
               accounts={accounts}
               accountsLoaded={accountsLoaded}
@@ -1261,7 +1267,11 @@ export default function App() {
                 if (next !== 'drive') setStorageFocus(undefined);
               }}
               storageFocus={storageFocus}
-              onOpenNativeWorkspace={() => navigate('原生 ComfyUI')}
+              onOpenNativeWorkspace={validation => {
+                setMigrationValidation(validation);
+                if (validation) void refreshResources();
+                navigate('原生 ComfyUI');
+              }}
               onOpenGallery={() => navigate('作品')}
               onOpenModels={() => {
                 setAssetsSubTab('models');

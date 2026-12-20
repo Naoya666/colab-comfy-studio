@@ -110,7 +110,7 @@ export interface DriveMigrationEligibilityResponse {
 export interface DriveMigrationIncludeScope {
   native_workspace: boolean;
   native_plugins: boolean;
-  native_outputs: DriveMigrationOutputsFilter;
+  outputs_filter: DriveMigrationOutputsFilter;
   native_input: boolean;
   models_unlinked: boolean;
   models_with_source_policy: DriveMigrationModelsWithSourcePolicy;
@@ -125,7 +125,7 @@ export interface DriveMigrationOptionsDraft {
   colab_account_id: string | null;
   small_file_local_threshold_mb: number;
   rebind_source_account_delegation: boolean;
-  rebind_compute_account_ids: string[] | null;
+  rebind_account_ids: string[];
   switch_default_storage: boolean;
   source_disposition: DriveMigrationSourceDisposition;
   target_new_write_encryption: boolean | null;
@@ -196,11 +196,16 @@ export interface DriveMigrationPreviewResponse {
   snapshot_digest: string | null;
   blockers: DriveMigrationDiagnostic[];
   warnings: DriveMigrationDiagnostic[];
-  scope: Record<string, unknown>;
-  options: Record<string, unknown>;
+  scope: Record<string, unknown> & { topology?: { rebind_account_ids: string[] } };
+  options: { include_scope?: { outputs_filter: DriveMigrationOutputsFilter } };
   trust_boundary: DriveMigrationColabTrustBoundary | null;
   estimates: DriveMigrationEstimates;
   capabilities: DriveMigrationCapabilities;
+}
+
+export interface MigrationValidation {
+  jobId: string;
+  targetAccountId: string;
 }
 
 export interface DriveMigrationJob {
@@ -293,7 +298,11 @@ export interface DriveMigrationCutoverPreviewResponse {
   manifest_digest: string | null;
   blockers: DriveMigrationDiagnostic[];
   warnings: DriveMigrationDiagnostic[];
-  diff: Record<string, unknown>;
+  diff: {
+    skipped_file_count: number;
+    rebind_account_ids: string[];
+    will_switch_default_storage: boolean;
+  };
   target_encryption_config?: Record<string, unknown>;
 }
 
@@ -406,7 +415,7 @@ export function buildPresetOptions(preset: DriveMigrationPreset): DriveMigration
     include_scope: {
       native_workspace: true,
       native_plugins: true,
-      native_outputs: 'all',
+      outputs_filter: 'all',
       native_input: false,
       models_unlinked: true,
       models_with_source_policy: 'convert_to_remote_only',
@@ -417,7 +426,7 @@ export function buildPresetOptions(preset: DriveMigrationPreset): DriveMigration
     colab_account_id: null,
     small_file_local_threshold_mb: 4,
     rebind_source_account_delegation: true,
-    rebind_compute_account_ids: null,
+    rebind_account_ids: [],
     switch_default_storage: true,
     source_disposition: 'keep',
     target_new_write_encryption: null,
@@ -531,7 +540,7 @@ export function getAccountMigrationEligibility(
 export function previewAccountMigration(body: {
   source_account_id: string;
   target_account_id: string;
-  options: Record<string, unknown>;
+  options: DriveMigrationOptionsDraft;
   subdir?: string;
   signal?: AbortSignal;
 }): Promise<DriveMigrationPreviewResponse> {

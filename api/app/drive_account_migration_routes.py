@@ -108,6 +108,8 @@ async def account_migration_preview(
     subdir = payload.get("subdir")
     if subdir is not None and not isinstance(subdir, str):
         raise APIError("VALIDATION_ERROR", "subdir 必须为字符串", 422)
+    if "options" in payload and not isinstance(payload["options"], dict):
+        raise APIError("VALIDATION_ERROR", "options 必须为对象", 422)
     options = payload.get("options") if isinstance(payload.get("options"), dict) else {
         k: v
         for k, v in payload.items()

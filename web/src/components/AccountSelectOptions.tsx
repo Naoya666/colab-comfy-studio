@@ -24,6 +24,7 @@ export function AccountSelectOptions({
   balances,
   invalidAccountLabel,
   forceShowAutoOption = false,
+  explicitOnly = false,
 }: {
   accounts: AccountSelectOptionItem[];
   eligibleCount: number;
@@ -34,8 +35,9 @@ export function AccountSelectOptions({
   invalidAccountLabel?: string | null;
   /** Keep current auto strategy selectable while accounts are still loading or when persisted config uses auto mode. */
   forceShowAutoOption?: boolean;
+  explicitOnly?: boolean;
 }) {
-  const showAllStrategies = shouldShowAutoStrategies(eligibleCount);
+  const showAllStrategies = !explicitOnly && shouldShowAutoStrategies(eligibleCount);
   const balanceMap = new Map((balances || []).map((row) => [row.account_id, row]));
 
   const renderAccountOption = (item: AccountSelectOptionItem) => (
@@ -72,7 +74,8 @@ export function AccountSelectOptions({
 
   return (
     <>
-      {forceShowAutoOption && !selectedAccountId && (
+      {explicitOnly && !selectedAccountId && <option value="" disabled>请选择算力账号</option>}
+      {!explicitOnly && forceShowAutoOption && !selectedAccountId && (
         <option value={encodeAccountSelectValue(null, selectedStrategy, defaultStrategy)}>
           自动选择（{ACCOUNT_STRATEGY_OPTIONS.find((s) => s.value === (selectedStrategy || defaultStrategy))?.label || '智能调度'}）
         </option>

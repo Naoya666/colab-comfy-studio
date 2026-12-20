@@ -1464,3 +1464,61 @@ def test_t08_outputs_none_cutover_exclusion_and_legacy_redirect_ambiguity(tmp_pa
         assert exc_ambig.value.code == "REDIRECT_ACCOUNT_AMBIGUOUS"
     finally:
         store.engine.dispose()
+
+
+@pytest.mark.parametrize("output_choice", ["none", "favorites", "all"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_wizard_scope_survives_cutover(tmp_path, monkeypatch, output_choice, legacy):
+    store, repo, vault = _setup_env(tmp_path, monkeypatch)
+    try:
+        for aid in ["acct-a", "acct-b", "acct-c1", "acct-c2"]:
+            _create_account(repo, aid, aid, drive_account_id="acct-a" if aid.startswith("acct-c") else None)
+        src, dst = [MockDriveV3(permission_id="perm-" + i, user_email=i + "@example.com") for i in "ab"]
+        _install_physical_drive_router(monkeypatch, {"acct-a": src, "acct-b": dst})
+        lay = src.seed_native_layout(OWNER, subdir=SUBDIR)
+        src.put_file("wf.json", lay["workflows"], b'{"1":{"class_type":"EmptyLatentImage"}}', mime="application/json")
+        fid = src.put_file("not-favorite.png", lay["output"], _make_png_bytes(), mime="image/png")
+        chosen = [] if output_choice == "none" else ["acct-a", "acct-c1"]
+        options = {
+            "include_scope": {"native_outputs" if legacy else "outputs_filter": output_choice},
+            "rebind_source_account_delegation": bool(chosen),
+            "rebind_compute_account_ids" if legacy else "rebind_account_ids": chosen,
+        }
+        prev = dam.preview_account_migration(
+            repo, OWNER, source_account_id="acct-a", target_account_id="acct-b", options=options, vault=vault
+        )
+        assert prev["can_proceed"], prev["blockers"]
+        assert prev["options"]["include_scope"]["outputs_filter"] == output_choice
+        assert prev["scope"]["topology"]["rebind_account_ids"] == chosen
+        job = dam.consume_preview_and_create_job(
+            store, OWNER, preview_id=prev["preview_id"], idempotency_key="scope-create",
+            request_payload={"confirmed": True}, vault=vault,
+        )
+        jid = job["id"]
+        dam.run_account_migration_job(repo, jid, vault=vault)
+        cut = dam.preview_migration_cutover(repo, OWNER, jid, vault=vault)
+        assert cut["can_proceed"], cut["blockers"]
+        dam.execute_migration_cutover(
+            repo, OWNER, jid, preview_id=cut["preview_id"], confirmed=True,
+            idempotency_key="scope-cutover", vault=vault,
+        )
+        dam.accept_migration_job(repo, OWNER, jid, idempotency_key="scope-accept", vault=vault)
+        loc = drive_outputs_governance.resolve_output_redirect_target(store, OWNER, fid)
+        assert loc["target_account_id"] == ("acct-b" if output_choice == "all" else "acct-a")
+        assert repo.get("accounts", "acct-c2", OWNER)["drive_account_id"] == "acct-a"
+        assert repo.get("accounts", "acct-c1", OWNER)["drive_account_id"] == ("acct-b" if chosen else "acct-a")
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("options", [
+    {"include_scope": {"native_outputs": "none", "outputs_filter": "all"}},
+    {"include_scope": {"native_outputs": False}, "outputs_filter": "favorites"},
+    {"include_scope": {"native_outputs": "invalid"}},
+    {"include_scope": []},
+    {"rebind_compute_account_ids": [], "rebind_account_ids": ["acct-a"]},
+])
+def test_conflicting_wizard_scope_rejected(options):
+    with pytest.raises(APIError) as exc:
+        dam._normalize_preview_options(options)
+    assert exc.value.code == "VALIDATION_ERROR"

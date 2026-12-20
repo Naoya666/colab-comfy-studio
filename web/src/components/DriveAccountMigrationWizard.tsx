@@ -76,6 +76,7 @@ import {
   type DriveMigrationSourceDisposition,
   type DriveMigrationTransport,
   type DriveMigrationTransportPreviewResponse,
+  type MigrationValidation,
 } from '../lib/drive-account-migration-api';
 import {
   executeDriveCleanup,
@@ -83,6 +84,7 @@ import {
   type DriveCleanupJob,
   type DriveCleanupPreview,
 } from '../lib/drive-storage';
+import { useDriveReauth } from '../lib/use-drive-reauth';
 import { apiMessage, buildOidcLoginUrl, reauthSession } from '../lib/gpu-api';
 import { formatDateTime } from '../lib/ui-helpers';
 import { formatStorageBytes } from './LocalStorageGovernance';
@@ -96,9 +98,17 @@ export interface DriveAccountMigrationWizardProps {
   onClose: () => void;
   onMutated?: () => void;
   onOpenGallery?: () => void;
-  onOpenNativeWorkspace?: () => void;
+  onOpenNativeWorkspace?: (validation?: MigrationValidation) => void;
   onOpenModels?: () => void;
   onOpenDatasets?: () => void;
+}
+
+const ITEM_PAGE_SIZE = 200;
+
+function sameIds(actual: string[] | undefined, expected: string[]) {
+  if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+  const ids = new Set(expected);
+  return ids.size === new Set(actual).size && actual.every(id => ids.has(id));
 }
 
 const STEP_TITLES: ReadonlyArray<{ step: 1 | 2 | 3 | 4 | 5; label: string }> = [
@@ -157,6 +167,10 @@ export function DriveAccountMigrationWizard({
   // Step 4 & 5 active job + items
   const [activeJob, setActiveJob] = useState<DriveMigrationJob | null>(null);
   const [jobItems, setJobItems] = useState<DriveMigrationJobItem[]>([]);
+  const [itemOffset, setItemOffset] = useState(0);
+  const [itemTotal, setItemTotal] = useState(0);
+  const jobRequest = useRef(0);
+  const currentJobId = useRef('');
   const [itemsStateFilter, setItemsStateFilter] = useState<string>('');
 
   // Step 4 transport switch preview
@@ -178,13 +192,20 @@ export function DriveAccountMigrationWizard({
   const [sourceReport, setSourceReport] = useState<DriveMigrationSourceCleanupReport | null>(null);
   const [showSourceReport, setShowSourceReport] = useState(false);
   const [selectedPermDeleteIds, setSelectedPermDeleteIds] = useState<Set<string>>(new Set());
-  const [permDeletePreview, setPermDeletePreview] = useState<DriveCleanupPreview | null>(null);
+  const [permDeletePreview, setPermDeletePreview] = useState<(DriveCleanupPreview & { selectedIds: string[] }) | null>(null);
   const [permDeleteJobResult, setPermDeleteJobResult] = useState<DriveCleanupJob | null>(null);
   const [confirmPermDelete, setConfirmPermDelete] = useState(false);
 
   const [busyAction, setBusyAction] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  const reauthInfo = eligibility?.reauth;
+  const { recent: reauthRecent, checkReauthError } = useDriveReauth(reauthInfo);
+  const showError = useCallback((cause: unknown) => {
+    checkReauthError(cause);
+    setError(apiMessage(cause));
+  }, [checkReauthError]);
 
   // Clear sensitive ephemeral buffers on close/unmount
   useEffect(() => {
@@ -208,15 +229,60 @@ export function DriveAccountMigrationWizard({
     setConfirmStartJob(false);
   }, []);
 
-  const loadJobBundle = useCallback(async (jobId: string, stateFilter = '') => {
+  const clearDeletePreview = useCallback(() => {
+    setPermDeletePreview(null);
+    setConfirmPermDelete(false);
+  }, []);
+
+  const resetSourceReport = useCallback(() => {
+    clearDeletePreview();
+    setSourceReport(null);
+    setShowSourceReport(false);
+    setSelectedPermDeleteIds(new Set());
+    setPermDeleteJobResult(null);
+  }, [clearDeletePreview]);
+
+  const loadJobBundle = useCallback(async (jobId: string, stateFilter = '', offset = 0, signal?: AbortSignal) => {
+    const request = ++jobRequest.current;
     const [jobData, itemsRes] = await Promise.all([
-      getAccountMigrationJob(jobId),
-      listAccountMigrationJobItems(jobId, { state: stateFilter || undefined, limit: 200 }),
+      getAccountMigrationJob(jobId, signal),
+      listAccountMigrationJobItems(jobId, { state: stateFilter || undefined, limit: ITEM_PAGE_SIZE, offset, signal }),
     ]);
+    if (signal?.aborted || request !== jobRequest.current) return null;
+    if (currentJobId.current !== jobId) {
+      currentJobId.current = jobId;
+      resetSourceReport();
+      setCleanupPreview(null);
+      setSelectedCleanupFileIds(new Set());
+      setConfirmCleanupExec(false);
+      setTransportPreview(null);
+      setConfirmSwitchColabTrust(false);
+      setCutoverPreview(null);
+      setConfirmCutover(false);
+      setExcludedGroups(new Set());
+      setExcludedFileIds(new Set());
+      setNotice('');
+      setError('');
+    }
     setActiveJob(jobData);
+    setItemsStateFilter(stateFilter);
+    setItemOffset(offset);
+    setItemTotal(itemsRes.total);
     setJobItems(itemsRes.items || []);
     return jobData;
-  }, []);
+  }, [resetSourceReport]);
+
+  const loadPage = async (state: string, offset: number) => {
+    if (!activeJob || busyAction) return;
+    setBusyAction('page');
+    try {
+      await loadJobBundle(activeJob.id, state, offset);
+    } catch (cause) {
+      showError(cause);
+    } finally {
+      setBusyAction('');
+    }
+  };
 
   const loadInitialContext = useCallback(async () => {
     setLoadingInit(true);
@@ -252,14 +318,14 @@ export function DriveAccountMigrationWizard({
         jobsList.find((j) => !TERMINAL_ACCOUNT_MIGRATION_STATES.has(j.state));
       if (nonTerminal) {
         const loaded = await loadJobBundle(nonTerminal.id);
-        setStep(inferWizardStepForJob(loaded));
+        if (loaded) setStep(inferWizardStepForJob(loaded));
       }
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setLoadingInit(false);
     }
-  }, [initialSourceAccountId, loadJobBundle, sourceAccountId]);
+  }, [initialSourceAccountId, loadJobBundle, sourceAccountId, showError]);
 
   useEffect(() => {
     if (!open) return;
@@ -290,7 +356,7 @@ export function DriveAccountMigrationWizard({
 
   // Poll active running/queued/publishing/cutting_over/trashing_source job every 2.5s
   useEffect(() => {
-    if (!open || !activeJob) return;
+    if (!open || !activeJob || busyAction) return;
     if (
       !['queued', 'preparing', 'running', 'publishing', 'cutting_over', 'trashing_source'].includes(
         activeJob.state,
@@ -298,11 +364,19 @@ export function DriveAccountMigrationWizard({
     ) {
       return;
     }
+    let pending = false;
+    const controller = new AbortController();
     const timer = window.setInterval(() => {
-      void loadJobBundle(activeJob.id, itemsStateFilter).catch(() => {});
+      if (pending) return;
+      pending = true;
+      void loadJobBundle(activeJob.id, itemsStateFilter, itemOffset, controller.signal)
+        .catch(() => {}).finally(() => { pending = false; });
     }, 2500);
-    return () => window.clearInterval(timer);
-  }, [open, activeJob, itemsStateFilter, loadJobBundle]);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [open, activeJob, busyAction, itemsStateFilter, itemOffset, loadJobBundle]);
 
   const capabilities = eligibility?.capabilities;
   const colabRelayAllowed = Boolean(
@@ -310,9 +384,6 @@ export function DriveAccountMigrationWizard({
   );
   const sourceTrashAllowed = Boolean(capabilities?.source_trash_enabled);
   const permDeleteAllowed = Boolean(capabilities?.permanent_delete_enabled);
-
-  const reauthInfo = targetEncStatus?.reauth || eligibility?.reauth;
-  const reauthRecent = Boolean(reauthInfo?.recent);
 
   const accountsById = useMemo(() => {
     const map = new Map<string, DriveMigrationEligibilityResponse['accounts'][number]>();
@@ -357,14 +428,24 @@ export function DriveAccountMigrationWizard({
     [eligibility?.datasets, sourceAccountId],
   );
 
-  // Sync default compute account selection when Source A changes
+  // A refreshed key status or a different target must not reselect accounts.
+  const initializedSource = useRef('');
+  useEffect(() => {
+    if (!sourceAcct || initializedSource.current === sourceAcct.account_id) return;
+    initializedSource.current = sourceAcct.account_id;
+    const ids = topologyView.writingToSource.map(a => a.account_id);
+    setOptions(prev => ({
+      ...prev,
+      rebind_account_ids: ids,
+      switch_default_storage: topologyView.defaultPointsToSource,
+    }));
+  }, [sourceAcct, topologyView]);
+
+
   useEffect(() => {
     if (!sourceAccountId) return;
-    const ids = topologyView.writingToSource.map((a) => a.account_id);
     setOptions((prev) => ({
       ...prev,
-      rebind_compute_account_ids: ids,
-      switch_default_storage: topologyView.defaultPointsToSource,
       target_new_write_encryption:
         prev.encryption_mode === 'preserve' && sourceAcct?.encryption.enabled
           ? Boolean(targetAcct?.encryption.enabled)
@@ -374,16 +455,15 @@ export function DriveAccountMigrationWizard({
   }, [
     sourceAccountId,
     targetAccountId,
-    topologyView.defaultPointsToSource,
     sourceAcct?.encryption.enabled,
     targetAcct?.encryption.enabled,
     resetPreviewConfirmations,
-  ]); // eslint-disable-line react-hooks/exhaustive-deps
+  ]);
 
   const handleSelectPreset = (nextPreset: DriveMigrationPreset) => {
     setPreset(nextPreset);
     const nextOpts = buildPresetOptions(nextPreset);
-    nextOpts.rebind_compute_account_ids = topologyView.writingToSource.map((a) => a.account_id);
+    nextOpts.rebind_account_ids = topologyView.writingToSource.map((a) => a.account_id);
     nextOpts.switch_default_storage = topologyView.defaultPointsToSource;
     setOptions(nextOpts);
     resetPreviewConfirmations();
@@ -404,7 +484,7 @@ export function DriveAccountMigrationWizard({
       }
       setNotice('已完成身份重新认证，可继续执行敏感操作。');
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setReauthBusy(false);
     }
@@ -426,7 +506,7 @@ export function DriveAccountMigrationWizard({
       await refreshTargetEncStatus();
       setNotice(`已为目标账号生成待确认密钥 ${res.key.key_id.slice(0, 12)}…，请下载并回填确认 .key 备份。`);
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -466,11 +546,21 @@ export function DriveAccountMigrationWizard({
       setEligibility(freshElig);
       setNotice(`目标账号主密钥 ${parsed.keyId.slice(0, 12)}… 已完成备份确认并激活，请刷新搬家预演。`);
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
   };
+
+  const requestedRebindIds = options.rebind_source_account_delegation ? options.rebind_account_ids : [];
+  const effectiveRebindIds = preview?.scope?.topology?.rebind_account_ids;
+  const formatAccountIds = (ids?: string[]) => ids?.map(id => {
+    const alias = accountsById.get(id)?.alias;
+    return alias && alias !== id ? `${alias} (${id})` : id;
+  }).join('、') || '无';
+  const effectiveOutputs = preview?.options?.include_scope?.outputs_filter;
+  const scopeMatches = effectiveOutputs === options.include_scope.outputs_filter
+    && sameIds(effectiveRebindIds, requestedRebindIds);
 
   const handleRunPreview = async () => {
     if (!sourceAccountId || !targetAccountId || busyAction) return;
@@ -479,26 +569,13 @@ export function DriveAccountMigrationWizard({
     setNotice('');
     resetPreviewConfirmations();
     try {
-      const reqOptions: Record<string, unknown> = {
-        encryption_mode: options.encryption_mode,
-        include_scope: options.include_scope,
+      const reqOptions: DriveMigrationOptionsDraft = {
+        ...options,
         transport: colabRelayAllowed ? options.transport : 'local',
-        colab_account_id:
-          colabRelayAllowed && options.transport === 'colab_cpu' ? options.colab_account_id : null,
-        small_file_local_threshold_mb: options.small_file_local_threshold_mb,
-        rebind_source_account_delegation: options.rebind_source_account_delegation,
-        rebind_compute_account_ids: options.rebind_source_account_delegation
-          ? options.rebind_compute_account_ids
-          : [],
-        switch_default_storage: options.switch_default_storage,
+        colab_account_id: colabRelayAllowed && options.transport === 'colab_cpu' ? options.colab_account_id : null,
+        rebind_account_ids: requestedRebindIds,
         source_disposition: sourceTrashAllowed ? options.source_disposition : 'keep',
       };
-      if (options.target_new_write_encryption !== null) {
-        reqOptions.target_new_write_encryption = options.target_new_write_encryption;
-      }
-      if (options.confirm_target_config_impact) {
-        reqOptions.confirm_target_config_impact = true;
-      }
       const res = await previewAccountMigration({
         source_account_id: sourceAccountId,
         target_account_id: targetAccountId,
@@ -509,7 +586,7 @@ export function DriveAccountMigrationWizard({
         setPreviewIdemKey(`create-${res.preview_id}`);
       }
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -528,7 +605,7 @@ export function DriveAccountMigrationWizard({
   const needsKeyImportConfirm = plannedImportKeyIds.length > 0;
   const needsColabTrustConfirm = Boolean(preview?.trust_boundary?.requires_explicit_consent);
   const needsRebindConfirm = Boolean(
-    options.rebind_source_account_delegation ||
+    requestedRebindIds.length ||
       (options.switch_default_storage && topologyView.defaultPointsToSource),
   );
   const needsTargetWriteChoice = Boolean(
@@ -540,6 +617,7 @@ export function DriveAccountMigrationWizard({
   const canCreateJob = Boolean(
     canEdit &&
       capabilities?.copy_enabled &&
+      scopeMatches &&
       preview?.can_proceed &&
       preview?.preview_id &&
       reauthRecent &&
@@ -568,7 +646,7 @@ export function DriveAccountMigrationWizard({
       setStep(4);
       onMutated?.();
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -600,7 +678,7 @@ export function DriveAccountMigrationWizard({
       await loadJobBundle(next.id, itemsStateFilter);
       onMutated?.();
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -618,7 +696,7 @@ export function DriveAccountMigrationWizard({
       });
       setTransportPreview(res);
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -627,6 +705,7 @@ export function DriveAccountMigrationWizard({
   const handlePreviewCutover = async () => {
     if (!activeJob || busyAction) return;
     setBusyAction('cutover-preview');
+    setCutoverPreview(null);
     setError('');
     setConfirmCutover(false);
     try {
@@ -638,7 +717,7 @@ export function DriveAccountMigrationWizard({
       });
       setCutoverPreview(res);
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -660,7 +739,7 @@ export function DriveAccountMigrationWizard({
       setStep(5);
       onMutated?.();
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -682,7 +761,7 @@ export function DriveAccountMigrationWizard({
           : '自动验收存在未通过项，请按诊断修复后重试。',
       );
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -705,7 +784,7 @@ export function DriveAccountMigrationWizard({
           : '跨账号搬家已完成，源盘文件保持完整保留。',
       );
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -714,6 +793,7 @@ export function DriveAccountMigrationWizard({
   const handleOpenCleanupPreview = async (action: 'target_staged' | 'source_trash') => {
     if (!activeJob || busyAction) return;
     setBusyAction(`cleanup-prev-${action}`);
+    setCleanupPreview(null);
     setError('');
     setConfirmCleanupExec(false);
     try {
@@ -726,7 +806,7 @@ export function DriveAccountMigrationWizard({
       }
       setSelectedCleanupFileIds(ids);
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -734,6 +814,8 @@ export function DriveAccountMigrationWizard({
 
   const handleExecuteCleanup = async () => {
     if (!activeJob || !cleanupPreview || !confirmCleanupExec || busyAction) return;
+    if (cleanupPreview.job_id !== activeJob.id) return;
+    resetSourceReport();
     setBusyAction('cleanup-exec');
     setError('');
     try {
@@ -752,13 +834,12 @@ export function DriveAccountMigrationWizard({
         setShowSourceReport(true);
       }
       onMutated?.();
-      setNotice(
-        cleanupPreview.action === 'source_trash'
-          ? '所选已迁源件已移入源盘回收站（未永久删除）。'
-          : '目标盘隔离暂存副本已移入目标盘回收站，源盘未受触碰。',
-      );
+      const count = (items: unknown) => Array.isArray(items) ? items.length : 0;
+      const skipped = count(res.skipped_files) + count(res.retained_skipped) + count(res.restricted_skipped);
+      const disk = cleanupPreview.action === 'source_trash' ? '源盘' : '目标盘';
+      setNotice(`${disk}回收结果：移入回收站 ${res.trashed_count} 项，跳过 ${skipped} 项，待对账 ${count(res.uncertain_items)} 项。`);
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -766,6 +847,7 @@ export function DriveAccountMigrationWizard({
 
   const handleLoadSourceReport = async () => {
     if (!activeJob || busyAction) return;
+    resetSourceReport();
     setBusyAction('source-report');
     setError('');
     try {
@@ -778,7 +860,7 @@ export function DriveAccountMigrationWizard({
       }
       setSelectedPermDeleteIds(delIds);
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -786,6 +868,7 @@ export function DriveAccountMigrationWizard({
 
   const handleReconcileSourceCleanup = async () => {
     if (!activeJob || busyAction) return;
+    resetSourceReport();
     setBusyAction('cleanup-reconcile');
     setError('');
     try {
@@ -795,17 +878,18 @@ export function DriveAccountMigrationWizard({
       await loadJobBundle(activeJob.id, itemsStateFilter);
       setNotice('已完成源盘待对账条目复查。');
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
   };
 
   const handlePreviewPermanentDelete = async () => {
-    if (!activeJob || selectedPermDeleteIds.size === 0 || busyAction) return;
+    if (!activeJob || sourceReport?.job_id !== activeJob.id || selectedPermDeleteIds.size === 0 || busyAction) return;
     setBusyAction('perm-del-preview');
     setError('');
-    setConfirmPermDelete(false);
+    clearDeletePreview();
+    const selectedIds = [...selectedPermDeleteIds];
     try {
       const prev = await previewDriveCleanup({
         account_id: activeJob.source_account_id,
@@ -813,31 +897,48 @@ export function DriveAccountMigrationWizard({
         delete_mode: 'permanent',
         physical_account: true,
         migration_job_id: activeJob.id,
-        params: { file_ids: [...selectedPermDeleteIds] },
+        params: { file_ids: selectedIds },
       });
-      setPermDeletePreview(prev);
+      if (currentJobId.current !== activeJob.id) return;
+      if (prev.migration_job_id !== activeJob.id || prev.account_id !== activeJob.source_account_id
+        || prev.item_count !== selectedIds.length) {
+        throw new Error('永久删除预演与所选范围不符，请刷新回收报告后重新选择。');
+      }
+      setPermDeletePreview({ ...prev, selectedIds });
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
   };
 
   const handleExecutePermanentDelete = async () => {
-    if (!activeJob || !permDeletePreview || !confirmPermDelete || busyAction) return;
+    if (!canEdit || !reauthRecent || !activeJob || !permDeletePreview || !confirmPermDelete || busyAction) return;
+    const selectedIds = [...selectedPermDeleteIds];
+    if (sourceReport?.job_id !== activeJob.id || permDeletePreview.migration_job_id !== activeJob.id
+      || permDeletePreview.account_id !== activeJob.source_account_id || !sameIds(permDeletePreview.selectedIds, selectedIds)) {
+      clearDeletePreview();
+      setError('永久删除范围已变化，请重新预演。');
+      return;
+    }
     setBusyAction('perm-del-exec');
     setError('');
     try {
-      const jobRes = await executeDriveCleanup(permDeletePreview.preview_id);
+      const jobRes = await executeDriveCleanup(permDeletePreview.preview_id, {
+        migration: {
+          migration_job_id: activeJob.id,
+          account_id: activeJob.source_account_id,
+          selected_file_ids: selectedIds,
+        },
+      });
+      resetSourceReport();
       setPermDeleteJobResult(jobRes);
-      setPermDeletePreview(null);
-      setConfirmPermDelete(false);
-      const rep = await getAccountMigrationSourceCleanupReport(activeJob.id);
-      setSourceReport(rep);
       onMutated?.();
-      setNotice(`已完成独立限域永久删除：成功 ${jobRes.succeeded_count} 项，跳过 ${jobRes.skipped_count} 项。`);
+      setNotice(`永久删除作业 ${jobRes.state}：成功 ${jobRes.succeeded_count} 项，跳过 ${jobRes.skipped_count} 项，失败 ${jobRes.failed_count} 项，待对账 ${jobRes.uncertain_count} 项。`);
+      setSourceReport(await getAccountMigrationSourceCleanupReport(activeJob.id));
+      setShowSourceReport(true);
     } catch (cause) {
-      setError(apiMessage(cause));
+      showError(cause);
     } finally {
       setBusyAction('');
     }
@@ -932,7 +1033,7 @@ export function DriveAccountMigrationWizard({
                 className={wizStyles.stepBtn}
                 data-active={step === item.step}
                 data-done={step > item.step}
-                disabled={!canClick}
+                disabled={!canClick || Boolean(busyAction) || loadingInit}
                 onClick={() => canClick && setStep(item.step)}
               >
                 <span className={wizStyles.stepIndex}>{item.step}</span>
@@ -979,8 +1080,13 @@ export function DriveAccountMigrationWizard({
                       key={j.id}
                       type="button"
                       className="button secondary small"
+                      disabled={Boolean(busyAction) || loadingInit}
                       onClick={() => {
-                        void loadJobBundle(j.id).then((loaded) => setStep(inferWizardStepForJob(loaded)));
+                        setBusyAction('open-job');
+                        void loadJobBundle(j.id)
+                          .then(loaded => { if (loaded) setStep(inferWizardStepForJob(loaded)); })
+                          .catch(showError)
+                          .finally(() => setBusyAction(''));
                       }}
                     >
                       <code>{j.id.slice(0, 10)}</code> · {accountMigrationStateLabel(j.state)}
@@ -1247,13 +1353,13 @@ export function DriveAccountMigrationWizard({
                 <select
                   id="mig-outputs-filter"
                   aria-label="选择原生作品搬运范围"
-                  value={options.include_scope.native_outputs}
+                  value={options.include_scope.outputs_filter}
                   onChange={(e) => {
                     setOptions((prev) => ({
                       ...prev,
                       include_scope: {
                         ...prev.include_scope,
-                        native_outputs: e.target.value as DriveMigrationOutputsFilter,
+                        outputs_filter: e.target.value as DriveMigrationOutputsFilter,
                       },
                     }));
                     resetPreviewConfirmations();
@@ -1496,7 +1602,7 @@ export function DriveAccountMigrationWizard({
               {options.rebind_source_account_delegation && topologyView.writingToSource.length > 0 && (
                 <div style={{ paddingLeft: 22, display: 'grid', gap: 6 }}>
                   {topologyView.writingToSource.map((acc) => {
-                    const selectedList = options.rebind_compute_account_ids || [];
+                    const selectedList = options.rebind_account_ids;
                     const isChecked = selectedList.includes(acc.account_id);
                     return (
                       <label key={acc.account_id} className={wizStyles.checkRow}>
@@ -1507,7 +1613,7 @@ export function DriveAccountMigrationWizard({
                             const nextIds = e.target.checked
                               ? [...selectedList, acc.account_id]
                               : selectedList.filter((id) => id !== acc.account_id);
-                            setOptions((prev) => ({ ...prev, rebind_compute_account_ids: nextIds }));
+                            setOptions((prev) => ({ ...prev, rebind_account_ids: nextIds }));
                             resetPreviewConfirmations();
                           }}
                         />
@@ -1661,6 +1767,17 @@ export function DriveAccountMigrationWizard({
                     </div>
                   </div>
 
+                  {preview.can_proceed && (
+                    <div className={wizStyles.kvList}>
+                      <span>作品范围：{effectiveOutputs === 'all' ? '全部' : effectiveOutputs === 'favorites' ? '仅收藏' : effectiveOutputs === 'none' ? '不搬运' : '未知'}</span>
+                      <span>改绑算力账号：{formatAccountIds(effectiveRebindIds)}</span>
+                      {Object.entries(preview.estimates.bucket_counts || {}).map(([bucket, count]) => (
+                        <span key={bucket}>{accountMigrationBucketLabel(bucket)} · {count} 项</span>
+                      ))}
+                      {!scopeMatches && <strong role="alert">预演范围与当前选择不一致，无法启动，请重新预演。</strong>}
+                    </div>
+                  )}
+
                   {/* Blockers */}
                   {preview.blockers.length > 0 && (
                     <div className={wizStyles.notice} data-tone="danger" role="alert">
@@ -1773,7 +1890,7 @@ export function DriveAccountMigrationWizard({
                   type="button"
                   className="button secondary small"
                   disabled={Boolean(busyAction)}
-                  onClick={() => void loadJobBundle(activeJob.id, itemsStateFilter)}
+                  onClick={() => void loadPage(itemsStateFilter, itemOffset)}
                 >
                   <RefreshCw size={13} aria-hidden />
                   刷新进度
@@ -1954,7 +2071,15 @@ export function DriveAccountMigrationWizard({
                           </div>
                           <div className={wizStyles.kvRow}>
                             <span className="muted">相对初始清单排除项数：</span>
-                            <span>{Number(cutoverPreview.diff?.excluded_count || excludedFileIds.size || 0)} 项</span>
+                            <span>{cutoverPreview.diff.skipped_file_count} 项</span>
+                          </div>
+                          <div className={wizStyles.kvRow}>
+                            <span className="muted">最终改绑算力账号：</span>
+                            <span>{formatAccountIds(cutoverPreview.diff.rebind_account_ids)}</span>
+                          </div>
+                          <div className={wizStyles.kvRow}>
+                            <span className="muted">切换默认模型库存储：</span>
+                            <span>{cutoverPreview.diff.will_switch_default_storage ? '是' : '否'}</span>
                           </div>
                         </div>
                         <label className={wizStyles.checkRow}>
@@ -2029,15 +2154,21 @@ export function DriveAccountMigrationWizard({
             {/* Manifest Item List */}
             <div className={wizStyles.panel}>
               <div className={wizStyles.panelHead}>
-                <h4>文件清单明细（共 {jobItems.length} 项）</h4>
+                <h4>文件清单明细（共 {itemTotal} 项）</h4>
+                <div className={wizStyles.actionGroup}>
+                  <button type="button" className="button secondary small"
+                    disabled={!itemOffset || Boolean(busyAction)}
+                    onClick={() => void loadPage(itemsStateFilter, Math.max(0, itemOffset - ITEM_PAGE_SIZE))}>上一页</button>
+                  <span className="muted small">第 {1 + Math.floor(itemOffset / ITEM_PAGE_SIZE)} 页</span>
+                  <button type="button" className="button secondary small"
+                    disabled={itemOffset + ITEM_PAGE_SIZE >= itemTotal || Boolean(busyAction)}
+                    onClick={() => void loadPage(itemsStateFilter, itemOffset + ITEM_PAGE_SIZE)}>下一页</button>
+                </div>
                 <select
                   aria-label="筛选文件状态"
                   value={itemsStateFilter}
-                  onChange={(e) => {
-                    const nextFilter = e.target.value;
-                    setItemsStateFilter(nextFilter);
-                    void loadJobBundle(activeJob.id, nextFilter);
-                  }}
+                  disabled={Boolean(busyAction)}
+                  onChange={(e) => void loadPage(e.target.value, 0)}
                 >
                   <option value="">全部状态</option>
                   <option value="done">已完成 (done)</option>
@@ -2069,6 +2200,7 @@ export function DriveAccountMigrationWizard({
                         <label className="small" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                           <input
                             type="checkbox"
+                            disabled={Boolean(busyAction)}
                             checked={excludedFileIds.has(it.old_file_id)}
                             onChange={(e) => {
                               setExcludedFileIds((prev) => {
@@ -2110,7 +2242,9 @@ export function DriveAccountMigrationWizard({
                   </button>
                 )}
                 {onOpenNativeWorkspace && (
-                  <button type="button" className="button secondary small" onClick={onOpenNativeWorkspace}>
+                  <button type="button" className="button secondary small" onClick={() => onOpenNativeWorkspace(activeJob.state === 'validating'
+                    ? { jobId: activeJob.id, targetAccountId: activeJob.target_account_id }
+                    : undefined)}>
                     <Workflow size={14} aria-hidden />
                     验证原生工作区与插件
                     <ExternalLink size={12} aria-hidden />
@@ -2298,8 +2432,10 @@ export function DriveAccountMigrationWizard({
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                                 <input
                                   type="checkbox"
+                                  disabled={Boolean(busyAction)}
                                   checked={selectedCleanupFileIds.has(fid)}
                                   onChange={(e) => {
+                                    setConfirmCleanupExec(false);
                                     setSelectedCleanupFileIds((prev) => {
                                       const next = new Set(prev);
                                       if (e.target.checked) next.add(fid);
@@ -2346,7 +2482,7 @@ export function DriveAccountMigrationWizard({
                 )}
 
                 {/* Per-ID 6-Bucket Source Cleanup Report & Scoped Permanent Delete (§6.4.4, §6.4.5) */}
-                {showSourceReport && sourceReport && (
+                {showSourceReport && sourceReport?.job_id === activeJob.id && (
                   <div style={{ display: 'grid', gap: 10, borderTop: '1px solid var(--line)', paddingTop: 10 }}>
                     <div className={wizStyles.statGrid}>
                       <div className={wizStyles.statBox}>
@@ -2389,7 +2525,7 @@ export function DriveAccountMigrationWizard({
                               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                                 <input
                                   type="checkbox"
-                                  disabled={!entry.can_permanently_delete}
+                                  disabled={!entry.can_permanently_delete || Boolean(busyAction)}
                                   checked={selectedPermDeleteIds.has(entry.old_file_id)}
                                   onChange={(e) => {
                                     setSelectedPermDeleteIds((prev) => {
@@ -2398,7 +2534,7 @@ export function DriveAccountMigrationWizard({
                                       else next.delete(entry.old_file_id);
                                       return next;
                                     });
-                                    setPermDeletePreview(null);
+                                    clearDeletePreview();
                                   }}
                                 />
                                 <code>{entry.label}</code>
@@ -2423,7 +2559,7 @@ export function DriveAccountMigrationWizard({
                             <ShieldAlert size={16} aria-hidden style={{ flex: 'none', marginTop: 2 }} />
                             <div style={{ display: 'grid', gap: 8, flex: 1 }}>
                               <strong>
-                                独立治理永久删除预演（<code>{permDeletePreview.preview_id.slice(0, 12)}</code>）：共{' '}
+                                源账号 <code>{activeJob.source_account_id}</code> · 作业 <code>{activeJob.id}</code> 将永久删除{' '}
                                 {permDeletePreview.item_count} 项，立即释放配额{' '}
                                 {formatStorageBytes(permDeletePreview.estimated_quota_bytes)}，删除后不可恢复！
                               </strong>

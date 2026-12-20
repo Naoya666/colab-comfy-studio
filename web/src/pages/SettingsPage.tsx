@@ -18,7 +18,7 @@ import { DriveAccountMigrationWizard } from '../components/DriveAccountMigration
 import { DriveEncryptionSettings } from '../components/DriveEncryptionSettings';
 import { DriveStorageGovernance } from '../components/DriveStorageGovernance';
 import { LocalStorageGovernance } from '../components/LocalStorageGovernance';
-import type { DriveMigrationPreset } from '../lib/drive-account-migration-api';
+import type { DriveMigrationPreset, MigrationValidation } from '../lib/drive-account-migration-api';
 import type { GpuSettings, GpuSpecKey, GpuUsageOverview } from '../lib/gpu-api';
 import type { SettingsSection, StorageFocus, StorageTab } from '../lib/route-state';
 import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
@@ -140,7 +140,7 @@ export function SettingsPanel({
   storageTab?: StorageTab;
   onStorageTabChange?: (tab: StorageTab) => void;
   storageFocus?: StorageFocus;
-  onOpenNativeWorkspace?: () => void;
+  onOpenNativeWorkspace?: (validation?: MigrationValidation) => void;
   onOpenGallery?: () => void;
   onOpenModels?: () => void;
   onOpenDatasets?: () => void;
@@ -545,9 +545,9 @@ export function SettingsPanel({
             setMigrationWizard({ open: false });
             onOpenGallery?.();
           }}
-          onOpenNativeWorkspace={() => {
+          onOpenNativeWorkspace={(validation) => {
             setMigrationWizard({ open: false });
-            onOpenNativeWorkspace?.();
+            onOpenNativeWorkspace?.(validation);
           }}
           onOpenModels={() => {
             setMigrationWizard({ open: false });

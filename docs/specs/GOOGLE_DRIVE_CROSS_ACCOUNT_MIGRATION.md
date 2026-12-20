@@ -320,6 +320,12 @@ queued → preparing → running → awaiting_cutover → publishing → cutting
 | `POST /jobs/{id}/cancel` | 提交前停止，撤回已发布的本次新对象。默认保留隔离副本，另行确认清理 |
 | `POST /jobs/{id}/cleanup-preview`、`/cleanup` | `target_staged` 仅允许已取消、隔离验证结束或已安全撤回的失败作业。`source_trash` 仅允许 `awaiting_cleanup`。预演和执行严格绑定同一动作、作业、阶段、物理盘和清单。永久删除只能转入 §6.4 的独立治理入口 |
 
+向导在预演中显式提交 `options.include_scope.outputs_filter`（`all`、`favorites`、`none`）和 `options.rebind_account_ids`（逐个指定算力账号，空数组表示不改绑）。服务端兼容旧向导的 `include_scope.native_outputs` 与 `rebind_compute_account_ids`，字段冲突时返回 422。向导核对响应中的作品范围和 `scope.topology.rebind_account_ids`，不一致时禁止创建作业。
+
+在 `validating` 阶段，从向导进入原生工作区后，用户可选择写入目标盘的算力账号。用户确认启动时，`POST /api/gpu/native/start` 携带 `account_id` 和 `migration_validation_job_id`。验收作业已失效时返回 409。
+
+执行迁移范围内的永久删除时，`POST /api/gpu/storage/drive/cleanup/execute` 除 `preview_id`、`confirmed=true` 和幂等键外，还需提交 `migration_job_id`、源盘 `account_id` 和完整的 `selected_file_ids`。缺失或与预演不一致时返回 409，不消费预演。普通治理清理沿用原契约。前后端应配套升级，旧页面需刷新并重新预演。
+
 返回稳定错误码，至少覆盖 `PHYSICAL_ACCOUNT_CHANGED`、`INCOMPLETE_ENUMERATION`、`DEPENDENCY_BLOCKED`、`MISSING_KEY`、`SOURCE_DRIFTED`、`TARGET_DRIFTED`、`LEASE_LOST` 和 `RECONCILE_REQUIRED`。前端根据服务端给出的允许动作开放重试、重做预演或修复，禁止自动确认。
 
 ### 7.3 五步向导

@@ -1072,6 +1072,11 @@ def _admit_locked(
         )
 
         mig_guard = get_active_migration_guard(repo.store, owner)
+        if val_mig_job_id is not None and (
+            not mig_guard or mig_guard.get("guard_phase") != "validating"
+            or not val_mig_job_id.strip() or val_mig_job_id.strip() != mig_guard.get("job_id")
+        ):
+            raise APIError("ACCOUNT_MIGRATION_VALIDATION_MISMATCH", "该作业不在验收阶段，请重新打开迁移向导", 409)
         if mig_guard is not None and mig_guard.get("guard_phase") != "paused":
             if (
                 mig_guard.get("guard_phase") == "validating"

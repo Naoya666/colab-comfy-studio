@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { GpuAccount } from './AccountDirectory';
 import type { DriveMigrationPreset } from '../lib/drive-account-migration-api';
+import { useDriveReauth } from '../lib/use-drive-reauth';
 import { DriveEncryptionMigration } from './DriveEncryptionMigration';
 import { Card, Segmented } from './ui';
 import {
@@ -68,7 +69,11 @@ export function DriveEncryptionSettings({
   );
 
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
-  const [statusData, setStatusData] = useState<DriveEncryptionStatus | null>(null);
+  const [statusResponse, setStatusData] = useState<DriveEncryptionStatus | null>(null);
+  const { recent: reauthRecent, checkReauthError } = useDriveReauth(statusResponse?.reauth);
+  const statusData = useMemo(() => statusResponse?.reauth?.recent && !reauthRecent
+    ? { ...statusResponse, reauth: { ...statusResponse.reauth, recent: false, expires_in_seconds: 0 } }
+    : statusResponse, [statusResponse, reauthRecent]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string>('');
   const [notice, setNotice] = useState('');
@@ -133,7 +138,6 @@ export function DriveEncryptionSettings({
   const pendingKey = useMemo(() => getPendingKeyVersion(statusData), [statusData]);
   const confirmedKeys = useMemo(() => getConfirmedActivatableKeys(statusData), [statusData]);
   const enableGate = useMemo(() => canEnableDriveEncryption(statusData), [statusData]);
-  const reauthRecent = Boolean(statusData?.reauth?.recent);
   const canMutate = canEdit && reauthRecent && !busyAction;
 
   const configDirty = useMemo(() => {
@@ -159,6 +163,7 @@ export function DriveEncryptionSettings({
       setNotice(`已完成近期身份重认证（有效约 ${Math.max(1, Math.round(res.reauth_expires_in / 60))} 分钟）。`);
       await refreshStatus();
     } catch (cause) {
+      checkReauthError(cause);
       setError(apiMessage(cause));
     } finally {
       setReauthBusy(false);
@@ -184,6 +189,7 @@ export function DriveEncryptionSettings({
       setNotice(`已生成待确认主密钥 ${res.key.key_id.slice(0, 12)}…，请立即下载 .key 备份并重新上传完成回填确认。`);
       await refreshStatus();
     } catch (cause) {
+      checkReauthError(cause);
       setError(apiMessage(cause));
     } finally {
       setBusyAction('');
@@ -208,6 +214,7 @@ export function DriveEncryptionSettings({
       );
       await refreshStatus();
     } catch (cause) {
+      checkReauthError(cause);
       setError(apiMessage(cause));
     } finally {
       setBusyAction('');
@@ -258,6 +265,7 @@ export function DriveEncryptionSettings({
       setNotice(`密钥 ${res.key.key_id.slice(0, 12)}… 备份回填校验通过，现可激活或开启客户端加密。`);
       await refreshStatus();
     } catch (cause) {
+      checkReauthError(cause);
       setError(apiMessage(cause));
     } finally {
       setBusyAction('');
@@ -290,6 +298,7 @@ export function DriveEncryptionSettings({
       );
       await refreshStatus();
     } catch (cause) {
+      checkReauthError(cause);
       setError(apiMessage(cause));
     } finally {
       setBusyAction('');
@@ -321,6 +330,7 @@ export function DriveEncryptionSettings({
           : `已保存加密配置（当前状态：关闭，策略版本 v${updated.policy_version}）。`,
       );
     } catch (cause) {
+      checkReauthError(cause);
       setError(apiMessage(cause));
     } finally {
       setBusyAction('');
@@ -767,6 +777,7 @@ export function DriveEncryptionSettings({
           <DriveEncryptionMigration
             key={statusData.scope?.scope_digest}
             statusData={statusData}
+            onAuthError={checkReauthError}
             canEdit={canEdit}
             effectiveAccountId={effectiveAccountId}
             onRefreshStatus={() => refreshStatus()}

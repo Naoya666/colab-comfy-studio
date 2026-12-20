@@ -210,9 +210,24 @@ async def drive_storage_cleanup_execute(
                     DriveCleanupPreviewRow.owner_id == user["id"],
                 )
             )
-            if prow is not None and isinstance(prow.data, dict) and prow.data.get("migration_job_id"):
+            data = prow.data if prow is not None and isinstance(prow.data, dict) else {}
+            job_id = data.get("migration_job_id")
+            if job_id:
                 dam.require_migration_capability("permanent_delete_enabled")
                 require_recent_reauth(request, user)
+                selected = body.get("selected_file_ids")
+                frozen = [item["drive_file_id"] for item in data["candidates"]]
+                if (
+                    body.get("migration_job_id") != job_id
+                    or body.get("account_id") != prow.account_id
+                    or not isinstance(selected, list)
+                    or not selected
+                    or not all(isinstance(fid, str) for fid in selected)
+                    or sorted(selected) != sorted(frozen)
+                ):
+                    raise APIError("TRASH_SCOPE_RESTRICTED", "作业、源账号或所选文件与永久删除预演不一致，请重新预演", 409)
+            elif body.get("migration_job_id") is not None:
+                raise APIError("TRASH_SCOPE_RESTRICTED", "该预演不属于指定迁移作业", 409)
     repo = Repository(st)
     job, http_status = await asyncio.to_thread(
         drive_storage_governance.execute_cleanup,

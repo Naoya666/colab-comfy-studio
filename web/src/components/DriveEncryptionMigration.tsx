@@ -47,11 +47,13 @@ export function DriveEncryptionMigration({
   canEdit,
   effectiveAccountId,
   onRefreshStatus,
+  onAuthError,
 }: {
   statusData: DriveEncryptionStatus;
   canEdit: boolean;
   effectiveAccountId?: string;
   onRefreshStatus: () => Promise<void>;
+  onAuthError: (cause: unknown) => void;
 }) {
   const previewRequest = useRef<AbortController | null>(null);
 
@@ -271,6 +273,7 @@ export function DriveEncryptionMigration({
       setNotice(`已提交「${migrationDirectionLabel(job.direction)}」任务 ${job.id}，后台正以并发 1 逐文件流式执行。`);
       await Promise.all([onRefreshStatus(), loadJobs(job.id)]);
     } catch (cause) {
+      onAuthError(cause);
       setError(apiMessage(cause));
     } finally {
       setBusyAction('');
@@ -294,6 +297,7 @@ export function DriveEncryptionMigration({
       setNotice(`${actionLabel[action]}（${updated.id}）。`);
       await Promise.all([onRefreshStatus(), loadJobs(updated.id)]);
     } catch (cause) {
+      onAuthError(cause);
       setError(apiMessage(cause));
     } finally {
       setBusyAction('');

@@ -49,7 +49,7 @@ import {
 } from '../lib/drive-storage';
 import type { StorageFocus } from '../lib/route-state';
 import { formatDateTime } from '../lib/ui-helpers';
-import type { DriveMigrationPreset } from '../lib/drive-account-migration-api';
+import type { DriveMigrationPreset, MigrationValidation } from '../lib/drive-account-migration-api';
 import { DriveAccountMigrationWizard } from './DriveAccountMigrationWizard';
 import { DriveCleanupConfirmModal } from './DriveCleanupConfirmModal';
 import { ConfirmDialog } from './Feedback';
@@ -211,7 +211,7 @@ export function DriveStorageGovernance({
   compact?: boolean;
   focus?: StorageFocus;
   onOpenAccounts?: () => void;
-  onOpenNativeWorkspace?: () => void;
+  onOpenNativeWorkspace?: (validation?: MigrationValidation) => void;
   onOpenGallery?: () => void;
   onOpenModels?: () => void;
   onOpenDatasets?: () => void;
@@ -2615,7 +2615,7 @@ export function DriveStorageGovernance({
                 <button
                   type="button"
                   className="button ghost small"
-                  onClick={onOpenNativeWorkspace}
+                  onClick={() => onOpenNativeWorkspace()}
                 >
                   <ExternalLink size={13} aria-hidden />
                   {compact ? '原生工作区' : '打开原生工作区管理'}
