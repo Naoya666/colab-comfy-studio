@@ -12,6 +12,7 @@ from .colab import RUNTIME_MISSING
 from .json_prompt import parse_json_prompt
 from .mcp import MCPTransient
 from .reverse_models import MODELS, WD14_MAX_TOTAL_CANDIDATES, combine_prompt_parts
+from .scheduler_core import borrowed_native, is_reverse
 
 _WORKER_ERRORS = {
     "reverse_artifact_checksum_mismatch": "反推模型或运行时文件的校验未通过",
@@ -23,14 +24,6 @@ _WORKER_ERRORS = {
     "reverse_worker_exited": "反推进程提前退出",
     "reverse_empty_result": "反推模型未返回提示词，请尝试另一种输出风格或模型",
 }
-
-
-def is_reverse(job):
-    return job.get("job_kind") == "image_reverse"
-
-
-def borrowed_native(job):
-    return is_reverse(job) and job.get("cu_accounting_mode") == "native_session_reference"
 
 
 def _clean_score(value):

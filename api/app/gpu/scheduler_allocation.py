@@ -16,9 +16,8 @@ from app.errors import APIError
 from . import ccu
 from .colab import ColabAllocationError, ColabError, runtime_status
 from .compute import ComputeError, DisabledProvider, ProviderUnavailable
-from .scheduler_caption import caption_job_model_keys, is_caption
+from .scheduler_core import is_caption, is_reverse
 from .scheduler_instances import SchedulerError
-from .scheduler_reverse import is_reverse
 
 _LEASE_CLEANUP_OR_TERMINAL_STATES = {"cleanup_pending", "releasing", "deleting", "quarantined", "deleted"}
 
@@ -58,7 +57,12 @@ def choose_matching_spec(job: dict, specs: list[dict]) -> dict:
         from .specs import spec_key
 
         requested_key = spec_key(requested)
-        model_keys = caption_job_model_keys(job) if is_caption(job) else reverse_job_model_keys(job)
+        if is_caption(job):
+            from .scheduler_caption import caption_job_model_keys
+
+            model_keys = caption_job_model_keys(job)
+        else:
+            model_keys = reverse_job_model_keys(job)
         job_models = [MODELS[key] for key in model_keys]
         for spec in specs:
             if spec.get("eligible") is True and spec_key(spec) == requested_key:
@@ -917,7 +921,12 @@ class SchedulerAllocationMixin:
                     )
                     from .specs import spec_key
 
-                    model_keys = caption_job_model_keys(job) if is_caption(job) else reverse_job_model_keys(job)
+                    if is_caption(job):
+                        from .scheduler_caption import caption_job_model_keys
+
+                        model_keys = caption_job_model_keys(job)
+                    else:
+                        model_keys = reverse_job_model_keys(job)
                     job_models = [MODELS[key] for key in model_keys]
                     if (
                         spec_key(reported) != spec_key(job["requested_spec"])

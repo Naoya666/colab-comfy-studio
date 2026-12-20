@@ -24,6 +24,12 @@ from .model_library import ModelLibrary
 from .native import close_ssh_session
 from .native_connection import SSH
 from .native_ssh import normalize_host_keys
+from .scheduler_core import (  # noqa: F401 - re-exported
+    TRAIN_STAGE_TEXT,
+    is_fizgig_native,
+    is_lora_train,
+    is_training_job,
+)
 from .train_fizgig_backend import FIZGIG_REMOTE_ROOT, FIZGIG_WEB_PORT, FizgigBackend
 from .train_recipes import headless_model_mounts, native_model_mounts, unique_model_mounts
 from .train_repository import (
@@ -41,49 +47,6 @@ log = logging.getLogger(__name__)
 _DRIVE_TOKEN_REFRESH_SECONDS = 30 * 60
 _EPOCH_FROM_CKPT_RE = re.compile(r"-(\d{3,8})\.safetensors$", re.IGNORECASE)
 _EPOCH_FROM_SAMPLE_RE = re.compile(r"_e(\d{3,8})(?:_(\d{1,3}))?(?:_|\.)", re.IGNORECASE)
-
-TRAIN_STAGE_TEXT = {
-    "allocate_gpu": "分配炼丹 GPU 实例",
-    "prepare_env": "锁定安装 Fizgig 独立环境",
-    "fetch_models": "预热单文件训练底模",
-    "fetch_dataset": "同步冻结数据集并生成配置",
-    "cache_features": "执行 Latent 与文本特征预缓存",
-    "train_loop": "执行 LoRA 训练循环",
-    "graceful_stopping": "写入早停信号并等待安全存盘同步",
-    "finalize": "核验产物并收尾",
-    "native_ready": "原生 Fizgig 工作台已就绪",
-    "training": "原生 Fizgig 正在执行训练",
-    "draining": "正在同步产物并优雅关闭原生 Fizgig",
-}
-
-
-def is_lora_train(job: dict[str, Any] | None) -> bool:
-    if not isinstance(job, dict):
-        return False
-    snap = job.get("snapshot") if isinstance(job.get("snapshot"), dict) else {}
-    return bool(
-        job.get("job_kind") == "lora_train"
-        or job.get("workflow_key") == "tool/lora-train"
-        or job.get("lora_train") is True
-        or snap.get("lora_train") is True
-    )
-
-
-def is_fizgig_native(job: dict[str, Any] | None) -> bool:
-    if not isinstance(job, dict):
-        return False
-    snap = job.get("snapshot") if isinstance(job.get("snapshot"), dict) else {}
-    return bool(
-        job.get("job_kind") == "fizgig_native"
-        or job.get("workflow_key") == "tool/fizgig-native"
-        or job.get("fizgig_native") is True
-        or snap.get("fizgig_native") is True
-    )
-
-
-def is_training_job(job: dict[str, Any] | None) -> bool:
-    return is_lora_train(job) or is_fizgig_native(job)
-
 
 def _parse_iso_ts(raw: Any) -> float | None:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):

@@ -18,6 +18,7 @@ from .colab import RUNTIME_MISSING
 from .drive import DriveStorage
 from .mcp import MCPTransient
 from .reverse_models import MODELS
+from .scheduler_core import CAPTION_STAGE_TEXT, borrowed_native_caption, is_caption  # noqa: F401 - re-exported
 from .train_repository import TrainRepository
 
 log = logging.getLogger(__name__)
@@ -36,25 +37,6 @@ _CAPTION_WORKER_ERRORS = {
     "llama_server_start_timeout": "远端 llama-server 启动超时",
     "caption_engine_invalid": "批量打标引擎配置无效",
 }
-
-CAPTION_STAGE_TEXT = {
-    "caption_prepare_runtime": "准备批量打标运行环境",
-    "caption_download_model": "下载和校验打标模型",
-    "caption_model_reuse": "复用打标模型缓存",
-    "caption_free_memory": "释放显存并校验算力",
-    "caption_load_model": "常驻加载打标模型",
-    "caption_infer": "执行批量打标推理",
-    "caption_draining": "确认末批打标结果落库",
-}
-
-
-def is_caption(job: dict[str, Any] | None) -> bool:
-    return bool(isinstance(job, dict) and job.get("job_kind") == "dataset_caption")
-
-
-def borrowed_native_caption(job: dict[str, Any] | None) -> bool:
-    return is_caption(job) and job.get("cu_accounting_mode") == "native_session_reference"
-
 
 def caption_job_model_keys(job: dict[str, Any]) -> list[str]:
     req = job.get("caption_request") or {}

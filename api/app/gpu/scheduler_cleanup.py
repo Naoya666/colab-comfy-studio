@@ -12,9 +12,8 @@ from typing import Any
 
 from .colab import RUNTIME_MISSING, runtime_status
 from .newgpu.executor_plugins import TrustedExecutorAdapter
-from .scheduler_caption import borrowed_native_caption, is_caption
+from .scheduler_core import borrowed_native, borrowed_native_caption, is_caption, is_reverse
 from .scheduler_instances import SchedulerError
-from .scheduler_reverse import borrowed_native, is_reverse
 from .scheduler_watchdog import TERMINAL_STATES
 
 

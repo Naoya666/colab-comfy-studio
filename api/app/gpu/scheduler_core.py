@@ -18,6 +18,74 @@ from .compute import ComputeError
 from .google import GoogleError
 from .hashing import digest
 
+CAPTION_STAGE_TEXT = {
+    "caption_prepare_runtime": "准备批量打标运行环境",
+    "caption_download_model": "下载和校验打标模型",
+    "caption_model_reuse": "复用打标模型缓存",
+    "caption_free_memory": "释放显存并校验算力",
+    "caption_load_model": "常驻加载打标模型",
+    "caption_infer": "执行批量打标推理",
+    "caption_draining": "确认末批打标结果落库",
+}
+
+TRAIN_STAGE_TEXT = {
+    "allocate_gpu": "分配炼丹 GPU 实例",
+    "prepare_env": "锁定安装 Fizgig 独立环境",
+    "fetch_models": "预热单文件训练底模",
+    "fetch_dataset": "同步冻结数据集并生成配置",
+    "cache_features": "执行 Latent 与文本特征预缓存",
+    "train_loop": "执行 LoRA 训练循环",
+    "graceful_stopping": "写入早停信号并等待安全存盘同步",
+    "finalize": "核验产物并收尾",
+    "native_ready": "原生 Fizgig 工作台已就绪",
+    "training": "原生 Fizgig 正在执行训练",
+    "draining": "正在同步产物并优雅关闭原生 Fizgig",
+}
+
+
+def is_reverse(job: dict[str, Any] | None) -> bool:
+    return bool(isinstance(job, dict) and job.get("job_kind") == "image_reverse")
+
+
+def borrowed_native(job: dict[str, Any] | None) -> bool:
+    return is_reverse(job) and job.get("cu_accounting_mode") == "native_session_reference"
+
+
+def is_caption(job: dict[str, Any] | None) -> bool:
+    return bool(isinstance(job, dict) and job.get("job_kind") == "dataset_caption")
+
+
+def borrowed_native_caption(job: dict[str, Any] | None) -> bool:
+    return is_caption(job) and job.get("cu_accounting_mode") == "native_session_reference"
+
+
+def is_lora_train(job: dict[str, Any] | None) -> bool:
+    if not isinstance(job, dict):
+        return False
+    snap = job.get("snapshot") if isinstance(job.get("snapshot"), dict) else {}
+    return bool(
+        job.get("job_kind") == "lora_train"
+        or job.get("workflow_key") == "tool/lora-train"
+        or job.get("lora_train") is True
+        or snap.get("lora_train") is True
+    )
+
+
+def is_fizgig_native(job: dict[str, Any] | None) -> bool:
+    if not isinstance(job, dict):
+        return False
+    snap = job.get("snapshot") if isinstance(job.get("snapshot"), dict) else {}
+    return bool(
+        job.get("job_kind") == "fizgig_native"
+        or job.get("workflow_key") == "tool/fizgig-native"
+        or job.get("fizgig_native") is True
+        or snap.get("fizgig_native") is True
+    )
+
+
+def is_training_job(job: dict[str, Any] | None) -> bool:
+    return is_lora_train(job) or is_fizgig_native(job)
+
 
 def lease_identity(lease: dict) -> tuple:
     """Stable identity tuple for a bound runtime lease (mirrors native._lease_identity)."""

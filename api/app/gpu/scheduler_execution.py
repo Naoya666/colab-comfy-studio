@@ -19,9 +19,7 @@ from typing import Any
 
 from .compute import ComputeError
 from .mcp import MCPGPUExecutor, MCPStartAborted, MCPTransient
-from .scheduler_caption import CAPTION_STAGE_TEXT, is_caption
-from .scheduler_reverse import is_reverse
-from .scheduler_train import TRAIN_STAGE_TEXT, is_training_job
+from .scheduler_core import CAPTION_STAGE_TEXT, TRAIN_STAGE_TEXT, is_caption, is_reverse, is_training_job
 
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
 _START_RETRY_DELAYS = (2, 4, 8, 16)
