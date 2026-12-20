@@ -67,7 +67,7 @@ from .drive_account_migration import (
     update_migration_guard_phase_in_tx,
     verify_physical_identity_unchanged,
 )
-from .drive_account_migration_copy import (
+from .drive_account_migration_controls import (
     _assert_expected_version,
     _check_existing_command_in_tx,
     _require_idempotency_key,

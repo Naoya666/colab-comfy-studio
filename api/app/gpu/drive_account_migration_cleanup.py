@@ -1126,7 +1126,7 @@ def execute_source_trash_cleanup(
         require_migration_capability,
         verify_physical_identity_unchanged,
     )
-    from .drive_account_migration_copy import (
+    from .drive_account_migration_controls import (
         _assert_expected_version,
         _check_existing_command_in_tx,
         _require_idempotency_key,

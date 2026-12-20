@@ -4378,10 +4378,12 @@ from .drive_account_migration_cleanup import (  # noqa: E402, F401
     preview_source_trash_cleanup,
     reconcile_source_trash_cleanup,
 )
+from .drive_account_migration_controls import (  # noqa: E402, F401
+    pause_migration_job,
+)
 from .drive_account_migration_copy import (  # noqa: E402, F401
     cancel_migration_job,
     execute_migration_cleanup,
-    pause_migration_job,
     prepare_job_keys,
     preview_migration_cleanup,
     preview_migration_transport,
