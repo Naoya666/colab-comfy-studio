@@ -32,7 +32,6 @@ from app.db import (
 from app.errors import APIError
 from app.security import decrypt_secret, encrypt_secret
 
-from . import drive_encryption_config
 from .drive import FOLDER_MIME, DriveStorage, _DriveTransportError
 from .drive_account_migration_staging import (
     STREAM_READ_BYTES,
@@ -43,7 +42,6 @@ from .drive_account_migration_staging import (
     _reject_symlink_strict,
     _RuntimeMetrics,
 )
-from .drive_encryption_migration import _drive_content_revision_drifted
 from .repository import Repository
 
 RESUMABLE_CHUNK_GRANULARITY = 256 * 1024
@@ -443,6 +441,8 @@ def _verify_source_item_unchanged(
     *,
     expected_permission_id: str,
 ) -> dict[str, Any]:
+    from .drive_encryption_migration import _drive_content_revision_drifted
+
     st_code, meta = _fetch_file_meta(src_drive, item.old_file_id)
     if st_code == 404 or meta is None:
         raise _ItemDriftConflict("SOURCE_DRIFTED", "源文件已不存在或不可访问")
@@ -483,6 +483,7 @@ def verify_job_scope_and_verified_targets(
     dst_drive: DriveStorage,
 ) -> dict[str, Any]:
     """Re-verify physical principals, source scope drift, and already-verified target copies (§4.2, §6.3, T07)."""
+    from . import drive_encryption_config
     from .drive_account_migration import (
         _has_external_sharing,
         _walk_subtree_files_readonly,
@@ -490,6 +491,7 @@ def verify_job_scope_and_verified_targets(
         list_folder_children_complete,
         verify_physical_identity_unchanged,
     )
+    from .drive_encryption_migration import _drive_content_revision_drifted
 
     with store.db_lock(), store.Session() as session:
         job = session.scalar(

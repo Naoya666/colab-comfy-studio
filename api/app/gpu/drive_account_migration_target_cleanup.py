@@ -46,7 +46,6 @@ from .drive_account_migration_controls import (
     _require_idempotency_key,
 )
 from .drive_account_migration_upload import _fetch_file_meta
-from .drive_encryption_migration import _drive_content_revision_drifted
 from .drive_vault import DriveVaultStore
 from .repository import ModelLibraryRow, Repository
 from .train_repository import TrainDatasetItemRow
@@ -107,6 +106,7 @@ def preview_target_staged_cleanup(
         sweep_expired_migration_previews,
         verify_physical_identity_unchanged,
     )
+    from .drive_encryption_migration import _drive_content_revision_drifted
 
     require_migration_capability("copy_enabled")
     store = repo.store
@@ -462,6 +462,7 @@ def execute_target_staged_cleanup(
         require_migration_capability,
         verify_physical_identity_unchanged,
     )
+    from .drive_encryption_migration import _drive_content_revision_drifted
 
     require_migration_capability("copy_enabled")
     if confirmed is not True:

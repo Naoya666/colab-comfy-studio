@@ -31,7 +31,7 @@ from app.db import (
 )
 from app.errors import APIError
 
-from . import drive_crypto, drive_encryption_config
+from . import drive_crypto
 from .drive import DriveStorage
 from .drive_account_migration_jobs_db import compute_account_migration_item_counts
 from .drive_account_migration_staging import (
@@ -606,6 +606,7 @@ def resume_migration_job(
     When ``transport_preview_id`` is provided, atomically consumes the ``transport`` preview to switch
     channels on remaining unfinished items without re-uploading already ``verified`` items.
     """
+    from . import drive_encryption_config
     from .drive_account_migration import (
         _as_utc,
         _sha256_json,
