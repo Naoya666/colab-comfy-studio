@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R3a 已完成，下一步进入 R3b（按 workspace、workflows、create 逐组迁移 HTTP 路由，再分离准入判定）**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R3b 已完成，下一步进入 R3c（保活、健康判断与停机排空分批隔离）**
 >
-> **下一步**　进入 R3b：先为 [native_routes.py](../../api/app/native_routes.py) 的 workspace、workflows、create 三组 HTTP 路由锁定契约与重复注册测试，再逐组迁出子路由并分离准入判定，复用 `native_admission.py` 已有 SSH 资格检查，事务、重读及写入顺序保留在协调函数。
+> **下一步**　进入 R3c：先锁定 [native.py](../../api/app/gpu/native.py) 中保活（`keepalive_lease` / `keepalive_active_lease`）、健康判断与停机排空（`ensure_native_drained` / `protect_lease`）的契约测试，再分批隔离；最终释放前按 owner 重读租约，仅排空返回 `allow` 才允许释放，`wait` 延后，`quarantined` 保持隔离。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -35,7 +35,7 @@
 | R1a 配置路由 | 已完成 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
 | R1b 空闲截止时间 | 已完成 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
 | R2 Web | 已完成（R2a/R2b/R2c） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
-| R3 Native 与调度 | 进行中（R3a 已完成） | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
+| R3 Native 与调度 | 进行中（R3a/R3b 已完成） | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
 | R4 Drive 与远端执行 | 待开始 | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
 | R5 收尾 | 待开始 | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
 
@@ -185,6 +185,7 @@ PY
 | 2026-12-20 · `09911ab` | R2b | 先补 3 项 JSDOM 挂载运行时测试锁定 `useSmartPoll`、`InstanceCenter` 与 `TasksPanel` 分页行为（`e03e58c`）；从 `App.tsx` 抽出 `useMonitorOverview.ts` 与 `useJobDetailPoll.ts` 并补会话切换清理与快速切页不重复轮询验证（`d5bdf7c`）；从 `JobsPage.tsx` 与 `InstanceCenter.tsx` 抽出共用分页钩子 `useCursorHistory.ts`（`09911ab`）；R2b 专项 Web 79/79、全量离线 ruff 0 错、pytest **1,987/1,987**、Web `test:contract` 6/6、`node --test` **350/350**、`tsc -b && vite build` 全部通过 | R2b 已完成。下一步进入 R2c，从 `gpu.module.css` 选独立面板迁出相邻 CSS Module |
 | 2026-12-20 · `0b6eee7` | R2c | 先补 5 项 JSDOM 挂载与样式契约测试锁定模型库面板、添加/设置弹窗及详情抽屉的类名与滚动锁（`0831b95`）；从 `gpu.module.css` 迁出模型库家族 87 个专用类（-949 行）至 4 个相邻 CSS Module 并修复 `.modelTransferBanner` 未定义 `var(--surface)`（`9d32a77`）；补 1 项 CSS Module 隔离、主题变量与级联顺序守护测试（`0b6eee7`）；R2c 专项 Web 90/90、Playwright 桌面/移动/深浅主题与弹窗/抽屉滚动实测全过、`scripts/verify_offline.py` 全量离线（ruff 0 错、pytest **1,987/1,987**、`test:contract` 6/6、`node --test` **356/356**、`vite build`、`offline_browser_check` 72 屏 0 错 0 溢出）全部通过 | R2c 已完成（R2 全部收官）。下一步进入 R3a，拆 `native_workspace.py` 路径校验、插件匹配与依赖提取 |
 | 2026-12-20 · `2efaa1c` | R3a | 先补 68 项基线契约测试锁定路径校验、插件匹配、依赖提取及账号切换/TTL/在途失效缓存语义（`954a060`）；提取纯规则与依赖分析模块 `api/app/gpu/native_workspace_rules.py` 并迁移 `drive_account_migration_extended.py`（`1904d2e`）；提取零重依赖缓存与失效模块 `api/app/gpu/native_workspace_cache.py` 并解耦 4 个仅读/清缓存的后端调用方（`043f39e`）；补 4 项独立模块等价与子进程单向导入隔离守护（`2efaa1c`）；R3a 专项后端 138/138、全量离线 ruff 0 错、pytest **2,059/2,059**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3a 已完成。下一步进入 R3b，按 workspace、workflows、create 逐组迁移 `native_routes.py` HTTP 路由并分离准入判定 |
+| 2026-12-20 · `9cfc249` | R3b | 先补 7 项基线契约测试锁定 32 条路由单次注册/OpenAPI `operationId`、独立挂载与并发启动/重复提交/待命重试/SSH 准入（`f9b07de`）；按 workspace（`e210e52`）、workflows（`262503b`）、create（`bf6c2ff`）逐组迁出至 `native_workspace_routes.py`、`native_workflow_routes.py`、`native_create_routes.py` 与共享叶模块 `native_route_helpers.py`（`native_routes.py` 4,157 → 1,311 行）；将启动准入判定抽离至 `native_admission.py` 复用既有 SSH 资格检查并保留 `native.py` 事务/重读/写入顺序（`24afbcd`）；补 7 项独立准入单测与子进程无环隔离守护（`9cfc249`）；R3b 专项后端 296/296、全量离线 ruff 0 错、pytest **2,073/2,073**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3b 已完成。下一步进入 R3c，将保活、健康判断与停机排空分批隔离 |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -349,3 +350,26 @@ PY
   - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R3a 无前端 UI 改动，未跑 `scripts/verify_offline.py` 与真机 Colab/Drive 验收。
 - **回退范围及在途任务风险**：回退仅需按逆序撤销 `2efaa1c`、`043f39e`、`1904d2e`，基线契约测试提交 `954a060` 对原 `native_workspace.py` 全部通过；本批未修改写锁协议、Drive 目录结构、数据库表结构或任何在线任务状态机，无在途任务风险。
 - **下一步**：进入 R3b，先为 `api/app/native_routes.py` 中的 workspace、workflows、create 三组路由补齐契约与重复注册检查，再逐组迁出子路由并分离准入判定。
+
+### R3b 实施记录（2026-12-20 · `f9b07de` / `e210e52` / `262503b` / `bf6c2ff` / `24afbcd` / `9cfc249`）
+
+- **日期 / 批次 / 基线与实现提交**：2026-12-20 / R3b / 基线 `a1f3f12`（R3a 收官），基线契约测试提交 `f9b07de`，workspace 路由迁移提交 `e210e52`，workflows 与 presets 路由迁移提交 `262503b`，create 路由迁移提交 `bf6c2ff`，准入判定分离提交 `24afbcd`，独立准入单测与子进程无环隔离守护提交 `9cfc249`。
+- **变更边界及保留入口**：
+  - 新建单向共享叶模块 [native_route_helpers.py](../../api/app/native_route_helpers.py)（368 行），集中承载跨组共享的参数校验（`_require_bool`、`_optional_account_id`）、HTTP 客户端封装（`_http_client`）、本地/就绪租约检查（`_local_lease`、`_require_ready_native_lease`）、待处理工作流模型预热跟踪（`_register_pending_workflow_prep`、`_pop_pending_workflow_prep`）、按节点类限流的 `/object_info` 拉取（`_extract_api_graph_node_classes`、`_fetch_scoped_object_info`、`fetch_live_native_object_info`）与工作流/可执行 API 图加载器（`_normalize_native_workflow_path`、`_extract_pure_api_graph`、`_load_workflow_doc_for_create`、`_load_executable_api_for_workflow`）。
+  - 逐组新建 3 个互不依赖的 FastAPI 子路由（仅声明相对路径），由 [native_routes.py](../../api/app/native_routes.py) 的 `router`（前缀 `/api/gpu/native`）统一挂载一次并显式重导出全部处理函数：
+    - [native_workspace_routes.py](../../api/app/native_workspace_routes.py)（168 行，6 条 `/workspace/*` 路由）。
+    - [native_workflow_routes.py](../../api/app/native_workflow_routes.py)（1,074 行，13 条 `/workflows*`、`/workflow-prefs`、`/presets*` 路由及 `_write_warmup_api_doc`）。
+    - [native_create_routes.py](../../api/app/native_create_routes.py)（1,402 行，13 条 `/create/*` 路由及上传/媒体类型校验辅助）。
+  - 全部 56 条路由（含 R1a `setup` 4 条、R3b 迁出 32 条与留在 `native_routes.py` 的核心 20 条）均满足 OpenAPI `operationId` 逐字不变、主应用与独立挂载 `native_routes.router` 均仅注册 1 次；[main.py](../../api/app/main.py) 入口零改动。
+  - 在 [native_admission.py](../../api/app/gpu/native_admission.py)（200 → 592 行，改用轻量 `app.errors.APIError`）新增 11 个可独立单测的准入判定函数：`check_idempotent_replay`、`resolve_drive_ready_candidates`、`evaluate_native_instance_blocks`、`evaluate_standby_retry_candidate`、`evaluate_existing_native_session`、`find_lingering_native_lease`、`filter_spec_eligible_candidates`、`verify_ssh_admission`（直接复用本模块既有 `recheck_live`、`cli_authorized`、`eligibility`、`error`、`candidate_error`）、`check_adopted_standby_bindings`、`check_encryption_and_migration_guards` 与 `normalize_native_spec`。
+  - [native.py](../../api/app/gpu/native.py) 保留 `admit` 与 `_admit_locked` 协调函数签名、锁外 SSH 实时校验、`dispatch_lock` 边界、锁内重读顺序、`cancel_scheduled_native_plans_in_tx` 的 `db_lock` + `Session.begin` + `begin_immediate` 事务及 `create_job` → `update` → `record_validation_gpu_session` 写入顺序。
+- **同一变更场景前后对照与依赖变化**：
+  - 变更场景：① 调整快捷创作提交/上传参数或工作流导入/绑定/预设接口；② 调整失败待命实例原地重试、并发启动合并或 SSH 准入拒绝规则。拆分前需在 4,157 行的 `native_routes.py` 或 3,013 行的 `native.py`（其中 `_admit_locked` 单函数 403 行）中定位；拆分后分别只需修改对应的独立子路由（168–1,402 行，全部 `< 1,500` 行）或 592 行的 `native_admission.py` 及 [test_native_routes_and_admission_r3b.py](../../tests/gpu/test_native_routes_and_admission_r3b.py)。
+  - 文件行数与范围：共涉及 7 个产品文件——`api/app/native_routes.py` 4,157 → 1,311 行（-2,846 行），新增 `native_route_helpers.py`（368 行）、`native_workspace_routes.py`（168 行）、`native_workflow_routes.py`（1,074 行）、`native_create_routes.py`（1,402 行）；`api/app/gpu/native.py` 3,013 → 2,836 行（-177 行），`api/app/gpu/native_admission.py` 200 → 592 行（+392 行）；测试新增 619 行（`tests/gpu/test_native_routes_and_admission_r3b.py`，14 项），并同步迁移 4 个既有测试文件（`test_native_create.py`、`test_native_presets_and_upscale.py`、`test_native_workflow_manager.py`、`test_v050_post_audit_fixes.py`）中指向内部 `_http_client`/`_write_warmup_api_doc`/`_require_ready_native_lease`/`_load_executable_api_for_workflow` 的 monkeypatch 目标。
+  - 依赖方向：`native_routes` → `native_{setup,workspace,workflow,create}_routes` → `native_route_helpers`；四个子路由互不导入且均不反向导入 `native_routes`；`native` → `native_admission`，`native_admission` 不反向导入 `native`、`native_routes`、`fastapi` 或 `starlette`，全部由独立子进程检查 `sys.modules` 守护。
+- **专项与完整验证结果、既有失败、未验证项**：
+  - R3b 专项后端验证：路由组专项（`test_native_routes_and_admission_r3b.py`、`test_native_create.py`、`test_native_presets_and_upscale.py`、`test_v050_post_audit_fixes.py`、`test_native_workflow_manager.py`、`test_native_workflow_binding_and_attribution.py`、`test_native_setup.py`）全部通过；准入与生命周期专项（`test_native_routes_and_admission_r3b.py`、`test_native_ssh.py`、`test_native_external_adoption.py`、`test_native_adoption_lifecycle.py`、`test_native_comfy.py`、`test_auto_recovery.py`、`test_credential_lifecycle.py`、`test_account_selection_strategy.py`）**296/296 通过**（0 失败，23.90s）。
+  - 完整离线验证（`9cfc249`）：后端 `ruff check api packages/studio-client/src tests` 0 错；`pytest -q` **2,073 通过，0 失败，0 跳过**（3 subtests 通过，19 条弃用警告，275.49s，较 R3a 新增 14 项）；前端 `test:contract` 6/6、`node --test tests/*.test.mjs` **356 通过，0 失败，0 跳过**（3.05s）、`tsc -b && vite build` 通过（5.98s）。既有失败 0 项。
+  - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R3b 无前端 UI 改动，未跑 `scripts/verify_offline.py` 与真机 Colab/Drive 验收。
+- **回退范围及在途任务风险**：回退可按逆序单独撤销 `24afbcd`（准入分离）或按 create → workflows → workspace 逆序撤销 `bf6c2ff`、`262503b`、`e210e52`，基线契约测试提交 `f9b07de` 对原实现全部通过；本批未改变 `dispatch_lock`、事务边界、数据库结构或任何在线任务状态机，无在途任务风险。
+- **下一步**：进入 R3c，先锁定 `native.py` 中保活、健康判断与停机排空的契约测试，再分批隔离，确保最终释放前按 owner 重读租约且仅排空返回 `allow` 才允许释放。
