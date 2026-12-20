@@ -799,6 +799,11 @@ def _admit_locked(
     verified_accounts=None,
 ):
     """Admit a native ComfyUI start job while caller already holds dispatch_lock (non-reentrant)."""
+    from . import native_admission, recovery
+    from .account_health import auth_lost_quarantine
+    from .cu_guard import CuGuardService
+    from .instances import POOL_NATIVE, instance_pool_of
+
     cfg, timeouts, storage, commit, account, account_strategy, mode = _validate_admit_request(
         repo, owner, body, key, connection_mode=connection_mode
     )
@@ -806,113 +811,48 @@ def _admit_locked(
         previous = repo.get_by_idempotency_key("jobs", owner, key)
     else:
         previous = next((j for j in repo.list("jobs", owner) if j.get("idempotency_key") == key), None)
-    if previous:
-        if previous.get("native_request_hash") != digest(body):
-            raise APIError("IDEMPOTENCY_CONFLICT", "幂等键参数冲突", 409)
-        return previous
+    replayed = native_admission.check_idempotent_replay(previous, digest(body))
+    if replayed is not None:
+        return replayed
     if active_workspace_write_lock(repo, owner):
         raise APIError("NATIVE_WORKSPACE_LOCKED", "离线工作流或插件管理正在写入 Drive，请数秒后重试启动", 409)
-    from .cu_guard import CuGuardService
-
     if mode == CLOUDFLARE:
         CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
-    from .account_admission import _eligible_colab_accounts, _require_colab_account
-    from .account_health import account_error, require_drive_account
 
-    candidates, rejected = _eligible_colab_accounts(repo, owner, allow_test_stub=True)
-    if account is not None:
-        candidates = [_require_colab_account(repo, owner, account, allow_test_stub=True)]
-    if not candidates:
-        code = "ALL_ACCOUNTS_REAUTH_REQUIRED" if any(
-            reason in {"ACCOUNT_COLAB_REAUTH_REQUIRED", "OAUTH_CLIENT_MISCONFIGURED"} for reason in rejected
-        ) else "ACCOUNT_COLAB_NOT_CONNECTED"
-        raise account_error(code)
     credentials = repo.list("credentials", owner)
-    storage_checked = bool(credentials or not (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("STUDIO_OFFLINE_TEST") == "1"))
-    storage_ready = []
-    drive_error = None
-    if storage_checked:
-        for candidate in candidates:
-            candidate_id = candidate.get("account_id") or candidate["id"]
-            try:
-                require_drive_account(repo, owner, candidate_id)
-                storage_ready.append(candidate_id)
-            except APIError as exc:
-                if drive_error is None or exc.code == "DRIVE_ACCOUNT_REAUTH_REQUIRED":
-                    drive_error = exc
-        if not storage_ready:
-            raise drive_error
+    candidates, storage_ready, storage_checked, drive_error = native_admission.resolve_drive_ready_candidates(
+        repo, owner, account=account, credentials=credentials
+    )
     active_jobs = (
         repo.list_by_states("jobs", TERMINAL, owner, exclude=True)
         if hasattr(repo, "list_by_states")
         else repo.list("jobs", owner)
     )
-    running = next((j for j in active_jobs
-                    if (j.get("snapshot") or {}).get("native_comfy") and j["state"] not in TERMINAL), None)
-    # Block starting a new native session while another instance is transferring into native or quarantined in native.
-    from .instances import POOL_NATIVE, instance_pool_of
-
+    running = next(
+        (j for j in active_jobs if (j.get("snapshot") or {}).get("native_comfy") and j["state"] not in TERMINAL),
+        None,
+    )
     all_instances = (
         repo.list_by_states("instances", ("deleted",), owner, exclude=True)
         if hasattr(repo, "list_by_states")
         else repo.list("instances", owner)
     )
-    from .account_health import auth_lost_quarantine
-
-    warnings = []
-    for inst in all_instances:
-        if inst.get("state") == "deleted":
-            continue
-        if inst.get("state") == "transferring" and (inst.get("transfer_state") or {}).get("to_pool") == POOL_NATIVE:
-            raise APIError("NATIVE_ACTIVE", "已有 GPU 实例正在转移至原生域，请等待转移完成", 409)
-        if inst.get("state") == "quarantined" and instance_pool_of(inst) == POOL_NATIVE:
-            if auth_lost_quarantine(inst) and (account is None or account != inst.get("account_id")):
-                warnings.append("旧账号仍有凭证失效隔离记录待核销")
-                continue
-            raise APIError("NATIVE_ACTIVE", "原生域存在保护隔离中的实例，请先在实例中心处理后再启动", 409)
+    warnings = native_admission.evaluate_native_instance_blocks(
+        all_instances,
+        account=account,
+        pool_native=POOL_NATIVE,
+        instance_pool_of=instance_pool_of,
+        auth_lost_quarantine=auth_lost_quarantine,
+    )
 
     live = active_lease(repo, owner)
     standby_retry_instance: dict | None = None
     if not running and live:
         live_inst = repo.get("instances", live.get("instance_id"), owner) if live.get("instance_id") else None
-        now_check = time.time()
-        deadlines = [
-            float(v)
-            for v in (
-                (live_inst or {}).get("idle_deadline_at"),
-                live.get("idle_deadline_at"),
-                live.get("deadline_epoch"),
-            )
-            if v is not None
-        ]
-        if (
-            live_inst
-            and live_inst.get("native_bootstrap_failed") is True
-            and not live.get("native_ready")
-            and live.get("state") == "idle"
-            and live_inst.get("state") == "retained_idle"
-            and not live_inst.get("manual_stop_requested")
-            and not live_inst.get("force_stop")
-            and (not deadlines or now_check < min(deadlines))
-        ):
-            from .specs import spec_id, spec_key
-
-            inst_spec = live_inst.get("runtime_spec_reported") or live_inst.get("runtime_spec_requested")
-            try:
-                same_spec = bool(inst_spec and spec_key(inst_spec) == spec_key(body["spec"]))
-                spec_label = spec_id(spec_key(inst_spec)) if inst_spec else (live_inst.get("gpu_reported") or "GPU")
-            except ValueError:
-                same_spec = False
-                spec_label = str(live_inst.get("gpu_reported") or "GPU")
-            same_account = (account is None) or (live_inst.get("account_id") == account)
-            if not same_account or not same_spec:
-                raise APIError(
-                    "NATIVE_ACTIVE",
-                    f"原生域已有失败待命实例（规格 {spec_label}），请先在实例中心停止或转移后再切换规格",
-                    409,
-                )
-            standby_retry_instance = live_inst
-            account = live_inst.get("account_id")
+        standby_retry_instance, account = native_admission.evaluate_standby_retry_candidate(
+            live, live_inst, body["spec"], account=account
+        )
+        if standby_retry_instance is not None:
             live = None  # Fall through to create an in-place retry bootstrap job claiming this standby card.
 
     if body.get("instance_id") and (
@@ -921,30 +861,18 @@ def _admit_locked(
         raise APIError("INSTANCE_CONFLICT", "待命实例已变更或释放，请刷新状态后重新选择", 409)
     if running or live:
         source = running or repo.get("jobs", live.get("native_bootstrap_job_id") or live.get("owner_job_id"), owner)
-        if api_key_id and source:
-            source_account = source.get("account_id") or source.get("requested_account_id")
-            if account is not None and source_account != account:
-                raise APIError("NATIVE_ACTIVE", "正在启动的原生会话绑定了其他账号，请确认默认算力账号", 409)
-            return source
-        from .specs import spec_key
-        try:
-            source_spec = source.get("initial_requested_spec") or source.get("requested_spec") if source else None
-            same_spec = bool(source and source_spec and spec_key(source_spec) == spec_key(body["spec"]))
-        except ValueError:
-            same_spec = False
-        same_account = (account is None) or bool(
-            source and (source.get("account_id") or source.get("requested_account_id")) == account
+        return native_admission.evaluate_existing_native_session(
+            source,
+            body,
+            account=account,
+            timeouts=timeouts,
+            storage=storage,
+            default_idle_minutes=settings.native_comfy_idle_minutes,
+            default_max_runtime_minutes=settings.native_comfy_max_runtime_minutes,
+            model_storage_fn=model_storage,
+            api_key_id=api_key_id,
         )
-        if not source or not same_account or not same_spec:
-            raise APIError("NATIVE_ACTIVE", "已有原生会话；请等待任务和同步完成后停止旧实例，再切换 GPU", 409)
-        policy = source.get("execution_policy") or {}
-        if any(field in body and timeouts[field] != policy.get(field, default)
-               for field, default in (("retain_idle_minutes", settings.native_comfy_idle_minutes),
-                                      ("max_runtime_minutes", settings.native_comfy_max_runtime_minutes))):
-            raise APIError("NATIVE_ACTIVE", "已有原生会话；请停止旧实例后重新启动以调整时间参数", 409)
-        if any(field in body and storage[field] != model_storage(policy)[field] for field in storage):
-            raise APIError("NATIVE_ACTIVE", "已有原生会话；请停止实例并重新启动以修改模型存储配置", 409)
-        return source
+
     # Prevent double native VM allocation while an old native lease is still releasing/deleting
     # or while an L3 native recovery plan is actively dispatching/cancelling.
     all_leases = (
@@ -952,178 +880,73 @@ def _admit_locked(
         if hasattr(repo, "list_by_states")
         else repo.list("leases", owner)
     )
-    lingering_lease = next(
-        (
-            x
-            for x in all_leases
-            if x.get("native_comfy")
-            and x.get("state") not in {"deleted", "quarantined"}
-            and (standby_retry_instance is None or x.get("instance_id") != standby_retry_instance["id"])
-        ),
-        None,
-    )
-    if lingering_lease:
+    if native_admission.find_lingering_native_lease(
+        all_leases,
+        standby_retry_instance_id=standby_retry_instance["id"] if standby_retry_instance else None,
+    ):
         raise APIError("NATIVE_ACTIVE", "旧原生实例正在释放或核对中，请等待释放完成后再启动", 409)
+
     if standby_retry_instance is None:
-        from .account_health import account_allows_allocation_spec, normalize_allocation_key
-
-        if account is not None:
-            acct_row = candidates[0] if candidates else repo.get("accounts", account, owner)
-            if acct_row and not account_allows_allocation_spec(acct_row, body["spec"]):
-                raise account_error(
-                    "ACCOUNT_SPEC_ALLOCATION_DISABLED",
-                    account_alias=acct_row.get("alias"),
-                    spec=body["spec"],
-                )
-        else:
-            spec_candidates = [c for c in candidates if account_allows_allocation_spec(c, body["spec"])]
-            if not spec_candidates:
-                spec_label = normalize_allocation_key(body["spec"]) or "所选算力"
-                raise APIError(
-                    "ACCOUNT_SPEC_ALLOCATION_DISABLED",
-                    f"当前没有允许分配 {spec_label} 的可用 Google 账号，请在账号设置中开启",
-                    409,
-                )
-            if storage_checked:
-                spec_storage_candidates = [
-                    c for c in spec_candidates if (c.get("account_id") or c["id"]) in storage_ready
-                ]
-                if not spec_storage_candidates:
-                    if drive_error is not None:
-                        raise drive_error
-                    raise account_error("DRIVE_ACCOUNT_NOT_CONNECTED")
-                candidates = spec_storage_candidates
-            else:
-                candidates = spec_candidates
+        candidates = native_admission.filter_spec_eligible_candidates(
+            repo,
+            owner,
+            candidates=candidates,
+            account=account,
+            requested_spec=body["spec"],
+            storage_checked=storage_checked,
+            storage_ready=storage_ready,
+            drive_error=drive_error,
+        )
     if mode == SSH:
-        from . import native_admission
-
-        if account is not None and verified_accounts is not None:
-            if isinstance(verified_accounts.get(account), APIError):
-                raise verified_accounts[account]
-            if account in verified_accounts:
-                native_admission.recheck_live(repo, owner, account, verified_accounts[account])
-        if account is not None and not native_admission.cli_authorized(repo, owner, account):
-            raise native_admission.error(native_admission.CLI_REQUIRED)
-        if verified_accounts is None or account not in verified_accounts:
-            eligible_accounts = [candidate for candidate in candidates if not credentials
-                                 or (candidate.get("account_id") or candidate["id"]) in storage_ready]
-            eligibility = native_admission.eligibility(repo, owner, eligible_accounts)
-            if account is not None:
-                reason = eligibility.get(account, {}).get("reason_code", native_admission.CU_UNVERIFIED)
-                if reason:
-                    raise native_admission.error(reason)
-            elif not any(item["eligible"] or item["reason_code"] == native_admission.CU_UNVERIFIED
-                         for item in eligibility.values()):
-                raise native_admission.candidate_error(item["reason_code"] for item in eligibility.values())
+        native_admission.verify_ssh_admission(
+            repo,
+            owner,
+            account=account,
+            candidates=candidates,
+            credentials=credentials,
+            storage_ready=storage_ready,
+            verified_accounts=verified_accounts,
+        )
         CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
-    from . import recovery
+
     inflight_plan = recovery.active_plan(repo, owner, pool="native")
     if inflight_plan and inflight_plan.get("state") in {"dispatching", "cancelling"}:
         raise APIError("NATIVE_ACTIVE", "原生 ComfyUI 自动恢复正在推进或取消中，请稍后重试", 409)
     raw_max_attempts = body.get("max_allocation_attempts")
     if raw_max_attempts is not None and (type(raw_max_attempts) is not int or not (1 <= raw_max_attempts <= 60)):
         raise APIError("NATIVE_INPUT", "max_allocation_attempts 必须为 1–60 的整数", 422)
+
     standby_origin = (
         standby_retry_instance.get("runtime_origin")
         if isinstance(standby_retry_instance, dict)
         else None
     )
     is_adopted_standby = standby_origin == "external_adopted"
-    if is_adopted_standby:
-        pinned_drive = standby_retry_instance.get("native_drive_account_id")
-        if not pinned_drive or pinned_drive != require_drive_account(repo, owner, account):
-            raise APIError("INSTANCE_CONFLICT", "待命实例的 Drive 绑定已变更，请恢复原绑定或停止实例", 409)
-        if mode != standby_retry_instance.get("native_connection_mode"):
-            raise APIError("INSTANCE_CONFLICT", "待命实例的连接方式已变更，请恢复原配置或停止实例", 409)
-
-    from .accounts import AccountService
-    from .drive_encryption_session import check_native_admission_encryption_preflight
-
-    acct_svc = AccountService(repo, owner)
-    drive_account_ids_for_enc: list[str] = []
-    if is_adopted_standby:
-        drive_account_ids_for_enc.append(pinned_drive)
-    else:
-        for cand in candidates:
-            cid = cand.get("account_id") or cand["id"]
-            resolved_d = acct_svc.resolve_drive_account_id(cid) or cid
-            if resolved_d:
-                drive_account_ids_for_enc.append(resolved_d)
-        if not drive_account_ids_for_enc and account:
-            resolved_d = acct_svc.resolve_drive_account_id(account) or account
-            if resolved_d:
-                drive_account_ids_for_enc.append(resolved_d)
-    candidates = check_native_admission_encryption_preflight(
-        repo,
-        owner,
-        drive_account_ids=drive_account_ids_for_enc,
-        compute_candidates=candidates,
-        explicit_account_id=account,
-        is_adopted_standby=is_adopted_standby,
+    pinned_drive = (
+        native_admission.check_adopted_standby_bindings(
+            repo, owner, standby_retry_instance, account=account, mode=mode
+        )
+        if is_adopted_standby
+        else None
     )
     val_mig_job_id = body.get("migration_validation_job_id")
-    if val_mig_job_id is not None and not isinstance(val_mig_job_id, str):
-        raise APIError("NATIVE_INPUT", "migration_validation_job_id 必须为字符串", 422)
-    if hasattr(repo, "store"):
-        from .drive_account_migration import (
-            assert_native_session_allowed_under_migration,
-            get_active_migration_guard,
-        )
+    candidates = native_admission.check_encryption_and_migration_guards(
+        repo,
+        owner,
+        candidates=candidates,
+        account=account,
+        is_adopted_standby=is_adopted_standby,
+        pinned_drive=pinned_drive,
+        val_mig_job_id=val_mig_job_id,
+    )
 
-        mig_guard = get_active_migration_guard(repo.store, owner)
-        if val_mig_job_id is not None and (
-            not mig_guard or mig_guard.get("guard_phase") != "validating"
-            or not val_mig_job_id.strip() or val_mig_job_id.strip() != mig_guard.get("job_id")
-        ):
-            raise APIError("ACCOUNT_MIGRATION_VALIDATION_MISMATCH", "该作业不在验收阶段，请重新打开迁移向导", 409)
-        if mig_guard is not None and mig_guard.get("guard_phase") != "paused":
-            if (
-                mig_guard.get("guard_phase") == "validating"
-                and isinstance(val_mig_job_id, str)
-                and val_mig_job_id.strip() == str(mig_guard.get("job_id"))
-            ):
-                target_acct = str(mig_guard.get("target_account_id") or "")
-                filtered_cands = []
-                for cand in candidates:
-                    cid = cand.get("account_id") or cand["id"]
-                    resolved_d = pinned_drive if is_adopted_standby else (acct_svc.resolve_drive_account_id(cid) or cid)
-                    if resolved_d == target_acct:
-                        filtered_cands.append(cand)
-                if not filtered_cands:
-                    assert_native_session_allowed_under_migration(
-                        repo.store,
-                        owner,
-                        drive_account_ids=drive_account_ids_for_enc,
-                        validation_job_id=val_mig_job_id,
-                    )
-                candidates = filtered_cands
-                assert_native_session_allowed_under_migration(
-                    repo.store,
-                    owner,
-                    drive_account_ids=[target_acct],
-                    validation_job_id=val_mig_job_id,
-                )
-            else:
-                assert_native_session_allowed_under_migration(
-                    repo.store,
-                    owner,
-                    drive_account_ids=drive_account_ids_for_enc,
-                    validation_job_id=val_mig_job_id,
-                )
     if cancel_recovery_plan:
         with repo.store.db_lock(), repo.store.Session.begin() as session:
             repo.store.begin_immediate(session)
             recovery.cancel_scheduled_native_plans_in_tx(session, owner, time.time())
     from .rates import dynamic_rate_map, minute_rate
-    from .specs import spec_key
-    raw_spec = body["spec"]
-    try:
-        canonical_spec_key = spec_key(raw_spec)
-        normalized_spec = {"key": canonical_spec_key}
-    except ValueError:
-        canonical_spec_key = raw_spec.get("key", raw_spec) if isinstance(raw_spec, dict) else raw_spec
-        normalized_spec = raw_spec
+
+    canonical_spec_key, normalized_spec = native_admission.normalize_native_spec(body["spec"])
     rate = minute_rate(normalized_spec, fallback_rate=cfg.unit_rate, dynamic_rates=dynamic_rate_map(repo, owner))
     raw = {"kind": "native-comfy", **body}
     job, _ = repo.create_job(owner, raw, key)
