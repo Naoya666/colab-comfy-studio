@@ -58,7 +58,6 @@ from .drive_account_migration import (
     _sha256_json,
     _store_of,
     acquire_job_lease,
-    acquire_migration_guard_in_tx,
     list_folder_children_complete,
     public_migration_job,
     release_migration_guard_in_tx,
@@ -74,6 +73,7 @@ from .drive_account_migration_controls import (  # noqa: F401
     pause_migration_job,
     preview_migration_transport,
     resume_migration_job,
+    retry_failed_migration_items,
 )
 from .drive_account_migration_jobs_db import (
     compute_account_migration_item_counts,
@@ -2855,134 +2855,6 @@ def run_account_migration_job(
 # ---------------------------------------------------------------------------
 # Idempotent Lifecycle Control Commands (Pause, Resume, Retry-Failed, Cancel) (§6.3, §7.2)
 # ---------------------------------------------------------------------------
-
-
-def retry_failed_migration_items(
-    repo: Repository,
-    owner_id: str,
-    job_id: str,
-    *,
-    idempotency_key: str,
-    expected_version: int | None = None,
-    colab_provider_factory: Callable[[dict[str, Any]], Any] | None = None,
-) -> dict[str, Any]:
-    """Reset failed items to ``pending`` and re-queue the job (§7.2)."""
-    from .drive_account_migration_colab import reconcile_job_relay_instances
-
-    require_migration_capability("copy_enabled")
-    idem = _require_idempotency_key(idempotency_key, "重试失败项")
-    store = repo.store
-    req_hash = _sha256_json({"action": "retry_failed", "job_id": job_id, "expected_version": expected_version})
-
-    unconfirmed_relays = reconcile_job_relay_instances(
-        repo,
-        owner_id,
-        job_id,
-        provider_factory=colab_provider_factory,
-    )
-    if unconfirmed_relays:
-        raise APIError(
-            "COLAB_INSTANCE_DESTROY_UNCONFIRMED",
-            "旧 Colab CPU 中转实例销毁尚未确认，请待对账完成后再重试失败项",
-            409,
-        )
-
-    with store.db_lock(), store.Session.begin() as session:
-        store.begin_immediate(session)
-        replayed = _check_existing_command_in_tx(
-            session, owner_id=owner_id, idempotency_key=idem, request_hash=req_hash
-        )
-        if replayed is not None:
-            return replayed
-
-        job = session.scalar(
-            select(DriveAccountMigrationJobRow)
-            .where(
-                DriveAccountMigrationJobRow.id == job_id,
-                DriveAccountMigrationJobRow.owner_id == owner_id,
-            )
-            .with_for_update()
-        )
-        if job is None:
-            raise APIError("NOT_FOUND", "迁移作业不存在", 404)
-        _assert_expected_version(job, expected_version)
-        if job.cutover_committed_at is not None or job.state not in {"paused", "failed"}:
-            raise APIError("INVALID_JOB_STATE", f"当前作业状态（{job.state}）不允许重试失败项", 409)
-
-        items = list(
-            session.scalars(
-                select(DriveAccountMigrationItemRow).where(DriveAccountMigrationItemRow.job_id == job.id)
-            ).all()
-        )
-        now = utcnow()
-        retried = 0
-        for it in items:
-            if it.state == "failed":
-                it.state = "pending"
-                it.error_code = None
-                meta = dict(it.meta_json or {})
-                meta.pop("error_message", None)
-                it.meta_json = meta
-                it.updated_at = now
-                retried += 1
-        if retried == 0:
-            raise APIError("NO_FAILED_ITEMS", "当前作业没有可重试的失败项", 409)
-
-        guard = session.get(DriveAccountMigrationGuardRow, owner_id)
-        if guard is None:
-            acquire_migration_guard_in_tx(
-                session,
-                owner_id=owner_id,
-                job_id=job.id,
-                source_account_id=job.source_account_id,
-                target_account_id=job.target_account_id,
-                subdir=job.subdir,
-                guard_phase="active",
-                now=now,
-            )
-        elif guard.job_id == job.id:
-            guard.guard_phase = "active"
-            guard.version = int(guard.version or 0) + 1
-            guard.updated_at = now
-        else:
-            raise APIError("MIGRATION_ALREADY_ACTIVE", "当前存在其他活跃迁移作业，无法重入", 409)
-
-        counts = compute_account_migration_item_counts(items)
-        prog = {
-            **(job.progress_json or {}),
-            **counts,
-            "stage": "queued",
-            "colab_consecutive_alloc_failures": 0,
-            "pending_instance_reconcile": [],
-        }
-        prog.pop("pause_reason", None)
-        prog.pop("pause_message", None)
-        job.state = "queued"
-        job.paused_from_state = None
-        job.lease_epoch = int(job.lease_epoch or 0) + 1
-        job.lease_token = None
-        job.lease_until = None
-        job.progress_json = prog
-        job.version = int(job.version or 0) + 1
-        job.updated_at = now
-
-        res = public_migration_job(job)
-        session.add(
-            DriveAccountMigrationCommandRow(
-                id=uuid.uuid4().hex,
-                owner_id=owner_id,
-                idempotency_key=idem,
-                action="retry_failed",
-                request_hash=req_hash,
-                job_id=job.id,
-                state="completed",
-                result_json=res,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        session.flush()
-        return {**res, "replayed": False}
 
 
 def cancel_migration_job(
