@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from app import native_routes
 from app.config import settings
 from app.db import Store
 from app.gpu import native, native_form, native_workflow_prefs, native_workspace
@@ -237,7 +236,9 @@ def test_create_schema_submit_upload_status_view_and_interrupt(tmp_path: Path, m
     async def fake_http_client(_app, *, timeout: float | None = None):
         yield shared_gateway_client
 
-    monkeypatch.setattr(native_routes, "_http_client", fake_http_client)
+    from app import native_route_helpers
+
+    monkeypatch.setattr(native_route_helpers, "_http_client", fake_http_client)
 
     async def fake_backend(_repo, _owner, _lease, _app):
         return "https://live-comfy.example.test", {"X-Test": "1"}
@@ -660,7 +661,9 @@ def test_native_create_submit_batch_sequential_and_partial_failure(tmp_path: Pat
             submitted_payloads.append(json)
             return FakeResp(200, {"prompt_id": f"batch-pid-{call_num + 1}", "number": call_num + 1})
 
-    monkeypatch.setattr(native_routes, "_http_client", lambda _app: FakeClient())
+    from app import native_route_helpers
+
+    monkeypatch.setattr(native_route_helpers, "_http_client", lambda _app: FakeClient())
     client = TestClient(studio_app)
 
     # 1. Validation: empty items -> 422

@@ -85,7 +85,7 @@ def test_upload_video_middleware_allows_128mib_content_length(monkeypatch):
 
 
 def test_submit_native_create_uses_cached_object_info_for_save_video_crf(monkeypatch, tmp_path):
-    from app import native_routes
+    from app import native_route_helpers
     from app.gpu import native, native_workspace
 
     monkeypatch.setattr(settings, "studio_api_token", "audit-token")
@@ -175,7 +175,7 @@ def test_submit_native_create_uses_cached_object_info_for_save_video_crf(monkeyp
         native_workflow_prefs.save_cached_object_info(repo, "owner", cached_oi, drive_account_id="acc-1")
 
         monkeypatch.setattr(
-            native_routes,
+            native_route_helpers,
             "_require_ready_native_lease",
             lambda _repo, _uid: {"id": "lease-1", "owner_id": "owner", "account_id": "acc-1", "drive_account_id": "acc-1", "native_ready": True},
         )
@@ -186,7 +186,7 @@ def test_submit_native_create_uses_cached_object_info_for_save_video_crf(monkeyp
             return "http://comfy.test", {}
 
         monkeypatch.setattr(native, "backend_async", _fake_backend)
-        monkeypatch.setattr(native_routes, "_http_client", lambda _app: _FakeAsyncClient())
+        monkeypatch.setattr(native_route_helpers, "_http_client", lambda _app: _FakeAsyncClient())
         monkeypatch.setattr(
             native_workflow_prefs,
             "resolve_drive_account_id",
@@ -201,7 +201,7 @@ def test_submit_native_create_uses_cached_object_info_for_save_video_crf(monkeyp
         async def _fake_load_api(*a, **kw):
             return (api_graph, "cache", "acc-1", {"title": "H3 I2V", "preset_id": "minimax-h3-i2v"}, None)
 
-        monkeypatch.setattr(native_routes, "_load_executable_api_for_workflow", _fake_load_api)
+        monkeypatch.setattr(native_route_helpers, "_load_executable_api_for_workflow", _fake_load_api)
 
         resp = client.post(
             "/api/gpu/native/create/submit",
@@ -456,7 +456,6 @@ def test_model_library_drive_fast_path_rejects_spoofed_magic_bytes(monkeypatch):
 
 
 def test_create_view_strips_content_length_when_encoded_and_closes_upstream(monkeypatch):
-    from app import native_routes
     from app.gpu import native
 
     monkeypatch.setattr(settings, "studio_api_token", "audit-token")
@@ -494,8 +493,10 @@ def test_create_view_strips_content_length_when_encoded_and_closes_upstream(monk
             return False
 
     with TestClient(app) as client:
+        from app import native_route_helpers
+
         monkeypatch.setattr(
-            native_routes,
+            native_route_helpers,
             "_require_ready_native_lease",
             lambda _repo, _uid: {"id": "lease-1", "owner_id": "owner", "native_ready": True},
         )
@@ -504,7 +505,7 @@ def test_create_view_strips_content_length_when_encoded_and_closes_upstream(monk
             return "http://comfy.test", {}
 
         monkeypatch.setattr(native, "backend_async", _fake_backend)
-        monkeypatch.setattr(native_routes, "_http_client", lambda _app: _FakeCM())
+        monkeypatch.setattr(native_route_helpers, "_http_client", lambda _app: _FakeCM())
 
         r = client.get(
             "/api/gpu/native/create/view",
@@ -520,7 +521,6 @@ def test_create_view_strips_content_length_when_encoded_and_closes_upstream(monk
 
 
 def test_create_routes_map_upstream_errors_to_502_and_isolate_malformed_history(monkeypatch):
-    from app import native_routes
     from app.gpu import native
 
     monkeypatch.setattr(settings, "studio_api_token", "audit-token")
@@ -557,8 +557,10 @@ def test_create_routes_map_upstream_errors_to_502_and_isolate_malformed_history(
             raise AssertionError(url)
 
     with TestClient(app) as client:
+        from app import native_route_helpers
+
         monkeypatch.setattr(
-            native_routes,
+            native_route_helpers,
             "_require_ready_native_lease",
             lambda _repo, _uid: {"id": "lease-1", "owner_id": "owner", "native_ready": True},
         )
@@ -575,7 +577,7 @@ def test_create_routes_map_upstream_errors_to_502_and_isolate_malformed_history(
             return "http://comfy.test", {}
 
         monkeypatch.setattr(native, "backend_async", _fake_backend)
-        monkeypatch.setattr(native_routes, "_http_client", lambda _app: _BrokenClient())
+        monkeypatch.setattr(native_route_helpers, "_http_client", lambda _app: _BrokenClient())
 
         r_int = client.post("/api/gpu/native/create/interrupt", headers={"Authorization": "Bearer audit-token"})
         assert r_int.status_code == 502

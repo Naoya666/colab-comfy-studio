@@ -570,7 +570,6 @@ def test_h3_keyframes_continue_ref2v_seedvr2_video_and_save_video_crf():
 
 
 def test_upload_native_create_video_route(monkeypatch, tmp_path):
-    from app import native_routes
     from app.gpu import native
 
     app, _repo, headers = _setup(tmp_path, monkeypatch)
@@ -596,11 +595,13 @@ def test_upload_native_create_video_route(monkeypatch, tmp_path):
     async def fake_backend_async(repo, owner_id, lease, app_obj):
         return "http://127.0.0.1:8188", {}
 
-    monkeypatch.setattr(native_routes, "_require_ready_native_lease", lambda repo, uid: {"id": "lease-1"})
+    from app import native_route_helpers
+
+    monkeypatch.setattr(native_route_helpers, "_require_ready_native_lease", lambda repo, uid: {"id": "lease-1"})
     monkeypatch.setattr(native, "begin_write", lambda *a, **kw: None)
     monkeypatch.setattr(native, "update_write", lambda *a, **kw: None)
     monkeypatch.setattr(native, "backend_async", fake_backend_async)
-    monkeypatch.setattr(native_routes, "_http_client", lambda app_obj, **kw: FakeClient())
+    monkeypatch.setattr(native_route_helpers, "_http_client", lambda app_obj, **kw: FakeClient())
 
     mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
     with TestClient(app) as client:
