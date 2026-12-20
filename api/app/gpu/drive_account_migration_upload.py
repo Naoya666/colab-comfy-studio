@@ -239,12 +239,13 @@ def _stream_download_to_path(
                 if resp.status_code == 401 and not recovered:
                     recovered = True
                     token = storage._access_token(failed_token=token)
-                    headers["Authorization"] = f"Bearer {token}"
-                    continue
+                    if try_idx + 1 < max_tries:
+                        headers["Authorization"] = f"Bearer {token}"
+                        continue
                 if resp.status_code in {401, 403}:
                     raise _PauseAccountJobSignal(
                         "DRIVE_ACCOUNT_REAUTH_REQUIRED",
-                        f"远端流式回读凭据已失效或权限不足（HTTP {resp.status_code}）",
+                        f"源账号凭据已失效或权限不足（HTTP {resp.status_code}）",
                         target_state="paused",
                     )
                 if resp.status_code in {429, 500, 502, 503, 504} and try_idx + 1 < max_tries:
@@ -311,8 +312,9 @@ def _stream_readback_hash(
                 if resp.status_code == 401 and not recovered:
                     recovered = True
                     token = storage._access_token(failed_token=token)
-                    headers["Authorization"] = f"Bearer {token}"
-                    continue
+                    if try_idx + 1 < max_tries:
+                        headers["Authorization"] = f"Bearer {token}"
+                        continue
                 if resp.status_code in {401, 403}:
                     raise _PauseAccountJobSignal(
                         "DRIVE_ACCOUNT_REAUTH_REQUIRED",
