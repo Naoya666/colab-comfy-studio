@@ -6,18 +6,18 @@ import type { GpuStatusActionTarget } from './lib/gpu-status-summary';
 import type { JobClearRequest } from './pages/JobsPage';
 import type { LlmGeneration } from './lib/llm-api';
 import { useGalleryState, type NativePageMeta, type PendingNativePageTurn } from './hooks/useGalleryState';
+import { useJobDetailPoll } from './hooks/useJobDetailPoll';
+import { useMonitorOverview } from './hooks/useMonitorOverview';
 import {
   Activity, Flame, Sparkles, Image as ImageIcon, Settings as SettingsIcon,
   Triangle, Boxes, Workflow, Layers,
 } from 'lucide-react';
 import {
   apiFetch, apiMessage, cancelGpuJob, clearGpuJobHistory,
-  getGpuComputeSpecs, getGpuJob, getGpuOverview, getGpuSettings, getGpuUsageOverview,
-  getRecoveryStatus, isLoggedIn, listAllActiveGpuInstances, listAllActiveGpuJobs,
+  getGpuComputeSpecs, getGpuSettings, isLoggedIn,
   logout, logoutSession, restoreSession, stopGpuCompute,
   type ComputeSpec, type GpuInstanceSummary, type GpuJob, type GpuJobSummary,
-  type GpuOverview, type GpuSettings, type GpuUsageOverview,
-  type NativeOutputAsset, type Provider, type RecoveryPlan,
+  type GpuSettings, type NativeOutputAsset, type Provider,
 } from './lib/gpu-api';
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import type { ReverseLaunchSource } from './components/ImageReverseModal';
@@ -43,7 +43,6 @@ import {
 import type { WorkspaceWorkflowItem } from './lib/native-workspace';
 import { useDesktopLayout } from './lib/desktop-layout';
 import { useBodyScrollLock } from './lib/modal-scroll-lock';
-import { useSmartPoll } from './lib/smart-poll';
 import {
   formatHashRoute,
   parseHashRoute,
@@ -63,13 +62,8 @@ import type { FizgigMountedLoraRef } from './lib/train-api';
 import { inferTrainArchFromModel } from './lib/train-studio-helpers';
 import { listDriveStorageAccounts, type DriveQuotaAlert } from './lib/drive-storage';
 import {
-  instanceIdOf, keyId, record, uniqueBy,
+  instanceIdOf, keyId, uniqueBy,
 } from './lib/create-runtime-prefs';
-import {
-  isActiveInstanceSummary,
-  isActiveJobSummary,
-  mergeActiveWithRecent,
-} from './lib/history-pagination';
 import styles from './gpu.module.css';
 
 const NativeCreatePage = lazy(() => import('./pages/NativeCreatePage').then((m) => ({ default: m.NativeCreatePage })));
@@ -99,7 +93,6 @@ const tabIcons: Record<MainTab, typeof Sparkles> = {
   设置: SettingsIcon,
 };
 const mobileLabels: Partial<Record<MainTab, string>> = { '原生 ComfyUI': '原生' };
-const terminalStates = new Set(['completed', 'succeeded', 'failed', 'failed_final', 'cancelled', 'cancelled_local', 'blocked']);
 
 export default function App() {
   const desktop = useDesktopLayout();
@@ -166,37 +159,18 @@ export default function App() {
   const closeGpuStatus = useCallback(() => setShowGpuStatus(false), []);
   const lastStatusRefreshRef = useRef(0);
 
-  const [overview, setOverview] = useState<GpuOverview | null>(null);
-  const [jobs, setJobs] = useState<GpuJobSummary[]>([]);
   const [reverseReview, setReverseReview] = useState<GpuJob | null>(null);
   const [reverseLaunch, setReverseLaunch] = useState<ReverseLaunchSource | null>(null);
   const [mossLayoutLaunch, setMossLayoutLaunch] = useState<MossLayoutLaunchRequest | null>(null);
   const [llmApplyLaunch, setLlmApplyLaunch] = useState<LlmApplyToCreateRequest | null>(null);
 
-  const [accounts, setAccounts] = useState<GpuAccount[]>([]);
-  const [accountsLoaded, setAccountsLoaded] = useState(false);
-  const [instances, setInstances] = useState<GpuInstanceSummary[]>([]);
-  const [recoveryPlans, setRecoveryPlans] = useState<RecoveryPlan[]>([]);
   const resourceRefresh = useRef<(() => void) | null>(null);
   const [settings, setSettings] = useState<GpuSettings | null>(null);
-  const [usage, setUsage] = useState<GpuUsageOverview | null>(null);
-  const usageSequence = useRef(0);
-  const appliedUsageSequenceRef = useRef(0);
-  const refreshUsage = useCallback(async (signal?: AbortSignal) => {
-    const sequence = ++usageSequence.current;
-    const value = await getGpuUsageOverview(signal);
-    if (!signal?.aborted && sequence >= appliedUsageSequenceRef.current) {
-      appliedUsageSequenceRef.current = sequence;
-      setUsage(value);
-    }
-  }, []);
   const [specs, setSpecs] = useState<ComputeSpec[]>([]);
   const [specsNote, setSpecsNote] = useState('');
   const [error, setError] = useState('');
-  const [jobError, setJobError] = useState('');
   const [loading, setLoading] = useState('');
   const [confirm, setConfirm] = useState<'stop' | null>(null);
-  const [detail, setDetail] = useState<GpuJob | null>(null);
   const [detailId, setDetailId] = useState(initialRoute.jobId);
   const [inspectedInstanceId, setInspectedInstanceId] = useState(initialRoute.instanceId || '');
   const [llmDetail, setLlmDetail] = useState<LlmGeneration | null>(null);
@@ -204,28 +178,47 @@ export default function App() {
   const [pendingGalleryAssetId, setPendingGalleryAssetId] = useState(initialRoute.assetId);
   const [galleryPage, setGalleryPage] = useState(initialRoute.galleryPage);
   const [pendingNativePageTurn, setPendingNativePageTurn] = useState<PendingNativePageTurn | null>(null);
-  const [detailError, setDetailError] = useState('');
-  const [detailRefresh, setDetailRefresh] = useState(0);
-  const [historyRefreshSeq, setHistoryRefreshSeq] = useState(0);
   const [loginRefresh, setLoginRefresh] = useState(0);
-  const [refreshingJobs, setRefreshingJobs] = useState(false);
   const instanceRetentionKeys = useRef<Record<string, string>>({});
-  const overviewSequenceRef = useRef(0);
-  const appliedOverviewSequenceRef = useRef(0);
-  const detailSequenceRef = useRef(0);
-  const resourceSequenceRef = useRef(0);
-  const appliedResourceSequenceRef = useRef(0);
+
+  const {
+    jobs,
+    setJobs,
+    instances,
+    setInstances,
+    accounts,
+    setAccounts,
+    accountsLoaded,
+    recoveryPlans,
+    usage,
+    jobError,
+    setJobError,
+    refreshingJobs,
+    historyRefreshSeq,
+    activeJobsCount,
+    hasAnyActiveJob,
+    activeInstancesCount,
+    onlineNativeReady,
+    refreshUsage,
+    refreshOverview,
+    refreshResources,
+    refreshJobs,
+    refreshAllMonitorState,
+  } = useMonitorOverview({ loggedIn, tab, computeSubTab });
+
+  const {
+    inspectedJob,
+    detailError,
+    setDetailError,
+    triggerDetailRefresh,
+  } = useJobDetailPoll({
+    detailId,
+    loggedIn,
+    active: tab === '监控' && computeSubTab === 'tasks',
+  });
 
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const activeProvider: Provider = realEnabled ? 'colab' : 'mock';
-
-  // Server-aggregated counts & readiness flags drive polling cadence and badges (never infer from 20-item summaries).
-  const activeJobsCount = overview ? overview.active_jobs_count : 0;
-  const hasAnyActiveJob = overview ? overview.has_active_jobs : false;
-  const activeInstancesCount = overview ? overview.active_instances_count : 0;
-  const hasActiveInstances = overview ? overview.has_active_instances : false;
-  const onlineNativeReady = overview ? overview.native_ready : false;
-  const hasActiveRecoveryPlans = recoveryPlans.length > 0;
 
   const openReverseWithFile = useCallback((file: File, label?: string) => {
     setReverseReview(null);
@@ -410,7 +403,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!loggedIn) return;
+    if (!loggedIn) {
+      setSettings(null);
+      setSpecs([]);
+      setSpecsNote('');
+      return;
+    }
     let alive = true;
     getGpuSettings()
       .then((value) => {
@@ -420,109 +418,10 @@ export default function App() {
     return () => { alive = false; };
   }, [loggedIn, loginRefresh]);
 
-  const refreshOverview = useCallback(async (signal?: AbortSignal, options?: { bumpHistory?: boolean }) => {
-    const seq = ++overviewSequenceRef.current;
-    if (!signal) setRefreshingJobs(true);
-    try {
-      const nextOverview = await getGpuOverview(20, signal);
-      if (signal?.aborted || seq < appliedOverviewSequenceRef.current) return;
-
-      const recentJobs = nextOverview.recent_jobs || [];
-      const recentInstances = nextOverview.recent_instances || [];
-      const recentActiveJobsCount = recentJobs.filter(isActiveJobSummary).length;
-      const recentActiveInstancesCount = recentInstances.filter(isActiveInstanceSummary).length;
-
-      const [overflowActiveJobs, overflowActiveInstances] = await Promise.all([
-        nextOverview.active_jobs_total > recentActiveJobsCount
-          ? listAllActiveGpuJobs(signal).catch(() => null)
-          : Promise.resolve(null),
-        nextOverview.active_instances_count > recentActiveInstancesCount
-          ? listAllActiveGpuInstances(signal).catch(() => null)
-          : Promise.resolve(null),
-      ]);
-      if (signal?.aborted || seq < appliedOverviewSequenceRef.current) return;
-
-      appliedOverviewSequenceRef.current = seq;
-      setOverview(nextOverview);
-      setJobs(
-        overflowActiveJobs
-          ? mergeActiveWithRecent(overflowActiveJobs, recentJobs, (item) => item.id)
-          : uniqueBy(recentJobs, (item) => item.id),
-      );
-      setInstances(
-        overflowActiveInstances
-          ? mergeActiveWithRecent(overflowActiveInstances, recentInstances, (item) => instanceIdOf(item))
-          : uniqueBy(recentInstances, (item) => instanceIdOf(item)),
-      );
-      setJobError('');
-      if (options?.bumpHistory) {
-        setHistoryRefreshSeq((value) => value + 1);
-      }
-    } catch (cause) {
-      if (!signal?.aborted && seq >= appliedOverviewSequenceRef.current) {
-        setJobError(apiMessage(cause));
-      }
-    } finally {
-      if (!signal) setRefreshingJobs(false);
-    }
-  }, []);
-
-  const refreshResources = useCallback(async (signal?: AbortSignal) => {
-    const seq = ++resourceSequenceRef.current;
-    try {
-      const [accountResult, recoveryResult] = await Promise.all([
-        apiFetch<unknown>('/api/gpu/accounts', { signal }),
-        getRecoveryStatus(signal).catch(() => null),
-      ]);
-      if (signal?.aborted || seq < appliedResourceSequenceRef.current) return;
-      appliedResourceSequenceRef.current = seq;
-      const nextAccounts = (Array.isArray(accountResult) ? accountResult : record(accountResult) && Array.isArray(accountResult.data) ? accountResult.data : []) as GpuAccount[];
-      setAccounts(uniqueBy(nextAccounts, (account) => account.account_id));
-      setAccountsLoaded(true);
-      if (recoveryResult && Array.isArray(recoveryResult.active_plans)) {
-        setRecoveryPlans(recoveryResult.active_plans);
-      }
-    } catch {
-      /* retry on next poll */
-    }
-  }, []);
-
-  const refreshAllMonitorState = useCallback((options?: { bumpHistory?: boolean }) => {
-    void refreshResources();
-    void refreshOverview(undefined, options);
-  }, [refreshOverview, refreshResources]);
-
   useEffect(() => {
     resourceRefresh.current = () => refreshAllMonitorState({ bumpHistory: true });
     return () => { resourceRefresh.current = null; };
   }, [refreshAllMonitorState]);
-
-  useSmartPoll(async (signal) => {
-    try { await refreshUsage(signal); } catch { /* Retry on the next refresh. */ }
-  }, {
-    enabled: loggedIn,
-    active: tab === '监控' || tab === '设置' || tab === '原生 ComfyUI' || hasActiveInstances,
-    activeMs: 10000,
-    idleMs: 25000,
-  });
-
-  useSmartPoll(refreshResources, {
-    enabled: loggedIn,
-    active: hasActiveInstances || hasAnyActiveJob || hasActiveRecoveryPlans || tab === '监控',
-    activeMs: 5000,
-    idleMs: 25000,
-  });
-
-  const refreshJobs = useCallback(async (signal?: AbortSignal) => {
-    await refreshOverview(signal, signal ? undefined : { bumpHistory: true });
-  }, [refreshOverview]);
-
-  useSmartPoll(refreshOverview, {
-    enabled: loggedIn,
-    active: hasAnyActiveJob || hasActiveInstances || hasActiveRecoveryPlans || (tab === '监控' && (computeSubTab === 'tasks' || computeSubTab === 'instances')),
-    activeMs: 4000,
-    idleMs: 20000,
-  });
 
   useEffect(() => {
     if (tab !== '监控' || computeSubTab !== 'tasks') {
@@ -533,59 +432,6 @@ export default function App() {
       setInspectedInstanceId('');
     }
   }, [tab, computeSubTab]);
-
-  const fetchDetailJob = useCallback(async (targetId: string, signal?: AbortSignal) => {
-    const seq = ++detailSequenceRef.current;
-    try {
-      const job = await getGpuJob(targetId, signal);
-      if (!signal?.aborted && seq === detailSequenceRef.current && job.id === targetId) {
-        setDetail(job);
-        setDetailError('');
-      }
-    } catch (cause) {
-      if (!signal?.aborted && seq === detailSequenceRef.current) {
-        setDetailError(apiMessage(cause));
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!detailId || !loggedIn) {
-      detailSequenceRef.current += 1;
-      setDetail(null);
-      setDetailError('');
-      return;
-    }
-    const controller = new AbortController();
-    setDetailError('');
-    void fetchDetailJob(detailId, controller.signal);
-    return () => {
-      controller.abort();
-    };
-  }, [detailId, detailRefresh, loggedIn, fetchDetailJob]);
-
-  const detailIsNonTerminal = Boolean(
-    detailId
-    && loggedIn
-    && tab === '监控'
-    && computeSubTab === 'tasks'
-    && detail?.id === detailId
-    && !terminalStates.has(String(detail.state || '').toLowerCase()),
-  );
-
-  useSmartPoll(
-    useCallback(async (signal) => {
-      if (!detailId) return;
-      await fetchDetailJob(detailId, signal);
-    }, [detailId, fetchDetailJob]),
-    {
-      enabled: detailIsNonTerminal,
-      active: detailIsNonTerminal,
-      activeMs: 4000,
-      idleMs: 12000,
-      immediate: false,
-    },
-  );
 
   async function action(name: string, fn: () => Promise<void>) {
     setError('');
@@ -761,12 +607,10 @@ export default function App() {
     );
   }
 
-  const inspectedJob = detail?.id === detailId ? detail : null;
-
   function inspectJob(id: string) {
     setLlmDetail(null);
     setDetailError('');
-    if (id === detailId && tab === '监控' && computeSubTab === 'tasks') setDetailRefresh((value) => value + 1);
+    if (id === detailId && tab === '监控' && computeSubTab === 'tasks') triggerDetailRefresh();
     setDetailId(id);
   }
 
@@ -1284,7 +1128,7 @@ export default function App() {
               }}
               onLocalStorageMutated={() => {
                 void refreshJobs();
-                if (detailId) setDetailRefresh((value) => value + 1);
+                if (detailId) triggerDetailRefresh();
               }}
               onAccountsChange={(nextAccounts) => {
                 setAccounts(nextAccounts);

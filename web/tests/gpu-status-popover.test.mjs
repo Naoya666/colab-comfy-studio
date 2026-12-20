@@ -389,10 +389,12 @@ test('GpuStatusPopover component and CSS enforce click-only trigger, portal laye
   assert.match(css, /\.dot\.mobileCornerDot\s*\{\s*display:\s*none;/);
   assert.match(css, /@media\s*\(max-width:\s*519px\)[\s\S]*\.dot\.triggerInlineDot\s*\{\s*display:\s*none;/);
 
-  // App integrates popover, Escape close, active-job polling, and recovery status.
+  // App integrates popover, Escape close, active-job polling, and recovery status via useMonitorOverview.
+  const overviewHook = readSrc('src/hooks/useMonitorOverview.ts');
   assert.match(app, /<GpuStatusPopover/);
   assert.match(app, /recoveryPlans=\{recoveryPlans\}/);
-  assert.match(app, /getRecoveryStatus/);
+  assert.match(app, /useMonitorOverview\(/);
+  assert.match(overviewHook, /getRecoveryStatus/);
   assert.match(app, /actionTarget\.kind === 'models'/);
   assert.match(app, /else if \(state\.showGpuStatus\) setShowGpuStatus\(false\)/);
   assert.match(app, /hasAnyActiveJob/);

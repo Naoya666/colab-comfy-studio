@@ -140,32 +140,41 @@ test('route-state supports deep links to non-first-page job and instance details
 
 test('App switches periodic polling to overview endpoints, uses server counts, and independently polls non-terminal detail', () => {
   const app = read('src/App.tsx');
+  const overviewHook = read('src/hooks/useMonitorOverview.ts');
+  const detailHook = read('src/hooks/useJobDetailPoll.ts');
 
-  // Overview polling replaces full-list polling in App.tsx
-  assert.match(app, /getGpuOverview\(/);
-  assert.match(app, /getGpuUsageOverview\(/);
+  // App delegates overview polling and detail polling to dedicated hooks and never uses full-list polling
+  assert.match(app, /useMonitorOverview\(/);
+  assert.match(app, /useJobDetailPoll\(/);
   assert.doesNotMatch(app, /\bgetGpuJobs\b/);
   assert.doesNotMatch(app, /\blistGpuInstances\b/);
   assert.doesNotMatch(app, /\bgetGpuUsage\b/);
 
+  // Overview polling replaces full-list polling in useMonitorOverview
+  assert.match(overviewHook, /getGpuOverview\(/);
+  assert.match(overviewHook, /getGpuUsageOverview\(/);
+  assert.doesNotMatch(overviewHook, /\bgetGpuJobs\b/);
+  assert.doesNotMatch(overviewHook, /\blistGpuInstances\b/);
+  assert.doesNotMatch(overviewHook, /\bgetGpuUsage\b/);
+
   // Server-aggregated counts & flags drive badges, native readiness, and polling cadence
-  assert.match(app, /const activeJobsCount = overview \? overview\.active_jobs_count : 0/);
-  assert.match(app, /const hasAnyActiveJob = overview \? overview\.has_active_jobs : false/);
-  assert.match(app, /const activeInstancesCount = overview \? overview\.active_instances_count : 0/);
-  assert.match(app, /const hasActiveInstances = overview \? overview\.has_active_instances : false/);
-  assert.match(app, /const onlineNativeReady = overview \? overview\.native_ready : false/);
+  assert.match(overviewHook, /const activeJobsCount = overview \? overview\.active_jobs_count : 0/);
+  assert.match(overviewHook, /const hasAnyActiveJob = overview \? overview\.has_active_jobs : false/);
+  assert.match(overviewHook, /const activeInstancesCount = overview \? overview\.active_instances_count : 0/);
+  assert.match(overviewHook, /const hasActiveInstances = overview \? overview\.has_active_instances : false/);
+  assert.match(overviewHook, /const onlineNativeReady = overview \? overview\.native_ready : false/);
 
   // >20 active items overflow paginates via active_only history endpoints
-  assert.match(app, /listAllActiveGpuJobs\(/);
-  assert.match(app, /listAllActiveGpuInstances\(/);
+  assert.match(overviewHook, /listAllActiveGpuJobs\(/);
+  assert.match(overviewHook, /listAllActiveGpuInstances\(/);
 
   // Direct job detail fetch + independent non-terminal polling that stops on terminal/close
-  assert.match(app, /getGpuJob\(targetId, signal\)/);
-  assert.match(app, /const detailIsNonTerminal = Boolean\(/);
-  assert.match(app, /enabled:\s*detailIsNonTerminal/);
-  assert.match(app, /detailSequenceRef/);
-  assert.match(app, /overviewSequenceRef/);
-  assert.match(app, /appliedOverviewSequenceRef/);
+  assert.match(detailHook, /getGpuJob\(targetId, signal\)/);
+  assert.match(detailHook, /const detailIsNonTerminal = Boolean\(/);
+  assert.match(detailHook, /enabled:\s*detailIsNonTerminal/);
+  assert.match(detailHook, /detailSequenceRef/);
+  assert.match(overviewHook, /overviewSequenceRef/);
+  assert.match(overviewHook, /appliedOverviewSequenceRef/);
 });
 
 test('JobsPage, InstanceCenter, ComputePage, and NativeComfyPage enforce pagination, on-demand billing, and Drive sync preservation', () => {

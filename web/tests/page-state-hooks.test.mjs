@@ -25,9 +25,11 @@ const compiled = buildSync({
   stdin: {
     contents: `
       export { useSmartPoll } from './src/lib/smart-poll';
+      export { useMonitorOverview } from './src/hooks/useMonitorOverview';
+      export { useJobDetailPoll } from './src/hooks/useJobDetailPoll';
       export { InstanceCenter } from './src/components/InstanceCenter';
       export { TasksPanel } from './src/pages/JobsPage';
-      export { resetLegacyOverviewFallback } from './src/lib/gpu-api';
+      export { logout, resetLegacyOverviewFallback, getLegacyOverviewFallbackState } from './src/lib/gpu-api';
     `,
     resolveDir: webRoot,
     sourcefile: 'r2b-baseline-entry.ts',
@@ -56,7 +58,16 @@ new Function('require', 'module', 'exports', compiled.outputFiles[0].text)(
   mod,
   mod.exports,
 );
-const { useSmartPoll, InstanceCenter, TasksPanel, resetLegacyOverviewFallback } = mod.exports;
+const {
+  useSmartPoll,
+  useMonitorOverview,
+  useJobDetailPoll,
+  InstanceCenter,
+  TasksPanel,
+  logout,
+  resetLegacyOverviewFallback,
+  getLegacyOverviewFallbackState,
+} = mod.exports;
 
 function createDeferred() {
   let resolve;
@@ -351,4 +362,289 @@ test('TasksPanel cursor pagination aborts superseded filter requests, discards s
   assert.equal(jobReqs().at(-1).url, '/api/gpu/history/jobs?limit=20&cursor=j2&state=completed%2Csucceeded&system=exclude');
   assert.ok(document.body.textContent.includes('wf/completed-first'));
   assert.ok(document.body.textContent.includes('wf/second-page'));
+});
+
+test('useMonitorOverview supports legacy 404 fallback, >20 active overflow, session-switch isolation, and fast tab switches without duplicate polling', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  resetLegacyOverviewFallback();
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  let latest;
+
+  // Session A: slow manual overview + usage + resources responses that resolve AFTER Session B logs in
+  const staleManualOverviewA = createDeferred();
+  const staleManualUsageA = createDeferred();
+  const staleManualAccountsA = createDeferred();
+  let mode = 'sessionA_initial';
+
+  globalThis.fetch = (url, init) => {
+    const u = String(url);
+    requests.push({ url: u, signal: init?.signal });
+    if (mode === 'sessionA_stale_manual') {
+      if (u === '/api/gpu/overview') return staleManualOverviewA.promise;
+      if (u === '/api/gpu/overview/usage') return staleManualUsageA.promise;
+      if (u === '/api/gpu/accounts') return staleManualAccountsA.promise;
+      if (u === '/api/gpu/recovery/status') return Promise.resolve(Response.json({ data: { active_plans: [] } }));
+    }
+    if (mode === 'sessionA_initial') {
+      if (u === '/api/gpu/overview') {
+        return Promise.resolve(Response.json({
+          data: {
+            active_jobs_total: 2,
+            active_jobs_count: 2,
+            has_active_jobs: true,
+            active_instances_count: 1,
+            has_active_instances: true,
+            native_ready: true,
+            recent_jobs: [{ id: 'a-job-1', state: 'running', workflow_key: 'wf/a1' }],
+            recent_instances: [{ id: 'a-inst-1', instance_id: 'a-inst-1', state: 'ready', instance_pool: 'native' }],
+            recent_limit: 20,
+            updated_at: '2026-12-20T01:00:00Z',
+          },
+        }));
+      }
+      if (u === '/api/gpu/history/jobs?limit=100&active_only=true') {
+        return Promise.resolve(Response.json({
+          data: {
+            items: [
+              { id: 'a-job-1', state: 'running', workflow_key: 'wf/a1' },
+              { id: 'a-job-overflow-2', state: 'queued', workflow_key: 'wf/a2' },
+            ],
+            next_cursor: null,
+          },
+        }));
+      }
+      if (u === '/api/gpu/overview/usage') {
+        return Promise.resolve(Response.json({ data: { today_actual_cu: 9.5, active_runtimes: 1, accounts: [] } }));
+      }
+      if (u === '/api/gpu/accounts') {
+        return Promise.resolve(Response.json({ data: [{ account_id: 'acct-a', alias: 'Account A' }] }));
+      }
+      if (u === '/api/gpu/recovery/status') {
+        return Promise.resolve(Response.json({ data: { active_plans: [{ plan_id: 'plan-a', state: 'scheduled' }] } }));
+      }
+    }
+    if (mode === 'sessionB_legacy') {
+      if (u === '/api/gpu/overview') return Promise.resolve(Response.json({ error: { message: 'Not Found' } }, { status: 404 }));
+      if (u === '/api/gpu/overview/usage') return Promise.resolve(Response.json({ error: { message: 'Not Found' } }, { status: 404 }));
+      if (u === '/api/gpu/jobs') {
+        return Promise.resolve(Response.json({
+          data: [{ id: 'b-job-1', state: 'completed', workflow_key: 'wf/b1', created_at: '2026-12-20T05:00:00Z', updated_at: '2026-12-20T05:00:00Z' }],
+        }));
+      }
+      if (u === '/api/gpu/instances') {
+        return Promise.resolve(Response.json({
+          data: [{ id: 'b-inst-1', instance_id: 'b-inst-1', state: 'deleted', runtime_deleted: true, created_at: '2026-12-20T04:00:00Z' }],
+        }));
+      }
+      if (u === '/api/gpu/usage') {
+        return Promise.resolve(Response.json({ data: { today_actual_cu: 1.25, active_runtimes: 0, accounts: [] } }));
+      }
+      if (u === '/api/gpu/accounts') {
+        return Promise.resolve(Response.json({ data: [{ account_id: 'acct-b', alias: 'Account B' }] }));
+      }
+      if (u === '/api/gpu/recovery/status') {
+        return Promise.resolve(Response.json({ data: { active_plans: [] } }));
+      }
+    }
+    return Promise.resolve(Response.json({ data: {} }));
+  };
+
+  function Harness(props) {
+    latest = useMonitorOverview(props);
+    return null;
+  }
+
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => {
+    staleManualOverviewA.resolve(Response.json({ data: { recent_jobs: [], recent_instances: [] } }));
+    staleManualUsageA.resolve(Response.json({ data: {} }));
+    staleManualAccountsA.resolve(Response.json({ data: [] }));
+    await act(async () => root.unmount());
+    globalThis.fetch = originalFetch;
+  });
+
+  // 1. Session A mounts -> loads overview + overflow active job + usage + accounts + recovery
+  await act(async () => {
+    root.render(createElement(Harness, { loggedIn: true, tab: '创作', computeSubTab: 'instances' }));
+  });
+  assert.equal(latest.activeJobsCount, 2);
+  assert.equal(latest.onlineNativeReady, true);
+  assert.deepEqual(latest.jobs.map((j) => j.id), ['a-job-1', 'a-job-overflow-2']);
+  assert.equal(latest.usage?.today_actual_cu, 9.5);
+  assert.deepEqual(latest.accounts.map((a) => a.account_id), ['acct-a']);
+  assert.equal(latest.recoveryPlans.length, 1);
+
+  // 2. Start slow manual refreshes under Session A, then log out
+  mode = 'sessionA_stale_manual';
+  const reqCountBeforeManual = requests.length;
+  let manualPromises;
+  await act(async () => {
+    manualPromises = [
+      latest.refreshOverview(),
+      latest.refreshUsage().catch(() => {}),
+      latest.refreshResources(),
+    ];
+  });
+  const manualPendingSignals = requests
+    .slice(reqCountBeforeManual)
+    .filter((r) => r.url !== '/api/gpu/recovery/status')
+    .map((r) => r.signal);
+  assert.equal(manualPendingSignals.length, 3);
+
+  // Logout: clears all state immediately and aborts in-flight manual requests
+  logout();
+  await act(async () => {
+    root.render(createElement(Harness, { loggedIn: false, tab: '创作', computeSubTab: 'instances' }));
+  });
+  assert.equal(latest.overview, null);
+  assert.deepEqual(latest.jobs, []);
+  assert.deepEqual(latest.instances, []);
+  assert.deepEqual(latest.accounts, []);
+  assert.equal(latest.accountsLoaded, false);
+  assert.deepEqual(latest.recoveryPlans, []);
+  assert.equal(latest.usage, null);
+  for (const sig of manualPendingSignals) {
+    assert.equal(sig.aborted, true, 'logout must abort in-flight manual monitor requests');
+  }
+
+  // 3. Session B logs in against a legacy backend (404 on /overview and /overview/usage -> falls back cleanly)
+  mode = 'sessionB_legacy';
+  await act(async () => {
+    root.render(createElement(Harness, { loggedIn: true, tab: '创作', computeSubTab: 'instances' }));
+  });
+  assert.equal(getLegacyOverviewFallbackState().overview, true);
+  assert.equal(getLegacyOverviewFallbackState().usageOverview, true);
+  assert.deepEqual(latest.jobs.map((j) => j.id), ['b-job-1']);
+  assert.equal(latest.usage?.today_actual_cu, 1.25);
+  assert.deepEqual(latest.accounts.map((a) => a.account_id), ['acct-b']);
+
+  // 4. Late responses from Session A resolve now -> MUST NOT overwrite Session B!
+  await act(async () => {
+    staleManualOverviewA.resolve(Response.json({
+      data: {
+        active_jobs_total: 9,
+        active_jobs_count: 9,
+        has_active_jobs: true,
+        active_instances_count: 1,
+        has_active_instances: true,
+        native_ready: true,
+        recent_jobs: [{ id: 'a-stale-job', state: 'running' }],
+        recent_instances: [{ id: 'a-stale-inst', instance_id: 'a-stale-inst', state: 'ready' }],
+        recent_limit: 20,
+        updated_at: '2026-12-20T02:00:00Z',
+      },
+    }));
+    staleManualUsageA.resolve(Response.json({ data: { today_actual_cu: 999, active_runtimes: 5, accounts: [] } }));
+    staleManualAccountsA.resolve(Response.json({ data: [{ account_id: 'acct-a-stale', alias: 'Stale A' }] }));
+    await Promise.all(manualPromises);
+  });
+  assert.deepEqual(latest.jobs.map((j) => j.id), ['b-job-1']);
+  assert.equal(latest.usage?.today_actual_cu, 1.25);
+  assert.deepEqual(latest.accounts.map((a) => a.account_id), ['acct-b']);
+
+  // 5. Fast tab switching (创作 -> 监控/tasks -> 作品 -> 监控/tasks): no duplicate overview timers
+  await act(async () => root.render(createElement(Harness, { loggedIn: true, tab: '监控', computeSubTab: 'tasks' })));
+  await act(async () => root.render(createElement(Harness, { loggedIn: true, tab: '作品', computeSubTab: 'tasks' })));
+  await act(async () => root.render(createElement(Harness, { loggedIn: true, tab: '监控', computeSubTab: 'tasks' })));
+  const jobCallsBeforeTick = requests.filter((r) => r.url === '/api/gpu/jobs').length;
+  await act(async () => {
+    t.mock.timers.tick(4000);
+  });
+  const jobCallsAfterTick = requests.filter((r) => r.url === '/api/gpu/jobs').length;
+  assert.equal(jobCallsAfterTick - jobCallsBeforeTick, 1, 'rapid tab switches must leave exactly one active overview timer');
+});
+
+test('useJobDetailPoll polls only non-terminal jobs, stops on terminal transition, aborts on switch, and discards stale responses', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  let latest;
+  let job1Fetches = 0;
+  const slowJob1 = createDeferred();
+
+  globalThis.fetch = (url, init) => {
+    const u = String(url);
+    requests.push({ url: u, signal: init?.signal });
+    if (u === '/api/gpu/jobs/job-running') {
+      job1Fetches += 1;
+      if (job1Fetches === 1) {
+        return Promise.resolve(Response.json({ data: { id: 'job-running', state: 'running', progress: 0.4 } }));
+      }
+      if (job1Fetches === 2) {
+        return Promise.resolve(Response.json({ data: { id: 'job-running', state: 'completed', progress: 1 } }));
+      }
+      return slowJob1.promise;
+    }
+    if (u === '/api/gpu/jobs/job-slow') {
+      return slowJob1.promise;
+    }
+    if (u === '/api/gpu/jobs/job-fast') {
+      return Promise.resolve(Response.json({ data: { id: 'job-fast', state: 'failed', error_message: 'oom' } }));
+    }
+    return Promise.resolve(Response.json({ data: { id: 'unknown', state: 'completed' } }));
+  };
+
+  function Harness(props) {
+    latest = useJobDetailPoll(props);
+    return null;
+  }
+
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => {
+    slowJob1.resolve(Response.json({ data: { id: 'job-slow', state: 'running' } }));
+    await act(async () => root.unmount());
+    globalThis.fetch = originalFetch;
+  });
+
+  // 1. Open running job -> initial fetch returns running -> detailIsNonTerminal=true
+  await act(async () => {
+    root.render(createElement(Harness, { detailId: 'job-running', loggedIn: true, active: true }));
+  });
+  assert.equal(latest.inspectedJob?.id, 'job-running');
+  assert.equal(latest.inspectedJob?.state, 'running');
+  assert.equal(latest.detailIsNonTerminal, true);
+  assert.equal(job1Fetches, 1);
+
+  // 2. Next 4s poll returns completed -> detailIsNonTerminal flips false and polling stops
+  await act(async () => {
+    t.mock.timers.tick(4000);
+  });
+  assert.equal(latest.inspectedJob?.state, 'completed');
+  assert.equal(latest.detailIsNonTerminal, false);
+  assert.equal(job1Fetches, 2);
+
+  await act(async () => {
+    t.mock.timers.tick(20000);
+  });
+  assert.equal(job1Fetches, 2, 'terminal job must stop detail polling');
+
+  // 3. Rapidly switch detailId: job-slow (pending) -> job-fast (resolves immediately)
+  await act(async () => {
+    root.render(createElement(Harness, { detailId: 'job-slow', loggedIn: true, active: true }));
+  });
+  const slowReq = requests.find((r) => r.url === '/api/gpu/jobs/job-slow');
+  assert.ok(slowReq);
+  assert.equal(slowReq.signal.aborted, false);
+
+  await act(async () => {
+    root.render(createElement(Harness, { detailId: 'job-fast', loggedIn: true, active: true }));
+  });
+  assert.equal(slowReq.signal.aborted, true, 'switching detailId must abort previous detail request');
+  assert.equal(latest.inspectedJob?.id, 'job-fast');
+
+  // Stale slow response resolves late -> must NOT overwrite job-fast
+  await act(async () => {
+    slowJob1.resolve(Response.json({ data: { id: 'job-slow', state: 'running' } }));
+    await Promise.resolve();
+  });
+  assert.equal(latest.inspectedJob?.id, 'job-fast');
+  assert.equal(latest.inspectedJob?.state, 'failed');
+
+  // 4. Logout clears detail immediately
+  await act(async () => {
+    root.render(createElement(Harness, { detailId: 'job-fast', loggedIn: false, active: true }));
+  });
+  assert.equal(latest.inspectedJob, null);
+  assert.equal(latest.detailError, '');
 });
