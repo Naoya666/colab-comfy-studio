@@ -945,8 +945,8 @@ class MockDriveV3:
             parts = [p for p in body.split(boundary) if p.strip() and p.strip() != b"--"]
             if len(parts) < 2:
                 return self._json_response(400, {"error": {"code": 400, "message": "Malformed multipart body"}})
-            meta_raw = parts[0].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
-            data_raw = parts[1].split(b"\r\n\r\n", 1)[1].rstrip(b"\r\n")
+            meta_raw = parts[0].split(b"\r\n\r\n", 1)[1].removesuffix(b"\r\n")
+            data_raw = parts[1].split(b"\r\n\r\n", 1)[1].removesuffix(b"\r\n")
             meta = json.loads(meta_raw.decode("utf-8"))
             if method == "PATCH" and path.startswith("/upload/drive/v3/files/"):
                 fid = unquote(path[len("/upload/drive/v3/files/"):])

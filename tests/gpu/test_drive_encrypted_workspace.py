@@ -1028,3 +1028,41 @@ def test_stray_encrypted_file_in_plaintext_dir_and_canary_scope_isolation(
     assert owner_children == ["native-comfy-canary", "models"]
     assert mk_canary != mk_prod
 
+
+@pytest.mark.parametrize(
+    "suffix",
+    [b"\r", b"\n", b"\r\n", b"\r\n\r\n", b"\x0d\x0a\x0d"],
+)
+def test_mock_drive_multipart_preserves_trailing_crlf_binary_bytes(suffix: bytes):
+    mock_drive = MockDriveV3(enforce_auth=False)
+    ids = mock_drive.seed_native_layout("owner-1")
+    client = mock_drive.httpx_client()
+    boundary = "test-binary-boundary"
+
+    def _multipart_body(meta: dict[str, Any], payload: bytes) -> bytes:
+        return (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+            + json.dumps(meta)
+            + f"\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8") + payload + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    headers = {"Content-Type": f"multipart/related; boundary={boundary}"}
+    initial_payload = b"\x00\x01\x02ciphertext" + suffix
+    created = client.post(
+        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
+        headers=headers,
+        content=_multipart_body({"name": "blob.cgsenc", "parents": [ids["workflows"]]}, initial_payload),
+    )
+    assert created.status_code in {200, 201}
+    fid = created.json()["id"]
+    assert mock_drive.content[fid] == initial_payload
+
+    updated_payload = b"\xff\xfeupdated" + suffix + suffix
+    patched = client.patch(
+        f"https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=multipart",
+        headers=headers,
+        content=_multipart_body({"name": "blob.cgsenc"}, updated_payload),
+    )
+    assert patched.status_code == 200
+    assert mock_drive.content[fid] == updated_payload
+
