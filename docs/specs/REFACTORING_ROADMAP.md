@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R2a 已完成（R2 进行中），下一步进入 R2b（页面状态与轮询）**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R2b 已完成（R2 进行中），下一步进入 R2c（样式按独立面板拆分）**
 >
-> **下一步**　进入 R2b：从 [App.tsx](../../web/src/App.tsx) 提取概览轮询，再分别迁移详情刷新与历史分页，保留旧后端降级、会话切换清理、请求取消和过期响应丢弃。
+> **下一步**　进入 R2c：从 [gpu.module.css](../../web/src/gpu.module.css) 选一个独立面板开始，先梳理共用类、主题变量与媒体查询，再将该面板专用样式迁至相邻 CSS Module 并核对桌面、移动端、深浅主题及弹窗滚动。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -34,7 +34,7 @@
 | R0 基线 | 已完成 | 记录规模、离线测试和既有失败，识别直接读源码的测试 | 有可复跑的完整基线，失败与环境限制逐项列明 |
 | R1a 配置路由 | 已完成 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
 | R1b 空闲截止时间 | 已完成 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
-| R2 Web | 进行中（R2a 已完成） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
+| R2 Web | 进行中（R2a/R2b 已完成） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
 | R3 Native 与调度 | 待开始 | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
 | R4 Drive 与远端执行 | 待开始 | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
 | R5 收尾 | 待开始 | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
@@ -182,6 +182,7 @@ PY
 | 2026-12-20 · `1cbb1e4` | R1a | 新增 5 项 setup 路由契约与去重测试（`581ff01`）；迁出 `api/app/native_setup_routes.py`（`1cbb1e4`）；OpenAPI 四项操作完全一致；R1 专项后端 67/67、Web 37/37；全量离线 ruff 0 错、pytest 1,962/1,963（1 项同源 `MockDriveV3` 偶发，单文件 11/11 通过）、Web 全量通过 | R1a 已完成。下一步进入 R1b，先补 `effective_idle_deadline` 与 `sync_idle_deadline` 契约测试 |
 | 2026-12-20 · `2312d67` | R1b | 先单独修复 `MockDriveV3:947` 偶发问题（`dbb0319`）；新增 19 项固定时钟空闲截止契约测试（`6bc4722`）；提取纯标准库模块 `api/app/gpu/native_idle.py`（`2312d67`）；R1b 专项后端 50/50、Web 37/37；全量离线 ruff 0 错、pytest **1,987/1,987 全绿**、Web `test:contract` 6/6、`node --test` 333/333、`vite build` 全部通过 | R1b 已完成（R1 全部收官）。下一步进入 R2a，梳理 `gpu-api.ts` 请求层并抽离单向请求模块 |
 | 2026-12-20 · `1f39a57` | R2a | 先补 8 项请求层与反推接口基线契约测试（`bbb8ec9`）；抽离零依赖请求层 `web/src/lib/api-client.ts`（含退出清理注册钩子 `registerLogoutCleanup`）、将 `RateSource` 归属叶子模块 `web/src/lib/rate-format.ts`、迁出反推试点 `web/src/lib/reverse-api.ts` 并迁移 8 处反推/OIDC 调用方（`4105b4e`）；补 3 项独立模块等价与无环依赖测试（`1f39a57`）；R2a 专项 Web 60/60、全量离线 ruff 0 错、pytest **1,987/1,987**、Web `test:contract` 6/6、`node --test` **344/344**、`tsc -b && vite build` 全部通过 | R2a 已完成。下一步进入 R2b，从 `App.tsx` 提取概览轮询与详情刷新状态 |
+| 2026-12-20 · `09911ab` | R2b | 先补 3 项 JSDOM 挂载运行时测试锁定 `useSmartPoll`、`InstanceCenter` 与 `TasksPanel` 分页行为（`e03e58c`）；从 `App.tsx` 抽出 `useMonitorOverview.ts` 与 `useJobDetailPoll.ts` 并补会话切换清理与快速切页不重复轮询验证（`d5bdf7c`）；从 `JobsPage.tsx` 与 `InstanceCenter.tsx` 抽出共用分页钩子 `useCursorHistory.ts`（`09911ab`）；R2b 专项 Web 79/79、全量离线 ruff 0 错、pytest **1,987/1,987**、Web `test:contract` 6/6、`node --test` **350/350**、`tsc -b && vite build` 全部通过 | R2b 已完成。下一步进入 R2c，从 `gpu.module.css` 选独立面板迁出相邻 CSS Module |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -276,3 +277,22 @@ PY
   - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R2a 未改动页面渲染结构或交互流程，未运行 `scripts/verify_offline.py` 与真机验收。
 - **回退范围及在途任务风险**：回退仅需逆序撤销 `1f39a57`（独立模块测试）与 `4105b4e`（请求层与反推抽离），基线契约测试提交 `bbb8ec9` 对原 `gpu-api.ts` 仍全部通过；本批不涉及后端状态机、数据库或云端实例，无在途任务风险。
 - **下一步**：进入 R2b，从 `web/src/App.tsx` 提取概览轮询，再分别迁移详情刷新与历史分页，并先补齐页面状态与轮询的行为断言。
+
+### R2b 实施记录（2026-12-20 · `e03e58c` / `d5bdf7c` / `09911ab`）
+
+- **日期 / 批次 / 基线与实现提交**：2026-12-20 / R2b / 基线 `bbcf2e1`（R2a 收官），基线挂载行为测试提交 `e03e58c`（先用 JSDOM + React 19 锁定 `useSmartPoll`、`InstanceCenter` 与 `TasksPanel` 的轮询/取消/分页/过期丢弃行为），概览与详情轮询抽离提交 `d5bdf7c`，共享游标历史分页抽离提交 `09911ab`。
+- **变更边界及保留入口**：
+  - 新建概览与资源轮询钩子 [useMonitorOverview.ts](../../web/src/hooks/useMonitorOverview.ts)（283 行），承接 `overview`、`jobs`、`instances`、`accounts`、`accountsLoaded`、`recoveryPlans`、`usage`、`jobError`、`refreshingJobs`、`historyRefreshSeq`、服务端聚合计数与三条 `useSmartPoll` 轮询；补齐手动刷新 `AbortController` 跟踪与 `!loggedIn` 会话切换清理（取消在途手动请求、推进全部序列号并清空旧账号缓存，防止旧会话慢响应覆盖新会话）。
+  - 新建任务详情轮询钩子 [useJobDetailPoll.ts](../../web/src/hooks/useJobDetailPoll.ts)（99 行），承接 `getGpuJob` 拉取、`detailSequenceRef` 过期丢弃、非终态独立 `useSmartPoll`（终态/关抽屉/切页/登出立即停轮询并取消请求）。
+  - 新建共享游标历史分页钩子 [useCursorHistory.ts](../../web/src/hooks/useCursorHistory.ts)（127 行），统一 [JobsPage.tsx](../../web/src/pages/JobsPage.tsx) 与 [InstanceCenter.tsx](../../web/src/components/InstanceCenter.tsx) 原本重复维护的游标加载、筛选切换取消、单调序列过期保护、切出暂停取消与概览实时覆盖状态机（复用 [history-pagination.ts](../../web/src/lib/history-pagination.ts) 导出的 `HistorySummary` 与纯合并函数）。
+  - [App.tsx](../../web/src/App.tsx) 保留路由同步、页面编排与操作入口，调用 `useMonitorOverview` 和 `useJobDetailPoll` 并在 `!loggedIn` 时同步清空 `settings`/`specs`/`specsNote`；[overview-history-pagination.test.mjs](../../web/tests/overview-history-pagination.test.mjs) 与 [gpu-status-popover.test.mjs](../../web/tests/gpu-status-popover.test.mjs) 在补齐挂载运行时测试后迁移了路径相关源码断言，保留全部架构约束（仍禁止 `App.tsx` 与 `useMonitorOverview.ts` 回退到全量轮询）。
+- **同一变更场景前后对照与依赖变化**：
+  - 变更场景：调整概览/详情轮询间隔、会话切换清理或游标历史分页的过期响应丢弃逻辑。拆分前需在 1,470 行的 `App.tsx` 定位轮询状态，并同时在 `JobsPage.tsx`（1,479 行）和 `InstanceCenter.tsx`（887 行）同步维护两份几乎相同的游标分页状态机；拆分后分别只需修改 `useMonitorOverview.ts`（283 行）、`useJobDetailPoll.ts`（99 行）或单一真源 `useCursorHistory.ts`（127 行）及 [page-state-hooks.test.mjs](../../web/tests/page-state-hooks.test.mjs)。
+  - 文件行数与范围：共涉及 7 个产品文件——`web/src/App.tsx` 1,470 → 1,314 行（-156 行）、`web/src/pages/JobsPage.tsx` 1,479 → 1,446 行（-33 行）、`web/src/components/InstanceCenter.tsx` 887 → 850 行（-37 行）、`web/src/lib/history-pagination.ts` 保持 254 行，新增 `web/src/hooks/useMonitorOverview.ts`（283 行）、`web/src/hooks/useJobDetailPoll.ts`（99 行）与 `web/src/hooks/useCursorHistory.ts`（127 行）；新增运行时测试 732 行（`web/tests/page-state-hooks.test.mjs`，计入测试不计入产品）。
+  - 依赖方向：`App.tsx` → `useMonitorOverview` / `useJobDetailPoll` → `api-client` / `gpu-api` / `smart-poll` / `history-pagination`；`JobsPage.tsx` & `InstanceCenter.tsx` → `useCursorHistory` → `api-client` / `gpu-api` / `history-pagination`。严格单向无环。
+- **专项与完整验证结果、既有失败、未验证项**：
+  - R2b 专项 Web 验证（`page-state-hooks`、`overview-history-pagination`、`gpu-status-popover`、`gpu-api.contract`、`oidc-auth`、`compute-layout`、`mobile-ui-fixes`、`v020-ui-integration`、`v050-audit-fixes`）：**79/79 通过**（0 失败，775ms）；挂载实测覆盖旧后端 404 降级、>20 活跃溢出分页、账号 A 慢响应在账号 B 登录后到达不覆盖新会话、快速切页仅保留 1 个轮询定时器、非终态详情轮询遇终态自动停止及筛选/失活取消在途分页请求。
+  - 完整离线验证（`09911ab`）：后端 `ruff check` 0 错；`pytest -q` **1,987 通过，0 失败，0 跳过**（3 subtests 通过，19 条弃用警告，269.76s）；前端 `test:contract` 6/6、`node --test tests/*.test.mjs` **350 通过，0 失败，0 跳过**（57 个测试文件，较 R2a 新增 6 项挂载行为测试，2.80s）；`tsc -b && vite build` 通过（6.18s，`useCursorHistory` 共享产包 1.32 kB）。既有失败 0 项。
+  - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R2b 仅迁移状态与轮询钩子未改页面布局或样式，未跑 `scripts/verify_offline.py` 与真机验收。
+- **回退范围及在途任务风险**：回退可按逆序单独撤销 `09911ab`（游标分页钩子）或 `d5bdf7c`（概览与详情钩子），基线行为测试提交 `e03e58c` 对原实现全部通过；不涉及后端持久化、调度或云端操作，无在途任务风险。
+- **下一步**：进入 R2c，从 `web/src/gpu.module.css` 选一个独立面板先盘点共用类、主题变量和媒体查询，再将该面板专用样式迁至相邻 CSS Module 并核对桌面、移动端、深浅主题及弹窗滚动。
