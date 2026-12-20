@@ -2,7 +2,7 @@
 
 > 更新于 2026-12-21 · 分支 `refactor/progressive` · 重构基线 `c1a5b90` · R5 前置审计快照 `b10a8f3`
 >
-> **R5a 至 R5d 已完成，下一批为 R5e。** 各批次提交与离线验证结果见[验收记录](#6-验收记录)。总目标与统计口径见[渐进式重构路线图](./REFACTORING_ROADMAP.md)。
+> **R5a 至 R5e 已完成，下一批为 R5f。** 各批次提交与离线验证结果见[验收记录](#6-验收记录)。总目标与统计口径见[渐进式重构路线图](./REFACTORING_ROADMAP.md)。
 
 R5 要让内部调用直接找到规则的唯一实现，同时保留 HTTP、客户端和独立进程依赖的入口。优先处理无调用方的转发与确定的重复实现。涉及策略、错误文案、公开导出范围的变化单独评审。
 
@@ -16,7 +16,7 @@ R5 要让内部调用直接找到规则的唯一实现，同时保留 HTTP、客
 | [R5b](#r5b) | 迁移父路由调用与替身 → 删除冗余绑定 | 56 项 Native 操作不变，独立挂载通过 | 已完成 · `22c0fb8` → `bda7650` → `eed6e4d` |
 | [R5c](#r5c) | 迁移测试调用 → 删除 copy 的无用导入 | 保留复制编排、顶层服务入口和两套清理授权 | 已完成 · `555583b` → `ca5eee1` |
 | [R5d](#r5d) | 工作区规则 → 缓存调用 → 删除旧绑定 | 缓存只有一份，失效与并发刷新正确 | 已完成 · `0df6822` → `699724e` → `de17143` |
-| [R5e](#r5e) | 统一任务判定 → 迁移间接导入 → 核对导出范围 | 分配、扣费、恢复和清理行为不变 | 待实施 |
+| [R5e](#r5e) | 统一任务判定 → 迁移间接导入 → 核对导出范围 | 分配、扣费、恢复和清理行为不变 | 已完成 · `ec42791` → `c9ecca3` → `a6d73c8` |
 | [R5f](#r5f) | 租约身份 → 时长与活动规则 → 保活及健康别名 | 不提前释放，锁内复核与回调注入有效 | 待实施 |
 | [R5g](#r5g) | 整数解析 → 预演与租约默认值 | 独立模块可加载，无新增循环依赖 | 待实施 |
 | [R5h](#r5h) | 核对 Web 导出，按需缩减新增导出 | 基线导出与退出清理行为完整 | 可选，待决定 |
@@ -344,3 +344,19 @@ npm --prefix web run build
 **回退**　依次撤销 `de17143`、`699724e`、`0df6822`，恢复绑定和测试后再恢复调用方。仓外如有直接导入旧绑定的代码，需改用 rules 或 cache。无缓存格式变更，在途写入先核对 owner、账号与锁，避免重放。下一批为 [R5e](#r5e)。
 
 **完整离线验证**　按第 4 节命令，复用 Python 3.12.16 和 Node 22.23.2 依赖，未安装依赖。差异检查和 Ruff 通过，pytest 2,154 通过、0 失败、0 跳过，另有 3 个子测试通过、19 条既有弃用警告，284.31 秒。Web 契约 6/6，Node 356 通过、0 失败、0 跳过，构建成功，保留既有 CJS 和分块提示。未改页面交互，未运行 `verify_offline.py`，未连接真实 Drive、Colab 或 GPU。
+
+### R5e 实施记录（2026-12-21）
+
+起点 `b41a409`。按第 4 节运行调度与进程角色专项，以下三次均为 150 通过、0 失败、0 跳过。
+
+- `ec42791`　在原实现上新增 7 项。[R3d](../../tests/gpu/test_scheduler_r3d.py) 覆盖 5 种任务类型与账务模式组合，核对借用租约、跨 owner 拒绝、运行和排队超时。[CU 对账](../../tests/gpu/test_ccu_reconciliation.py) 分别覆盖反推和打标，模拟余额减少 1 CU，验证费用只记在原生会话所属任务。
+- `c9ecca3`　[core](../../api/app/gpu/scheduler_core.py) 534 → 524 行。删除 `_is_reverse_job` 和 `_is_caption_job`，队列超时与运行时丢失处理使用 `is_reverse`、`is_caption`。借用判断组合 `borrowed_native` 与 `borrowed_native_caption`，仍要求 `native_session_reference`。对 35 组输入逐一比对三项判定，结果一致。
+- `a6d73c8`　[调度器](../../api/app/gpu/scheduler.py) 从 core 直接导入上述四个判定和 `is_training_job`。移除 caption 的 `is_caption`、train 的 `is_lora_train` 两个闲置导入及对应的 `F401` 豁免。另跑 `tests/test_lora_dataset_caption.py`、`tests/test_lora_training_engine.py` 和 `tests/gpu/test_watchdog_orphan_instances.py`，33 通过、0 失败、0 跳过。
+
+**调用与兼容**　以前调整反推任务识别须同时核对两份实现和 reverse 的转发，现在调度与恢复共用 core 的 `is_reverse`。仓内未发现被移除的两个业务模块导入仍有调用方，仓外如有直接使用需转向 core。`scheduler.__all__` 九项及顺序不变。除基线四项、`SpecIneligibleError` 和 `MAX_OUTPUT_BYTES`，继续保留已显式导出的 `_STAGE_TEXT`、`_START_BUDGET_SECONDS`、`_START_RETRY_DELAYS` 及兼容断言，避免影响仓外导入。
+
+**进程与恢复**　复用 [角色测试](../../tests/test_worker_roles.py) 的隔离空队列探针，在改动前后分别运行一次。worker、watchdog、model-worker 加载的 `app.gpu.*` 模块清单逐项一致，分别为 66、22、18 个。后两者未加载完整调度器，mixin 顺序不变。保留 `_select_spec` 的 provider 调用、异常转换和 watchdog 的延迟构造。专项覆盖创建结果未知、重启复用 execution ID、锁外 I/O 和幂等清理。
+
+**回退**　先撤销 `a6d73c8`，再撤销 `c9ecca3`，保留 `ec42791` 的行为测试。涉及在途任务时先停新派发，核对 owner、租约、执行 ID、远端创建状态和 CU 归属，避免重复分配、扣费或提前释放。下一批为 [R5f](#r5f)。
+
+**完整离线验证**　按第 4 节命令，复用 Python 3.12.16 和 Node 22.23.2 依赖，未安装依赖。差异检查和 Ruff 通过，pytest 2,161 通过、0 失败、0 跳过，另有 3 个子测试通过、19 条既有弃用警告，272.72 秒。Web 契约 6/6，Node 356 通过、0 失败、0 跳过，构建成功，保留既有 CJS 和分块提示。未改页面交互，未运行 `verify_offline.py`，未连接真实 Drive、Colab 或 GPU。
