@@ -332,6 +332,122 @@ def test_r4b_transport_interruption_download_and_chunk_upload_recovery(tmp_path:
 # ---------------------------------------------------------------------------
 
 
+def _track_token_refresh(monkeypatch, storage: DriveStorage, drive: MockDriveV3) -> list[str]:
+    refreshes = []
+
+    def access_token(purpose, **kwargs):
+        if kwargs.get("failed_token") is not None:
+            refreshes.append(kwargs["failed_token"])
+            drive.valid_access_tokens.add("refreshed")
+        return "refreshed" if refreshes else "original"
+
+    monkeypatch.setattr(storage.google, "access_token", access_token)
+    return refreshes
+
+
+@pytest.mark.parametrize(
+    "statuses",
+    [(403,), (401, 200), (401, 401)],
+    ids=["forbidden", "refresh-success", "refresh-rejected"],
+)
+def test_source_download_auth_and_checkpoint_recovery(tmp_path: Path, monkeypatch, statuses):
+    store, repo, vault = _setup_env(tmp_path, monkeypatch)
+    try:
+        _create_account(repo, "acct-a", "Source A")
+        _create_account(repo, "acct-b", "Target B")
+        drive_a = MockDriveV3(permission_id="perm-A", initial_access_token="original")
+        drive_b = MockDriveV3(permission_id="perm-B")
+        content = b'{"workflow":"download"}'
+        job, ids = _seed_preview_and_create(
+            store, repo, vault, drive_a=drive_a, drive_b=drive_b,
+            files={"wf.json": content}, phase_mode="copy_only",
+        )
+        src = drive_a.make_physical_drive_storage(repo, OWNER, account_id="acct-a")
+        dst = drive_b.make_physical_drive_storage(repo, OWNER, account_id="acct-b")
+        src.max_retries = 3
+        media_url = f"/files/{ids['wf.json']}?alt=media"
+        for status in statuses:
+            if status != 200:
+                drive_a.inject_error(media_url, status, method="GET")
+
+        refreshes = _track_token_refresh(monkeypatch, src, drive_a)
+        media_headers = []
+
+        def record_media(request: httpx.Request):
+            if media_url in str(request.url):
+                media_headers.append(request.headers["authorization"])
+
+        src.client.event_hooks["request"].append(record_media)
+        storage = dict(source_storage=src, target_storage=dst, vault=vault)
+        result = dam.run_account_migration_job(repo, job["id"], **storage)
+        assert [r["status"] for r in drive_a.request_log if media_url in r["url"]] == list(statuses)
+        assert refreshes == (["original"] if statuses[0] == 401 else [])
+        assert media_headers == (["Bearer original", "Bearer refreshed"] if refreshes else ["Bearer original"])
+
+        items = select(DriveAccountMigrationItemRow).where(DriveAccountMigrationItemRow.job_id == job["id"])
+        attempts = select(DriveAccountMigrationAttemptRow).where(DriveAccountMigrationAttemptRow.job_id == job["id"])
+        with store.Session() as session:
+            item = session.scalars(items).one()
+            attempt = session.scalars(attempts).one()
+            file_id = attempt.new_file_id
+            assert file_id and item.new_file_id == file_id
+            if statuses[-1] != 200:
+                assert result["state"] == "paused"
+                assert result["progress"]["pause_reason"] == "DRIVE_ACCOUNT_REAUTH_REQUIRED"
+                assert (item.state, item.checkpoint) == ("pending", "id_allocated")
+                assert (attempt.state, attempt.confirmed_offset) == ("active", 0)
+                assert not drive_b.content
+
+        if statuses[-1] != 200:
+            resumed = dam.resume_migration_job(
+                repo, OWNER, job["id"], idempotency_key="resume-download",
+                expected_version=result["version"], **storage,
+            )
+            assert resumed["state"] == "queued"
+            result = dam.run_account_migration_job(repo, job["id"], **storage)
+
+        assert result["state"] == "copy_verified"
+        with store.Session() as session:
+            item = session.scalars(items).one()
+            attempt = session.scalars(attempts).one()
+            assert (item.state, item.checkpoint) == ("done", "verified")
+            assert (attempt.state, attempt.confirmed_offset) == ("completed", len(content))
+            assert item.new_file_id == attempt.new_file_id == file_id
+        assert drive_b.content == {file_id: content}
+        assert all(req["method"] == "GET" for req in drive_a.request_log)
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize("operation,code", [("download", "DOWNLOAD_FAILED"), ("readback", "READBACK_FAILED")])
+def test_first_401_on_last_stream_attempt(tmp_path: Path, monkeypatch, operation, code):
+    # Characterize the current retry budget: refresh succeeds but there is no GET left.
+    store, repo, _ = _setup_env(tmp_path, monkeypatch)
+    try:
+        _create_account(repo, "acct-a", "Source A")
+        drive = MockDriveV3(initial_access_token="original")
+        storage = drive.make_physical_drive_storage(repo, OWNER, account_id="acct-a")
+        storage.max_retries = 2
+        storage.sleeper = lambda _: None
+        refreshes = _track_token_refresh(monkeypatch, storage, drive)
+        for status in (503, 401):
+            drive.inject_error("/files/test?alt=media", status, method="GET")
+        metrics = dam_upload._RuntimeMetrics()
+        with pytest.raises(dam_upload._ItemTransferFailure) as exc:
+            if operation == "download":
+                dam_upload._stream_download_to_path(
+                    storage, "test", tmp_path / "source.snap", expected_size=1, metrics=metrics
+                )
+            else:
+                dam_upload._stream_readback_hash(storage, "test", expected_size=1, metrics=metrics)
+        assert exc.value.code == code
+        assert [r["status"] for r in drive.request_log] == [503, 401]
+        assert refreshes == ["original"]
+        assert metrics.retry_count == 1
+    finally:
+        store.engine.dispose()
+
+
 def test_r4b_credential_invalidation_401_403_pauses_job_and_revocation_fences_active_worker(
     tmp_path: Path, monkeypatch
 ):
