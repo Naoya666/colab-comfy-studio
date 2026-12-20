@@ -347,8 +347,8 @@ def _track_token_refresh(monkeypatch, storage: DriveStorage, drive: MockDriveV3)
 
 @pytest.mark.parametrize(
     "statuses",
-    [(403,), (401, 200), (401, 401)],
-    ids=["forbidden", "refresh-success", "refresh-rejected"],
+    [(403,), (401, 200), (401, 401), (401,)],
+    ids=["forbidden", "refresh-success", "refresh-rejected", "last-attempt-401"],
 )
 def test_source_download_auth_and_checkpoint_recovery(tmp_path: Path, monkeypatch, statuses):
     store, repo, vault = _setup_env(tmp_path, monkeypatch)
@@ -364,7 +364,7 @@ def test_source_download_auth_and_checkpoint_recovery(tmp_path: Path, monkeypatc
         )
         src = drive_a.make_physical_drive_storage(repo, OWNER, account_id="acct-a")
         dst = drive_b.make_physical_drive_storage(repo, OWNER, account_id="acct-b")
-        src.max_retries = 3
+        src.max_retries = 1 if statuses == (401,) else 3
         media_url = f"/files/{ids['wf.json']}?alt=media"
         for status in statuses:
             if status != 200:
@@ -382,7 +382,7 @@ def test_source_download_auth_and_checkpoint_recovery(tmp_path: Path, monkeypatc
         result = dam.run_account_migration_job(repo, job["id"], **storage)
         assert [r["status"] for r in drive_a.request_log if media_url in r["url"]] == list(statuses)
         assert refreshes == (["original"] if statuses[0] == 401 else [])
-        assert media_headers == (["Bearer original", "Bearer refreshed"] if refreshes else ["Bearer original"])
+        assert media_headers == (["Bearer original", "Bearer refreshed"] if len(statuses) == 2 else ["Bearer original"])
 
         items = select(DriveAccountMigrationItemRow).where(DriveAccountMigrationItemRow.job_id == job["id"])
         attempts = select(DriveAccountMigrationAttemptRow).where(DriveAccountMigrationAttemptRow.job_id == job["id"])
@@ -394,6 +394,7 @@ def test_source_download_auth_and_checkpoint_recovery(tmp_path: Path, monkeypatc
             if statuses[-1] != 200:
                 assert result["state"] == "paused"
                 assert result["progress"]["pause_reason"] == "DRIVE_ACCOUNT_REAUTH_REQUIRED"
+                assert result["progress"]["pause_message"] == f"源账号凭据已失效或权限不足（HTTP {statuses[-1]}）"
                 assert (item.state, item.checkpoint) == ("pending", "id_allocated")
                 assert (attempt.state, attempt.confirmed_offset) == ("active", 0)
                 assert not drive_b.content
@@ -419,9 +420,9 @@ def test_source_download_auth_and_checkpoint_recovery(tmp_path: Path, monkeypatc
         store.engine.dispose()
 
 
-@pytest.mark.parametrize("operation,code", [("download", "DOWNLOAD_FAILED"), ("readback", "READBACK_FAILED")])
-def test_first_401_on_last_stream_attempt(tmp_path: Path, monkeypatch, operation, code):
-    # Characterize the current retry budget: refresh succeeds but there is no GET left.
+@pytest.mark.parametrize("operation,source", [("download", "源账号"), ("readback", "远端流式回读")])
+def test_first_401_on_last_stream_attempt(tmp_path: Path, monkeypatch, operation, source):
+    # A successful refresh must not turn a final 401 into a per-item transfer failure.
     store, repo, _ = _setup_env(tmp_path, monkeypatch)
     try:
         _create_account(repo, "acct-a", "Source A")
@@ -433,14 +434,16 @@ def test_first_401_on_last_stream_attempt(tmp_path: Path, monkeypatch, operation
         for status in (503, 401):
             drive.inject_error("/files/test?alt=media", status, method="GET")
         metrics = dam_upload._RuntimeMetrics()
-        with pytest.raises(dam_upload._ItemTransferFailure) as exc:
+        with pytest.raises(dam_upload._PauseAccountJobSignal) as exc:
             if operation == "download":
                 dam_upload._stream_download_to_path(
                     storage, "test", tmp_path / "source.snap", expected_size=1, metrics=metrics
                 )
             else:
                 dam_upload._stream_readback_hash(storage, "test", expected_size=1, metrics=metrics)
-        assert exc.value.code == code
+        assert exc.value.code == "DRIVE_ACCOUNT_REAUTH_REQUIRED"
+        assert exc.value.target_state == "paused"
+        assert exc.value.message == f"{source}凭据已失效或权限不足（HTTP 401）"
         assert [r["status"] for r in drive.request_log] == [503, 401]
         assert refreshes == ["original"]
         assert metrics.retry_count == 1
