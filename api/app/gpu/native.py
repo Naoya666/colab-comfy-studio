@@ -9,6 +9,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -642,17 +643,6 @@ def busy_state_for(repo=None, owner="owner", client=None, *, state_payload=None,
 def busy_for(repo=None, owner="owner", client=None, *, state_payload=None):
     status, _ = busy_state_for(repo=repo, owner=owner, client=client, state_payload=state_payload)
     return status != "idle"
-
-
-class _borrow:
-    def __init__(self, value):
-        self.value = value
-
-    def __enter__(self):
-        return self.value
-
-    def __exit__(self, *args):
-        pass
 
 
 def validate_native_inputs(body, key):
@@ -1427,7 +1417,9 @@ def ready(client=None, *, repo=None, owner="owner"):
     state_reason = None
     try:
         url, headers = backend_for(repo, owner)
-        with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) if client is None else _borrow(client) as c:
+        with (
+            httpx.Client(timeout=8, trust_env=False, follow_redirects=False) if client is None else nullcontext(client)
+        ) as c:
             def _timed_get(path: str, req_headers: dict | None = None):
                 t0 = time.monotonic()
                 resp = c.get(url + path, headers=req_headers) if req_headers is not None else c.get(url + path)
@@ -1581,7 +1573,7 @@ def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=
     fetched_telemetry_digest = None
     fetched_inventory = None
     fetched_inventory_digest = None
-    with target.client(timeout=15) if client is None else _borrow(client) as c:
+    with target.client(timeout=15) if client is None else nullcontext(client) as c:
         if state_payload is None:
             state_payload = _read_runtime_state(c, url, headers, lease)
         status = state_payload.get("plugins") or {}

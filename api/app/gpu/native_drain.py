@@ -27,17 +27,6 @@ NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS = 30.0
 NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS = 10.0
 
 
-class _borrow:
-    def __init__(self, value):
-        self.value = value
-
-    def __enter__(self):
-        return self.value
-
-    def __exit__(self, *args):
-        pass
-
-
 def _default_active_writes(lease: dict, now: float) -> dict:
     return {key: stamp for key, stamp in (lease.get("native_writes") or {}).items() if now - stamp < 60}
 
@@ -235,7 +224,7 @@ def sync_output_completions(
         try:
             target = backend_target_fn(repo, owner, lease)
             url, headers = target.base_url, target.headers
-            with target.client(timeout=10) if client is None else _borrow(client) as c:
+            with target.client(timeout=10) if client is None else nullcontext(client) as c:
                 resp = c.get(
                     f"{url}/studio_native/sync/completions",
                     params={"lease_id": lease_id, "since_seq": str(since_seq), "limit": "200"},
@@ -307,7 +296,7 @@ def drain_remote(
     since_seq = int(lease.get("native_sync_completions_seq") or 0)
     http_timeout = max(10.0, float(timeout) + 15.0)
     try:
-        with target.client(timeout=http_timeout) if client is None else _borrow(client) as c:
+        with target.client(timeout=http_timeout) if client is None else nullcontext(client) as c:
             if not boot_id:
                 try:
                     state_doc = read_runtime_state_fn(c, url, headers, lease)

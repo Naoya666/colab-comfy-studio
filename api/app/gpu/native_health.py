@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 from typing import Callable
 
 import httpx
@@ -21,17 +22,6 @@ NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS = 300
 
 class PluginSyncError(ValueError):
     """The runtime plugin manifest was invalid or its mirror could not be written."""
-
-
-class _borrow:
-    def __init__(self, value):
-        self.value = value
-
-    def __enter__(self):
-        return self.value
-
-    def __exit__(self, *args):
-        pass
 
 
 def runtime_deleted(repo, lease: dict) -> bool:
@@ -55,7 +45,7 @@ def native_proxy_healthy(repo, owner: str = "owner", client=None, *, target_reso
     try:
         target = target_resolver(repo, owner)
         url, headers = target.base_url, target.headers
-        with target.client(timeout=3.0) if client is None else _borrow(client) as c:
+        with target.client(timeout=3.0) if client is None else nullcontext(client) as c:
             resp = c.get(url + "/system_stats", headers=headers)
             return resp.status_code == 200 and isinstance(resp.json().get("system"), dict)
     except Exception:
@@ -97,7 +87,7 @@ def probe_busy_state(
     try:
         target = target_resolver(repo, owner)
         url, headers = target.base_url, target.headers
-        with target.client(timeout=8) if client is None else _borrow(client) as c:
+        with target.client(timeout=8) if client is None else nullcontext(client) as c:
             q = c.get(url + "/queue", headers=headers)
             q.raise_for_status()
             data = q.json()
