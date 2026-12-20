@@ -74,13 +74,15 @@ from .drive_account_migration_copy import (
     _create_verified_target_folder,
     _fetch_file_meta,
     _generate_single_file_id,
-    _PauseAccountJobSignal,
     _require_idempotency_key,
-    _RuntimeMetrics,
     _stream_readback_hash,
     _verify_source_item_unchanged,
 )
 from .drive_account_migration_jobs_db import compute_account_migration_item_counts
+from .drive_account_migration_staging import (
+    _PauseAccountJobSignal,
+    _RuntimeMetrics,
+)
 from .drive_encrypted_reader import DriveEncryptedReader, RemoteObjectMeta
 from .drive_vault import (
     KEY_STATE_ACTIVE,

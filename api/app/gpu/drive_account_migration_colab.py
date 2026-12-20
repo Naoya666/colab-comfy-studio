@@ -1459,7 +1459,7 @@ class MigrationColabRelayManager:
         - Re-validates pinned ``colab_account_id`` eligibility, CLI confidential channel, and CuGuard (no account rotation!).
         - Pauses after ``MIGRATION_RELAY_MAX_CONSECUTIVE_ALLOC_FAILURES`` (3) consecutive allocation failures (§6.3, T10).
         """
-        from .drive_account_migration_copy import _PauseAccountJobSignal
+        from .drive_account_migration_staging import _PauseAccountJobSignal
 
         if self.current_instance is not None and self.current_lease is not None and self._executor is not None:
             if not self._is_current_stopping():
@@ -1822,7 +1822,7 @@ class MigrationColabRelayManager:
         on_offset_fn: Callable[[int], None] | None = None,
     ) -> dict[str, Any]:
         """Start and poll one confidential remote worker stage on the exclusive CPU instance."""
-        from .drive_account_migration_copy import _PauseAccountJobSignal
+        from .drive_account_migration_staging import _PauseAccountJobSignal
 
         assert_alive_fn()
         inst, lease, executor = self.ensure_exclusive_instance(assert_alive_fn=assert_alive_fn)
@@ -2048,7 +2048,7 @@ def stream_decrypt_verify_drive_container(
     """
     from urllib.parse import quote as _url_quote
 
-    from .drive_account_migration_copy import _ItemTransferFailure, _PauseAccountJobSignal
+    from .drive_account_migration_staging import _ItemTransferFailure, _PauseAccountJobSignal
 
     url = f"{storage.base_url}/files/{_url_quote(file_id, safe='')}"
     token = storage._access_token()
