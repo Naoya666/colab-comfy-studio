@@ -966,7 +966,6 @@ def test_r4a_single_source_of_truth_symbol_identity():
 
     # Staging & signals parity
     for sym in (
-        "STREAM_READ_BYTES",
         "DEFAULT_VPS_STAGING_SAFETY_MARGIN_BYTES",
         "_PauseAccountJobSignal",
         "_ItemDriftConflict",
@@ -974,8 +973,6 @@ def test_r4a_single_source_of_truth_symbol_identity():
         "_RuntimeMetrics",
         "_prepare_item_staging_dir",
         "_cleanup_item_staging",
-        "_cleanup_job_staging",
-        "_measure_job_staging_usage",
         "_reconcile_job_local_staging",
         "_check_local_disk_budget",
         "_hash_regular_file_streaming",
@@ -984,7 +981,6 @@ def test_r4a_single_source_of_truth_symbol_identity():
 
     # Upload, lease fencing & drift verification parity
     for sym in (
-        "RESUMABLE_CHUNK_GRANULARITY",
         "DEFAULT_UPLOAD_CHUNK_BYTES",
         "DEFAULT_WORKSPACE_LOCK_TTL_SECONDS",
         "_AccountMigrationLeaseContext",
@@ -1006,17 +1002,6 @@ def test_r4a_single_source_of_truth_symbol_identity():
 
     # Controls parity
     for sym in (
-        "_require_idempotency_key",
-        "_check_existing_command_in_tx",
-        "_assert_expected_version",
-        "pause_migration_job",
-        "preview_migration_transport",
-        "resume_migration_job",
-        "retry_failed_migration_items",
-        "cancel_migration_job",
-    ):
-        assert getattr(dam_copy, sym) is getattr(dam_controls, sym), f"controls parity mismatch: {sym}"
-    for sym in (
         "pause_migration_job",
         "preview_migration_transport",
         "resume_migration_job",
@@ -1026,14 +1011,6 @@ def test_r4a_single_source_of_truth_symbol_identity():
         assert getattr(dam, sym) is getattr(dam_controls, sym), f"facade controls mismatch: {sym}"
 
     # Target staged cleanup vs post-cutover source trash parity & separation
-    for sym in (
-        "_has_any_business_reference_to_file_id",
-        "preview_target_staged_cleanup",
-        "execute_target_staged_cleanup",
-        "preview_migration_cleanup",
-        "execute_migration_cleanup",
-    ):
-        assert getattr(dam_copy, sym) is getattr(dam_tclean, sym), f"target cleanup parity mismatch: {sym}"
     for sym in (
         "preview_target_staged_cleanup",
         "execute_target_staged_cleanup",

@@ -1,5 +1,5 @@
 """Phase 1A local copy execution engine, controlled Vault key preparation, resumable upload
-with pre-generated ID reconciliation, job lifecycle controls, and isolated target staged cleanup.
+with pre-generated ID reconciliation and checkpoint recovery.
 
 Specification: ``docs/specs/GOOGLE_DRIVE_CROSS_ACCOUNT_MIGRATION.md`` (§1.2–§1.3, §2, §3.1–§3.2,
 §4.2, §6.2–§6.3, §7.2, §8; test cases T04, T05, T07, T11).
@@ -57,50 +57,25 @@ from .drive_account_migration import (
     update_migration_guard_phase_in_tx,
     verify_physical_identity_unchanged,
 )
-from .drive_account_migration_controls import (  # noqa: F401
-    _assert_expected_version,
-    _check_existing_command_in_tx,
-    _require_idempotency_key,
-    cancel_migration_job,
-    pause_migration_job,
-    preview_migration_transport,
-    resume_migration_job,
-    retry_failed_migration_items,
-)
 from .drive_account_migration_jobs_db import (
     compute_account_migration_item_counts,
 )
-from .drive_account_migration_staging import (  # noqa: F401
+from .drive_account_migration_staging import (
     DEFAULT_VPS_STAGING_SAFETY_MARGIN_BYTES,
-    STREAM_READ_BYTES,
     _check_local_disk_budget,
     _cleanup_item_staging,
-    _cleanup_job_staging,
-    _current_rss_bytes,
-    _ensure_secure_staging_dir,
     _hash_regular_file_streaming,
     _ItemDriftConflict,
     _ItemTransferFailure,
-    _measure_job_staging_usage,
     _PauseAccountJobSignal,
     _prepare_item_staging_dir,
-    _read_cgroup_memory_bytes,
     _reconcile_job_local_staging,
-    _reject_symlink_strict,
     _RuntimeMetrics,
 )
-from .drive_account_migration_target_cleanup import (  # noqa: F401
-    _has_any_business_reference_to_file_id,
-    execute_migration_cleanup,
-    execute_target_staged_cleanup,
-    preview_migration_cleanup,
-    preview_target_staged_cleanup,
-)
-from .drive_account_migration_upload import (  # noqa: F401
+from .drive_account_migration_upload import (
     _DRIVE_ITEM_FIELDS,
     DEFAULT_UPLOAD_CHUNK_BYTES,
     DEFAULT_WORKSPACE_LOCK_TTL_SECONDS,
-    RESUMABLE_CHUNK_GRANULARITY,
     _AccountMigrationLeaseContext,
     _cancel_resumable_session_best_effort,
     _create_verified_target_folder,
@@ -2848,8 +2823,3 @@ def run_account_migration_job(
             src_drive.client.close()
         if owns_dst and dst_drive is not None and getattr(dst_drive, "_owns_client", False):
             dst_drive.client.close()
-
-
-# ---------------------------------------------------------------------------
-# Idempotent Lifecycle Control Commands (Pause, Resume, Retry-Failed, Cancel) (§6.3, §7.2)
-# ---------------------------------------------------------------------------
