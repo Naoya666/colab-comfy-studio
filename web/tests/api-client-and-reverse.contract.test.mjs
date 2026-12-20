@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
 const gpuApiPath = join(process.cwd(), 'src/lib/gpu-api.ts');
+const apiClientPath = join(process.cwd(), 'src/lib/api-client.ts');
+const reverseApiPath = join(process.cwd(), 'src/lib/reverse-api.ts');
 const bundleCache = new Map();
 
 async function loadBundledModule(entryPath, apiBase = '""') {
@@ -495,4 +497,122 @@ test('reverse pure helpers format thumbnails, model labels, and style labels con
   assert.equal(api.formatReverseStyleLabel({ output_style: 'danbooru_tags' }), 'Danbooru 标签');
   assert.equal(api.formatReverseStyleLabel({ output_style: 'english_detailed', tag_model_label: 'WD14 v3' }), '详细英文 + Danbooru 标签');
   assert.equal(api.formatReverseStyleLabel({ output_style: 'workflow_json' }), '工作流 JSON');
+});
+
+test('api-client standalone logout cleanup hooks run safely on logout/401/confirmed logoutSession and can be unregistered', async () => {
+  const client = await loadBundledModule(apiClientPath);
+  const events = [];
+  const unregisterA = client.registerLogoutCleanup(() => { events.push('a'); });
+  client.registerLogoutCleanup(() => {
+    events.push('throwing');
+    throw new Error('cleanup failure should not block logout');
+  });
+  client.registerLogoutCleanup(() => { events.push('b'); });
+
+  client.logout();
+  assert.deepEqual(events, ['a', 'throwing', 'b']);
+  assert.equal(client.sessionToken(), '');
+  assert.equal(expiredEvents, 1);
+
+  // Unregistering stops further notifications
+  unregisterA();
+  events.length = 0;
+  storage.set('colab-gpu-studio-token', 'tok-401');
+  globalThis.fetch = async () => Response.json({ error: { code: 'EXPIRED', message: '过期' } }, { status: 401 });
+  await assert.rejects(() => client.apiFetch('/api/gpu/any'), (err) => err instanceof client.ApiError && err.status === 401);
+  assert.deepEqual(events, ['throwing', 'b']);
+  assert.equal(client.sessionToken(), '');
+  assert.equal(expiredEvents, 2);
+});
+
+test('reverse-api standalone module matches gpu-api contract directly without importing gpu-api', async () => {
+  const reverse = await loadBundledModule(reverseApiPath);
+
+  const controller = new AbortController();
+  await reverse.getReverseCatalog('colab', 'acct/9', controller.signal, 'round_robin');
+  assert.equal(requests[0].url, '/api/gpu/reverse/catalog?provider=colab&account_id=acct%2F9');
+  assert.equal(requests[0].init.credentials, 'include');
+  assert.equal(headerValue(requests[0], 'Authorization'), 'Bearer tok-initial');
+  assert.equal(scheduledTimeouts.at(-1), 45000);
+
+  requests = [];
+  await reverse.stageReverseImage(new File([new Uint8Array([9])], '', { type: 'image/png' }));
+  assert.equal(requests[0].url, '/api/gpu/reverse/stage');
+  assert.equal(headerValue(requests[0], 'Content-Type'), null);
+  assert.equal(requests[0].init.body.get('image').name, 'clipboard.png');
+
+  requests = [];
+  await reverse.createReverseJob({
+    model_key: 'wd14',
+    provider: 'hf_space',
+    compute_spec: null,
+    account_id: null,
+    lifecycle: 'save',
+    retain_idle_minutes: 0,
+    max_runtime_minutes: 10,
+    staged_image_id: 'stg-direct',
+    output_style: 'danbooru_tags',
+    target_mode: 'hf_space',
+    target_instance_id: null,
+    confirm_lifetime_shortening: false,
+    extra_instruction: '',
+    wd14_general_threshold: 0.35,
+    wd14_character_threshold: 0.85,
+    wd14_keep_rating: false,
+    wd14_replace_underscores: true,
+  }, 'direct-idem-1');
+  assert.equal(requests[0].url, '/api/gpu/reverse/jobs');
+  assert.equal(headerValue(requests[0], 'Idempotency-Key'), 'direct-idem-1');
+  assert.equal(scheduledTimeouts.at(-1), 60000);
+
+  requests = [];
+  await reverse.getHfReverseSettings();
+  assert.equal(requests[0].url, '/api/settings/reverse-hf-space');
+  assert.equal(requests[0].init.cache, 'no-store');
+
+  requests = [];
+  await reverse.testHfReverseSettings({ space_url: 'owner/demo' });
+  assert.equal(requests[0].url, '/api/settings/reverse-hf-space/test');
+  assert.equal(scheduledTimeouts.at(-1), 30000);
+
+  assert.equal(reverse.reverseJobThumbnailUrl('a/b'), api.reverseJobThumbnailUrl('a/b'));
+  assert.equal(reverse.formatReverseStyleLabel({ output_style: 'chinese_detailed' }), '详细中文');
+});
+
+test('R2a dependency graph is strictly unidirectional with no cycle back to gpu-api', () => {
+  const importSpecifiers = (relPath) => {
+    const src = readFileSync(join(process.cwd(), relPath), 'utf8');
+    return Array.from(src.matchAll(/from\s+['"]([^'"]+)['"]/g), (m) => m[1]);
+  };
+
+  assert.deepEqual(importSpecifiers('src/lib/api-client.ts'), [], 'api-client.ts must have zero imports');
+  assert.deepEqual(importSpecifiers('src/lib/rate-format.ts'), [], 'rate-format.ts must be a leaf module');
+
+  const reverseDeps = importSpecifiers('src/lib/reverse-api.ts');
+  assert.ok(reverseDeps.includes('./api-client'), 'reverse-api.ts must depend on ./api-client');
+  assert.ok(!reverseDeps.some((dep) => dep.includes('gpu-api')), 'reverse-api.ts must never import gpu-api');
+
+  // Verify transitive local dependencies of reverse-api never loop back to gpu-api
+  const visited = new Set();
+  const queue = [...reverseDeps];
+  while (queue.length > 0) {
+    const dep = queue.shift();
+    if (!dep.startsWith('./') || visited.has(dep)) continue;
+    visited.add(dep);
+    assert.ok(!dep.includes('gpu-api'), `transitive dependency ${dep} must not point to gpu-api`);
+    const nextPath = `src/lib/${dep.slice(2)}.ts`;
+    for (const child of importSpecifiers(nextPath)) {
+      queue.push(child);
+    }
+  }
+
+  for (const decoupledFile of [
+    'src/components/HfReverseSettings.tsx',
+    'src/components/ReverseTagBreakdown.tsx',
+    'src/lib/reverse-tag-filter.ts',
+    'src/lib/oidc-auth.ts',
+  ]) {
+    const deps = importSpecifiers(decoupledFile);
+    assert.ok(!deps.some((dep) => dep.includes('gpu-api')), `${decoupledFile} should no longer import gpu-api`);
+  }
 });
