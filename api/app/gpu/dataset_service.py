@@ -422,6 +422,11 @@ class DatasetService:
             raise APIError("VALIDATION_ERROR", "keep_tokens 范围为 0..20", 422)
 
         drive_account_id = self._resolve_drive_account_id()
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=drive_account_id, operation="business_write"
+        )
         dataset_id = f"tds_{uuid.uuid4().hex[:24]}"
         drive_folder_id: str | None = None
         drive_images_folder_id: str | None = None
@@ -471,6 +476,11 @@ class DatasetService:
         ds = self.train_repo.get_dataset(self.owner_id, dataset_id)
         if ds is None:
             raise APIError("NOT_FOUND", "数据集不存在", 404)
+        from .drive_account_migration import assert_target_not_publish_guarded
+
+        assert_target_not_publish_guarded(
+            self.store, self.owner_id, ds.get("drive_account_id"), for_read=True
+        )
 
         all_items = self.train_repo.list_ready_items(self.owner_id, dataset_id)
         tag_frequencies = compute_tag_frequencies(all_items, top_n=60)
@@ -552,6 +562,13 @@ class DatasetService:
         }
 
     def update_dataset(self, dataset_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        ds_existing = self.train_repo.get_dataset(self.owner_id, dataset_id)
+        if ds_existing is not None:
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.store, self.owner_id, account_id=ds_existing.get("drive_account_id"), operation="business_write"
+            )
         clean: dict[str, Any] = {}
         if "name" in patch and patch["name"] is not None:
             name = str(patch["name"]).strip()
@@ -610,6 +627,11 @@ class DatasetService:
         ds = self.train_repo.get_dataset(self.owner_id, dataset_id)
         if ds is None:
             raise APIError("NOT_FOUND", "数据集不存在", 404)
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=ds.get("drive_account_id"), operation="business_write"
+        )
 
         referenced = self._referenced_item_ids(dataset_id)
         result = self.train_repo.delete_dataset_record(
@@ -665,6 +687,11 @@ class DatasetService:
 
         rgba_bg = str(ds.get("rgba_bg_color") or "#FFFFFF")
         drive_account_id = ds.get("drive_account_id")
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=drive_account_id, operation="business_write"
+        )
         storage, owns = self._open_drive(drive_account_id, drive)
         images_folder_id = ds.get("drive_images_folder_id")
 
@@ -807,6 +834,14 @@ class DatasetService:
         if ds is None:
             raise APIError("NOT_FOUND", "数据集不存在", 404)
         unique_ids = list(dict.fromkeys(str(fid or "").strip() for fid in file_ids if str(fid or "").strip()))
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store,
+            self.owner_id,
+            account_id=ds.get("drive_account_id") or self._resolve_drive_account_id(),
+            operation="business_write",
+        )
         if not unique_ids:
             raise APIError("VALIDATION_ERROR", "请至少选择一张原生作品", 422)
         if len(unique_ids) > MAX_GALLERY_BATCH_SIZE:
@@ -1007,6 +1042,14 @@ class DatasetService:
         if ds is None:
             raise APIError("NOT_FOUND", "数据集不存在", 404)
         unique_ids = list(dict.fromkeys(str(fid or "").strip() for fid in file_ids if str(fid or "").strip()))
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store,
+            self.owner_id,
+            account_id=ds.get("drive_account_id") or self._resolve_drive_account_id(),
+            operation="business_write",
+        )
         if not unique_ids:
             raise APIError("VALIDATION_ERROR", "请至少选择一张原生作品", 422)
         if len(unique_ids) > MAX_GALLERY_BATCH_SIZE:
@@ -1241,6 +1284,13 @@ class DatasetService:
         caption: str | None = None,
         included: bool | None = None,
     ) -> dict[str, Any]:
+        ds = self.train_repo.get_dataset(self.owner_id, dataset_id)
+        if ds is not None:
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.store, self.owner_id, account_id=ds.get("drive_account_id"), operation="business_write"
+            )
         updated = self.train_repo.update_item_with_version(
             self.owner_id,
             dataset_id,
@@ -1262,6 +1312,11 @@ class DatasetService:
         ds = self.train_repo.get_dataset(self.owner_id, dataset_id)
         if ds is None:
             raise APIError("NOT_FOUND", "数据集不存在", 404)
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=ds.get("drive_account_id"), operation="business_write"
+        )
         referenced = item_id in self._referenced_item_ids(dataset_id)
         result = self.train_repo.delete_item_atomic(
             self.owner_id,
@@ -1294,6 +1349,13 @@ class DatasetService:
         }
 
     def batch_edit_captions(self, dataset_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        ds = self.train_repo.get_dataset(self.owner_id, dataset_id)
+        if ds is not None:
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.store, self.owner_id, account_id=ds.get("drive_account_id"), operation="business_write"
+            )
         action = str(body.get("action") or "").strip()
         if not action:
             raise APIError("VALIDATION_ERROR", "请指定批量编辑动作 action", 422)
@@ -1352,6 +1414,13 @@ class DatasetService:
         )
 
         clean_name = Path(str(filename or "").replace("\\", "/")).name.strip()
+        ds = self.train_repo.get_dataset(self.owner_id, dataset_id)
+        if ds is not None:
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.store, self.owner_id, account_id=ds.get("drive_account_id"), operation="business_write"
+            )
         if not clean_name or len(clean_name) > 255:
             raise APIError("VALIDATION_ERROR", "ZIP 文件名不能为空且不能超过 255 字符", 422)
         if total_bytes <= 0:

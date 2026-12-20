@@ -1062,6 +1062,50 @@ def _admit_locked(
         explicit_account_id=account,
         is_adopted_standby=is_adopted_standby,
     )
+    val_mig_job_id = body.get("migration_validation_job_id")
+    if val_mig_job_id is not None and not isinstance(val_mig_job_id, str):
+        raise APIError("NATIVE_INPUT", "migration_validation_job_id 必须为字符串", 422)
+    if hasattr(repo, "store"):
+        from .drive_account_migration import (
+            assert_native_session_allowed_under_migration,
+            get_active_migration_guard,
+        )
+
+        mig_guard = get_active_migration_guard(repo.store, owner)
+        if mig_guard is not None and mig_guard.get("guard_phase") != "paused":
+            if (
+                mig_guard.get("guard_phase") == "validating"
+                and isinstance(val_mig_job_id, str)
+                and val_mig_job_id.strip() == str(mig_guard.get("job_id"))
+            ):
+                target_acct = str(mig_guard.get("target_account_id") or "")
+                filtered_cands = []
+                for cand in candidates:
+                    cid = cand.get("account_id") or cand["id"]
+                    resolved_d = pinned_drive if is_adopted_standby else (acct_svc.resolve_drive_account_id(cid) or cid)
+                    if resolved_d == target_acct:
+                        filtered_cands.append(cand)
+                if not filtered_cands:
+                    assert_native_session_allowed_under_migration(
+                        repo.store,
+                        owner,
+                        drive_account_ids=drive_account_ids_for_enc,
+                        validation_job_id=val_mig_job_id,
+                    )
+                candidates = filtered_cands
+                assert_native_session_allowed_under_migration(
+                    repo.store,
+                    owner,
+                    drive_account_ids=[target_acct],
+                    validation_job_id=val_mig_job_id,
+                )
+            else:
+                assert_native_session_allowed_under_migration(
+                    repo.store,
+                    owner,
+                    drive_account_ids=drive_account_ids_for_enc,
+                    validation_job_id=val_mig_job_id,
+                )
     if cancel_recovery_plan:
         with repo.store.db_lock(), repo.store.Session.begin() as session:
             repo.store.begin_immediate(session)
@@ -1124,7 +1168,20 @@ def _admit_locked(
     }
     if isinstance(extra_job_fields, dict):
         patch.update(extra_job_fields)
-    return repo.update("jobs", job["id"], patch, owner)
+    if isinstance(val_mig_job_id, str) and val_mig_job_id.strip():
+        patch["migration_validation_job_id"] = val_mig_job_id.strip()
+    updated_job = repo.update("jobs", job["id"], patch, owner)
+    if isinstance(val_mig_job_id, str) and val_mig_job_id.strip() and hasattr(repo, "store"):
+        from .drive_account_migration import record_validation_gpu_session
+
+        record_validation_gpu_session(
+            repo.store,
+            owner,
+            val_mig_job_id.strip(),
+            runtime_job_id=updated_job["id"],
+            account_id=account,
+        )
+    return updated_job
 
 
 def admit(repo, owner, body, key, *, api_key_id=None):
@@ -1161,6 +1218,15 @@ def runtime_secrets(repo, job):
         require_drive_account(repo, job["owner_id"], pinned, resolve=False)
     drive = DriveStorage(job, repo)
     try:
+        if repo is not None and hasattr(repo, "store"):
+            from .drive_account_migration import assert_native_session_allowed_under_migration
+
+            assert_native_session_allowed_under_migration(
+                repo.store,
+                job["owner_id"],
+                drive_account_ids=[drive.account_id] if drive.account_id else [],
+                validation_job_id=job.get("migration_validation_job_id"),
+            )
         cache = drive.model_cache()
         google = drive.google
         cred = google._credential("drive", account_id=google.account_id)

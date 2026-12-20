@@ -378,9 +378,11 @@ def protect_encryption_account_mutation(service, account_id: str) -> None:
         )
 
 
-def _check_drive_encryption(inventory):
+def _check_drive_encryption(inventory, *, allow_credential_revoke: bool = False):
     for item in inventory["bindings"]:
         if item["kind"] == "drive_account_migration" and item.get("blocking"):
+            if allow_credential_revoke:
+                continue
             reason = item.get("block_reason") or "当前存在未结束的跨账号 Drive 迁移作业，禁止修改或归档账号"
             raise APIError("ACCOUNT_MIGRATION_IN_PROGRESS", reason, 409)
         if item["kind"] == "drive_encryption" and item.get("blocking"):
@@ -388,8 +390,8 @@ def _check_drive_encryption(inventory):
             raise APIError("DRIVE_ENCRYPTION_ACCOUNT_IN_USE", reason, 409)
 
 
-def _check_library(inventory):
-    _check_drive_encryption(inventory)
+def _check_library(inventory, *, allow_credential_revoke: bool = False):
+    _check_drive_encryption(inventory, allow_credential_revoke=allow_credential_revoke)
     for item in inventory["bindings"]:
         if item["kind"] in {"model_library_storage", "train_datasets", "train_runs", "fizgig_sessions"} and item.get("blocking"):
             reason = item.get("block_reason") or "模型库已有模型索引，请先迁移文件与索引"

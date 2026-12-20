@@ -928,6 +928,15 @@ def adopt_external_runtime(
     drive_account_id, _drive_alias, drive_error = _resolve_drive_binding_info(repo, owner, account_id)
     if drive_error is not None:
         raise drive_error
+    if hasattr(repo, "store"):
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            repo.store,
+            owner,
+            account_id=drive_account_id or account_id,
+            operation="business_write",
+        )
     from .drive_encryption_session import check_external_adoption_encryption_block
 
     enc_block = check_external_adoption_encryption_block(repo, owner, drive_account_id)

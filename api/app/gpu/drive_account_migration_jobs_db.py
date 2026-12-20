@@ -142,9 +142,13 @@ def reclaim_stale_account_migration_jobs(
     now: datetime | None = None,
     now_epoch: float | None = None,
 ) -> int:
-    """Reclaim expired pre-publish ``preparing`` / ``running`` cross-account migration leases into ``paused``.
+    """Reclaim expired cross-account migration leases safely (§4.1, §4.2, T06).
 
-    Increments ``lease_epoch`` so any stale worker wakes up fenced and cannot advance checkpoints (§4.2).
+    - ``preparing`` / ``running``: increment ``lease_epoch`` and settle into ``paused``.
+    - ``publishing`` / ``cutting_over``: inspect primary DB ``cutover_committed_at``:
+      * Committed: NEVER roll back; bump ``lease_epoch`` and converge to ``validating`` (preserving ``committed: True``).
+      * Uncommitted: bump ``lease_epoch``, converge to ``repair_required``, and KEEP B publish protection active
+        (``guard_phase = 'repair_required'``, ``committed: False``) so half-published objects stay isolated!
     """
     if now is not None:
         current = now
@@ -159,7 +163,7 @@ def reclaim_stale_account_migration_jobs(
         stale_jobs = session.scalars(
             select(DriveAccountMigrationJobRow)
             .where(
-                DriveAccountMigrationJobRow.state.in_(("preparing", "running")),
+                DriveAccountMigrationJobRow.state.in_(("preparing", "running", "publishing", "cutting_over")),
                 DriveAccountMigrationJobRow.lease_until.is_not(None),
                 DriveAccountMigrationJobRow.lease_until < current,
             )
@@ -173,29 +177,52 @@ def reclaim_stale_account_migration_jobs(
                     )
                 ).all()
             )
-            for it in items:
-                if it.state == "in_progress":
-                    it.state = "pending"
-                    it.updated_at = current
             counts = compute_account_migration_item_counts(items)
             prog = {**(job.progress_json or {}), **counts}
-            prog["stage"] = "paused"
-            prog["pause_reason"] = "LEASE_EXPIRED_RECOVERED"
-            prog["pause_message"] = "跨账号迁移执行租约已过期，已安全收敛为暂停态"
-            job.paused_from_state = job.state
-            job.state = "paused"
+            guard = session.get(DriveAccountMigrationGuardRow, job.owner_id)
+
+            if job.state in {"publishing", "cutting_over"}:
+                if job.cutover_committed_at is not None:
+                    prog["stage"] = "validating"
+                    job.state = "validating"
+                    if guard is not None and guard.job_id == job.id:
+                        guard.guard_phase = "validating"
+                        guard.publish_scope_json = {**(guard.publish_scope_json or {}), "committed": True}
+                        guard.version = int(guard.version or 0) + 1
+                        guard.updated_at = current
+                else:
+                    prog["stage"] = "repair_required"
+                    prog["pause_reason"] = "UNCOMMITTED_PUBLISH_LEASE_EXPIRED"
+                    prog["pause_message"] = "发布切流期间执行租约过期，已保持目标盘隔离保护，请取消撤回或修复对账"
+                    job.state = "repair_required"
+                    if guard is not None and guard.job_id == job.id:
+                        guard.guard_phase = "repair_required"
+                        guard.publish_scope_json = {**(guard.publish_scope_json or {}), "committed": False}
+                        guard.version = int(guard.version or 0) + 1
+                        guard.updated_at = current
+            else:
+                for it in items:
+                    if it.state == "in_progress":
+                        it.state = "pending"
+                        it.updated_at = current
+                counts = compute_account_migration_item_counts(items)
+                prog.update(counts)
+                prog["stage"] = "paused"
+                prog["pause_reason"] = "LEASE_EXPIRED_RECOVERED"
+                prog["pause_message"] = "跨账号迁移执行租约已过期，已安全收敛为暂停态"
+                job.paused_from_state = job.state
+                job.state = "paused"
+                if guard is not None and guard.job_id == job.id and guard.guard_phase == "active":
+                    guard.guard_phase = "paused"
+                    guard.version = int(guard.version or 0) + 1
+                    guard.updated_at = current
+
             job.lease_epoch = int(job.lease_epoch or 0) + 1
             job.lease_token = None
             job.lease_until = None
             job.progress_json = prog
             job.version = int(job.version or 0) + 1
             job.updated_at = current
-
-            guard = session.get(DriveAccountMigrationGuardRow, job.owner_id)
-            if guard is not None and guard.job_id == job.id and guard.guard_phase == "active":
-                guard.guard_phase = "paused"
-                guard.version = int(guard.version or 0) + 1
-                guard.updated_at = current
             recovered += 1
     return recovered
 

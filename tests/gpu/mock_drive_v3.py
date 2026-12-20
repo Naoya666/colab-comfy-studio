@@ -100,6 +100,9 @@ class _InjectedFault:
 class MockDriveV3:
     """Thread-safe in-memory Google Drive v3 + OAuth2 API test double."""
 
+    _global_lock = threading.Lock()
+    _instance_seq = 0
+
     def __init__(
         self,
         *,
@@ -128,6 +131,9 @@ class MockDriveV3:
         self.user_email = user_email
         self.incomplete_search_remaining = 0
 
+        with MockDriveV3._global_lock:
+            MockDriveV3._instance_seq += 1
+            self._instance_id = MockDriveV3._instance_seq
         self._seq = 0
         self._pregen_seq = 0
         self._session_seq = 0
@@ -150,7 +156,7 @@ class MockDriveV3:
     # ------------------------------------------------------------------
     def _next_id(self, prefix: str = "fid") -> str:
         self._seq += 1
-        return f"{prefix}-{self._seq}"
+        return f"{prefix}-d{self._instance_id}-{self._seq}"
 
     def _next_timestamp(self) -> str:
         self._ts_seq += 1
@@ -586,7 +592,7 @@ class MockDriveV3:
         ids: list[str] = []
         for _ in range(count):
             self._pregen_seq += 1
-            gid = f"pregen-{self._pregen_seq}"
+            gid = f"pregen-d{self._instance_id}-{self._pregen_seq}"
             self.generated_ids.add(gid)
             ids.append(gid)
         return self._json_response(200, {"kind": "drive#generatedIds", "space": "drive", "ids": ids})

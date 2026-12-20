@@ -388,6 +388,11 @@ class TrainRunService:
         drive_account_id = ModelLibrary(self.repo, self.owner_id).storage_account()
         if not drive_account_id:
             raise APIError("DRIVE_ACCOUNT_REQUIRED", "请先绑定 Google Drive 存储账号", 422)
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=drive_account_id, operation="business_write"
+        )
 
         dataset = self.train_repo.get_dataset(self.owner_id, preview["dataset"]["id"])
         assert dataset is not None
@@ -610,6 +615,11 @@ class TrainRunService:
         parent = self.train_repo.get_train_run(self.owner_id, parent_run_id)
         if parent is None:
             raise APIError("TRAIN_RUN_NOT_FOUND", "源训练任务不存在", 404)
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=parent.get("drive_account_id"), operation="business_write"
+        )
         # Resolve the immutable snapshot before taking the parent lock, since
         # recovering old snapshots can require a Drive read.
         manifest_items = []
@@ -929,6 +939,12 @@ class TrainRunService:
             sess = self.train_repo.get_fizgig_session(self.owner_id, str(fg_sid))
             if sess and sess.get("state") in ACTIVE_FIZGIG_SESSION_STATES:
                 raise APIError("FIZGIG_SESSION_ACTIVE", "关联的原生 Fizgig 会话仍在活跃中，禁止清理产物", 409)
+
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=run.get("drive_account_id"), operation="governance_cleanup"
+        )
 
         run_state_folders: list[str] = []
         storage = drive

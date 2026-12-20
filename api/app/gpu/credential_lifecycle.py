@@ -186,7 +186,10 @@ def commit_refresh(repo, owner, account_id, purpose, credential, patch, now, *, 
             from .account_lifecycle import _accounts, _check_library, _inventory
 
             resolved = account_id or AccountService.default_account_id(owner)
-            _check_library(_inventory(session, owner, resolved, _accounts(session, owner))[0])
+            _check_library(
+                _inventory(session, owner, resolved, _accounts(session, owner))[0],
+                allow_credential_revoke=True,
+            )
         previous = dict(row.data or {})
         if transient:
             row.data = {**previous, **patch}
@@ -206,11 +209,22 @@ def confirm_remote_revoke(repo, owner, credential_id, version, status):
 
 
 def invalidate_drive_caches(owner, *, store=None, account_id=None):
+    from . import drive_storage_governance, native_workspace
     from .drive_usage import invalidate_drive_usage_cache
     from .native_outputs import invalidate_native_outputs_cache
+    from .repository import Repository
 
     invalidate_native_outputs_cache(owner, store=store, account_id=account_id)
     invalidate_drive_usage_cache(owner)
+    try:
+        repo = store if hasattr(store, "store") else (Repository(store) if store is not None and hasattr(store, "Session") else None)
+        native_workspace.invalidate_workspace_cache(owner, repo=repo, drive_account_id=account_id)
+    except Exception:
+        pass
+    try:
+        drive_storage_governance.invalidate_model_reference_cache(owner)
+    except Exception:
+        pass
 
 
 def confirmed_unallocated_lease(data) -> bool:

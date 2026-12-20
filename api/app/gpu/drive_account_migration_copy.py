@@ -411,6 +411,7 @@ class _AccountMigrationLeaseContext:
         workspace_lock_id: str,
         lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
         workspace_lock_ttl_seconds: float = DEFAULT_WORKSPACE_LOCK_TTL_SECONDS,
+        allowed_states: tuple[str, ...] = ("preparing", "running"),
         clock: Callable[[], float] | None = None,
         stopping: Callable[[], bool] | None = None,
     ) -> None:
@@ -423,6 +424,7 @@ class _AccountMigrationLeaseContext:
         self.workspace_lock_id = workspace_lock_id
         self.lease_ttl_seconds = max(10, int(lease_ttl_seconds))
         self.workspace_lock_ttl_seconds = float(workspace_lock_ttl_seconds)
+        self.allowed_states = tuple(allowed_states)
         self.clock = clock or time.time
         self.stopping = stopping
 
@@ -447,7 +449,7 @@ class _AccountMigrationLeaseContext:
 
         with self.store.db_lock(), self.store.Session() as session:
             j = session.get(DriveAccountMigrationJobRow, self.job_id)
-            if j is None or j.state not in {"preparing", "running"}:
+            if j is None or j.state not in self.allowed_states:
                 st = j.state if j is not None else "cancelled"
                 raise _PauseAccountJobSignal("JOB_STATE_CHANGED", f"作业状态已变更为 {st}", target_state=st)
 
@@ -3333,7 +3335,92 @@ def cancel_migration_job(
 
     encrypted_session_refs: list[str] = []
     dst_acct: str | None = None
+    dst_perm_id = ""
     had_live_lease = False
+    needs_publish_withdrawal = False
+
+    with store.db_lock(), store.Session() as pre_sess:
+        replayed = _check_existing_command_in_tx(
+            pre_sess, owner_id=owner_id, idempotency_key=idem, request_hash=req_hash
+        )
+        if replayed is not None:
+            return replayed
+        pre_job = pre_sess.scalar(
+            select(DriveAccountMigrationJobRow).where(
+                DriveAccountMigrationJobRow.id == job_id,
+                DriveAccountMigrationJobRow.owner_id == owner_id,
+            )
+        )
+        if pre_job is None:
+            raise APIError("NOT_FOUND", "迁移作业不存在", 404)
+        _assert_expected_version(pre_job, expected_version)
+        if pre_job.cutover_committed_at is not None:
+            raise APIError("CUTOVER_ALREADY_COMMITTED", "迁移作业已完成切流提交，禁止取消", 409)
+        if pre_job.state in {"completed", "completed_with_errors", "copy_verified", "publishing", "cutting_over"}:
+            raise APIError("INVALID_JOB_STATE", f"当前作业状态（{pre_job.state}）不允许直接取消", 409)
+        dst_acct = str(pre_job.target_account_id)
+        dst_perm_id = str((pre_job.target_identity_json or {}).get("permission_id") or "")
+        pre_items = list(
+            pre_sess.scalars(
+                select(DriveAccountMigrationItemRow).where(DriveAccountMigrationItemRow.job_id == pre_job.id)
+            ).all()
+        )
+        needs_publish_withdrawal = any(
+            it.target_origin == "created" and (it.checkpoint == "published" or bool(it.publish_evidence_json))
+            for it in pre_items
+        )
+
+    # If any item was moved into formal directories before cutover failed/interrupted, withdraw BEFORE releasing guard (§4.2, §6.3, T07)!
+    withdrawn_summary: dict[str, Any] | None = None
+    if needs_publish_withdrawal:
+        from .drive_account_migration_cutover import withdraw_uncommitted_published_items
+
+        owns_w_dst = target_storage is None
+        w_drive: DriveStorage | None = target_storage
+        try:
+            if w_drive is None:
+                w_drive = DriveStorage.for_physical_account(repo, owner_id, str(dst_acct))
+            withdrawn_summary = withdraw_uncommitted_published_items(
+                store,
+                owner_id=owner_id,
+                job_id=job_id,
+                dst_drive=w_drive,
+                dst_permission_id=dst_perm_id,
+            )
+        finally:
+            if owns_w_dst and w_drive is not None and getattr(w_drive, "_owns_client", False):
+                w_drive.client.close()
+
+        if not withdrawn_summary["all_withdrawn"]:
+            with store.db_lock(), store.Session.begin() as iso_sess:
+                store.begin_immediate(iso_sess)
+                j_iso = iso_sess.get(DriveAccountMigrationJobRow, job_id, with_for_update=True)
+                if j_iso is not None and j_iso.cutover_committed_at is None:
+                    now_iso = utcnow()
+                    j_iso.state = "repair_required"
+                    j_iso.lease_epoch = int(j_iso.lease_epoch or 0) + 1
+                    j_iso.lease_token = None
+                    j_iso.lease_until = None
+                    j_iso.progress_json = {
+                        **(j_iso.progress_json or {}),
+                        "stage": "repair_required",
+                        "isolated_items": withdrawn_summary["isolated_items"],
+                    }
+                    j_iso.version = int(j_iso.version or 0) + 1
+                    j_iso.updated_at = now_iso
+                    update_migration_guard_phase_in_tx(
+                        iso_sess,
+                        owner_id=owner_id,
+                        job_id=job_id,
+                        guard_phase="repair_required",
+                        publish_scope={"committed": False, "isolated_items": withdrawn_summary["isolated_items"]},
+                        now=now_iso,
+                    )
+            raise APIError(
+                "RECONCILE_REQUIRED",
+                f"存在 {len(withdrawn_summary['isolated_items'])} 个已发布目标对象被外部修改或无法证明归属，已保持目标发布保护隔离",
+                409,
+            )
 
     with store.db_lock(), store.Session.begin() as session:
         store.begin_immediate(session)

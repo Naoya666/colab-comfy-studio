@@ -2026,6 +2026,15 @@ def control_migration_job(
                 raise APIError("INVALID_STATE_TRANSITION", f"当前任务状态（{job.state}）不支持暂停", 409)
 
         elif norm_action == "resume":
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                store,
+                owner_id,
+                account_id=job.account_id,
+                subdir=job.subdir,
+                operation="encryption_config",
+            )
             if job.state == JOB_STATE_PAUSED:
                 job.state = JOB_STATE_QUEUED
                 job.lease_token = None
@@ -3296,6 +3305,19 @@ def run_migration_job(
             return serialize_migration_job(j, items)
 
     try:
+        try:
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                store,
+                owner_id,
+                account_id=scope.drive_account_id,
+                subdir=scope.native_drive_subdir,
+                operation="encryption_config",
+            )
+        except APIError as exc:
+            return _pause_job(exc.code, exc.message)
+
         # 2. Acquire workspace write lock (mutually exclusive with online sessions & offline edits!)
         try:
             ws_lock_id = native.acquire_workspace_write_lock(

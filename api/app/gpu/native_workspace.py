@@ -115,7 +115,7 @@ _WORKFLOW_PLAIN_PARENT_RELPATH: dict[str, str] = {
     "archived": "workflows-archived",
     "warmup": "warmup",
 }
-_RESERVED_WORKFLOW_ROOT_SEGMENTS = frozenset({"_enc", "_enc_workflows"})
+_RESERVED_WORKFLOW_ROOT_SEGMENTS = frozenset({"_enc", "_enc_workflows", "_migration_staging"})
 
 
 def _workspace_cache_key(
@@ -1248,6 +1248,16 @@ def _open_drive(
         resolved_account_id, account_alias = resolve_owner_drive_account(repo, owner_id, preferred_account_id=preferred)
         if resolved_account_id is None and account_alias is None:
             return None, False, None, None
+    if hasattr(repo, "store") and resolved_account_id is not None:
+        from .drive_account_migration import assert_target_not_publish_guarded
+
+        assert_target_not_publish_guarded(
+            repo.store,
+            owner_id,
+            resolved_account_id,
+            subdir=native_drive_subdir(),
+            for_read=True,
+        )
     storage = DriveStorage(
         {"id": "native-workspace", "owner_id": owner_id},
         repo,

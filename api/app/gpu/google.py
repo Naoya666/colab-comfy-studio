@@ -1133,9 +1133,14 @@ class GoogleService:
                 }, self.owner_id)
         invalidate_token_cache(self.store, self.owner_id, self.account_id, purpose)
         if purpose == "drive" and self.owner_id:
+            from .drive_account_migration import stop_migration_on_credential_revoke
             from .drive_usage import invalidate_drive_usage_cache
             from .native_outputs import invalidate_native_outputs_cache
 
+            try:
+                stop_migration_on_credential_revoke(self.store, self.owner_id, self.account_id)
+            except Exception:
+                pass
             invalidate_native_outputs_cache(self.owner_id, store=self.store, account_id=self.account_id)
             invalidate_drive_usage_cache(self.owner_id)
         return True

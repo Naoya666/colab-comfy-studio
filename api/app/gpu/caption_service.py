@@ -626,6 +626,11 @@ class CaptionService:
 
     def preview(self, dataset_id: str, params: dict[str, Any]) -> dict[str, Any]:
         ds = self._require_dataset(dataset_id)
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=ds.get("drive_account_id"), operation="business_write"
+        )
         engine = str(params.get("engine") or "wd14-swinv2-v3").strip()
         spec_def = caption_engine_spec(engine)
         wd14_override = params.get("wd14_model_key")
@@ -954,6 +959,11 @@ class CaptionService:
         idem_key = idempotency_key.strip()
 
         ds = self._require_dataset(dataset_id)
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=ds.get("drive_account_id"), operation="business_write"
+        )
         engine = str(params.get("engine") or "wd14-swinv2-v3").strip()
         spec_def = caption_engine_spec(engine)
         wd14_override = params.get("wd14_model_key")
@@ -1425,6 +1435,9 @@ class CaptionService:
         return out
 
     def resolve_conflicts(self, run_id: str, resolutions: list[dict[str, Any]]) -> dict[str, Any]:
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(self.store, self.owner_id, operation="business_write")
         result = self.train_repo.resolve_caption_conflicts_atomic(self.owner_id, run_id, resolutions)
         run = result["run"]
         job = self.repo.get("jobs", run["job_id"], self.owner_id) if run and run.get("job_id") else None

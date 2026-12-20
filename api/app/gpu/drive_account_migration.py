@@ -72,7 +72,7 @@ from .train_repository import (
 # ---------------------------------------------------------------------------
 
 MIGRATION_STAGE_ENV = "DRIVE_ACCOUNT_MIGRATION_STAGE"
-DEFAULT_MIGRATION_STAGE = "phase1a"
+DEFAULT_MIGRATION_STAGE = "phase1b"
 STAGING_RESERVED_DIR = "_migration_staging"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
@@ -244,8 +244,16 @@ def assert_target_not_publish_guarded(
     owner_id: str,
     account_id: str | None,
     subdir: str | None = None,
+    *,
+    for_read: bool = False,
 ) -> None:
-    """Block business reads/writes on target B while restart-safe publish protection is active (§4.2)."""
+    """Block business reads/writes on target B while restart-safe publish protection is active (§4.2, §4.5).
+
+    - When ``for_read=False`` (default): blocks all ``PUBLISH_LOCKED_PHASES``.
+    - When ``for_read=True``: blocks pre-commit publish phases (``publishing``, ``cutting_over``,
+      and uncommitted ``repair_required``) so half-published files on B are never visible (§1.3 #2, §4.2),
+      while allowing post-commit validation reads on B during ``validating`` and post-commit ``repair_required`` (§4.5).
+    """
     guard = get_active_migration_guard(store_or_repo, owner_id)
     if guard is None:
         return
@@ -254,13 +262,184 @@ def assert_target_not_publish_guarded(
         return
     if account_id is not None and str(account_id).strip() != guard["target_account_id"]:
         return
-    if subdir is not None and str(subdir).strip() != guard["subdir"]:
+    if subdir is not None and str(subdir).strip() and str(subdir).strip() != guard["subdir"]:
         return
+    if for_read:
+        if phase == "validating":
+            return
+        if phase == "repair_required":
+            pub_scope = guard.get("publish_scope") or {}
+            if pub_scope.get("committed") is True:
+                return
+            store = _store_of(store_or_repo)
+            if hasattr(store, "Session"):
+                with store.db_lock(), store.Session() as session:
+                    jrow = session.get(DriveAccountMigrationJobRow, str(guard["job_id"]))
+                    if jrow is not None and jrow.cutover_committed_at is not None:
+                        return
     raise APIError(
         "TARGET_PUBLISH_PROTECTED",
         f"目标 Drive 账号正在执行迁移发布或验收保护（作业 {guard['job_id']}，阶段：{phase}），暂不可执行普通访问",
         409,
     )
+
+
+def assert_native_session_allowed_under_migration(
+    store_or_repo,
+    owner_id: str,
+    *,
+    drive_account_ids: list[str] | set[str] | None = None,
+    subdir: str | None = None,
+    validation_job_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Enforce native GPU session admission rules under cross-account migration (§4.2, §4.5).
+
+    - ``paused`` (pre-publish): ordinary business sessions may proceed.
+    - ``validating``: ONLY a session explicitly bound to ``validation_job_id == guard['job_id']``
+      and exclusively targeting ``guard['target_account_id']`` is permitted (§4.5).
+    - All other active migration phases block native sessions.
+    """
+    guard = get_active_migration_guard(store_or_repo, owner_id)
+    if guard is None:
+        return None
+    phase = str(guard.get("guard_phase") or "active")
+    if phase == "paused":
+        return None
+    val_jid = str(validation_job_id or "").strip()
+    target_acct = str(guard["target_account_id"])
+    resolved_subdir = str(subdir or native_drive_subdir()).strip()
+    if (
+        phase == "validating"
+        and val_jid
+        and val_jid == str(guard["job_id"])
+        and resolved_subdir == str(guard["subdir"])
+    ):
+        accts = {str(a).strip() for a in (drive_account_ids or []) if str(a).strip()}
+        if accts == {target_acct}:
+            return guard
+        raise APIError(
+            "ACCOUNT_MIGRATION_VALIDATION_MISMATCH",
+            f"迁移验收算力会话只能挂载目标账号 {target_acct}，已拒绝绑定其他存储账号",
+            409,
+        )
+    raise APIError(
+        "ACCOUNT_MIGRATION_IN_PROGRESS",
+        f"当前存在进行中的跨账号 Drive 迁移作业（{guard['job_id']}，阶段：{phase}），禁止启动普通原生算力会话",
+        409,
+    )
+
+
+def record_validation_gpu_session(
+    store_or_repo,
+    owner_id: str,
+    job_id: str,
+    *,
+    runtime_job_id: str,
+    account_id: str | None = None,
+) -> None:
+    """Record a user-triggered GPU validation session on a post-cutover migration job (§4.5)."""
+    store = _store_of(store_or_repo)
+    if not hasattr(store, "Session"):
+        return
+    now = utcnow()
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        jrow = session.scalar(
+            select(DriveAccountMigrationJobRow)
+            .where(
+                DriveAccountMigrationJobRow.id == str(job_id),
+                DriveAccountMigrationJobRow.owner_id == str(owner_id),
+            )
+            .with_for_update()
+        )
+        if jrow is None:
+            return
+        val_doc = dict(jrow.validation_json or {})
+        sessions = list(val_doc.get("gpu_validation_sessions") or [])
+        sessions.append(
+            {
+                "runtime_job_id": str(runtime_job_id),
+                "compute_account_id": account_id,
+                "target_account_id": jrow.target_account_id,
+                "triggered_at": utc_isoformat(now),
+            }
+        )
+        val_doc["gpu_validation_sessions"] = sessions[-20:]
+        jrow.validation_json = val_doc
+        jrow.updated_at = now
+
+
+def stop_migration_on_credential_revoke(
+    store_or_repo,
+    owner_id: str,
+    account_id: str | None,
+) -> bool:
+    """Immediately fence/pause an active migration when the user revokes OAuth credentials (§4.2).
+
+    Never blocks credential revocation itself, and never drops uncommitted publish protection on B.
+    """
+    owner = str(owner_id or "").strip()
+    acct = str(account_id or "").strip()
+    if not owner or not acct:
+        return False
+    store = _store_of(store_or_repo)
+    if not hasattr(store, "Session"):
+        return False
+    now = utcnow()
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        guard = session.get(DriveAccountMigrationGuardRow, owner)
+        if guard is None or acct not in {guard.source_account_id, guard.target_account_id}:
+            return False
+        job = session.scalar(
+            select(DriveAccountMigrationJobRow)
+            .where(
+                DriveAccountMigrationJobRow.id == guard.job_id,
+                DriveAccountMigrationJobRow.owner_id == owner,
+            )
+            .with_for_update()
+        )
+        if job is None or job.state in TERMINAL_JOB_STATES:
+            return False
+        # Fence any in-flight worker immediately
+        job.lease_epoch = int(job.lease_epoch or 0) + 1
+        job.lease_token = None
+        job.lease_until = None
+        prog = dict(job.progress_json or {})
+        prog["revoked_account_id"] = acct
+        if job.state in {"queued", "preparing", "running"}:
+            items = list(
+                session.scalars(
+                    select(DriveAccountMigrationItemRow).where(DriveAccountMigrationItemRow.job_id == job.id)
+                ).all()
+            )
+            for it in items:
+                if it.state == "in_progress":
+                    it.state = "pending"
+                    it.updated_at = now
+            job.paused_from_state = job.state
+            job.state = "paused"
+            prog["stage"] = "paused"
+            prog["pause_reason"] = "CREDENTIAL_REVOKED"
+            prog["pause_message"] = f"账号 {acct} 的 Google Drive 授权已被撤销，迁移已立即暂停"
+            if guard.guard_phase == "active":
+                guard.guard_phase = "paused"
+                guard.version = int(guard.version or 0) + 1
+                guard.updated_at = now
+        elif job.state in {"publishing", "cutting_over"} and job.cutover_committed_at is None:
+            # Keep publish protection locked on B while marking uncommitted repair_required!
+            job.state = "repair_required"
+            prog["stage"] = "repair_required"
+            prog["pause_reason"] = "CREDENTIAL_REVOKED"
+            prog["pause_message"] = f"发布切流期间账号 {acct} 授权被撤销，已保持目标隔离并等待修复对账"
+            guard.guard_phase = "repair_required"
+            guard.publish_scope_json = {**(guard.publish_scope_json or {}), "committed": False}
+            guard.version = int(guard.version or 0) + 1
+            guard.updated_at = now
+        job.progress_json = prog
+        job.version = int(job.version or 0) + 1
+        job.updated_at = now
+        return True
 
 
 def acquire_migration_guard_in_tx(
@@ -776,13 +955,31 @@ def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, 
         else []
     )
 
+    raw_rebind_ids = opts.get("rebind_account_ids")
+    if raw_rebind_ids is not None and (
+        not isinstance(raw_rebind_ids, list)
+        or not all(isinstance(aid, str) for aid in raw_rebind_ids)
+    ):
+        raise APIError("VALIDATION_ERROR", "rebind_account_ids 必须为字符串数组", 422)
+    explicit_rebind_ids = (
+        sorted({aid.strip() for aid in raw_rebind_ids if aid.strip()})
+        if isinstance(raw_rebind_ids, list)
+        else None
+    )
+
+    confirm_target_config_impact = bool(opts.get("confirm_target_config_impact", False))
+    require_cutover = bool(opts.get("require_cutover", False))
+
     return {
         "encryption_mode": encryption_mode,
         "transport": transport,
         "source_disposition": source_disposition,
         "rebind_source_account_delegation": rebind_source,
+        "rebind_account_ids": explicit_rebind_ids,
         "switch_default_storage": switch_default_storage,
         "target_new_write_encryption": raw_target_write_policy,
+        "confirm_target_config_impact": confirm_target_config_impact,
+        "require_cutover": require_cutover,
         "exclude_unreadable_optional": exclude_unreadable_opt,
         "excluded_file_ids": excluded_file_ids,
         "small_file_local_threshold_mb": max(0, int(opts.get("small_file_local_threshold_mb", 4))),
@@ -1454,6 +1651,7 @@ def preview_account_migration(
         superseded_plaintexts: list[dict[str, Any]] = []
         retained_unreadable: list[dict[str, Any]] = []
         retained_outputs_ids: list[str] = []
+        retained_outputs_versions: dict[str, str | None] = {}
 
         src_subdir_id = src_identity["folders"].get("subdir_folder_id")
         if src_subdir_id:
@@ -1481,6 +1679,22 @@ def preview_account_migration(
                 folder_plan.append(("plugins", "native_plugins", "plugin"))
             if scope_cfg["native_outputs"]:
                 folder_plan.append(("output", "native_outputs", "output"))
+            else:
+                # outputs_filter == "none": record retained source output IDs so gallery & old links still resolve (§2.2, §5.2)!
+                out_hits = [g for g in top_by_name.get("output", []) if g.get("mimeType") == FOLDER_MIME]
+                if len(out_hits) == 1:
+                    out_list, out_blk, _ = _walk_subtree_files_readonly(
+                        src_drive,
+                        str(out_hits[0]["id"]),
+                        bucket="native_outputs",
+                        category="output",
+                        prefix="output",
+                        self_permission_id=src_identity["permission_id"],
+                    )
+                    blockers.extend(out_blk)
+                    for oit in out_list:
+                        retained_outputs_ids.append(oit["old_file_id"])
+                        retained_outputs_versions[oit["old_file_id"]] = oit.get("source_version")
             if scope_cfg["native_input"]:
                 if src_enc.get("input_sync_policy") == drive_encryption_config.INPUT_SYNC_POLICY_EPHEMERAL:
                     unscanned_scopes.append("native_input:ephemeral")
@@ -1779,6 +1993,7 @@ def preview_account_migration(
                 if it["old_file_id"] in excluded_ids_set and it["bucket"] != "native_workspace":
                     if it["bucket"] == "native_outputs":
                         retained_outputs_ids.append(it["old_file_id"])
+                        retained_outputs_versions[it["old_file_id"]] = it.get("source_version")
                     continue
                 if it["bucket"] != "native_outputs":
                     filtered_items.append(it)
@@ -1801,6 +2016,7 @@ def preview_account_migration(
                     filtered_items.append(it)
                 else:
                     retained_outputs_ids.append(it["old_file_id"])
+                    retained_outputs_versions[it["old_file_id"]] = it.get("source_version")
             items_to_persist = filtered_items
         else:
             items_to_persist = []
@@ -1808,6 +2024,7 @@ def preview_account_migration(
                 if it["old_file_id"] in excluded_ids_set and it["bucket"] != "native_workspace":
                     if it["bucket"] == "native_outputs":
                         retained_outputs_ids.append(it["old_file_id"])
+                        retained_outputs_versions[it["old_file_id"]] = it.get("source_version")
                     continue
                 items_to_persist.append(it)
 
@@ -1864,6 +2081,7 @@ def preview_account_migration(
         all_accts = repo.list("accounts", owner_id)
         delegated_to_source: list[str] = []
         untouched_third_accounts: list[str] = []
+        target_existing_dependents: list[str] = []
         for a in all_accts:
             aid = str(a.get("account_id") or a.get("id") or "")
             if not aid or a.get("archived"):
@@ -1871,19 +2089,80 @@ def preview_account_migration(
             deleg = str(a.get("drive_account_id") or "").strip() or None
             if aid != src_id and deleg == src_id:
                 delegated_to_source.append(aid)
+            elif aid != dst_id and deleg == dst_id:
+                target_existing_dependents.append(aid)
             elif deleg and deleg not in {src_id, dst_id}:
                 untouched_third_accounts.append(aid)
 
-        rebind_account_ids = sorted(set(delegated_to_source + ([src_id] if opts["rebind_source_account_delegation"] else [])))
+        default_rebind_candidates = set(delegated_to_source + ([src_id] if opts["rebind_source_account_delegation"] else []))
+        if opts.get("rebind_account_ids") is not None:
+            requested_rebinds = set(opts["rebind_account_ids"])
+            invalid_rebinds = sorted(requested_rebinds - (set(delegated_to_source) | {src_id}))
+            if invalid_rebinds:
+                blockers.append(
+                    {
+                        "code": "DEPENDENCY_BLOCKED",
+                        "account_ids": invalid_rebinds,
+                        "message": f"仅允许改绑原指向源账号 A 的算力账号，拒绝未知或第三账号：{', '.join(invalid_rebinds)}",
+                    }
+                )
+            rebind_account_ids = sorted(requested_rebinds & (set(delegated_to_source) | {src_id}))
+        else:
+            rebind_account_ids = sorted(default_rebind_candidates)
 
         lib = ModelLibrary(repo, owner_id)
         try:
             cur_default_storage = lib.storage_settings().get("account_id")
         finally:
             lib.close()
+        effective_default_storage = cur_default_storage or AccountService.default_account_id(owner_id)
+        if effective_default_storage == dst_id and dst_id not in target_existing_dependents:
+            target_existing_dependents.append(f"default_storage:{dst_id}")
         will_switch_default_storage = bool(
-            opts["switch_default_storage"] and cur_default_storage in {src_id, None}
+            opts["switch_default_storage"] and effective_default_storage == src_id
         )
+
+        # Inspect offloaded outputs on Source A (§5.2 #4)
+        from app.db import NativeOffloadedOutputRow
+
+        selected_offloaded_ids: list[str] = []
+        retained_offloaded_ids: list[str] = []
+        with store.db_lock(), store.Session() as off_sess:
+            off_rows = list(
+                off_sess.scalars(
+                    select(NativeOffloadedOutputRow).where(NativeOffloadedOutputRow.owner_id == owner_id)
+                ).all()
+            )
+        if outputs_filter == "favorites" and not frozen_fav_ids:
+            from . import native_outputs
+
+            frozen_fav_ids = native_outputs._load_favorites(store, owner_id)
+        for orow in off_rows:
+            o_acct = str(orow.account_id or "").strip() or effective_default_storage
+            if o_acct != src_id:
+                continue
+            ofid = str(orow.file_id or "").strip()
+            if not ofid:
+                continue
+            if outputs_filter == "all" and ofid not in excluded_ids_set:
+                selected_offloaded_ids.append(ofid)
+            elif outputs_filter == "favorites" and ofid in frozen_fav_ids and ofid not in excluded_ids_set:
+                selected_offloaded_ids.append(ofid)
+            else:
+                retained_offloaded_ids.append(ofid)
+        selected_offloaded_ids.sort()
+        retained_offloaded_ids.sort()
+        for ofid in selected_offloaded_ids:
+            refs_to_persist.append(
+                {
+                    "item_id": None,
+                    "entity_type": "offloaded_output",
+                    "entity_id": ofid,
+                    "role": "account_id",
+                    "action": "migrate_offloaded_output",
+                    "mapping_json": {"from": src_id, "to": dst_id},
+                }
+            )
 
         # Record delegation & default storage refs
         for aid in rebind_account_ids:
@@ -1989,10 +2268,155 @@ def preview_account_migration(
             item["target_path"] = target_path
             item["target_size"] = tgt_sz
             item["target_key_id"] = target_kid
+            item["target_origin"] = "created"
             item["effective_transport"] = opts["transport"]
             item.setdefault("meta_json", {})["crypto_op"] = crypto_op
             estimated_target_bytes += tgt_sz
             max_single_target_bytes = max(max_single_target_bytes, tgt_sz)
+
+        # Inspect Target B existing formal directories for conflicts or exact-digest reuse (§2.1, §6.1)
+        from .drive_account_migration_cutover import (
+            inspect_phase1b_uncovered_dependencies,
+            scan_target_formal_tree_readonly,
+        )
+
+        dst_formal = scan_target_formal_tree_readonly(
+            dst_drive,
+            dst_scope=dst_scope,
+            dst_subdir_id=dst_subdir_id,
+            dst_permission_id=dst_identity["permission_id"],
+            vault_store=vault_store,
+        )
+        blockers.extend(dst_formal["blockers"])
+        warnings.extend(dst_formal["warnings"])
+
+        if enc_mode == "preserve" and dst_enc.get("enabled"):
+            has_plain_encryptable = any(
+                it.get("category") in ENCRYPTABLE_CATEGORIES
+                and (it.get("meta_json") or {}).get("crypto_op") == "plain_copy"
+                for it in items_to_persist
+            )
+            if has_plain_encryptable:
+                blockers.append(
+                    {
+                        "code": "INCOMPATIBLE_TARGET_ENCRYPTION_POLICY",
+                        "message": "目标账号 B 已启用加密写入，preserve 模式迁入历史明文不兼容，请改选 encrypt_plaintext_only 或 reencrypt_all 重新预演",
+                    }
+                )
+
+        if (
+            opts["include_scope"]["native_input"]
+            and src_enc.get("input_sync_policy") != drive_encryption_config.INPUT_SYNC_POLICY_EPHEMERAL
+            and dst_enc.get("ever_enabled")
+            and dst_enc.get("input_sync_policy") == drive_encryption_config.INPUT_SYNC_POLICY_EPHEMERAL
+        ):
+            blockers.append(
+                {
+                    "code": "INCOMPATIBLE_TARGET_INPUT_POLICY",
+                    "message": "目标账号输入同步策略为 ephemeral，不支持恢复历史 input/，请先修改目标输入策略或取消勾选历史输入",
+                }
+            )
+
+        for item in items_to_persist:
+            tpath = str(item.get("target_path") or "")
+            existing_b = dst_formal["by_relpath"].get(tpath)
+            if existing_b is not None:
+                b_sha = str((existing_b.get("meta_json") or {}).get("sha256") or "").strip().lower()
+                b_md5 = str((existing_b.get("meta_json") or {}).get("md5") or "").strip().lower()
+                s_sha = str((item.get("meta_json") or {}).get("sha256") or "").strip().lower()
+                s_md5 = str((item.get("meta_json") or {}).get("md5") or "").strip().lower()
+                same_digest = bool((b_sha and s_sha and b_sha == s_sha) or (b_md5 and s_md5 and b_md5 == s_md5))
+                if (
+                    (item.get("meta_json") or {}).get("crypto_op") == "plain_copy"
+                    and same_digest
+                    and int(existing_b.get("source_size") or 0) == int(item.get("source_size") or 0)
+                ):
+                    item["target_origin"] = "reused"
+                    item["new_file_id"] = existing_b["old_file_id"]
+                    item["target_digest"] = b_sha or None
+                    estimated_target_bytes = max(0, estimated_target_bytes - int(item.get("target_size") or 0))
+                else:
+                    blockers.append(
+                        {
+                            "code": "TARGET_CONFLICT",
+                            "file_id": item["old_file_id"],
+                            "target_path": tpath,
+                            "message": f"目标目录已存在同名不同内容文件「{tpath}」，为防覆盖已阻断",
+                        }
+                    )
+                continue
+
+            cat_it = str(item.get("category") or "")
+            lrel_it = str(item.get("logical_relpath") or "")
+            if cat_it in ENCRYPTABLE_CATEGORIES and cat_it != "output" and lrel_it:
+                try:
+                    norm_l = drive_crypto.validate_relpath(cat_it, lrel_it)
+                    ckey = (cat_it, drive_crypto.canonical_collision_key(norm_l))
+                    if ckey in dst_formal["by_logical_canon"]:
+                        blockers.append(
+                            {
+                                "code": "TARGET_CONFLICT",
+                                "file_id": item["old_file_id"],
+                                "logical_relpath": norm_l,
+                                "message": f"目标工作区已存在同逻辑路径对象「{norm_l}」，为防覆盖冲突已阻断",
+                            }
+                        )
+                except drive_crypto.FormatError:
+                    pass
+
+        will_enable_b_enc = (
+            enc_mode in {"encrypt_plaintext_only", "reencrypt_all"}
+            or bool(dst_enc.get("enabled"))
+            or bool(opts.get("target_new_write_encryption"))
+        )
+        if target_existing_dependents and will_enable_b_enc != bool(dst_enc.get("enabled")):
+            warnings.append(
+                {
+                    "code": "TARGET_CONFIG_AFFECTS_DEPENDENTS",
+                    "target_existing_dependents": sorted(target_existing_dependents),
+                    "message": f"目标账号 B 已有使用者（{', '.join(sorted(target_existing_dependents))}），切流修改加密配置前需确认影响",
+                }
+            )
+
+        uncovered_deps = inspect_phase1b_uncovered_dependencies(
+            repo,
+            owner_id,
+            source_account_id=src_id,
+            target_account_id=dst_id,
+            subdir=resolved_subdir,
+            src_drive=src_drive,
+            dst_drive=dst_drive,
+            src_subdir_id=src_subdir_id,
+            dst_subdir_id=dst_subdir_id,
+            src_permission_id=src_identity["permission_id"],
+            dst_permission_id=dst_identity["permission_id"],
+            include_native_input=bool(opts["include_scope"]["native_input"]),
+            src_input_sync_policy=str(src_enc.get("input_sync_policy") or "encrypted"),
+            rebind_source=(src_id in rebind_account_ids),
+            switch_default_storage=will_switch_default_storage,
+            effective_default_storage=effective_default_storage,
+            vault_store=vault_store,
+            stage=stage,
+        )
+        cutover_eligible = bool(caps.get("cutover_enabled")) and not uncovered_deps["has_uncovered"]
+        if uncovered_deps["has_uncovered"]:
+            if opts.get("require_cutover"):
+                blockers.append(
+                    {
+                        "code": "DEPENDENCY_BLOCKED",
+                        "uncovered_dependencies": uncovered_deps,
+                        "message": "存在未覆盖依赖，当前阶段无法执行业务切流：" + "；".join(uncovered_deps["summary_messages"]),
+                    }
+                )
+            elif caps.get("cutover_enabled"):
+                warnings.append(
+                    {
+                        "code": "UNCOVERED_DEPENDENCIES_COPY_ONLY",
+                        "uncovered_dependencies": uncovered_deps,
+                        "message": "检测到当前阶段未覆盖的插件/模型/数据集/训练或输入依赖，仅允许隔离复制验证，禁止执行业务切流："
+                        + "；".join(uncovered_deps["summary_messages"]),
+                    }
+                )
 
         quota_headroom = max(MIN_QUOTA_HEADROOM_BYTES, int(estimated_target_bytes * 0.02))
         required_target_bytes = estimated_target_bytes + quota_headroom
@@ -2050,7 +2474,9 @@ def preview_account_migration(
             "target_alias": dst_alias,
             "rebind_account_ids": rebind_account_ids,
             "untouched_third_accounts": sorted(untouched_third_accounts),
+            "target_existing_dependents": sorted(target_existing_dependents),
             "current_default_storage_account_id": cur_default_storage,
+            "effective_default_storage_account_id": effective_default_storage,
             "will_switch_default_storage": will_switch_default_storage,
         }
         scope_snapshot = {
@@ -2072,7 +2498,12 @@ def preview_account_migration(
             "keys_to_import": keys_to_import,
             "superseded_plaintexts": superseded_plaintexts,
             "retained_unreadable": retained_unreadable,
-            "retained_outputs_ids": sorted(retained_outputs_ids),
+            "retained_outputs_ids": sorted(set(retained_outputs_ids)),
+            "retained_outputs_versions": retained_outputs_versions,
+            "selected_offloaded_ids": selected_offloaded_ids,
+            "retained_offloaded_ids": retained_offloaded_ids,
+            "uncovered_dependencies": uncovered_deps,
+            "cutover_eligible": cutover_eligible,
             "topology": topology_snapshot,
             "unscanned_scopes": unscanned_scopes,
         }
@@ -2195,10 +2626,13 @@ def preview_account_migration(
                         source_key_id=it.get("source_key_id"),
                         source_encrypted=bool(it.get("source_encrypted")),
                         target_path=it.get("target_path"),
+                        new_file_id=it.get("new_file_id"),
+                        target_digest=it.get("target_digest"),
                         target_size=it.get("target_size"),
                         target_key_id=it.get("target_key_id"),
                         plain_sha256=it.get("plain_sha256"),
                         plain_size=it.get("plain_size"),
+                        target_origin=str(it.get("target_origin") or "created"),
                         effective_transport=it.get("effective_transport"),
                         checkpoint="pending",
                         state="pending",
@@ -2334,6 +2768,15 @@ def consume_preview_and_create_job(
 
             # 2b. Verify explicit key-import consent & policy/key version stability since preview (§3.1, §6.1)
             payload_dict = dict(request_payload or {})
+            effective_phase_mode = (
+                "copy_only"
+                if (
+                    phase_mode == "copy_only"
+                    or payload_dict.get("copy_only") is True
+                    or payload_dict.get("confirm_copy_only") is True
+                )
+                else phase_mode
+            )
             keys_to_import = list(scope_doc.get("keys_to_import") or [])
             if keys_to_import and payload_dict.get("confirm_key_import") is not True:
                 raise APIError(
@@ -2431,7 +2874,7 @@ def consume_preview_and_create_job(
                 cutover_committed_at=None,
                 validation_json={},
                 finalization_json={},
-                phase_mode=phase_mode,
+                phase_mode=effective_phase_mode,
                 state="queued",
                 version=0,
                 lease_epoch=0,
@@ -3030,6 +3473,7 @@ def execute_cross_account_cutover(
             job.updated_at = current
 
             guard.guard_phase = "validating"
+            guard.publish_scope_json = {**(guard.publish_scope_json or {}), "committed": True}
             guard.version = int(guard.version or 0) + 1
             guard.updated_at = current
 
@@ -3062,12 +3506,29 @@ def replay_post_cutover_cache_invalidation(
         accounts_to_clear = list(summary.get("cache_invalidation_accounts") or [job.source_account_id, job.target_account_id])
         subdir = str(job.subdir or native_drive_subdir())
 
-    from . import native_outputs
+    from . import google, native_config, native_outputs, native_workspace
+    from .repository import Repository
 
+    repo_for_cache = Repository(store) if hasattr(store, "Session") else None
     for acct in accounts_to_clear:
         invalidate_drive_caches(owner_id, store=store, account_id=acct)
         native_outputs.invalidate_native_outputs_cache(owner_id, store=store, account_id=acct, subdir=subdir)
         drive_usage.invalidate_drive_usage_cache(owner_id, acct, store=store)
+        google.invalidate_token_cache(store, owner_id, acct)
+        try:
+            native_workspace.invalidate_workspace_cache(owner_id, repo=repo_for_cache, drive_account_id=acct)
+        except Exception:
+            pass
+    try:
+        from . import drive_storage_governance
+
+        drive_storage_governance.invalidate_model_reference_cache(owner_id)
+    except Exception:
+        pass
+    try:
+        native_config.invalidate_cache(store, owner_id)
+    except Exception:
+        pass
 
     with store.db_lock(), store.Session.begin() as session:
         store.begin_immediate(session)
@@ -3258,6 +3719,11 @@ def _compute_available_actions(row: DriveAccountMigrationJobRow) -> list[str]:
         actions.extend(["retry-failed", "cleanup-preview"])
     elif st == "validating" and caps.get("cutover_enabled"):
         actions.extend(["validate", "accept"])
+    elif st == "repair_required":
+        if row.cutover_committed_at is not None and caps.get("cutover_enabled"):
+            actions.append("validate")
+        elif row.cutover_committed_at is None:
+            actions.append("cancel")
     elif st == "awaiting_cleanup" and caps.get("source_trash_enabled"):
         actions.append("cleanup-preview")
     return actions
@@ -3441,4 +3907,13 @@ from .drive_account_migration_copy import (  # noqa: E402, F401
     retry_failed_migration_items,
     run_account_migration_job,
     verify_job_scope_and_verified_targets,
+)
+from .drive_account_migration_cutover import (  # noqa: E402, F401
+    accept_migration_job,
+    execute_migration_cutover,
+    inspect_phase1b_uncovered_dependencies,
+    preview_migration_cutover,
+    scan_target_formal_tree_readonly,
+    validate_migration_job,
+    withdraw_uncommitted_published_items,
 )

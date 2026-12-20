@@ -266,6 +266,11 @@ class FizgigSessionService:
         drive_account_id = ModelLibrary(self.repo, self.owner_id).storage_account()
         if not drive_account_id:
             raise APIError("DRIVE_ACCOUNT_REQUIRED", "请先绑定 Google Drive 存储账号", 422)
+        from .drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(
+            self.store, self.owner_id, account_id=drive_account_id, operation="business_write"
+        )
 
         spec = preview["requested_spec"]
         idle_minutes = int(preview["retain_idle_minutes"])

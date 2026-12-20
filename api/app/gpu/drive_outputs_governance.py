@@ -336,6 +336,50 @@ def resolve_output_redirect_target(
                 migration_job_id = str(loc_row.migration_job_id)
             remote_version = loc_row.remote_version
 
+        # Backfill missing account on legacy redirects from verified ownership records (§5.2 #2);
+        # refuse to guess when multiple physical accounts hold outputs and ownership is ambiguous.
+        if hops > 0 and target_account_id is None:
+            inferred_accts: set[str] = set()
+            off_row = session.scalar(
+                select(NativeOffloadedOutputRow).where(
+                    NativeOffloadedOutputRow.owner_id == owner,
+                    NativeOffloadedOutputRow.file_id == current,
+                )
+            )
+            if off_row is not None and isinstance(off_row.account_id, str) and off_row.account_id.strip():
+                inferred_accts.add(off_row.account_id.strip())
+            attr_row = session.get(SettingRow, f"native-output-attribution:{owner}")
+            if attr_row is not None and isinstance(attr_row.data, dict):
+                by_fid = attr_row.data.get("by_file_id")
+                if isinstance(by_fid, dict):
+                    rec = by_fid.get(current)
+                    if isinstance(rec, dict) and isinstance(rec.get("drive_account_id"), str) and rec["drive_account_id"].strip():
+                        inferred_accts.add(rec["drive_account_id"].strip())
+            if len(inferred_accts) == 1:
+                target_account_id = next(iter(inferred_accts))
+            elif len(inferred_accts) > 1:
+                raise APIError(
+                    "REDIRECT_ACCOUNT_AMBIGUOUS",
+                    f"旧作品重定向（{requested} -> {current}）存在多份冲突账号归属记录，拒绝猜测目标物理盘",
+                    409,
+                )
+            else:
+                distinct_loc_accts = {
+                    str(a).strip()
+                    for a in session.scalars(
+                        select(DriveOutputLocationRow.account_id).where(
+                            DriveOutputLocationRow.owner_id == owner,
+                        ).distinct()
+                    ).all()
+                    if isinstance(a, str) and a.strip()
+                }
+                if len(distinct_loc_accts) > 1:
+                    raise APIError(
+                        "REDIRECT_ACCOUNT_AMBIGUOUS",
+                        f"旧作品重定向（{requested} -> {current}）缺少账号归属且当前存在多物理盘映射，拒绝猜测目标盘",
+                        409,
+                    )
+
     return {
         "requested_file_id": requested,
         "file_id": current,
@@ -348,6 +392,62 @@ def resolve_output_redirect_target(
         "remote_version": remote_version,
         "location_known": target_account_id is not None,
     }
+
+
+def list_active_redirect_old_ids(store_or_repo, owner_id: str) -> set[str]:
+    """Return all ``old_file_id``s that have an active redirect for ``owner_id``."""
+    store = _store_of(store_or_repo)
+    if not hasattr(store, "Session"):
+        return set()
+    with store.db_lock(), store.Session() as session:
+        rows = session.scalars(
+            select(NativeOutputRedirectRow.old_file_id).where(
+                NativeOutputRedirectRow.owner_id == str(owner_id or "").strip(),
+            )
+        ).all()
+        return {str(fid).strip() for fid in rows if isinstance(fid, str) and fid.strip()}
+
+
+def list_secondary_output_locations(
+    store_or_repo,
+    owner_id: str,
+    *,
+    primary_account_id: str | None,
+    subdir: str,
+) -> dict[str, set[str]]:
+    """Return ``{account_id: {file_id, ...}}`` for tracked outputs on physical disks other than ``primary_account_id``."""
+    store = _store_of(store_or_repo)
+    if not hasattr(store, "Session"):
+        return {}
+    owner = str(owner_id or "").strip()
+    primary = str(primary_account_id or "").strip() or None
+    target_subdir = str(subdir or native_drive_subdir()).strip()
+    with store.db_lock(), store.Session() as session:
+        redirected_old = {
+            str(fid).strip()
+            for fid in session.scalars(
+                select(NativeOutputRedirectRow.old_file_id).where(
+                    NativeOutputRedirectRow.owner_id == owner,
+                )
+            ).all()
+            if isinstance(fid, str) and fid.strip()
+        }
+        loc_rows = session.scalars(
+            select(DriveOutputLocationRow).where(
+                DriveOutputLocationRow.owner_id == owner,
+                DriveOutputLocationRow.subdir == target_subdir,
+            )
+        ).all()
+        grouped: dict[str, set[str]] = {}
+        for row in loc_rows:
+            acct = str(row.account_id or "").strip()
+            fid = str(row.file_id or "").strip()
+            if not acct or not fid or fid in redirected_old:
+                continue
+            if primary is not None and acct == primary:
+                continue
+            grouped.setdefault(acct, set()).add(fid)
+        return grouped
 
 
 def list_offloaded_outputs(store, owner_id: str) -> list[dict[str, Any]]:
@@ -734,6 +834,11 @@ def build_outputs_preview(
     store = _store_of(repo)
     raw_items, resolved_account_id, _, owner_folder_id, _ = _load_drive_outputs_for_account(
         repo, owner_id, account_id=account_id, refresh=False, drive=drive
+    )
+    from .drive_account_migration import assert_no_active_account_migration
+
+    assert_no_active_account_migration(
+        store, owner_id, account_id=resolved_account_id, operation="governance_cleanup"
     )
     favorites = native_outputs._load_favorites(store, owner_id)
     imgbed_map = native_outputs.load_native_output_imgbed_map(store, owner_id)
@@ -2996,6 +3101,9 @@ def restore_offloaded_output_to_drive(
     vault errors, never falling back to plaintext).
     """
     store = _store_of(repo)
+    from .drive_account_migration import assert_no_active_account_migration
+
+    assert_no_active_account_migration(store, owner_id, operation="business_write")
 
     with asset_mutation_lock(owner_id, f"native:{file_id}"):
         # Check if already restored & redirected
@@ -3269,6 +3377,10 @@ def offload_single_output_to_imgbed(
     idem = str(idempotency_key or "").strip()
     if not idem:
         raise APIError("IDEMPOTENCY_KEY_REQUIRED", "写操作必须提供 Idempotency-Key 请求头", 422)
+
+    from .drive_account_migration import assert_no_active_account_migration
+
+    assert_no_active_account_migration(_store_of(repo), owner_id, operation="governance_cleanup")
 
     preview_id = str(body.get("preview_id") or "").strip()
     if preview_id:

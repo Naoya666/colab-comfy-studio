@@ -314,23 +314,30 @@ async def download_native_batch_zip(
         raise APIError("DOWNLOAD_TICKET_INVALID", "下载票据内容无效", 404)
     filename = str(payload.get("filename") or build_zip_archive_filename("native-gallery", strip_metadata=strip_metadata))
 
-    def _resolve_and_token():
-        items, storage, owns = native_outputs.resolve_output_items(request.app.state.repo, user["id"], file_ids)
+    def _resolve_and_tokens():
+        items, storages_by_acct, owned_storages = native_outputs.resolve_output_items_with_storages(
+            request.app.state.repo, user["id"], file_ids
+        )
         try:
-            token = storage.google.access_token("drive")
-            base_url = storage.base_url
-            return items, storage, owns, token, base_url
+            tokens_by_acct: dict[str | None, tuple[str, str]] = {}
+            for acct_key, st_obj in storages_by_acct.items():
+                tok = st_obj.google.access_token("drive")
+                tokens_by_acct[acct_key] = (tok, st_obj.base_url)
+            return items, storages_by_acct, owned_storages, tokens_by_acct
         except BaseException:
-            if owns and storage._owns_client:
-                storage.client.close()
+            for st_obj in owned_storages:
+                if getattr(st_obj, "_owns_client", False):
+                    st_obj.client.close()
             raise
 
-    items, storage, owns_storage, token, base_url = await asyncio.to_thread(_resolve_and_token)
+    items, storages_by_acct, owned_storages, tokens_by_acct = await asyncio.to_thread(_resolve_and_tokens)
+    default_storage = storages_by_acct.get(None) or next(iter(storages_by_acct.values()))
     try:
         total_bytes, _strippable = _validate_native_batch_items(items, strip_metadata=strip_metadata)
     except BaseException:
-        if owns_storage and storage._owns_client:
-            storage.client.close()
+        for st_obj in owned_storages:
+            if getattr(st_obj, "_owns_client", False):
+                st_obj.client.close()
         raise
 
     strip_limit = effective_zip_strip_max_bytes()
@@ -340,8 +347,9 @@ async def download_native_batch_zip(
     except BaseException:
         if owns_client:
             await client.aclose()
-        if owns_storage and storage._owns_client:
-            storage.client.close()
+        for st_obj in owned_storages:
+            if getattr(st_obj, "_owns_client", False):
+                st_obj.client.close()
         raise
     running_bytes = 0
     used_lower: set[str] = set()
@@ -349,6 +357,9 @@ async def download_native_batch_zip(
         with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
             for item in items:
                 fid = item["id"]
+                item_acct = item.get("account_id")
+                item_storage = storages_by_acct.get(item_acct) or default_storage
+                token, base_url = tokens_by_acct.get(item_acct) or tokens_by_acct.get(None) or next(iter(tokens_by_acct.values()))
                 mime = str(item.get("mime") or "")
                 strippable = is_strippable_image_mime(mime)
                 arcname = unique_zip_entry_name(
@@ -363,12 +374,13 @@ async def download_native_batch_zip(
                     native_outputs.assert_readable_output_item(item)
                     enc_scope = native_outputs.scope_for_output(
                         user["id"],
-                        item.get("account_id") or getattr(storage, "account_id", None),
+                        item_acct or getattr(item_storage, "account_id", None),
+                        subdir=item.get("subdir"),
                     )
                     remote_meta = native_outputs.remote_meta_from_output_item(item)
                     try:
                         dec_stream = await native_outputs._get_encrypted_reader().open_decrypted_stream_async(
-                            storage,
+                            item_storage,
                             client,
                             enc_scope,
                             remote_meta,
@@ -464,8 +476,9 @@ async def download_native_batch_zip(
     finally:
         if owns_client:
             await client.aclose()
-        if owns_storage and storage._owns_client:
-            storage.client.close()
+        for st_obj in owned_storages:
+            if getattr(st_obj, "_owns_client", False):
+                st_obj.client.close()
 
     return spooled_file_streaming_response(spool, filename=filename, media_type="application/zip")
 
@@ -604,7 +617,13 @@ async def batch_upload_native_outputs_to_imgbed(
     unique_ids = _validate_native_batch_imgbed_ids(body.get("file_ids"))
 
     def _run():
-        items, storage, owns = native_outputs.resolve_output_items(request.app.state.repo, user["id"], unique_ids)
+        from .gpu.drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(st, user["id"], operation="business_write")
+        items, storages_by_acct, owned_storages = native_outputs.resolve_output_items_with_storages(
+            request.app.state.repo, user["id"], unique_ids
+        )
+        default_storage = storages_by_acct.get(None) or next(iter(storages_by_acct.values()))
         try:
             with imgbed_routes._open_client(st, user["id"]) as (client, cfg):
                 root_folder = str(cfg.get("default_root_folder") or "")
@@ -654,22 +673,28 @@ async def batch_upload_native_outputs_to_imgbed(
                     )
 
                 updated_assets: list[dict[str, Any]] = []
-                drive_token = storage.google.access_token("drive") if actionable else None
+                drive_tokens: dict[str | None, str] = {}
+                if actionable:
+                    for acct_key, st_obj in storages_by_acct.items():
+                        drive_tokens[acct_key] = st_obj.google.access_token("drive")
 
                 def _do_one(entry: tuple[int, dict[str, Any], str]):
                     idx, item, sub = entry
                     fname = str(item.get("filename") or item["id"])
+                    item_acct = item.get("account_id")
+                    item_storage = storages_by_acct.get(item_acct) or default_storage
+                    item_token = drive_tokens.get(item_acct) or drive_tokens.get(None)
                     try:
                         updated = _upload_single_native_output_sync(
                             st,
                             user["id"],
                             item,
-                            storage,
+                            item_storage,
                             cfg,
                             client,
                             mode=mode,
                             sub_folder=sub,
-                            drive_token=drive_token,
+                            drive_token=item_token,
                             confirm_plaintext_export=confirm_plaintext_export,
                         )
                         ib = updated.get("imgbed") or {}
@@ -719,8 +744,9 @@ async def batch_upload_native_outputs_to_imgbed(
                     "assets": updated_assets,
                 }
         finally:
-            if owns and storage._owns_client:
-                storage.client.close()
+            for st_obj in owned_storages:
+                if getattr(st_obj, "_owns_client", False):
+                    st_obj.client.close()
 
     payload = await asyncio.to_thread(_run)
     return ok(payload, request)
@@ -971,7 +997,9 @@ async def _serve_encrypted_output_content(
             storage.client.close()
         raise APIError("DRIVE_SCOPE_MISMATCH", "加密作品所属 Drive 账号与当前作用域不匹配", 403)
 
-    enc_scope = native_outputs.scope_for_output(owner_id, item_acct or storage_acct)
+    enc_scope = native_outputs.scope_for_output(
+        owner_id, item_acct or storage_acct, subdir=item.get("subdir")
+    )
     remote_meta = native_outputs.remote_meta_from_output_item(item)
     client, owns_client = _get_stream_client(request.app)
 
@@ -1219,13 +1247,13 @@ async def output_content(
 
     repo = request.app.state.repo
     st = getattr(request.app.state, "store", None) or getattr(repo, "store", None)
-    resolved_id = (
-        await asyncio.to_thread(
-            drive_outputs_governance.resolve_output_redirect, st, user["id"], file_id
+    if st is not None:
+        target = await asyncio.to_thread(
+            drive_outputs_governance.resolve_output_redirect_target, st, user["id"], file_id
         )
-        if st is not None
-        else file_id
-    )
+        resolved_id = str(target["file_id"])
+    else:
+        resolved_id = file_id
     offloaded = (
         await asyncio.to_thread(
             drive_outputs_governance.get_offloaded_output, st, user["id"], resolved_id
@@ -1512,6 +1540,9 @@ async def upload_native_output_to_imgbed(
     confirm_plaintext_export = raw_confirm_export
 
     def _run():
+        from .gpu.drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(st, user["id"], operation="business_write")
         item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], file_id)
         try:
             sub_folder = (
@@ -1552,10 +1583,14 @@ async def move_native_output_in_imgbed(
     sub_folder = str(body.get("sub_folder") or "")
 
     def _run():
+        from .gpu.drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(st, user["id"], operation="business_write")
         item, storage, owns = native_outputs.resolve_output_item(request.app.state.repo, user["id"], file_id)
+        effective_id = str(item.get("id") or file_id)
         try:
-            with asset_mutation_lock(user["id"], f"native:{file_id}"):
-                fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], file_id)
+            with asset_mutation_lock(user["id"], f"native:{effective_id}"):
+                fresh_imgbed = native_outputs.get_native_output_imgbed(st, user["id"], effective_id)
                 if not isinstance(fresh_imgbed, dict) or not fresh_imgbed.get("remote_id"):
                     raise APIError("IMGBED_NOT_UPLOADED", "该图片尚未上传到图床", 409)
                 with imgbed_routes._open_client(st, user["id"]) as (client, cfg):
@@ -1591,7 +1626,7 @@ async def move_native_output_in_imgbed(
                         "root_folder": root_folder,
                         "sub_folder": norm_sub,
                     }
-                    native_outputs.set_native_output_imgbed(st, user["id"], file_id, next_imgbed)
+                    native_outputs.set_native_output_imgbed(st, user["id"], effective_id, next_imgbed)
                     return native_outputs.format_native_output_item(st, user["id"], item), True, old_url, new_url
         finally:
             if owns and storage._owns_client:
@@ -1620,7 +1655,11 @@ async def delete_native_output_from_imgbed(
     from .gpu import drive_outputs_governance
 
     def _run():
-        resolved_id = drive_outputs_governance.resolve_output_redirect(st, user["id"], file_id)
+        target = drive_outputs_governance.resolve_output_redirect_target(st, user["id"], file_id)
+        resolved_id = str(target["file_id"])
+        from .gpu.drive_account_migration import assert_no_active_account_migration
+
+        assert_no_active_account_migration(st, user["id"], operation="business_write")
         if drive_outputs_governance.get_offloaded_output(st, user["id"], resolved_id) is not None:
             raise APIError(
                 "OFFLOADED_IMGBED_PROTECTED",

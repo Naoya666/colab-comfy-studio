@@ -6,7 +6,9 @@ Phase rollout gates:
 - Phase 0: read-only eligibility, preview, and job inspection only.
 - Phase 1A: local isolated copy (``copy_only`` -> ``copy_verified``), controlled readonly key import,
   pause / resume / retry-failed / cancel, and confirmed ``target_staged`` cleanup on B.
-  Publish/cutover, delegation rebinding, Colab CPU relay, and source disposal remain strictly disabled (403).
+- Phase 1B: full native workspace & outputs cutover (``awaiting_cutover`` -> ``publishing`` -> ``cutting_over``
+  -> ``validating`` -> ``completed``), delegation rebinding, third-account preservation, restart reconciliation,
+  and post-commit validation/acceptance while keeping source files (``source_trash`` & Colab CPU remain disabled).
 """
 
 from __future__ import annotations
@@ -280,45 +282,135 @@ async def account_migration_transport_preview(
 async def account_migration_cutover_preview(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
     dam.require_migration_capability("cutover_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放切流预演接口", 403)
+    payload = _require_json_object({} if body is None else body)
+    excluded_groups = payload.get("excluded_groups")
+    if excluded_groups is not None and (
+        not isinstance(excluded_groups, list) or not all(isinstance(x, str) for x in excluded_groups)
+    ):
+        raise APIError("VALIDATION_ERROR", "excluded_groups 必须为字符串数组", 422)
+    excluded_file_ids = payload.get("excluded_file_ids")
+    if excluded_file_ids is not None and (
+        not isinstance(excluded_file_ids, list) or not all(isinstance(x, str) for x in excluded_file_ids)
+    ):
+        raise APIError("VALIDATION_ERROR", "excluded_file_ids 必须为字符串数组", 422)
+    excluded_offloaded_ids = payload.get("excluded_offloaded_file_ids")
+    if excluded_offloaded_ids is not None and (
+        not isinstance(excluded_offloaded_ids, list) or not all(isinstance(x, str) for x in excluded_offloaded_ids)
+    ):
+        raise APIError("VALIDATION_ERROR", "excluded_offloaded_file_ids 必须为字符串数组", 422)
+    target_new_write = payload.get("target_new_write_encryption")
+    if target_new_write is not None and not isinstance(target_new_write, bool):
+        raise APIError("VALIDATION_ERROR", "target_new_write_encryption 必须为布尔值", 422)
+    confirm_impact = payload.get("confirm_target_config_impact", False)
+    if not isinstance(confirm_impact, bool):
+        raise APIError("VALIDATION_ERROR", "confirm_target_config_impact 必须为布尔值", 422)
+
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.preview_migration_cutover,
+        repo,
+        user["id"],
+        job_id,
+        excluded_groups=excluded_groups,
+        excluded_file_ids=excluded_file_ids,
+        excluded_offloaded_file_ids=excluded_offloaded_ids,
+        target_new_write_encryption=target_new_write,
+        confirm_target_config_impact=confirm_impact,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/cutover")
 async def account_migration_cutover(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
     dam.require_migration_capability("cutover_enabled")
     require_recent_reauth(request, user)
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放业务切流接口", 403)
+    payload = _require_json_object({} if body is None else body)
+    preview_id = str(payload.get("preview_id") or payload.get("cutover_preview_id") or "").strip()
+    confirmed = payload.get("confirmed") is True
+    expected_version = _optional_expected_version(payload)
+
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.execute_migration_cutover,
+        repo,
+        user["id"],
+        job_id,
+        preview_id=preview_id,
+        confirmed=confirmed,
+        idempotency_key=idempotency_key or "",
+        expected_version=expected_version,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/validate")
 async def account_migration_validate(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
     dam.require_migration_capability("cutover_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放验收重试接口", 403)
+    payload = _require_json_object({} if body is None else body)
+    expected_version = _optional_expected_version(payload)
+
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.validate_migration_job,
+        repo,
+        user["id"],
+        job_id,
+        idempotency_key=idempotency_key,
+        expected_version=expected_version,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/accept")
 async def account_migration_accept(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
     dam.require_migration_capability("cutover_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放验收确认接口", 403)
+    payload = _require_json_object({} if body is None else body)
+    abandon_cleanup = payload.get("abandon_source_cleanup", False)
+    if not isinstance(abandon_cleanup, bool):
+        raise APIError("VALIDATION_ERROR", "abandon_source_cleanup 必须为布尔值", 422)
+    expected_version = _optional_expected_version(payload)
+
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.accept_migration_job,
+        repo,
+        user["id"],
+        job_id,
+        idempotency_key=idempotency_key or "",
+        abandon_source_cleanup=abandon_cleanup,
+        expected_version=expected_version,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/cancel")

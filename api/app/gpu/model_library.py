@@ -285,6 +285,12 @@ class ModelLibrary:
         if remote_only and source in {"drive", "upload", "legacy_cache"}:
             raise ModelError("仅下载链接来源支持绑定为虚拟模型（不下载到 Drive）")
         account = self.storage_account()
+        if hasattr(self.repo, "store"):
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.repo.store, self.owner, account_id=account, operation="business_write"
+            )
         # All source fields are selected explicitly: never persist arbitrary client metadata/tokens.
         row = {"display_name": str(data.get("display_name") or name)[:300], "filename": name,
                "model_type": category, "relative_path": model_path, "drive_account_id": account, "architecture": str(data.get("architecture") or "unknown")[:120],
@@ -391,6 +397,15 @@ class ModelLibrary:
             raise ModelError("该模型正在卸载 Drive 物理文件或等待对账，暂时不能启动下载或校验任务")
         if action == "verify" and model.get("state") == "remote_only" and not model.get("drive_file_id"):
             raise ModelError("该模型仅绑定外部链接、尚未写入 Drive，请先执行「缓存到 Drive」")
+        if hasattr(self.repo, "store"):
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.repo.store,
+                self.owner,
+                account_id=model.get("drive_account_id") or model.get("account_id") or self.storage_account(),
+                operation="business_write",
+            )
         with self.repo.store.admission_lock() as acquired:
             if not acquired:
                 raise ModelError("模型队列繁忙，请重试")
@@ -486,6 +501,12 @@ class ModelLibrary:
 
     def upload_session(self, name, size, origin, *, model_type=None):
         filename(name, model_type=model_type)
+        if hasattr(self.repo, "store"):
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.repo.store, self.owner, account_id=self.storage_account(), operation="business_write"
+            )
         if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= max_file_bytes():
             raise ModelError("文件大小超过模型上传限制")
         folder = self.drive.model_cache()["folder_id"]
@@ -536,6 +557,15 @@ class ModelLibrary:
 
     def delete(self, ident, *, confirm_references=False, delete_file=False):
         row = self.get(ident)
+        if hasattr(self.repo, "store"):
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.repo.store,
+                self.owner,
+                account_id=row.get("drive_account_id") or row.get("account_id") or self.storage_account(),
+                operation="business_write",
+            )
         if any(t["model_id"] == ident and t.get("state") in ACTIVE for t in self.repo.list("model_downloads", self.owner)):
             raise ModelError("请先取消模型准备任务并等待停止")
         if delete_file and row.get("drive_file_id"):
@@ -737,6 +767,12 @@ class ModelLibrary:
             raise ModelError("模型相对路径必须以文件名结尾")
 
         target_account = drive_account_id or self.storage_account()
+        if hasattr(self.repo, "store"):
+            from .drive_account_migration import assert_no_active_account_migration
+
+            assert_no_active_account_migration(
+                self.repo.store, self.owner, account_id=target_account, operation="business_write"
+            )
         if drive_account_id and self._drive is None:
             drive = DriveStorage(
                 {"id": "model-library-promote", "owner_id": self.owner},
@@ -2031,6 +2067,20 @@ class ModelTransfer:
         path = directory / "weight.partial"
         self.task_update(attempt=self.task.get("attempt", 0) + 1)
         try:
+            if hasattr(self.lib.repo, "store"):
+                from app.errors import APIError
+
+                from .drive_account_migration import assert_no_active_account_migration
+
+                try:
+                    assert_no_active_account_migration(
+                        self.lib.repo.store,
+                        self.lib.owner,
+                        account_id=self.model.get("drive_account_id") or self.lib.storage_account(),
+                        operation="business_write",
+                    )
+                except APIError as exc:
+                    raise ModelError(exc.message) from exc
             self.progress("verifying", force=True)
             # Reuse verified catalog content before any download. Check actual Drive metadata first.
             expected = self.model.get("expected_sha256") or self.model.get("sha256")

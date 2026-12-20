@@ -1925,12 +1925,49 @@ def format_native_output_item(store, owner_id: str, item: dict[str, Any]) -> dic
 
 def _open_drive(repo, owner_id: str, *, drive: DriveStorage | None = None) -> tuple[DriveStorage, str | None, str | None, bool]:
     if drive is not None:
+        if hasattr(repo, "store") and drive.account_id is not None:
+            from .drive_account_migration import assert_target_not_publish_guarded
+
+            assert_target_not_publish_guarded(
+                repo.store, owner_id, drive.account_id, subdir=native_drive_subdir(), for_read=True
+            )
         return drive, drive.account_id, drive.account_id or "默认 Drive 账号", False
     account_id, account_alias = resolve_owner_drive_account(repo, owner_id)
     if account_id is None and account_alias is None:
         raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
+    if hasattr(repo, "store") and account_id is not None:
+        from .drive_account_migration import assert_target_not_publish_guarded
+
+        assert_target_not_publish_guarded(
+            repo.store, owner_id, account_id, subdir=native_drive_subdir(), for_read=True
+        )
     storage = DriveStorage({"id": "native-outputs", "owner_id": owner_id}, repo, account_id=account_id)
     return storage, account_id, account_alias, True
+
+
+def _open_physical_output_drive(
+    repo,
+    owner_id: str,
+    account_id: str,
+    *,
+    subdir: str | None = None,
+    drive: DriveStorage | None = None,
+) -> tuple[DriveStorage, str, str, bool]:
+    """Open a physical ``DriveStorage`` pinned to ``account_id`` (no compute delegation) for output access (§5.2)."""
+    resolved_subdir = str(subdir or native_drive_subdir()).strip()
+    if hasattr(repo, "store"):
+        from .drive_account_migration import assert_target_not_publish_guarded
+
+        assert_target_not_publish_guarded(
+            repo.store, owner_id, account_id, subdir=resolved_subdir, for_read=True
+        )
+    if drive is not None and drive.account_id in {None, account_id}:
+        return drive, account_id, account_id or "默认 Drive 账号", False
+    from .drive_usage import resolve_physical_drive_account
+
+    resolved_id, alias, _meta = resolve_physical_drive_account(repo, owner_id, account_id)
+    storage = DriveStorage.for_physical_account(repo, owner_id, resolved_id, job_id="native-outputs-physical")
+    return storage, resolved_id, alias, True
 
 
 _DEFAULT_OPEN_DRIVE = _open_drive
@@ -2163,19 +2200,75 @@ def list_native_outputs(
         favorites = _load_favorites(repo.store, owner_id)
         imgbed_map = load_native_output_imgbed_map(repo.store, owner_id)
 
-        # Merge drive_offloaded records.
+        # Merge drive_offloaded records and cross-account physical locations (§5.2).
         # Only self-heal redundant offloaded rows when backed by a fresh live Drive scan
         # strictly newer than offloaded_at; NEVER delete offloaded rows based on cached or
         # persisted snapshots (which may pre-date a recent offload).
         from . import drive_outputs_governance
 
+        redirected_old_ids = drive_outputs_governance.list_active_redirect_old_ids(repo.store, owner_id)
+        if redirected_old_ids:
+            raw_items = [r for r in raw_items if str(r.get("id") or "") not in redirected_old_ids]
+        for r in raw_items:
+            r.setdefault("subdir", resolved_subdir)
+
         active_drive_ids = {str(r["id"]) for r in raw_items}
+        if drive is None and _open_drive is _DEFAULT_OPEN_DRIVE:
+            secondary_map = drive_outputs_governance.list_secondary_output_locations(
+                repo.store,
+                owner_id,
+                primary_account_id=account_id,
+                subdir=resolved_subdir,
+            )
+            for sec_acct, sec_fids in sorted(secondary_map.items()):
+                sec_storage: DriveStorage | None = None
+                owns_sec = False
+                try:
+                    sec_storage, _, sec_alias, owns_sec = _open_physical_output_drive(
+                        repo, owner_id, sec_acct, subdir=resolved_subdir
+                    )
+                    sec_hydrated = (
+                        _hydrate_cache_for_key(
+                            repo.store, owner_id, sec_acct, sec_alias, subdir=resolved_subdir
+                        )
+                        if not refresh and _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE
+                        else None
+                    )
+                    if sec_hydrated is not None and (time.time() - sec_hydrated[0]) < LIST_CACHE_TTL:
+                        sec_items = sec_hydrated[1]
+                    elif _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
+                        sec_items, _, _ = _scan_output_tree(
+                            sec_storage,
+                            owner_id,
+                            sec_acct,
+                            sec_alias,
+                            force_refresh=refresh,
+                            subdir=resolved_subdir,
+                        )
+                    else:
+                        sec_items, _, _ = _scan_output_tree(
+                            sec_storage, owner_id, sec_acct, sec_alias, force_refresh=refresh
+                        )
+                    for srow in sec_items:
+                        sid = str(srow.get("id") or "")
+                        if sid in sec_fids and sid not in active_drive_ids and sid not in redirected_old_ids:
+                            srow_copy = {**srow, "account_id": sec_acct, "account_alias": sec_alias, "subdir": resolved_subdir}
+                            raw_items.append(srow_copy)
+                            active_drive_ids.add(sid)
+                except (APIError, DriveError, GoogleError):
+                    log.debug("Skipping unreachable secondary physical output account %s", sec_acct, exc_info=True)
+                finally:
+                    if owns_sec and sec_storage is not None and getattr(sec_storage, "_owns_client", False):
+                        sec_storage.client.close()
+
         offloaded_rows = drive_outputs_governance.list_offloaded_outputs(repo.store, owner_id)
         is_fresh_live_scan = sync_mode not in {"cache", "stale_cache"}
         merged_items: list[dict[str, Any]] = list(raw_items)
         active_offloaded_count = 0
         for off in offloaded_rows:
             oid = str(off["id"])
+            if oid in redirected_old_ids:
+                continue
             if oid in active_drive_ids:
                 if is_fresh_live_scan and off.get("state") == "offloaded":
                     can_self_heal = True
@@ -2210,9 +2303,16 @@ def list_native_outputs(
             reverse=True,
         )
 
-        attr_map = native_output_attribution.bind_and_resolve_attributions(
-            repo, owner_id, merged_items, drive_account_id=account_id,
-        )
+        by_acct_groups: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
+        for mrow in merged_items:
+            by_acct_groups[mrow.get("account_id") or account_id].append(mrow)
+        attr_map: dict[str, dict[str, Any]] = {}
+        for grp_acct, grp_items in by_acct_groups.items():
+            attr_map.update(
+                native_output_attribution.bind_and_resolve_attributions(
+                    repo, owner_id, grp_items, drive_account_id=grp_acct,
+                )
+            )
         subfolders = sorted({row["subfolder"] for row in merged_items if row.get("subfolder")})
 
         # Compute summary counts across all outputs for filter dropdowns
@@ -2373,12 +2473,132 @@ def resolve_output_item(
     *,
     drive: DriveStorage | None = None,
 ) -> tuple[dict[str, Any], DriveStorage, bool]:
-    """Verify that file_id resides inside AI-Studio/<owner>/<native_drive_subdir>/output/ (resolving redirects)."""
+    """Verify that file_id resides inside AI-Studio/<owner>/<subdir>/output/ (resolving redirects & physical disks)."""
+    items, storage, owns = resolve_output_items(repo, owner_id, [file_id], drive=drive)
+    return items[0], storage, owns
+
+
+def resolve_output_items_with_storages(
+    repo,
+    owner_id: str,
+    file_ids: list[str],
+    *,
+    drive: DriveStorage | None = None,
+) -> tuple[list[dict[str, Any]], dict[str | None, DriveStorage], list[DriveStorage]]:
+    """Resolve output items grouped by physical account & subdir (§5.2 #3).
+
+    Returns ``(ordered_items, storages_by_account_id, owned_storages_to_close)``.
+    """
     from . import drive_outputs_governance
 
-    resolved_id = drive_outputs_governance.resolve_output_redirect(getattr(repo, "store", repo), owner_id, file_id)
-    items, storage, owns = resolve_output_items(repo, owner_id, [resolved_id], drive=drive)
-    return items[0], storage, owns
+    if not file_ids:
+        raise APIError("INVALID_FILE_ID", "请至少指定一个原生作品文件 ID", 422)
+    for fid in file_ids:
+        if not isinstance(fid, str) or not FILE_ID_RE.fullmatch(fid or ""):
+            raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
+
+    store = getattr(repo, "store", repo)
+    default_subdir = native_drive_subdir()
+    use_physical_routing = drive is None and _open_drive is _DEFAULT_OPEN_DRIVE
+
+    resolved_targets: list[dict[str, Any]] = []
+    for fid in file_ids:
+        target = drive_outputs_governance.resolve_output_redirect_target(store, owner_id, fid)
+        resolved_fid = str(target["file_id"])
+        if not FILE_ID_RE.fullmatch(resolved_fid):
+            raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
+        resolved_targets.append(target)
+
+    storages_by_acct: dict[str | None, DriveStorage] = {}
+    aliases_by_acct: dict[str | None, str | None] = {}
+    owned_storages: list[DriveStorage] = []
+
+    try:
+        groups: dict[tuple[str | None, str], list[str]] = defaultdict(list)
+        for t in resolved_targets:
+            phys_acct = str(t["target_account_id"]).strip() if (use_physical_routing and t.get("target_account_id")) else None
+            sub = str(t.get("subdir") or default_subdir).strip()
+            rfid = str(t["file_id"])
+            if rfid not in groups[(phys_acct, sub)]:
+                groups[(phys_acct, sub)].append(rfid)
+
+        primary_acct_resolved = False
+        primary_acct_id: str | None = None
+
+        resolved_by_group_fid: dict[tuple[str | None, str, str], dict[str, Any]] = {}
+        for (grp_acct, grp_subdir), grp_fids in groups.items():
+            if grp_acct is None:
+                if not primary_acct_resolved:
+                    p_storage, p_acct, p_alias, p_owns = _open_drive(repo, owner_id, drive=drive)
+                    primary_acct_resolved = True
+                    primary_acct_id = p_acct
+                    storages_by_acct[p_acct] = p_storage
+                    storages_by_acct[None] = p_storage
+                    aliases_by_acct[p_acct] = p_alias
+                    aliases_by_acct[None] = p_alias
+                    if p_owns:
+                        owned_storages.append(p_storage)
+                storage = storages_by_acct[None]
+                eff_acct = primary_acct_id
+                eff_alias = aliases_by_acct[None]
+            else:
+                if grp_acct not in storages_by_acct:
+                    s_storage, s_acct, s_alias, s_owns = _open_physical_output_drive(
+                        repo, owner_id, grp_acct, subdir=grp_subdir, drive=drive
+                    )
+                    storages_by_acct[s_acct] = s_storage
+                    aliases_by_acct[s_acct] = s_alias
+                    if s_owns:
+                        owned_storages.append(s_storage)
+                storage = storages_by_acct[grp_acct]
+                eff_acct = grp_acct
+                eff_alias = aliases_by_acct[grp_acct]
+
+            items: list[dict[str, Any]] | None = None
+            if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
+                hydrated = _hydrate_cache_for_key(
+                    store, owner_id, eff_acct, eff_alias, subdir=grp_subdir,
+                )
+                if hydrated is not None:
+                    items = hydrated[1]
+            if items is None:
+                if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
+                    items, _, _ = _scan_output_tree(
+                        storage, owner_id, eff_acct, eff_alias, force_refresh=False, subdir=grp_subdir,
+                    )
+                else:
+                    items, _, _ = _scan_output_tree(storage, owner_id, eff_acct, eff_alias, force_refresh=False)
+            by_id = {row["id"]: row for row in items}
+            missing = [fid for fid in grp_fids if fid not in by_id]
+            if missing:
+                if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
+                    items, _, _ = _scan_output_tree(
+                        storage, owner_id, eff_acct, eff_alias, force_refresh=True, subdir=grp_subdir,
+                    )
+                else:
+                    items, _, _ = _scan_output_tree(storage, owner_id, eff_acct, eff_alias, force_refresh=True)
+                by_id = {row["id"]: row for row in items}
+                missing = [fid for fid in grp_fids if fid not in by_id]
+            if missing:
+                raise APIError("NOT_FOUND", f"原生作品不存在或不在 {grp_subdir}/output 目录内", 404)
+            for fid in grp_fids:
+                row_copy = dict(by_id[fid])
+                row_copy["subdir"] = grp_subdir
+                if eff_acct and not row_copy.get("account_id"):
+                    row_copy["account_id"] = eff_acct
+                resolved_by_group_fid[(grp_acct, grp_subdir, fid)] = row_copy
+
+        ordered: list[dict[str, Any]] = []
+        for t in resolved_targets:
+            phys_acct = str(t["target_account_id"]).strip() if (use_physical_routing and t.get("target_account_id")) else None
+            sub = str(t.get("subdir") or default_subdir).strip()
+            ordered.append(resolved_by_group_fid[(phys_acct, sub, str(t["file_id"]))])
+        return ordered, storages_by_acct, owned_storages
+    except BaseException:
+        for st_obj in owned_storages:
+            if getattr(st_obj, "_owns_client", False):
+                st_obj.client.close()
+        raise
 
 
 def resolve_output_items(
@@ -2388,49 +2608,17 @@ def resolve_output_items(
     *,
     drive: DriveStorage | None = None,
 ) -> tuple[list[dict[str, Any]], DriveStorage, bool]:
-    """Verify that every file_id resides inside AI-Studio/<owner>/<native_drive_subdir>/output/."""
-    if not file_ids:
-        raise APIError("INVALID_FILE_ID", "请至少指定一个原生作品文件 ID", 422)
-    for fid in file_ids:
-        if not isinstance(fid, str) or not FILE_ID_RE.fullmatch(fid or ""):
-            raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
-    resolved_subdir = native_drive_subdir()
-    storage, account_id, account_alias, owns = _open_drive(repo, owner_id, drive=drive)
-    try:
-        items: list[dict[str, Any]] | None = None
-        if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
-            hydrated = _hydrate_cache_for_key(
-                getattr(repo, "store", repo), owner_id, account_id, account_alias, subdir=resolved_subdir,
-            )
-            if hydrated is not None:
-                items = hydrated[1]
-        if items is None:
-            if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
-                items, _, _ = _scan_output_tree(
-                    storage, owner_id, account_id, account_alias, force_refresh=False, subdir=resolved_subdir,
-                )
-            else:
-                items, _, _ = _scan_output_tree(storage, owner_id, account_id, account_alias, force_refresh=False)
-        by_id = {row["id"]: row for row in items}
-        missing = [fid for fid in file_ids if fid not in by_id]
-        if missing:
-            if _scan_output_tree is _DEFAULT_SCAN_OUTPUT_TREE:
-                items, _, _ = _scan_output_tree(
-                    storage, owner_id, account_id, account_alias, force_refresh=True, subdir=resolved_subdir,
-                )
-            else:
-                items, _, _ = _scan_output_tree(storage, owner_id, account_id, account_alias, force_refresh=True)
-            by_id = {row["id"]: row for row in items}
-            missing = [fid for fid in file_ids if fid not in by_id]
-        if missing:
-            if owns and storage._owns_client:
-                storage.client.close()
-            raise APIError("NOT_FOUND", f"原生作品不存在或不在 {resolved_subdir}/output 目录内", 404)
-        return [by_id[fid] for fid in file_ids], storage, owns
-    except BaseException:
-        if owns and storage._owns_client:
-            storage.client.close()
-        raise
+    """Verify that every file_id resides inside AI-Studio/<owner>/<subdir>/output/."""
+    ordered, storages_by_acct, owned_storages = resolve_output_items_with_storages(
+        repo, owner_id, file_ids, drive=drive
+    )
+    first_acct = ordered[0].get("account_id") if ordered else None
+    chosen = storages_by_acct.get(first_acct) or storages_by_acct.get(None) or next(iter(storages_by_acct.values()))
+    owns_chosen = chosen in owned_storages
+    for st_obj in owned_storages:
+        if st_obj is not chosen and getattr(st_obj, "_owns_client", False):
+            st_obj.client.close()
+    return ordered, chosen, owns_chosen
 
 
 def set_native_output_favorite(
@@ -2442,8 +2630,11 @@ def set_native_output_favorite(
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
     from . import drive_outputs_governance
+    from .drive_account_migration import assert_no_active_account_migration
 
-    resolved_id = drive_outputs_governance.resolve_output_redirect(repo.store, owner_id, file_id)
+    assert_no_active_account_migration(repo.store, owner_id, operation="business_write")
+    target = drive_outputs_governance.resolve_output_redirect_target(repo.store, owner_id, file_id)
+    resolved_id = str(target["file_id"])
     offloaded = drive_outputs_governance.get_offloaded_output(repo.store, owner_id, resolved_id)
     if offloaded is not None:
         def _toggle_off(fav_set: set[str]) -> bool:
@@ -2660,10 +2851,20 @@ def get_native_output_thumbnail(
 
     if not FILE_ID_RE.fullmatch(file_id or ""):
         raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
-    resolved_id = drive_outputs_governance.resolve_output_redirect(getattr(repo, "store", repo), owner_id, file_id)
+    store = getattr(repo, "store", repo)
+    target = drive_outputs_governance.resolve_output_redirect_target(store, owner_id, file_id)
+    resolved_id = str(target["file_id"])
+    target_acct = target.get("target_account_id")
+    target_subdir = target.get("subdir") or native_drive_subdir()
+    if target_acct and hasattr(repo, "store"):
+        from .drive_account_migration import assert_target_not_publish_guarded
+
+        assert_target_not_publish_guarded(
+            repo.store, owner_id, target_acct, subdir=target_subdir, for_read=True
+        )
     pinned = native_pinned_thumb_path(owner_id, resolved_id)
     if pinned.is_file():
-        offloaded = drive_outputs_governance.get_offloaded_output(getattr(repo, "store", repo), owner_id, resolved_id)
+        offloaded = drive_outputs_governance.get_offloaded_output(store, owner_id, resolved_id)
         if offloaded is not None:
             return pinned.read_bytes(), "image/webp"
     file_id = resolved_id
@@ -2671,14 +2872,19 @@ def get_native_output_thumbnail(
     # matching account's directory cache / persisted SQLite snapshot + local disk thumbnail
     # without opening DriveStorage or scanning Google Drive.
     if drive is None and _open_drive is _DEFAULT_OPEN_DRIVE:
-        account_id, account_alias = resolve_owner_drive_account(repo, owner_id)
-        if account_id is None and account_alias is None:
-            raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
-        cached_item = _cached_item_for_account(owner_id, account_id, file_id, repo=repo, allow_stale=True)
+        if target_acct:
+            account_id = str(target_acct)
+        else:
+            account_id, account_alias = resolve_owner_drive_account(repo, owner_id)
+            if account_id is None and account_alias is None:
+                raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
+        cached_item = _cached_item_for_account(
+            owner_id, account_id, file_id, repo=repo, allow_stale=True, subdir=target_subdir
+        )
         if cached_item is not None:
             if cached_item.get("encrypted"):
                 assert_readable_output_item(cached_item)
-                enc_scope = scope_for_output(owner_id, account_id)
+                enc_scope = scope_for_output(owner_id, account_id, subdir=target_subdir)
                 enc_ver = str(cached_item.get("remote_version") or "")
                 if enc_ver:
                     cached_hdr = _get_encrypted_reader().cache.get(enc_scope, file_id, enc_ver, load_thumb=True)
@@ -2700,7 +2906,9 @@ def get_native_output_thumbnail(
     try:
         if item.get("encrypted"):
             assert_readable_output_item(item)
-            enc_scope = scope_for_output(owner_id, item.get("account_id") or storage.account_id)
+            enc_scope = scope_for_output(
+                owner_id, item.get("account_id") or storage.account_id, subdir=item.get("subdir")
+            )
             remote_meta = remote_meta_from_output_item(item)
             try:
                 thumb_res = _get_encrypted_reader().get_thumbnail(
@@ -2831,11 +3039,20 @@ def get_native_output_preview(
         raise APIError("INVALID_FILE_ID", "无效的原生作品文件 ID", 400)
 
     store = getattr(repo, "store", repo)
-    resolved_id = (
-        drive_outputs_governance.resolve_output_redirect(store, owner_id, file_id)
+    target = (
+        drive_outputs_governance.resolve_output_redirect_target(store, owner_id, file_id)
         if store is not None
-        else file_id
+        else {"file_id": file_id, "target_account_id": None, "subdir": None}
     )
+    resolved_id = str(target["file_id"])
+    target_acct = target.get("target_account_id")
+    target_subdir = target.get("subdir") or native_drive_subdir()
+    if target_acct and hasattr(repo, "store"):
+        from .drive_account_migration import assert_target_not_publish_guarded
+
+        assert_target_not_publish_guarded(
+            repo.store, owner_id, target_acct, subdir=target_subdir, for_read=True
+        )
 
     offloaded = (
         drive_outputs_governance.get_offloaded_output(store, owner_id, resolved_id)
@@ -2914,10 +3131,15 @@ def get_native_output_preview(
     file_id = resolved_id
     # Fast path: serve from local preview cache using owner's cached Drive index without touching Drive.
     if drive is None and _open_drive is _DEFAULT_OPEN_DRIVE:
-        account_id, account_alias = resolve_owner_drive_account(repo, owner_id)
-        if account_id is None and account_alias is None:
-            raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
-        cached_item = _cached_item_for_account(owner_id, account_id, file_id, repo=repo, allow_stale=True)
+        if target_acct:
+            account_id = str(target_acct)
+        else:
+            account_id, account_alias = resolve_owner_drive_account(repo, owner_id)
+            if account_id is None and account_alias is None:
+                raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号，请先在「设置」中完成授权", 409)
+        cached_item = _cached_item_for_account(
+            owner_id, account_id, file_id, repo=repo, allow_stale=True, subdir=target_subdir
+        )
         if cached_item is not None:
             if cached_item.get("encrypted"):
                 assert_readable_output_item(cached_item)
@@ -3072,7 +3294,11 @@ def download_native_output_item_bytes(
         resolved_owner = owner_id or getattr(storage, "owner_id", None)
         if not resolved_owner:
             raise APIError("ENCRYPTED_READ_FAILED", "缺少加密读取作用域所属用户", 500)
-        scope = scope_for_output(resolved_owner, item.get("account_id") or getattr(storage, "account_id", None))
+        scope = scope_for_output(
+            resolved_owner,
+            item.get("account_id") or getattr(storage, "account_id", None),
+            subdir=item.get("subdir"),
+        )
         remote_meta = remote_meta_from_output_item(item)
         try:
             _opened, raw_bytes = _get_encrypted_reader().read_decrypted_bytes(
@@ -3133,11 +3359,12 @@ def download_native_output_bytes(
     from . import drive_outputs_governance
 
     store = getattr(repo, "store", None)
-    resolved_id = (
-        drive_outputs_governance.resolve_output_redirect(store, owner_id, file_id)
+    target = (
+        drive_outputs_governance.resolve_output_redirect_target(store, owner_id, file_id)
         if store is not None
-        else file_id
+        else {"file_id": file_id}
     )
+    resolved_id = str(target["file_id"])
     offloaded = (
         drive_outputs_governance.get_offloaded_output(store, owner_id, resolved_id)
         if store is not None
@@ -3268,8 +3495,17 @@ def trash_native_output(
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
     from . import drive_outputs_governance
+    from .drive_account_migration import assert_no_active_account_migration
 
-    resolved_id = drive_outputs_governance.resolve_output_redirect(repo.store, owner_id, file_id)
+    target = drive_outputs_governance.resolve_output_redirect_target(repo.store, owner_id, file_id)
+    resolved_id = str(target["file_id"])
+    assert_no_active_account_migration(
+        repo.store,
+        owner_id,
+        account_id=target.get("target_account_id"),
+        subdir=target.get("subdir"),
+        operation="business_write",
+    )
     offloaded = drive_outputs_governance.get_offloaded_output(repo.store, owner_id, resolved_id)
     if offloaded is not None:
         return drive_outputs_governance.delete_offloaded_output_record(
@@ -3278,7 +3514,14 @@ def trash_native_output(
 
     item, storage, owns = resolve_output_item(repo, owner_id, resolved_id, drive=drive)
     try:
-        _verify_output_parent_chain(storage, owner_id, resolved_id)
+        assert_no_active_account_migration(
+            repo.store,
+            owner_id,
+            account_id=item.get("account_id") or storage.account_id,
+            subdir=item.get("subdir"),
+            operation="business_write",
+        )
+        _verify_output_parent_chain(storage, owner_id, resolved_id, subdir=item.get("subdir"))
         if delete_imgbed:
             from app import imgbed_routes
             from app.integrations.imgbed import ImgBedError
@@ -3328,16 +3571,36 @@ def trash_native_output(
         _clear_previews(owner_id, resolved_id)
         if item.get("encrypted"):
             try:
-                enc_scope = scope_for_output(owner_id, item.get("account_id") or storage.account_id)
+                enc_scope = scope_for_output(
+                    owner_id, item.get("account_id") or storage.account_id, subdir=item.get("subdir")
+                )
                 _get_encrypted_reader().cache.invalidate_file(enc_scope, resolved_id)
             except Exception:
                 pass
+        try:
+            from sqlalchemy import select
+
+            from app.db import DriveOutputLocationRow
+
+            with repo.store.db_lock(), repo.store.Session.begin() as loc_sess:
+                repo.store.begin_immediate(loc_sess)
+                loc_row = loc_sess.scalar(
+                    select(DriveOutputLocationRow).where(
+                        DriveOutputLocationRow.owner_id == owner_id,
+                        DriveOutputLocationRow.file_id == resolved_id,
+                    )
+                )
+                if loc_row is not None:
+                    loc_sess.delete(loc_row)
+        except Exception:
+            pass
         _remove_item_from_cached_snapshot(
             repo.store,
             owner_id,
             item.get("account_id"),
             item.get("account_alias"),
             resolved_id,
+            subdir=item.get("subdir"),
         )
         invalidate_drive_usage_cache(owner_id)
         return {"deleted": True, "id": resolved_id, "filename": item["filename"], "permanent": permanent}
@@ -3443,7 +3706,9 @@ def extract_native_output_workflow(
             )
         file_size = int(item.get("size") or 0)
         if item.get("encrypted"):
-            enc_scope = scope_for_output(owner_id, item.get("account_id") or storage.account_id)
+            enc_scope = scope_for_output(
+                owner_id, item.get("account_id") or storage.account_id, subdir=item.get("subdir")
+            )
             remote_meta = remote_meta_from_output_item(item)
             sniffer = native_output_attribution.StreamingPngTextSniffer()
             try:
