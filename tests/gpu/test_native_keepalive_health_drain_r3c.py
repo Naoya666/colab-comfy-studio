@@ -3,13 +3,17 @@ stop drain, lease protection, and owner-scoped final release gating.
 """
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx
 import pytest
 from app import telegram_notify
 from app.db import Store
-from app.gpu import native
+from app.gpu import native, native_drain, native_health, native_keepalive
 from app.gpu.compute import GpuConfig
 from app.gpu.instances import POOL_NATIVE, POOL_REVERSE, POOL_TRAINING
 from app.gpu.native_connection import CLOUDFLARE, SSH
@@ -634,3 +638,286 @@ def test_scheduler_cleanup_and_watchdog_final_release_reread_owner_and_gate_on_a
         assert repo.get("instances", inst_c["id"], "owner-a")["state"] == "deleted"
     finally:
         store.engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 4. Standalone module unit tests, fail-closed release guards & import isolation
+# ---------------------------------------------------------------------------
+
+
+def test_r3c_standalone_evaluate_native_health_pure_decisions():
+    base = {"id": "l-1", "owner_id": "owner"}
+    # Tunnel unknown starts timer without alerting
+    patch, alerts = native_health.evaluate_native_health(base, 1000.0, True, {"durable": True}, None)
+    assert patch == {"native_unknown_since": 1000.0}
+    assert alerts == []
+
+    # At +599s: still no alert and no redundant patch
+    lease_u = {**base, **patch}
+    patch2, alerts2 = native_health.evaluate_native_health(lease_u, 1599.0, True, {"durable": True}, None)
+    assert patch2 == {}
+    assert alerts2 == []
+
+    # At +600s: tunnel_unknown alert fires
+    patch3, alerts3 = native_health.evaluate_native_health(lease_u, 1600.0, True, {"durable": True}, None)
+    assert patch3 == {}
+    assert len(alerts3) == 1 and alerts3[0][0] == "tunnel_unknown"
+
+    # Recovery clears unknown_since
+    patch4, alerts4 = native_health.evaluate_native_health(lease_u, 1605.0, False, {"durable": True}, None)
+    assert patch4 == {"native_unknown_since": None}
+    assert alerts4 == []
+
+    # Boolean timestamp is treated as invalid and reset cleanly
+    patch_bool, _ = native_health.evaluate_native_health(
+        {**base, "native_unknown_since": True}, 2000.0, True, {"durable": True}, None
+    )
+    assert patch_bool == {"native_unknown_since": 2000.0}
+
+    # Plugin backup_failed alerts immediately; unsaved >=300s alerts; recovery clears error
+    patch_bf, alerts_bf = native_health.evaluate_native_health(
+        base, 3000.0, False, {"durable": False, "backup_failed": True}, None
+    )
+    assert patch_bf["native_plugin_unsaved_since"] == 3000.0
+    assert "归档失败" in patch_bf["native_plugin_sync_error"]
+    assert [k for k, _ in alerts_bf] == ["plugin_sync"]
+
+    patch_un, alerts_un = native_health.evaluate_native_health(
+        {**base, "native_plugin_unsaved_since": 3000.0}, 3300.0, False, {"durable": False}, None
+    )
+    assert "5 分钟" in patch_un["native_plugin_sync_error"]
+    assert [k for k, _ in alerts_un] == ["plugin_sync"]
+
+    patch_rec, alerts_rec = native_health.evaluate_native_health(
+        {**base, "native_plugin_unsaved_since": 3000.0, "native_plugin_sync_error": "old"},
+        3305.0,
+        False,
+        {"durable": True},
+        None,
+    )
+    assert patch_rec == {"native_plugin_unsaved_since": None, "native_plugin_sync_error": None}
+    assert alerts_rec == []
+
+
+def test_r3c_standalone_module_parity_and_direct_calls(tmp_path):
+    # Single-source-of-truth symbol identity
+    assert native._lease_identity is native_keepalive.lease_identity
+    assert native._smart_keepalive_allowed is native_keepalive.smart_keepalive_allowed
+    assert native.keepalive_lease is native_keepalive.keepalive_lease
+    assert native.keepalive_active_lease is native_keepalive.keepalive_active_lease
+    assert native.record_runtime_check_hint is native_keepalive.record_runtime_check_hint
+
+    assert native.NATIVE_TUNNEL_ALERT_SECONDS == native_health.NATIVE_TUNNEL_ALERT_SECONDS
+    assert native.NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS == native_health.NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS
+    assert native.PluginSyncError is native_health.PluginSyncError
+    assert native._log_native_health_failure is native_health.log_native_health_failure
+    assert native._update_native_health is native_health.update_native_health
+    assert native._runtime_deleted is native_health.runtime_deleted
+    assert native._read_runtime_state is native_health.read_runtime_state
+
+    assert native.NATIVE_DRAIN_TIMEOUT_SECONDS == native_drain.NATIVE_DRAIN_TIMEOUT_SECONDS
+    assert native.NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS == native_drain.NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS
+    assert native.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS == native_drain.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS
+    assert native.NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS == native_drain.NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS
+    assert native._quarantine_native_lease is native_drain.quarantine_native_lease
+    assert native.recover_or_quarantine_lost_keys is native_drain.recover_or_quarantine_lost_keys
+    assert native.native_sync_potentially_dirty is native_drain.native_sync_potentially_dirty
+
+    # Pure dirty-state classifier
+    assert native_drain.native_sync_potentially_dirty(None) is False
+    assert native_drain.native_sync_potentially_dirty({"pending_files": 0, "state": "idle"}) is False
+    assert native_drain.native_sync_potentially_dirty({"pending_files": 1}) is True
+    assert native_drain.native_sync_potentially_dirty({"state": "degraded"}) is True
+
+    # Direct standalone call to native_drain.ensure_native_drained without native.py
+    store, repo = _make_repo(tmp_path, "standalone-drain.db")
+    try:
+        _, _, lease = _seed_native(repo, now=1000.0)
+        outcome = native_drain.ensure_native_drained(
+            repo,
+            lease,
+            clock=lambda: 1005.0,
+            check_remote=False,
+            drain_remote_fn=lambda *a, **kw: ("drained", None, {"ok": True}, []),
+            is_default_drain_remote=False,
+        )
+        assert outcome == "allow"
+        assert repo.get("leases", lease["id"], "owner")["native_sync_drained_at"] == 1005.0
+    finally:
+        store.engine.dispose()
+
+
+def test_r3c_final_release_fail_closed_on_unexpected_drain_status_and_quarantine(tmp_path, monkeypatch):
+    """Only explicit 'allow' may close SSH and call provider.delete; unexpected statuses defer."""
+    store, repo = _make_repo(tmp_path, "final-fail-closed.db")
+    try:
+        job_a, _, lease_a = _seed_native(
+            repo,
+            owner="owner-a",
+            lease_id="lease-fc-a",
+            instance_id="inst-fc-a",
+            job_id="job-fc-a",
+            lease_state="cleaning_up",
+            instance_state="releasing",
+            job_state="cleaning_up",
+            now=1000.0,
+            extra_lease={"native_draining": True},
+            extra_instance={"native_draining": True, "manual_stop_requested": True},
+            extra_job={"requested_outcome": "completed", "claim_token": "tok-fc", "claim_until": 2000.0},
+        )
+        _, _, lease_b = _seed_native(
+            repo,
+            owner="owner-a",
+            lease_id="lease-fc-b",
+            instance_id="inst-fc-b",
+            job_id="job-fc-b",
+            lease_state="idle",
+            instance_state="releasing",
+            job_state="completed",
+            now=1000.0,
+            extra_lease={"native_draining": True},
+            extra_instance={"native_draining": True, "manual_stop_requested": True},
+        )
+        deleted_handles: list[dict] = []
+        closed_ssh: list[str] = []
+
+        class FakeProvider:
+            def inspect(self, handle):
+                return {"deleted": False, "status": "present"}
+
+            def delete(self, handle):
+                deleted_handles.append(dict(handle))
+                return {"deleted": True}
+
+        monkeypatch.setattr(native, "protect_lease", lambda *a, **kw: False)
+        monkeypatch.setattr(native, "close_ssh_session", lambda lease_obj: closed_ssh.append(lease_obj["id"]))
+        monkeypatch.setattr(native, "ensure_native_drained", lambda *a, **kw: "unexpected_status")
+
+        sched = Scheduler(
+            repo,
+            provider_factory=lambda _j: FakeProvider(),
+            clock=lambda: 1000.0,
+            config=GpuConfig(enabled=True, real_enabled=True),
+        )
+        res = sched._cleanup(repo.get("jobs", job_a["id"], "owner-a"))
+        assert res["state"] == "cleaning_up"
+        assert closed_ssh == []
+        assert deleted_handles == []
+
+        wd = WatchdogScheduler(
+            repo,
+            provider_factory=lambda _j: FakeProvider(),
+            clock=lambda: 1000.0,
+            config=GpuConfig(enabled=True, real_enabled=True),
+        )
+        monkeypatch.setattr(wd, "_inspect_runtime", lambda *a, **kw: "present")
+        assert wd._cleanup_orphan_lease(repo.get("leases", lease_b["id"], "owner-a")) is False
+        assert closed_ssh == []
+        assert deleted_handles == []
+    finally:
+        store.engine.dispose()
+
+
+def test_r3c_subprocess_acyclic_and_lazy_import_isolation(tmp_path):
+    """Subprocess sys.modules guard: R3c leaf modules are acyclic and avoid heavy stacks;
+    watchdog active keepalive tick avoids importing app.gpu.native or app.gpu.scheduler."""
+    api_dir = Path(__file__).resolve().parents[2] / "api"
+    env = {**os.environ, "PYTHONPATH": str(api_dir)}
+
+    checks = [
+        (
+            "app.gpu.native_keepalive",
+            (
+                "app.gpu.native",
+                "app.gpu.native_health",
+                "app.gpu.native_drain",
+                "app.native_routes",
+                "app.gpu.scheduler",
+                "app.gpu.model_library",
+                "fastapi",
+                "starlette",
+                "asyncssh",
+                "PIL",
+            ),
+        ),
+        (
+            "app.gpu.native_health",
+            (
+                "app.gpu.native",
+                "app.gpu.native_keepalive",
+                "app.gpu.native_drain",
+                "app.native_routes",
+                "app.gpu.scheduler",
+                "app.gpu.model_library",
+                "fastapi",
+                "starlette",
+                "asyncssh",
+                "PIL",
+            ),
+        ),
+        (
+            "app.gpu.native_drain",
+            (
+                "app.gpu.native",
+                "app.native_routes",
+                "app.gpu.scheduler",
+                "app.gpu.model_library",
+                "fastapi",
+                "starlette",
+                "asyncssh",
+                "PIL",
+            ),
+        ),
+    ]
+    for mod_name, forbidden in checks:
+        code = (
+            f"import importlib, json, sys\n"
+            f"importlib.import_module({mod_name!r})\n"
+            f"bad = [m for m in {list(forbidden)!r} if m in sys.modules]\n"
+            f"print(json.dumps(bad))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=20,
+        )
+        leaked = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert leaked == [], f"{mod_name} unexpectedly imported {leaked}"
+
+    # Watchdog active keepalive tick does not import app.gpu.native or app.gpu.scheduler
+    db_path = tmp_path / "wd-ka-isolation.db"
+    wd_code = (
+        "import json, sys\n"
+        "from app.db import Store\n"
+        "from app.gpu.compute import GpuConfig\n"
+        "from app.gpu.repository import Repository\n"
+        "from app.gpu.scheduler_watchdog import WatchdogScheduler\n"
+        f"store = Store({f'sqlite:///{db_path}'!r})\n"
+        "repo = Repository(store)\n"
+        "repo.create('jobs', 'owner', {'state': 'running', 'provider': 'colab', 'account_id': 'a1', 'deadline_epoch': 5000.0}, record_id='j1')\n"
+        "repo.create('leases', 'owner', {'state': 'active', 'provider': 'colab', 'account_id': 'a1', 'owner_job_id': 'j1', 'tunnel_endpoint': 'ep1', 'deadline_epoch': 5000.0}, record_id='l1')\n"
+        "class FakeP:\n"
+        "    def keep_alive(self, lease, *, run_kernel_exec=False, tfe_only=False):\n"
+        "        return {'ok': True, 'tfe': 'ok:200'}\n"
+        "wd = WatchdogScheduler(repo, provider_factory=lambda _j: FakeP(), clock=lambda: 1000.0, config=GpuConfig())\n"
+        "wd._inspect_active_leases = lambda: {}\n"
+        "wd.watchdog()\n"
+        "ka = repo.get('leases', 'l1', 'owner').get('active_last_keepalive_at')\n"
+        "bad = [m for m in ('app.gpu.native', 'app.gpu.scheduler', 'fastapi', 'asyncssh', 'PIL') if m in sys.modules]\n"
+        "store.engine.dispose()\n"
+        "print(json.dumps({'ka': ka, 'bad': bad}))\n"
+    )
+    proc_wd = subprocess.run(
+        [sys.executable, "-c", wd_code],
+        env={**env, "GPU_ACTIVE_KEEPALIVE": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=20,
+    )
+    wd_out = json.loads(proc_wd.stdout.strip().splitlines()[-1])
+    assert wd_out["ka"] == 1000.0
+    assert wd_out["bad"] == [], f"watchdog active keepalive imported {wd_out['bad']}"
