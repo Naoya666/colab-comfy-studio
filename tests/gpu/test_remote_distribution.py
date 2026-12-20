@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 from app.gpu import mcp, reverse_models
+from app.gpu.colab import build_stdin_secret_challenge
 
 _BASE = {"runtime_worker.py", "reverse_vm.py"}
 _DRIVE = {"node_persistence.py", "native_drive_client.py", "native_drive_sync.py", "drive_crypto.py"}
@@ -42,7 +43,7 @@ def _execute(code: str, root: Path):
     return json.loads(output.getvalue())
 
 
-def _launch(code: str, root: Path, job: Path, files: set[str]):
+def _launch(code: str, root: Path, job: Path, files: set[str], *, expected_exit=0):
     children = []
     popen = subprocess.Popen
 
@@ -63,7 +64,7 @@ def _launch(code: str, root: Path, job: Path, files: set[str]):
             assert len(children) == 1
             assert (job / "marker.json").read_bytes() == marker
             exit_code = children[0].wait(timeout=15)
-            assert exit_code == (1 if "model_transfer_worker.py" in files else 0)
+            assert exit_code == expected_exit
         finally:
             for child in children:
                 if child.poll() is None:
@@ -104,7 +105,7 @@ def test_specialized_launch_and_cleanup(tmp_path, kind):
     else:
         job = tmp_path / "model-transfer" / execution
         code = mcp.build_model_transfer_bootstrap_code(execution, {"action": "invalid"})
-        status = _launch(code, tmp_path, job, {"model_transfer_worker.py", "model_sources.py"})
+        status = _launch(code, tmp_path, job, {"model_transfer_worker.py", "model_sources.py"}, expected_exit=1)
         assert "invalid" in status["error_message"]
         assert not (job / "payload.json").exists()
         cleanup = mcp.build_model_transfer_cleanup_code(execution)
@@ -120,7 +121,7 @@ def test_native_distribution_and_sync_restart(tmp_path):
     payload = {
         "execution_dir": str(job),
         "snapshot": {"native_comfy": True},
-        "native_secrets": {"model_storage_mode": "local"},
+        "native_secrets": {},  # The remote runtime defaults to local storage.
     }
     code = mcp.build_bootstrap_code(execution, payload)
     status = _launch(code, tmp_path, job, _BASE | _DRIVE | _MODELS | {"native_runtime.py"})
@@ -201,3 +202,21 @@ for _ in range(2):
         )
         assert proc.returncode != 0
         assert "refusing plaintext fallback" in proc.stderr
+
+
+def test_encrypted_native_launch_rejects_invalid_pipe_bundle(tmp_path):
+    execution = str(uuid.uuid4())
+    job = tmp_path / execution
+    payload = {
+        "execution_dir": str(job),
+        "snapshot": {"native_comfy": True},
+        "native_secrets": {"model_storage_mode": "local"},
+        "drive_encryption": {"protocol_version": 1, "requires_key_delivery": True},
+    }
+    prompt = build_stdin_secret_challenge(lease_id="fixture", execution_id=execution)
+    code = mcp.build_bootstrap_code(execution, payload, key_delivery_prompt=prompt)
+    with patch("getpass.getpass", return_value="{}") as getpass:
+        status = _launch(code, tmp_path, job, _BASE | _DRIVE | _MODELS | {"native_runtime.py"}, expected_exit=1)
+    getpass.assert_called_once_with(prompt)
+    assert status["error_code"] == "gpu_worker_bootstrap_failed"
+    assert "unsupported drive encryption key bundle format" in status["error_message"]
