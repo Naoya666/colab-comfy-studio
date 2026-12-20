@@ -197,6 +197,9 @@ class SchedulerWatchdogMixin:
                 finish(False, "same instance acquired by another live lease")
                 return False
             if not confirmed and (observation != "unknown" or lease.get("force_stop")):
+                lease = self._get("leases", lease["id"], owner_id) or lease
+                if lease.get("state") == "quarantined" and not lease.get("force_stop"):
+                    return False
                 if lease.get("native_comfy"):
                     from .native import close_ssh_session, ensure_native_drained
 
@@ -208,7 +211,9 @@ class SchedulerWatchdogMixin:
                         remote_deleted=False,
                         provider_factory=self._provider,
                     )
-                    if drain_status == "wait":
+                    if drain_status == "quarantined":
+                        return False
+                    if drain_status != "allow":
                         if claimed:
                             self.store.finish_orphan_lease(
                                 owner_id,
@@ -220,8 +225,6 @@ class SchedulerWatchdogMixin:
                                 error={"message": "native_sync_draining", "retry_after": 5.0},
                                 attempts=int(lease.get("delete_attempts") or 0),
                             )
-                        return False
-                    if drain_status == "quarantined":
                         return False
                     close_ssh_session(lease)
                 response = provider.delete(handle)

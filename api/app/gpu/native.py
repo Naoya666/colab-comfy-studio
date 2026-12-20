@@ -5,7 +5,6 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import os
 import re
 import time
@@ -20,7 +19,7 @@ from app.config import settings
 from app.errors import APIError
 from app.security import decrypt_secret
 
-from . import native_config, native_health, native_idle, native_keepalive
+from . import native_config, native_drain, native_health, native_idle, native_keepalive
 from .compute import GpuConfig
 from .hashing import digest
 from .native_connection import (
@@ -39,10 +38,10 @@ log = logging.getLogger("studio.native")
 TERMINAL = {"completed", "failed", "cancelled", "rejected"}
 NATIVE_TUNNEL_ALERT_SECONDS = native_health.NATIVE_TUNNEL_ALERT_SECONDS
 NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS = native_health.NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS
-NATIVE_DRAIN_TIMEOUT_SECONDS = 180.0
-NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS = 30.0
-NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS = 30.0
-NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS = 10.0
+NATIVE_DRAIN_TIMEOUT_SECONDS = native_drain.NATIVE_DRAIN_TIMEOUT_SECONDS
+NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS = native_drain.NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS
+NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS = native_drain.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS
+NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS = native_drain.NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS
 UNAUTHENTICATED_TUNNEL_PROBES = (
     "/system_stats",
     "/v2/manager/queue/status",
@@ -1245,194 +1244,22 @@ def _plugin_sync_health(repo, lease, client=None, state_payload=None):
 _update_native_health = native_health.update_native_health
 
 
-def _quarantine_native_lease(repo, lease, reason: str, *, clock=time.time) -> None:
-    """Fail-Closed: isolate native lease & instance in `quarantined` state and alert admin."""
-    from contextlib import nullcontext
-
-    from app import telegram_notify
-
-    owner = lease["owner_id"]
-    lease_id = lease["id"]
-    instance_id = lease.get("instance_id")
-    now = float(clock())
-    adm_lock = getattr(repo.store, "admission_lock", None)
-    with repo.store.dispatch_lock() as acquired:
-        if not acquired:
-            return
-        with (adm_lock(timeout=1.0) if adm_lock is not None else nullcontext(True)) as adm_ok:
-            if not adm_ok:
-                return
-            fresh_lease = repo.get("leases", lease_id, owner)
-            if not fresh_lease or fresh_lease.get("state") == "deleted":
-                return
-            if fresh_lease.get("force_stop") and fresh_lease.get("cu_fuse") != "hard_balance_floor":
-                return
-            already_quarantined = fresh_lease.get("state") == "quarantined"
-            repo.update(
-                "leases",
-                lease_id,
-                {
-                    "state": "quarantined",
-                    "quarantine_reason": reason,
-                    "last_error": reason,
-                    "native_draining": True,
-                    "native_drain_error": reason,
-                    "cleanup_claim_token": None,
-                    "last_seen": now,
-                },
-                owner,
-            )
-            if instance_id:
-                fresh_inst = repo.get("instances", instance_id, owner)
-                if fresh_inst and fresh_inst.get("state") != "deleted":
-                    repo.update(
-                        "instances",
-                        instance_id,
-                        {
-                            "state": "quarantined",
-                            "quarantine_reason": reason,
-                            "native_draining": True,
-                            "last_error": reason,
-                            "cleanup_claim_token": None,
-                            "last_seen_at": now,
-                        },
-                        owner,
-                    )
-            if not already_quarantined:
-                job_id = fresh_lease.get("native_bootstrap_job_id") or fresh_lease.get("owner_job_id")
-                if job_id and repo.get("jobs", job_id, owner):
-                    repo.event(job_id, owner, "quarantined", f"停机排空失败，实例已转入保护隔离：{reason}")
-                telegram_notify.enqueue(
-                    repo.store,
-                    owner,
-                    "instance_quarantined",
-                    "原生 ComfyUI 停机排空失败，实例已进入保护隔离",
-                    [
-                        ("实例 / 租约", f"{str(instance_id or '—')[:12]} / {lease_id[:12]}"),
-                        ("原因", reason),
-                        ("建议", "请核查本地未上传文件状态；确认无须保留后可在实例中心二次强停释放 GPU"),
-                    ],
-                    dedupe_key=f"quarantined:native_drain:{lease_id}",
-                    cooldown_seconds=1800,
-                    now=now,
-                )
-
-
-def recover_or_quarantine_lost_keys(
-    repo,
-    lease: dict,
-    *,
-    executor_factory=None,
-    clock=time.time,
-) -> str:
-    """Handle all-key-holders-lost on an encrypted native lease (§4.2).
-
-    Attempts control-plane re-authentication & confidential stdin key re-delivery via
-    ``MCPGPUExecutor.rekey_native_sync``. On ANY failure, preserves pending unsynced local data
-    and transitions the lease/instance into fail-closed ``quarantined`` state (never falls back
-    to plaintext and never deletes the VM).
-    """
-    if not isinstance(lease, dict) or not lease.get("id") or not lease.get("native_comfy"):
-        return "ignored"
-    owner = lease["owner_id"]
-    lease_id = lease["id"]
-    fresh_lease = repo.get("leases", lease_id, owner) or lease
-    if fresh_lease.get("state") in {"deleted", "quarantined"}:
-        return str(fresh_lease.get("state"))
-
-    job_id = fresh_lease.get("native_bootstrap_job_id") or fresh_lease.get("owner_job_id")
-    job = repo.get("jobs", job_id, owner) if job_id else None
-    handle = fresh_lease.get("handle")
-    if not isinstance(job, dict) or not isinstance(handle, dict):
-        _quarantine_native_lease(repo, fresh_lease, "drive_encryption_keys_lost:missing_job_or_handle", clock=clock)
-        return "quarantined"
-
-    rekey_handle = {
-        **handle,
-        "owner_id": owner,
-        "job_id": job["id"],
-        "owner_job_id": fresh_lease.get("owner_job_id") or job["id"],
-    }
-    executor = None
-    owns_executor = False
-    try:
-        if executor_factory is not None:
-            executor = executor_factory(job)
-        else:
-            from .mcp import MCPGPUExecutor
-
-            executor = MCPGPUExecutor(repo, owner, account_id=fresh_lease.get("account_id"))
-            owns_executor = True
-        executor.rekey_native_sync(rekey_handle, job, fresh_lease)
-        repo.event(job["id"], owner, "drive_encryption_rekeyed", "加密同步持钥进程丢失，已通过控制面重新鉴权并恢复密钥")
-        return "recovered"
-    except Exception as exc:
-        err_tag = type(exc).__name__
-        log.warning("native_drive_encryption_rekey_failed lease=%s err=%s", lease_id, err_tag)
-        _quarantine_native_lease(repo, fresh_lease, f"drive_encryption_keys_lost:{err_tag}", clock=clock)
-        return "quarantined"
-    finally:
-        if owns_executor and executor is not None and getattr(executor, "_owns_client", False):
-            executor.client.close()
+_quarantine_native_lease = native_drain.quarantine_native_lease
+recover_or_quarantine_lost_keys = native_drain.recover_or_quarantine_lost_keys
+native_sync_potentially_dirty = native_drain.native_sync_potentially_dirty
 
 
 def sync_output_completions(repo, lease, *, client=None, completions: list[dict] | None = None) -> int:
     """Pull confirmed output upload completions from VM sync daemon and bind `by_file_id` attribution."""
-    if not lease or not lease.get("native_comfy"):
-        return 0
-    owner = lease["owner_id"]
-    lease_id = lease["id"]
-    since_seq = int(lease.get("native_sync_completions_seq") or 0)
-    records = completions
-    if records is None:
-        if (
-            client is None
-            and not GpuConfig.from_env().real_enabled
-            and backend_target is _default_backend_target
-        ):
-            return 0
-        try:
-            target = backend_target(repo, owner, lease)
-            url, headers = target.base_url, target.headers
-            with target.client(timeout=10) if client is None else _borrow(client) as c:
-                resp = c.get(
-                    f"{url}/studio_native/sync/completions",
-                    params={"lease_id": lease_id, "since_seq": str(since_seq), "limit": "200"},
-                    headers=headers,
-                    timeout=10,
-                )
-                if resp.status_code != 200:
-                    return 0
-                payload = resp.json()
-                if not isinstance(payload, dict) or not isinstance(payload.get("completions"), list):
-                    return 0
-                records = payload["completions"]
-        except Exception:
-            return 0
-    if not records:
-        return 0
-    drive_account_id = resolve_lease_drive_account_id(repo, owner, lease=lease)
-    from . import native_output_attribution
-
-    bound = native_output_attribution.bind_sync_completions(
+    return native_drain.sync_output_completions(
         repo,
-        owner,
-        records,
-        lease_id=lease_id,
-        drive_account_id=drive_account_id,
+        lease,
+        client=client,
+        completions=completions,
+        backend_target_fn=backend_target,
+        is_default_backend_target=(backend_target is _default_backend_target),
+        resolve_drive_account_fn=resolve_lease_drive_account_id,
     )
-    max_seq = since_seq
-    for item in records:
-        if isinstance(item, dict):
-            try:
-                max_seq = max(max_seq, int(item.get("seq") or 0))
-            except (TypeError, ValueError):
-                continue
-    if max_seq > since_seq:
-        fresh = repo.get("leases", lease_id, owner)
-        if fresh and int(fresh.get("native_sync_completions_seq") or 0) < max_seq:
-            repo.update("leases", lease_id, {"native_sync_completions_seq": max_seq}, owner)
-    return bound
 
 
 def _drain_remote(
@@ -1444,74 +1271,20 @@ def _drain_remote(
     fast_mode: bool = False,
     client=None,
 ) -> tuple[str, str | None, dict | None, list[dict]]:
-    """Invoke VM `POST /studio_native/sync/drain`.
-
-    Returns ``(outcome, reason, sync_status, completions)`` where outcome is one of
-    ``"drained"``, ``"busy"``, ``"errored"``, or ``"unreachable"``.
-    """
-    owner = lease["owner_id"]
-    lease_id = lease["id"]
-    try:
-        target = backend_target(repo, owner, lease)
-    except APIError as exc:
-        return "unreachable", f"no_backend_target:{exc.code}", None, []
-    url, headers = target.base_url, target.headers
-    boot_id = lease.get("native_boot_id")
-    since_seq = int(lease.get("native_sync_completions_seq") or 0)
-    http_timeout = max(10.0, float(timeout) + 15.0)
-    try:
-        with target.client(timeout=http_timeout) if client is None else _borrow(client) as c:
-            if not boot_id:
-                try:
-                    state_doc = _read_runtime_state(c, url, headers, lease)
-                    if isinstance(state_doc.get("boot_id"), str) and state_doc["boot_id"].strip():
-                        boot_id = state_doc["boot_id"].strip()
-                except Exception:
-                    boot_id = None
-            req_body = {
-                "lease_id": lease_id,
-                "timeout": float(timeout),
-                "wait_open_writes_sec": float(wait_open_writes_sec),
-                "fast_mode": bool(fast_mode),
-                "since_seq": since_seq,
-            }
-            if boot_id:
-                req_body["boot_id"] = boot_id
-            resp = c.post(url + "/studio_native/sync/drain", headers=headers, json=req_body, timeout=http_timeout)
-            try:
-                data = resp.json()
-            except ValueError:
-                data = {}
-            if not isinstance(data, dict):
-                data = {}
-            status_obj = data.get("status") if isinstance(data.get("status"), dict) else None
-            completions = data.get("completions") if isinstance(data.get("completions"), list) else []
-            reason = str(data.get("reason") or "") or None
-            if resp.status_code == 200 and data.get("drained") is True:
-                return "drained", None, status_obj, completions
-            if resp.status_code == 409:
-                if reason in {"lease_mismatch", "boot_mismatch"}:
-                    return "unreachable", reason, status_obj, []
-                return "busy", reason or "runtime_busy", status_obj, []
-            if resp.status_code == 503:
-                if reason == "errored_files" or (status_obj and int(status_obj.get("errored_files") or 0) > 0):
-                    return "errored", reason or "errored_files", status_obj, []
-                if reason in {"open_writes_timeout", "drain_timeout", "drain_incomplete"}:
-                    return "busy", reason, status_obj, []
-                return "unreachable", reason or "sync_daemon_unreachable", status_obj, []
-            return "unreachable", reason or f"http_{resp.status_code}", status_obj, []
-    except Exception as exc:
-        return "unreachable", f"drain_request_failed:{type(exc).__name__}", None, []
+    """Invoke VM `POST /studio_native/sync/drain`."""
+    return native_drain.drain_remote(
+        repo,
+        lease,
+        timeout=timeout,
+        wait_open_writes_sec=wait_open_writes_sec,
+        fast_mode=fast_mode,
+        client=client,
+        backend_target_fn=backend_target,
+        read_runtime_state_fn=_read_runtime_state,
+    )
 
 
 _default_drain_remote = _drain_remote
-
-
-def native_sync_potentially_dirty(sync_state):
-    return isinstance(sync_state, dict) and (
-        any(int(sync_state.get(field) or 0) > 0 for field in ("pending_files", "in_flight_files", "errored_files"))
-        or sync_state.get("state") in {"syncing", "degraded", "error", "unknown"}
-    )
 
 
 def ensure_native_drained(
@@ -1525,489 +1298,49 @@ def ensure_native_drained(
     drain_timeout_seconds: float | None = None,
     unreachable_grace_seconds: float | None = None,
 ) -> str:
-    """Unified shutdown drain gate for ALL native lease release paths.
-
-    Returns:
-      - ``"allow"``: safe to close SSH and call ``provider.delete(handle)``.
-      - ``"wait"``: drain still in progress; caller must defer deletion and retry.
-      - ``"quarantined"``: fail-closed quarantine triggered; caller must NOT delete VM.
-    """
-    if not lease or not lease.get("native_comfy"):
-        return "allow"
-    owner = lease["owner_id"]
-    lease_id = lease["id"]
-    fresh_lease = repo.get("leases", lease_id, owner) or lease
-    if fresh_lease.get("state") == "deleted":
-        return "allow"
-    instance_id = fresh_lease.get("instance_id")
-    instance = (repo.get("instances", instance_id, owner) or {}) if instance_id else {}
-
-    if remote_deleted or fresh_lease.get("native_remote_deleted_verified_at"):
-        return "allow"
-    if not fresh_lease.get("native_ready"):
-        sync_state = fresh_lease.get("native_drive_sync")
-        if not native_sync_potentially_dirty(sync_state):
-            if (
-                not fresh_lease.get("native_draining")
-                or fresh_lease.get("native_bootstrap_failed")
-                or instance.get("native_bootstrap_failed")
-            ):
-                return "allow"
-            if fresh_lease.get("runtime_origin") == "external_adopted" and not fresh_lease.get("kernel_id"):
-                # stop() sets native_draining even before the first execution is registered.
-                # Only skip the drain if we can prove bootstrap never ran on this lease.
-                boot_id = fresh_lease.get("native_bootstrap_job_id")
-                boot = repo.get("jobs", boot_id, owner) if boot_id else None
-                if (boot and boot.get("lease_id") == lease_id and not boot.get("execution_id")
-                        and not boot.get("native_standby_retry") and not sync_state):
-                    return "allow"
-
-    # Already confirmed drained.
-    if fresh_lease.get("native_sync_drained_at"):
-        return "allow"
-
-    now = float(clock())
-
-    # Termination type 3: hard_balance_floor -> bounded fast drain (10s best-effort), then prioritize stop-loss.
-    is_hard_fuse = (
-        fresh_lease.get("cu_fuse") == "hard_balance_floor"
-        or instance.get("cu_fuse") == "hard_balance_floor"
-    )
-    if is_hard_fuse and not fresh_lease.get("native_hard_fuse_drain_done"):
-        repo.update("leases", lease_id, {"native_draining": True}, owner)
-        if instance_id and instance:
-            repo.update("instances", instance_id, {"native_draining": True}, owner)
-        is_mock_unpatched = (
-            not GpuConfig.from_env().real_enabled
-            and _drain_remote is _default_drain_remote
-            and backend_target is _default_backend_target
-        )
-        if is_mock_unpatched:
-            repo.update(
-                "leases",
-                lease_id,
-                {"native_hard_fuse_drain_done": now, "native_sync_drained_at": now},
-                owner,
-            )
-            return "allow"
-        outcome, reason, sync_status, completions = _drain_remote(
-            repo,
-            fresh_lease,
-            timeout=NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS,
-            wait_open_writes_sec=2.0,
-            fast_mode=True,
-        )
-        patch = {"native_hard_fuse_drain_done": now, "native_draining": True}
-        if sync_status is not None:
-            patch["native_drive_sync"] = sync_status
-        if outcome == "drained":
-            patch["native_sync_drained_at"] = now
-            patch["native_drain_error"] = None
-            repo.update("leases", lease_id, patch, owner)
-            if completions:
-                sync_output_completions(repo, fresh_lease, completions=completions)
-            return "allow"
-        patch["native_drain_error"] = f"hard_balance_floor_fast_drain_incomplete:{reason or outcome}"
-        repo.update("leases", lease_id, patch, owner)
-        job_id = fresh_lease.get("native_bootstrap_job_id") or fresh_lease.get("owner_job_id")
-        if job_id and repo.get("jobs", job_id, owner):
-            repo.event(
-                job_id,
-                owner,
-                "warning",
-                f"余额硬熔断快速排空未完全同步（{reason or outcome}），优先按底线止损释放实例",
-            )
-        from app import telegram_notify
-
-        telegram_notify.notify_native_health_alert(
-            repo,
-            owner,
-            lease_id=lease_id,
-            instance_id=instance_id,
-            kind="hard_fuse_unsynced",
-            detail=f"余额硬熔断 10s 快速排空未完成（{reason or outcome}），实例已按止损底线释放，可能存在未上传文件",
-            now=now,
-        )
-        return "allow"
-
-    # Termination type 2: explicit force stop skips drain.
-    if fresh_lease.get("force_stop") or instance.get("force_stop"):
-        return "allow"
-
-    # Already quarantined: fail-closed unless force_stop is requested.
-    if fresh_lease.get("state") == "quarantined" or instance.get("state") == "quarantined":
-        return "quarantined"
-
-    # Termination type 1: normal stop -> Step A: stop new writes & record drain start timestamp.
-    drain_started_at = fresh_lease.get("native_drain_started_at")
-    if not isinstance(drain_started_at, (int, float)) or isinstance(drain_started_at, bool):
-        drain_started_at = now
-    lease_mark = {}
-    if not fresh_lease.get("native_draining"):
-        lease_mark["native_draining"] = True
-    if fresh_lease.get("native_drain_started_at") is None:
-        lease_mark["native_drain_started_at"] = drain_started_at
-    if lease_mark:
-        fresh_lease = repo.update("leases", lease_id, lease_mark, owner) or fresh_lease
-    if instance_id and instance and not instance.get("native_draining"):
-        repo.update("instances", instance_id, {"native_draining": True}, owner)
-
-    drain_budget = float(NATIVE_DRAIN_TIMEOUT_SECONDS if drain_timeout_seconds is None else drain_timeout_seconds)
-    unreachable_grace = float(
-        NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS if unreachable_grace_seconds is None else unreachable_grace_seconds
-    )
-    elapsed = max(0.0, now - float(drain_started_at))
-
-    # Offline / mock unit test fast path when real Colab & custom _drain_remote/backend_target hooks are not active.
-    if (
-        not GpuConfig.from_env().real_enabled
-        and _drain_remote is _default_drain_remote
-        and backend_target is _default_backend_target
-    ):
-        upstream_status, reason = busy_state_for(repo, owner)
-        if upstream_status == "idle":
-            repo.update("leases", lease_id, {"native_sync_drained_at": now, "native_draining": True}, owner)
-            return "allow"
-        if upstream_status == "busy":
-            if elapsed >= drain_budget:
-                _quarantine_native_lease(
-                    repo, fresh_lease, f"native_sync_drain_timeout:{reason or 'busy'}", clock=clock
-                )
-                return "quarantined"
-            return "wait"
-        # upstream_status == "unknown"
-        if check_remote and _runtime_deleted(repo, fresh_lease):
-            repo.update(
-                "leases",
-                lease_id,
-                {"native_ready": False, "native_draining": True, "native_remote_deleted_verified_at": now},
-                owner,
-            )
-            return "allow"
-        if elapsed >= unreachable_grace:
-            _quarantine_native_lease(
-                repo, fresh_lease, f"native_sync_drain_unreachable:{reason or 'unknown'}", clock=clock
-            )
-            return "quarantined"
-        return "wait"
-
-    if elapsed >= drain_budget:
-        if check_remote and _runtime_deleted(repo, fresh_lease):
-            repo.update(
-                "leases",
-                lease_id,
-                {"native_ready": False, "native_draining": True, "native_remote_deleted_verified_at": now},
-                owner,
-            )
-            return "allow"
-        _quarantine_native_lease(repo, fresh_lease, "native_sync_drain_timeout", clock=clock)
-        return "quarantined"
-
-    # Step B: call VM /studio_native/sync/drain while keeping SSH tunnel alive.
-    remaining = max(1.0, drain_budget - elapsed)
-    slice_timeout = min(NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS, remaining)
-    open_writes_wait = min(10.0, slice_timeout)
-    outcome, reason, sync_status, completions = _drain_remote(
+    """Unified shutdown drain gate for ALL native lease release paths."""
+    return native_drain.ensure_native_drained(
         repo,
-        fresh_lease,
-        timeout=slice_timeout,
-        wait_open_writes_sec=open_writes_wait,
-        fast_mode=False,
+        lease,
+        clock=clock,
+        check_remote=check_remote,
+        remote_deleted=remote_deleted,
+        provider_factory=provider_factory,
+        drain_timeout_seconds=drain_timeout_seconds,
+        unreachable_grace_seconds=unreachable_grace_seconds,
+        drain_remote_fn=_drain_remote,
+        is_default_drain_remote=(_drain_remote is _default_drain_remote),
+        is_default_backend_target=(backend_target is _default_backend_target),
+        busy_state_for_fn=busy_state_for,
+        runtime_deleted_fn=_runtime_deleted,
+        sync_output_completions_fn=sync_output_completions,
     )
-
-    now_after = float(clock())
-    # Step C: confirm persistence, keep waiting, or Fail-Closed quarantine.
-    if outcome == "drained":
-        patch = {
-            "native_sync_drained_at": now_after,
-            "native_draining": True,
-            "native_drain_error": None,
-            "native_drain_last_reason": None,
-        }
-        if sync_status is not None:
-            patch["native_drive_sync"] = sync_status
-        repo.update("leases", lease_id, patch, owner)
-        if completions:
-            sync_output_completions(repo, fresh_lease, completions=completions)
-        return "allow"
-
-    if outcome == "errored":
-        err_reason = f"native_sync_drain_errored:{reason or 'errored_files'}"
-        if sync_status is not None:
-            repo.update("leases", lease_id, {"native_drive_sync": sync_status}, owner)
-        _quarantine_native_lease(repo, fresh_lease, err_reason, clock=clock)
-        return "quarantined"
-
-    if outcome == "busy":
-        patch = {"native_drain_last_reason": reason or "busy"}
-        if sync_status is not None:
-            patch["native_drive_sync"] = sync_status
-        repo.update("leases", lease_id, patch, owner)
-        if max(0.0, now_after - float(drain_started_at)) >= drain_budget:
-            _quarantine_native_lease(
-                repo, fresh_lease, f"native_sync_drain_timeout:{reason or 'busy'}", clock=clock
-            )
-            return "quarantined"
-        return "wait"
-
-    # outcome == "unreachable"
-    if check_remote and _runtime_deleted(repo, fresh_lease):
-        repo.update(
-            "leases",
-            lease_id,
-            {"native_ready": False, "native_draining": True, "native_remote_deleted_verified_at": now_after},
-            owner,
-        )
-        return "allow"
-    if max(0.0, now_after - float(drain_started_at)) >= unreachable_grace:
-        _quarantine_native_lease(
-            repo, fresh_lease, f"native_sync_drain_unreachable:{reason or 'unreachable'}", clock=clock
-        )
-        return "quarantined"
-    repo.update("leases", lease_id, {"native_drain_last_reason": reason or "unreachable"}, owner)
-    return "wait"
 
 
 def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_factory=None):
     """Fence idle shutdown against new uploads/prompts under the existing dispatch lock."""
-    if not lease.get("native_comfy"):
-        return False
-    if lease.get("force_stop") and lease.get("cu_fuse") != "hard_balance_floor":
-        return False
-    if lease.get("cu_fuse") == "hard_balance_floor" or (
-        lease.get("runtime_origin") == "external_adopted"
-        and lease.get("native_draining") and not lease.get("native_ready")
-    ):
-        return ensure_native_drained(
-            repo, lease, clock=clock, check_remote=check_remote, provider_factory=provider_factory
-        ) != "allow"
-    if lease.get("native_sync_drained_at"):
-        return False
-    identity = _lease_identity(lease)
-    # Reuse the same state response for health, plugin mirroring and the busy probe.
-    plugin_status = plugin_error = None
-    state_payload = None
-    real_enabled = GpuConfig.from_env().real_enabled
-    if real_enabled and sync_plugins is _default_sync_plugins and busy is _default_busy:
-        try:
-            target = backend_target(repo, lease["owner_id"], lease)
-        except APIError:
-            target = None
-        with (target.client(timeout=15) if target else httpx.Client(trust_env=False, timeout=15)) as shared_client:
-            started = time.monotonic()
-            try:
-                if target is None:
-                    raise ValueError("No native target")
-                url, headers = target.base_url, target.headers
-                state_payload = _read_runtime_state(shared_client, url, headers, lease)
-                if not isinstance(state_payload.get("busy"), bool):
-                    raise ValueError("Invalid runtime activity state")
-            except (httpx.HTTPError, ValueError, APIError) as exc:
-                state_payload = None
-                _log_native_health_failure(lease, "/studio_native/state", started, exc)
-            if state_payload is not None:
-                plugin_status, plugin_error = _plugin_sync_health(repo, lease, shared_client, state_payload)
-                remote_boot_id = state_payload.get("boot_id")
-                remote_drive_sync = state_payload.get("drive_sync") if isinstance(state_payload.get("drive_sync"), dict) else None
-                meta_patch = {}
-                if isinstance(remote_boot_id, str) and remote_boot_id.strip() and lease.get("native_boot_id") != remote_boot_id.strip():
-                    meta_patch["native_boot_id"] = remote_boot_id.strip()
-                if remote_drive_sync is not None and lease.get("native_drive_sync") != remote_drive_sync:
-                    meta_patch["native_drive_sync"] = remote_drive_sync
-                if meta_patch:
-                    lease = repo.update("leases", lease["id"], meta_patch, lease["owner_id"]) or lease
-                if remote_drive_sync is not None and int(remote_drive_sync.get("completed_count") or 0) > int(
-                    lease.get("native_sync_completions_seq") or 0
-                ):
-                    sync_output_completions(repo, lease, client=shared_client)
-            # The queue can still show work while the state endpoint is unavailable.
-            queue_started = time.monotonic()
-            upstream_status, busy_reason = busy_state_for(
-                repo, lease["owner_id"], client=shared_client,
-                state_payload=state_payload if state_payload is not None else {},
-            )
-            if state_payload is not None and upstream_status == "unknown":
-                log.info(
-                    "native_health lease=%s operation=/queue elapsed_s=%.3f reason=%s",
-                    lease["id"], time.monotonic() - queue_started, busy_reason,
-                )
-            tunnel_unknown = state_payload is None or upstream_status == "unknown"
-    else:
-        if real_enabled:
-            plugin_status, plugin_error = _plugin_sync_health(repo, lease)
-        upstream_status, busy_reason = busy_state_for(repo, lease["owner_id"])
-        tunnel_unknown = upstream_status == "unknown"
-    upstream_busy = upstream_status != "idle"
-    # An offline tunnel also reports "unknown" (conservative busy). It cannot veto reconciliation of
-    # a VM already confirmed absent by Colab's independent control plane.
-    remote_deleted = check_remote and upstream_busy and _runtime_deleted(repo, lease)
-    retained = False
-    should_drain = False
-    drain_lease = lease
-    with repo.store.dispatch_lock() as acquired:
-        if not acquired:
-            return True
-        lease = repo.get("leases", lease["id"], lease["owner_id"])
-        if not lease or lease.get("state") == "deleted" or _lease_identity(lease) != identity:
-            return True
-        if remote_deleted:
-            repo.update("leases", lease["id"], {
-                "native_ready": False, "native_draining": True,
-                "native_remote_deleted_verified_at": clock(),
-            }, lease["owner_id"])
-            return False  # Existing scheduler cleanup still confirms deletion.
-        instance = repo.get("instances", lease.get("instance_id"), lease["owner_id"]) or {}
-        if lease.get("force_stop") or instance.get("force_stop"):
-            return False
-        if lease.get("state") == "quarantined" or instance.get("state") == "quarantined":
-            return True
-        manual = bool(
-            instance.get("manual_stop_requested")
-            or lease.get("native_draining")
-            or instance.get("native_draining")
-            or lease.get("state") in {"releasing", "deleting"}
-            or instance.get("state") in {"releasing", "deleting", "deleted"}
-        )
-        expired = clock() >= float(lease.get("deadline_epoch") or float("inf"))
-        _update_native_health(repo, lease, clock(), tunnel_unknown, plugin_status, plugin_error)
-        if lease.get("reverse_borrow_job_id") or instance.get("reverse_borrow_job_id"):
-            retained = True
-        elif lease.get("cu_fuse") == "soft_daily_limit" and not manual:
-            retained = upstream_busy or bool(active_writes(lease, clock())) or clock() - float(lease.get("native_http_heartbeat") or 0) < 30
-        elif not manual:
-            if restart_active(lease) and not expired:
-                retained = True
-            elif upstream_status == "busy":
-                now_ts = clock()
-                inherited_idle = lease.get("idle_deadline_at")
-                skip_clock_bump = (
-                    lease.get("native_last_busy") is not None
-                    and float(lease.get("native_last_busy") or 0) < now_ts
-                    and (
-                        busy_reason == "plugins"
-                        or (
-                            busy_reason == "model_preparation"
-                            and inherited_idle is not None
-                            and lease.get("native_last_write") is None
-                        )
-                    )
-                )
-                patch = {"native_last_upstream_busy": True}
-                if not skip_clock_bump:
-                    patch["native_last_busy"] = now_ts
-                    sync_idle_deadline(repo, lease, instance=instance, lease_patch=patch)
-                lease = repo.update("leases", lease["id"], patch, lease["owner_id"])
-                retained = True
-            elif upstream_status == "unknown":
-                # Unreachable/errored tunnel: retain conservatively without fabricating
-                # busy evidence or extending idle clocks.
-                if lease.get("native_last_upstream_busy") is True:
-                    lease = repo.update("leases", lease["id"], {"native_last_upstream_busy": False}, lease["owner_id"])
-                retained = True
-            elif clock() - float(lease.get("native_http_heartbeat") or 0) < 30:
-                if lease.get("native_last_upstream_busy") is not False:
-                    lease = repo.update(
-                        "leases",
-                        lease["id"],
-                        {"native_last_upstream_busy": False},
-                        lease["owner_id"],
-                    )
-                retained = True
-            else:
-                if lease.get("native_last_upstream_busy") is not False:
-                    lease = repo.update(
-                        "leases",
-                        lease["id"],
-                        {"native_last_upstream_busy": False},
-                        lease["owner_id"],
-                    )
-                last = max(float(lease.get("native_last_busy") or 0), float(lease.get("native_last_write") or 0))
-                idle_minutes = _native_idle_minutes(lease, repo=repo, instance=instance)
-                idle_deadline = last + idle_minutes * 60.0
-                extended_until = lease.get("native_idle_extended_until")
-                if (
-                    isinstance(extended_until, (int, float))
-                    and not isinstance(extended_until, bool)
-                    and math.isfinite(float(extended_until))
-                ):
-                    idle_deadline = max(idle_deadline, float(extended_until))
-                deadline = lease.get("deadline_epoch")
-                expired = deadline is not None and clock() >= float(deadline)
-                if not expired and clock() < idle_deadline:
-                    retained = True
-        if not retained:
-            # Re-verify under admission_lock so a concurrent InstanceService.retention() renewal is never clobbered.
-            from contextlib import nullcontext
-
-            adm_lock = getattr(repo.store, "admission_lock", None)
-            with (adm_lock(timeout=1.0) if adm_lock is not None else nullcontext(True)) as adm_ok:
-                if not adm_ok:
-                    return True
-                fresh_lease = repo.get("leases", lease["id"], lease["owner_id"])
-                if not fresh_lease or fresh_lease.get("state") == "deleted" or _lease_identity(fresh_lease) != identity:
-                    return True
-                fresh_instance = (
-                    repo.get("instances", fresh_lease.get("instance_id"), fresh_lease["owner_id"]) or {}
-                    if fresh_lease.get("instance_id")
-                    else {}
-                )
-                if fresh_lease.get("force_stop") or fresh_instance.get("force_stop"):
-                    return False
-                fresh_manual = bool(
-                    fresh_instance.get("manual_stop_requested")
-                    or fresh_lease.get("native_draining")
-                    or fresh_instance.get("native_draining")
-                    or fresh_lease.get("state") in {"releasing", "deleting"}
-                    or fresh_instance.get("state") in {"releasing", "deleting", "deleted"}
-                )
-                fresh_cu_soft = fresh_lease.get("cu_fuse") == "soft_daily_limit"
-                if not fresh_manual and not fresh_cu_soft:
-                    fresh_last = max(
-                        float(fresh_lease.get("native_last_busy") or 0),
-                        float(fresh_lease.get("native_last_write") or 0),
-                    )
-                    fresh_idle_min = _native_idle_minutes(fresh_lease, repo=repo, instance=fresh_instance)
-                    fresh_idle_deadline = fresh_last + fresh_idle_min * 60.0
-                    fresh_ext = fresh_lease.get("native_idle_extended_until")
-                    if (
-                        isinstance(fresh_ext, (int, float))
-                        and not isinstance(fresh_ext, bool)
-                        and math.isfinite(float(fresh_ext))
-                    ):
-                        fresh_idle_deadline = max(fresh_idle_deadline, float(fresh_ext))
-                    fresh_hard = fresh_lease.get("deadline_epoch")
-                    fresh_expired = fresh_hard is not None and clock() >= float(fresh_hard)
-                    if (
-                        fresh_lease.get("reverse_borrow_job_id")
-                        or fresh_instance.get("reverse_borrow_job_id")
-                        or (restart_active(fresh_lease) and not fresh_expired)
-                        or (not fresh_expired and clock() < fresh_idle_deadline)
-                    ):
-                        lease = fresh_lease
-                        retained = True
-                if not retained:
-                    now_drain = float(clock())
-                    lease_drain_patch = {"native_draining": True}
-                    if fresh_lease.get("native_drain_started_at") is None:
-                        lease_drain_patch["native_drain_started_at"] = now_drain
-                    drain_lease = repo.update("leases", fresh_lease["id"], lease_drain_patch, fresh_lease["owner_id"]) or fresh_lease
-                    if fresh_lease.get("instance_id") and fresh_instance and not fresh_instance.get("native_draining"):
-                        repo.update(
-                            "instances", fresh_lease["instance_id"], {"native_draining": True}, fresh_lease["owner_id"]
-                        )
-                    should_drain = True
-    if should_drain:
-        drain_outcome = ensure_native_drained(
-            repo,
-            drain_lease,
-            clock=clock,
-            check_remote=check_remote,
-            remote_deleted=remote_deleted,
-            provider_factory=provider_factory,
-        )
-        return drain_outcome != "allow"
-    keepalive_lease(repo, lease, clock=clock, provider_factory=provider_factory)
-    return True
+    return native_drain.protect_lease(
+        repo,
+        lease,
+        clock=clock,
+        check_remote=check_remote,
+        provider_factory=provider_factory,
+        backend_target_fn=backend_target,
+        busy_state_for_fn=busy_state_for,
+        is_default_busy=(busy is _default_busy),
+        sync_plugins_fn=sync_plugins,
+        is_default_sync_plugins=(sync_plugins is _default_sync_plugins),
+        read_runtime_state_fn=_read_runtime_state,
+        sync_output_completions_fn=sync_output_completions,
+        runtime_deleted_fn=_runtime_deleted,
+        update_health_fn=_update_native_health,
+        ensure_native_drained_fn=ensure_native_drained,
+        keepalive_lease_fn=keepalive_lease,
+        idle_minutes_fn=_native_idle_minutes,
+        sync_idle_deadline_fn=sync_idle_deadline,
+        active_writes_fn=active_writes,
+        restart_active_fn=restart_active,
+    )
 
 
 def begin_write(repo, lease, *, allow_stopping=False, timeout=2.0, write_id=None):

@@ -499,7 +499,8 @@ def stop_instance(instance_id: str, body: StopInput, request: Request, user=Depe
     except (InstanceServiceError, KeyError) as exc:
         raise _domain_error(exc) from exc
     if row.get("lease_id"):
-        from .gpu.native import close_ssh_session, native_sync_potentially_dirty
+        from .gpu.native import close_ssh_session
+        from .gpu.native_drain import native_sync_potentially_dirty
 
         lease = service.repo.get("leases", row["lease_id"], user["id"])
         if lease:

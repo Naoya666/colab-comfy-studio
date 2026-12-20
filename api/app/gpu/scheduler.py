@@ -2474,6 +2474,14 @@ class Scheduler(
                     if not confirmed and observation == "present":
                         lease = self._record_confirmed_runtime_before_delete(job, lease, handle, status)
                 if not confirmed and (observation != "unknown" or lease.get("force_stop")):
+                    lease = self._get("leases", lease["id"], job["owner_id"]) or lease
+                    if lease.get("state") == "quarantined" and not lease.get("force_stop"):
+                        return self._set_state(
+                            job,
+                            "failed",
+                            "Native Drive sync drain failed; instance quarantined",
+                            error_code="native_drain_quarantined",
+                        )
                     if lease.get("native_comfy"):
                         from .native import close_ssh_session, ensure_native_drained
 
@@ -2485,8 +2493,6 @@ class Scheduler(
                             remote_deleted=False,
                             provider_factory=self._provider,
                         )
-                        if drain_status == "wait":
-                            return job
                         if drain_status == "quarantined":
                             return self._set_state(
                                 job,
@@ -2494,6 +2500,8 @@ class Scheduler(
                                 "Native Drive sync drain failed; instance quarantined",
                                 error_code="native_drain_quarantined",
                             )
+                        if drain_status != "allow":
+                            return job
                         close_ssh_session(lease)
                     response = provider.delete(handle)
                     # A truthy response is not enough: providers may return an
