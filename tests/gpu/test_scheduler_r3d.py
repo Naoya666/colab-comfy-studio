@@ -71,6 +71,37 @@ def _create_colab_job(
     return job
 
 
+@pytest.mark.parametrize(
+    ("kind", "accounting", "borrowed"),
+    [
+        ("image_reverse", "native_session_reference", True),
+        ("dataset_caption", "native_session_reference", True),
+        ("image_reverse", "session_proportional", False),
+        ("dataset_caption", "session_proportional", False),
+        ("lora_train", "native_session_reference", False),
+    ],
+)
+def test_native_lease_access_and_deadlines_require_borrowing_kind_and_accounting(tmp_path, kind, accounting, borrowed):
+    store, repo = _make_repo(tmp_path, "borrow.db")
+    try:
+        scheduler = Scheduler(repo, clock=lambda: 100.0)
+        lease = repo.create("leases", "owner", {
+            "state": "idle", "owner_job_id": "native", "deadline_epoch": 90.0,
+        })
+        job = {
+            "id": "task", "owner_id": "owner", "lease_id": lease["id"], "state": "running",
+            "job_kind": kind, "cu_accounting_mode": accounting, "deadline_epoch": 90.0,
+        }
+        assert scheduler._lease(job) == (lease if borrowed else None)
+        assert scheduler._lease({**job, "owner_id": "other"}) is None
+        assert scheduler._expired(job) is (not borrowed)
+        assert scheduler._expired({**job, "task_deadline_epoch": 99.0})
+        queued = {**job, "state": "queued", "deadline_epoch": 110.0, "reverse_queue_deadline": 100.0}
+        assert scheduler._expired(queued) is (kind in {"image_reverse", "dataset_caption"})
+    finally:
+        store.engine.dispose()
+
+
 # ---------------------------------------------------------------------------
 # 1. Spec selection contracts
 # ---------------------------------------------------------------------------

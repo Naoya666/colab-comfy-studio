@@ -114,6 +114,24 @@ def test_session_attributes_live_and_delayed_charges_then_seals(tmp_path, monkey
     assert ccu.usage_summary(repo, OWNER)["history_actual_cu"] == pytest.approx(1.1)
 
 
+@pytest.mark.parametrize("kind", ["image_reverse", "dataset_caption"])
+def test_native_borrow_charges_only_the_host_session(tmp_path, kind):
+    repo = make_repo(tmp_path)
+    host = open_session(repo, "native", "native_comfy", 1000)
+    borrower = repo.create("jobs", OWNER, {
+        "instance_id": "native", "state": "completed", "execution_seconds": 30,
+        "job_kind": kind, "cu_accounting_mode": "native_session_reference",
+    })
+    sample(repo, 20, 1000)
+    sample(repo, 19, 1060)
+    segment, = repo.list("instance_usage_segments", OWNER)
+    assert segment["session_kind"] == "native_comfy"
+    assert segment["actual_cu"] == 1
+    assert [item["job_id"] for item in segment["jobs"]] == [host["id"]]
+    assert repo.get("jobs", host["id"], OWNER)["actual_units"] == 1
+    assert not repo.get("jobs", borrower["id"], OWNER).get("actual_units")
+
+
 def test_reuse_job_and_idle_attribution_and_new_instance_seals_previous(tmp_path):
     repo = make_repo(tmp_path)
     job = open_session(repo, "first", "smart_reuse", 1000)
