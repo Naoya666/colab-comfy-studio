@@ -25,7 +25,8 @@ from urllib.parse import quote
 
 from app.common import APIError
 
-from . import drive_crypto, drive_encryption_config, native, native_workspace_cache, native_workspace_rules
+from . import drive_crypto, drive_encryption_config, native, native_workspace_cache
+from . import native_workspace_rules as rules
 from .drive import FOLDER_MIME, DriveError, DriveStorage
 from .drive_encrypted_reader import (
     STATUS_MISSING_KEY,
@@ -54,27 +55,27 @@ from .node_persistence import digest
 log = logging.getLogger(__name__)
 
 # Re-exported pure rules & dependency extraction (single source of truth in native_workspace_rules.py)
-DEFAULT_KEEP_HISTORY = native_workspace_rules.DEFAULT_KEEP_HISTORY
-MAX_HISTORY_ENTRIES = native_workspace_rules.MAX_HISTORY_ENTRIES
-_HEX64_RE = native_workspace_rules.HEX64_RE
-_BUILTIN_VIRTUAL_NODES = native_workspace_rules.BUILTIN_VIRTUAL_NODES
-_BUILTIN_CNR_IDS = native_workspace_rules.BUILTIN_CNR_IDS
-_SOURCE_TO_CATEGORY = native_workspace_rules.SOURCE_TO_CATEGORY
-_RESERVED_WORKFLOW_ROOT_SEGMENTS = native_workspace_rules.RESERVED_WORKFLOW_ROOT_SEGMENTS
-_int_or_zero = native_workspace_rules.int_or_zero
-_iso_to_epoch = native_workspace_rules.iso_to_epoch
-_validate_workflow_relpath = native_workspace_rules.validate_workflow_relpath
-_validate_plugin_path = native_workspace_rules.validate_plugin_path
-_normalize_alnum = native_workspace_rules.normalize_alnum
-_strip_plugin_decorators = native_workspace_rules.strip_plugin_decorators
-_build_plugin_lookup = native_workspace_rules.build_plugin_lookup
-_match_plugin_by_meta = native_workspace_rules.match_plugin_by_meta
-extract_workflow_dependencies = native_workspace_rules.extract_workflow_dependencies
-_strip_manifest_plugin_entry = native_workspace_rules.strip_manifest_plugin_entry
-_validate_manifest_doc = native_workspace_rules.validate_manifest_doc
-_parse_disabled_doc = native_workspace_rules.parse_disabled_doc
-_disabled_entries_digest = native_workspace_rules.disabled_entries_digest
-_compute_orphan_objects = native_workspace_rules.compute_orphan_objects
+DEFAULT_KEEP_HISTORY = rules.DEFAULT_KEEP_HISTORY
+MAX_HISTORY_ENTRIES = rules.MAX_HISTORY_ENTRIES
+_HEX64_RE = rules.HEX64_RE
+_BUILTIN_VIRTUAL_NODES = rules.BUILTIN_VIRTUAL_NODES
+_BUILTIN_CNR_IDS = rules.BUILTIN_CNR_IDS
+_SOURCE_TO_CATEGORY = rules.SOURCE_TO_CATEGORY
+_RESERVED_WORKFLOW_ROOT_SEGMENTS = rules.RESERVED_WORKFLOW_ROOT_SEGMENTS
+_int_or_zero = rules.int_or_zero
+_iso_to_epoch = rules.iso_to_epoch
+_validate_workflow_relpath = rules.validate_workflow_relpath
+_validate_plugin_path = rules.validate_plugin_path
+_normalize_alnum = rules.normalize_alnum
+_strip_plugin_decorators = rules.strip_plugin_decorators
+_build_plugin_lookup = rules.build_plugin_lookup
+_match_plugin_by_meta = rules.match_plugin_by_meta
+extract_workflow_dependencies = rules.extract_workflow_dependencies
+_strip_manifest_plugin_entry = rules.strip_manifest_plugin_entry
+_validate_manifest_doc = rules.validate_manifest_doc
+_parse_disabled_doc = rules.parse_disabled_doc
+_disabled_entries_digest = rules.disabled_entries_digest
+_compute_orphan_objects = rules.compute_orphan_objects
 
 MAX_WORKFLOW_JSON_BYTES = 20 * 1024 * 1024
 ENV_CACHE_OVERSIZED_BYTES = 500 * 1024 * 1024
@@ -411,7 +412,7 @@ class _WorkspaceDrive:
         )
         payload = self.storage._ensure_ok(response, "文件查询")
         files = [item for item in (payload.get("files") or []) if isinstance(item, dict) and item.get("id")]
-        files.sort(key=lambda item: _iso_to_epoch(item.get("modifiedTime")) or 0.0, reverse=True)
+        files.sort(key=lambda item: rules.iso_to_epoch(item.get("modifiedTime")) or 0.0, reverse=True)
         if parent_id in self._verified_folders:
             for item in files:
                 self._verified_files.add(str(item["id"]))
@@ -746,7 +747,7 @@ def _preferred_native_drive_account(repo, owner_id: str) -> str | None:
         leases = []
     if leases:
         leases.sort(
-            key=lambda row: _iso_to_epoch(row.get("updated_at") or row.get("created_at")) or float(row.get("created_epoch") or 0.0),
+            key=lambda row: rules.iso_to_epoch(row.get("updated_at") or row.get("created_at")) or float(row.get("created_epoch") or 0.0),
             reverse=True,
         )
         for row in leases:
@@ -759,7 +760,7 @@ def _preferred_native_drive_account(repo, owner_id: str) -> str | None:
         jobs = []
     if jobs:
         jobs.sort(
-            key=lambda row: _iso_to_epoch(row.get("updated_at") or row.get("created_at")) or 0.0,
+            key=lambda row: rules.iso_to_epoch(row.get("updated_at") or row.get("created_at")) or 0.0,
             reverse=True,
         )
         for row in jobs:
@@ -972,7 +973,7 @@ def _tree_find_child(children_map: dict[str, list[dict[str, Any]]], parent_id: s
             matches.append(item)
     if not matches:
         return None
-    matches.sort(key=lambda row: _iso_to_epoch(row.get("modifiedTime")) or 0.0, reverse=True)
+    matches.sort(key=lambda row: rules.iso_to_epoch(row.get("modifiedTime")) or 0.0, reverse=True)
     return matches[0]
 
 
@@ -1008,8 +1009,8 @@ def _tree_walk_json(
                         "id": iid,
                         "path": f"{prefix}{name}",
                         "parent_id": fid,
-                        "size_bytes": _int_or_zero(item.get("size")),
-                        "modified_at": _iso_to_epoch(item.get("modifiedTime")),
+                        "size_bytes": rules.int_or_zero(item.get("size")),
+                        "modified_at": rules.iso_to_epoch(item.get("modifiedTime")),
                     }
                 )
 
@@ -1191,8 +1192,8 @@ class _PlainCandidate:
             relpath=relpath,
             parent_id=parent_id,
             name=str(item.get("name") or relpath.rsplit("/", 1)[-1]),
-            size_bytes=_int_or_zero(item.get("size")),
-            modified_at=_iso_to_epoch(item.get("modifiedTime")),
+            size_bytes=rules.int_or_zero(item.get("size")),
+            modified_at=rules.iso_to_epoch(item.get("modifiedTime")),
             modified_time=rmeta.modified_time,
             version=rmeta.version,
             md5_checksum=rmeta.md5_checksum,
@@ -1331,7 +1332,7 @@ def _verify_supersedes_match(
 
     if not has_anchor:
         sup_sha = sup.get("plain_sha256")
-        if isinstance(sup_sha, str) and _HEX64_RE.fullmatch(sup_sha.lower()):
+        if isinstance(sup_sha, str) and rules.HEX64_RE.fullmatch(sup_sha.lower()):
             raw = plain_bytes_cache.get(plain.file_id)
             if raw is None:
                 try:
@@ -1503,8 +1504,8 @@ def _detect_reserved_dir_conflicts_in_children(
                 "file_id": fid,
                 "name": name,
                 "mime_type": item.get("mimeType"),
-                "size_bytes": _int_or_zero(item.get("size")),
-                "modified_at": _iso_to_epoch(item.get("modifiedTime")),
+                "size_bytes": rules.int_or_zero(item.get("size")),
+                "modified_at": rules.iso_to_epoch(item.get("modifiedTime")),
                 "reason": f"存在与受管加密保留目录同名的普通文件：{parent_relpath}/{name}",
             }
         )
@@ -1527,9 +1528,9 @@ def build_workflow_logical_view(
     unreadable/missing-key/corrupt/legacy objects, reports reserved directory name collisions,
     and merges same-path plaintext + ciphertext strictly per §5.4.
     """
-    if source not in _SOURCE_TO_CATEGORY:
+    if source not in rules.SOURCE_TO_CATEGORY:
         raise APIError("WORKSPACE_INVALID_SOURCE", "工作流来源无效，仅支持 comfy / archived / warmup", 422)
-    cat = _SOURCE_TO_CATEGORY[source]
+    cat = rules.SOURCE_TO_CATEGORY[source]
     view = _CategoryLogicalView(source=source, category=cat)
     if not nc_fid:
         return view
@@ -1771,7 +1772,7 @@ def build_workflow_logical_view(
                     continue
                 # Ensure authenticated relpath does not occupy reserved workflow namespaces.
                 try:
-                    _validate_workflow_relpath(rel, source=source)
+                    rules.validate_workflow_relpath(rel, source=source)
                 except APIError as exc:
                     view.isolated.append(
                         {
@@ -1779,8 +1780,8 @@ def build_workflow_logical_view(
                             "source": source,
                             "category": cat,
                             "name": raw_item.get("name"),
-                            "size_bytes": _int_or_zero(raw_item.get("size")),
-                            "modified_at": _iso_to_epoch(raw_item.get("modifiedTime")),
+                            "size_bytes": rules.int_or_zero(raw_item.get("size")),
+                            "modified_at": rules.iso_to_epoch(raw_item.get("modifiedTime")),
                             "encrypted": True,
                             "readable": False,
                             "isolated": True,
@@ -1802,8 +1803,8 @@ def build_workflow_logical_view(
                         name=str(raw_item.get("name") or ""),
                         plain_size=hres.metadata.plain_size,
                         plain_sha256=hres.metadata.plain_sha256,
-                        cipher_size=_int_or_zero(raw_item.get("size")),
-                        modified_at=_iso_to_epoch(raw_item.get("modifiedTime")),
+                        cipher_size=rules.int_or_zero(raw_item.get("size")),
+                        modified_at=rules.iso_to_epoch(raw_item.get("modifiedTime")),
                         modified_time=rmeta.modified_time,
                         version=rmeta.version,
                         md5_checksum=rmeta.md5_checksum,
@@ -1822,8 +1823,8 @@ def build_workflow_logical_view(
                         "source": source,
                         "category": cat,
                         "name": raw_item.get("name"),
-                        "size_bytes": _int_or_zero(raw_item.get("size")),
-                        "modified_at": _iso_to_epoch(raw_item.get("modifiedTime")),
+                        "size_bytes": rules.int_or_zero(raw_item.get("size")),
+                        "modified_at": rules.iso_to_epoch(raw_item.get("modifiedTime")),
                         "encrypted": True,
                         "readable": False,
                         "isolated": True,
@@ -2099,7 +2100,7 @@ def _sync_workspace_entries_db(
         with store.db_lock(), store.Session() as session:
             now_dt = utcnow()
             for source, view in views.items():
-                cat = _SOURCE_TO_CATEGORY[source]
+                cat = rules.SOURCE_TO_CATEGORY[source]
                 existing_rows = session.scalars(
                     select(DriveWorkspaceEntryRow).where(
                         DriveWorkspaceEntryRow.owner_id == scope.owner_id,
@@ -2365,9 +2366,9 @@ def _read_plugins_bundle(
                 if not name.endswith(".tar.gz"):
                     continue
                 sha = name[: -len(".tar.gz")]
-                if not _HEX64_RE.fullmatch(sha):
+                if not rules.HEX64_RE.fullmatch(sha):
                     continue
-                size_bytes = _int_or_zero(item.get("size"))
+                size_bytes = rules.int_or_zero(item.get("size"))
                 if item.get("size") is not None and size_bytes <= 0:
                     continue
                 entry = {
@@ -2375,7 +2376,7 @@ def _read_plugins_bundle(
                     "name": name,
                     "sha256": sha,
                     "size_bytes": size_bytes,
-                    "modified_at": _iso_to_epoch(item.get("modifiedTime")),
+                    "modified_at": rules.iso_to_epoch(item.get("modifiedTime")),
                 }
                 if sha not in objects_map:
                     objects_map[sha] = {**entry, "duplicate_ids": []}
@@ -2386,7 +2387,7 @@ def _read_plugins_bundle(
             if not file_meta:
                 return None
             try:
-                return wdrive.download_json(file_meta["id"], max_bytes=4 * 1024 * 1024, known_size=_int_or_zero(file_meta.get("size")))
+                return wdrive.download_json(file_meta["id"], max_bytes=4 * 1024 * 1024, known_size=rules.int_or_zero(file_meta.get("size")))
             except Exception as exc:
                 if fail_fast:
                     raise APIError("WORKSPACE_MANIFEST_UNREADABLE", f"无法读取 Drive 插件清单：{file_meta['name']}", 502) from exc
@@ -2394,11 +2395,11 @@ def _read_plugins_bundle(
 
         def _verify_manifest(doc: Any, meta: dict[str, Any]) -> None:
             label = meta["name"]
-            manifest = _validate_manifest_doc(doc, label=label)
+            manifest = rules.validate_manifest_doc(doc, label=label)
             if any(
                 not isinstance(plugin, dict)
                 or not isinstance(plugin.get("archive"), str)
-                or not _HEX64_RE.fullmatch(plugin["archive"])
+                or not rules.HEX64_RE.fullmatch(plugin["archive"])
                 for plugin in manifest["plugins"]
             ):
                 raise APIError("WORKSPACE_MANIFEST_INVALID", f"Drive 插件清单（{label}）包含无效归档", 502)
@@ -2415,7 +2416,7 @@ def _read_plugins_bundle(
             head_manifest = raw_head
         if isinstance(raw_pending, dict) and raw_pending.get("schema") == 1 and isinstance(raw_pending.get("plugins"), list):
             pending_manifest = raw_pending
-        disabled_entries = _parse_disabled_doc(raw_disabled)
+        disabled_entries = rules.parse_disabled_doc(raw_disabled)
         if require_core:
             if head_file:
                 _verify_manifest(raw_head, head_file)
@@ -2434,10 +2435,10 @@ def _read_plugins_bundle(
                 item
                 for item in children_map.get(history_dir["id"], ())
                 if str(item.get("name") or "").endswith(".json")
-                and _HEX64_RE.fullmatch(str(item.get("name") or "")[: -len(".json")])
+                and rules.HEX64_RE.fullmatch(str(item.get("name") or "")[: -len(".json")])
             ]
-            hist_files.sort(key=lambda row: _iso_to_epoch(row.get("modifiedTime")) or 0.0, reverse=True)
-            to_fetch = hist_files[:MAX_HISTORY_ENTRIES]
+            hist_files.sort(key=lambda row: rules.iso_to_epoch(row.get("modifiedTime")) or 0.0, reverse=True)
+            to_fetch = hist_files[:rules.MAX_HISTORY_ENTRIES]
             history_files_present = bool(to_fetch)
 
             def _load_hist(meta: dict[str, Any]) -> dict[str, Any] | None:
@@ -2453,7 +2454,7 @@ def _read_plugins_bundle(
                         raise APIError("WORKSPACE_MANIFEST_INVALID", f"Drive 历史清单（{meta['name']}）校验和不一致", 502)
                 if isinstance(doc, dict) and doc.get("schema") == 1 and isinstance(doc.get("plugins"), list):
                     if not doc.get("backed_up_at"):
-                        doc = {**doc, "backed_up_at": _iso_to_epoch(meta.get("modifiedTime")) or 0.0}
+                        doc = {**doc, "backed_up_at": rules.iso_to_epoch(meta.get("modifiedTime")) or 0.0}
                     native_workspace_cache.set_cached_history_json(hist_key, doc)
                     return doc
                 return None
@@ -2475,10 +2476,12 @@ def _read_plugins_bundle(
     dedup_hist: dict[str, dict[str, Any]] = {}
     for h in history_entries:
         gen = h.get("generation")
-        if isinstance(gen, str) and _HEX64_RE.fullmatch(gen):
+        if isinstance(gen, str) and rules.HEX64_RE.fullmatch(gen):
             if gen not in dedup_hist or float(h.get("backed_up_at") or 0) > float(dedup_hist[gen].get("backed_up_at") or 0):
                 dedup_hist[gen] = h
-    sorted_history = sorted(dedup_hist.values(), key=lambda item: float(item.get("backed_up_at") or 0.0), reverse=True)[:MAX_HISTORY_ENTRIES]
+    sorted_history = sorted(
+        dedup_hist.values(), key=lambda item: float(item.get("backed_up_at") or 0.0), reverse=True
+    )[:rules.MAX_HISTORY_ENTRIES]
 
     effective_manifest = pending_manifest or head_manifest or {"schema": 1, "plugins": [], "generation": digest([])}
     return {
@@ -2517,8 +2520,8 @@ def _read_env_caches(
 
     def _hydrate(slot: dict[str, Any]) -> dict[str, Any]:
         key = slot["key"]
-        tar_files = sorted(slot["tar_files"], key=lambda r: _iso_to_epoch(r.get("modifiedTime")) or 0.0, reverse=True)
-        meta_files = sorted(slot["meta_files"], key=lambda r: _iso_to_epoch(r.get("modifiedTime")) or 0.0, reverse=True)
+        tar_files = sorted(slot["tar_files"], key=lambda r: rules.iso_to_epoch(r.get("modifiedTime")) or 0.0, reverse=True)
+        meta_files = sorted(slot["meta_files"], key=lambda r: rules.iso_to_epoch(r.get("modifiedTime")) or 0.0, reverse=True)
         tar_primary = tar_files[0] if tar_files else None
         meta_primary = meta_files[0] if meta_files else None
 
@@ -2531,16 +2534,16 @@ def _read_env_caches(
             except Exception:
                 meta_doc = {}
 
-        size_bytes = _int_or_zero(tar_primary.get("size")) if tar_primary else _int_or_zero(meta_doc.get("size"))
+        size_bytes = rules.int_or_zero(tar_primary.get("size")) if tar_primary else rules.int_or_zero(meta_doc.get("size"))
         schema = meta_doc.get("schema")
         if not isinstance(schema, int):
             m = re.match(r"^native-env-v(\d+)-", key)
             schema = int(m.group(1)) if m else None
         spec = meta_doc.get("spec") if isinstance(meta_doc.get("spec"), dict) else {}
         created_at = (
-            _iso_to_epoch(meta_doc.get("created_at"))
-            or (_iso_to_epoch(tar_primary.get("modifiedTime")) if tar_primary else None)
-            or (_iso_to_epoch(meta_primary.get("modifiedTime")) if meta_primary else None)
+            rules.iso_to_epoch(meta_doc.get("created_at"))
+            or (rules.iso_to_epoch(tar_primary.get("modifiedTime")) if tar_primary else None)
+            or (rules.iso_to_epoch(meta_primary.get("modifiedTime")) if meta_primary else None)
         )
         complete = bool(tar_primary and meta_primary)
         flags: list[str] = []
@@ -2781,7 +2784,7 @@ def _scan_drive_workflows(
                     raise ValueError("JSON 解析失败") from exc
             else:
                 doc = wdrive.download_json(entry.file_id, max_bytes=MAX_WORKFLOW_JSON_BYTES, known_size=entry.size_bytes)
-            deps = extract_workflow_dependencies(
+            deps = rules.extract_workflow_dependencies(
                 doc,
                 telemetry_node_map=telemetry_node_map,
                 plugin_lookup=plugin_lookup,
@@ -2939,7 +2942,7 @@ def _build_overview_payload(
     *,
     account_id: str | None,
     account_alias: str | None,
-    keep_history: int = DEFAULT_KEEP_HISTORY,
+    keep_history: int = rules.DEFAULT_KEEP_HISTORY,
     deactivated_workflow_ids: frozenset[str] = frozenset(),
     activated_workflow_ids: frozenset[str] = frozenset(),
     strict_drive_errors: bool = False,
@@ -2987,7 +2990,7 @@ def _build_overview_payload(
 
     all_plugin_paths = [p["path"] for p in effective_plugins] + [d["entry"]["path"] for d in disabled_list]
     known_plugins = set(all_plugin_paths)
-    plugin_lookup = _build_plugin_lookup(all_plugin_paths)
+    plugin_lookup = rules.build_plugin_lookup(all_plugin_paths)
 
     fresh_warmup_docs: dict[str, dict[str, Any]] = {}
     wf_buckets = _scan_drive_workflows(
@@ -3051,10 +3054,10 @@ def _build_overview_payload(
         archive_present = obj is not None
         active_refs = used_by_active.get(path, [])
         archived_refs = used_by_archived.get(path, [])
-        t_meta = telemetry_plugins.get(path) or telemetry_plugins.get(_strip_plugin_decorators(path)) or {}
+        t_meta = telemetry_plugins.get(path) or telemetry_plugins.get(rules.strip_plugin_decorators(path)) or {}
         imp_sec = import_times.get(path)
         if imp_sec is None:
-            imp_sec = import_times.get(_strip_plugin_decorators(path))
+            imp_sec = import_times.get(rules.strip_plugin_decorators(path))
         js_count = t_meta.get("js_count") if isinstance(t_meta.get("js_count"), int) else None
         node_count = t_meta.get("node_count") if isinstance(t_meta.get("node_count"), int) else None
 
@@ -3109,7 +3112,7 @@ def _build_overview_payload(
         history_rows.append(
             {
                 "generation": gen,
-                "backed_up_at": _iso_to_epoch(h.get("backed_up_at")),
+                "backed_up_at": rules.iso_to_epoch(h.get("backed_up_at")),
                 "plugin_count": len(h_plugins),
                 "total_archive_bytes": total_size,
                 "is_head": bool(head_gen and gen == head_gen),
@@ -3120,7 +3123,7 @@ def _build_overview_payload(
         )
 
     env_caches = _read_env_caches(wdrive, children_map, env_cache_fid)
-    orphan_objects = _compute_orphan_objects(bundle, keep_history=keep_history)
+    orphan_objects = rules.compute_orphan_objects(bundle, keep_history=keep_history)
 
     return {
         "drive_connected": True,
@@ -3133,7 +3136,7 @@ def _build_overview_payload(
             "effective_generation": effective_gen,
             "has_pending_offline_changes": has_pending_changes,
             "telemetry_available": telemetry is not None,
-            "telemetry_collected_at": _iso_to_epoch((telemetry or {}).get("collected_at")),
+            "telemetry_collected_at": rules.iso_to_epoch((telemetry or {}).get("collected_at")),
             "telemetry_gpu": (telemetry or {}).get("gpu_reported"),
             "telemetry_generation": (telemetry or {}).get("generation"),
         },
@@ -3172,14 +3175,14 @@ def get_workspace_overview(
     owner_id: str,
     *,
     refresh: bool = False,
-    keep_history: int = DEFAULT_KEEP_HISTORY,
+    keep_history: int = rules.DEFAULT_KEEP_HISTORY,
     account_id: str | None = None,
     drive: DriveStorage | None = None,
     background_refresh: bool = True,
 ) -> dict[str, Any]:
     from . import native_workflow_prefs, recovery
 
-    keep = max(1, min(int(keep_history), MAX_HISTORY_ENTRIES))
+    keep = max(1, min(int(keep_history), rules.MAX_HISTORY_ENTRIES))
     offline_writable, lock_reason = native.workspace_offline_status(repo, owner_id)
     active_rec = recovery.active_plan(repo, owner_id, pool="native") if not offline_writable else None
     recovery_plan_id = active_rec.get("plan_id") if active_rec else None
@@ -3350,7 +3353,7 @@ def _mirror_committed_manifest(
             if not history:
                 history = list(existing_history)
             if not history or history[-1].get("generation") != new_gen:
-                history = [*history, manifest][-MAX_HISTORY_ENTRIES:]
+                history = [*history, manifest][-rules.MAX_HISTORY_ENTRIES:]
             status = dict(saved.get("status") or {})
             head_gen = (saved.get("manifest") or {}).get("generation")
             status["pending_generation"] = new_gen
@@ -3523,10 +3526,10 @@ def _reconcile_pending_plugin_commit(
     cur_disabled = _read_optional_json("disabled.json")
 
     if cur_head is not None:
-        _validate_manifest_doc(cur_head, label="head.json")
+        rules.validate_manifest_doc(cur_head, label="head.json")
     if cur_pending is not None:
-        _validate_manifest_doc(cur_pending, label="pending.json")
-    cur_disabled_entries = _parse_disabled_doc(cur_disabled)
+        rules.validate_manifest_doc(cur_pending, label="pending.json")
+    cur_disabled_entries = rules.parse_disabled_doc(cur_disabled)
     if cur_disabled is not None and (
         not isinstance(cur_disabled, dict)
         or cur_disabled.get("schema") != 1
@@ -3538,7 +3541,7 @@ def _reconcile_pending_plugin_commit(
     cur_head_gen = cur_head["generation"] if isinstance(cur_head, dict) else None
     cur_pending_gen = cur_pending["generation"] if isinstance(cur_pending, dict) else None
     cur_disabled_present = cur_disabled is not None
-    cur_disabled_digest = _disabled_entries_digest(cur_disabled_entries)
+    cur_disabled_digest = rules.disabled_entries_digest(cur_disabled_entries)
 
     base_head_gen = journal.get("base_head_generation")
     base_pending_gen = journal.get("base_pending_generation")
@@ -3570,11 +3573,11 @@ def _reconcile_pending_plugin_commit(
 
     base_disabled_present = bool(journal.get("base_disabled_present"))
     base_disabled_doc = journal.get("base_disabled_doc")
-    base_disabled_entries = _parse_disabled_doc(base_disabled_doc)
-    base_disabled_digest = journal.get("base_disabled_digest") or _disabled_entries_digest(base_disabled_entries)
+    base_disabled_entries = rules.parse_disabled_doc(base_disabled_doc)
+    base_disabled_digest = journal.get("base_disabled_digest") or rules.disabled_entries_digest(base_disabled_entries)
 
-    target_disabled_entries = _parse_disabled_doc(target_disabled)
-    target_disabled_digest = journal.get("target_disabled_digest") or _disabled_entries_digest(target_disabled_entries)
+    target_disabled_entries = rules.parse_disabled_doc(target_disabled)
+    target_disabled_digest = journal.get("target_disabled_digest") or rules.disabled_entries_digest(target_disabled_entries)
 
     # State A: Both target files already landed on Drive.
     if cur_pending_gen == target_gen and cur_disabled_present and cur_disabled_digest == target_disabled_digest:
@@ -3628,7 +3631,7 @@ def _reconcile_pending_plugin_commit(
                 name = str(item.get("name") or "")
                 if name.endswith(".tar.gz"):
                     sha = name[: -len(".tar.gz")]
-                    if _HEX64_RE.fullmatch(sha):
+                    if rules.HEX64_RE.fullmatch(sha):
                         existing_archives.add(sha)
         missing = [
             str(p.get("path") or p.get("archive"))
@@ -3704,7 +3707,7 @@ def _commit_plugin_manifest(
     write_lease: _WorkspaceWriteLease | None = None,
 ) -> dict[str, Any]:
     normalized_plugins = sorted(
-        [_strip_manifest_plugin_entry(p) for p in new_plugins],
+        [rules.strip_manifest_plugin_entry(p) for p in new_plugins],
         key=lambda item: item["path"],
     )
     new_gen = digest(normalized_plugins)
@@ -3749,7 +3752,7 @@ def _commit_plugin_manifest(
             previous[name] = None
 
     pending_commit_id = uuid.uuid4().hex
-    prev_disabled_entries = _parse_disabled_doc(previous.get("disabled.json")) if disabled_doc is not None else []
+    prev_disabled_entries = rules.parse_disabled_doc(previous.get("disabled.json")) if disabled_doc is not None else []
     journal_record = {
         "id": pending_commit_id,
         "action": action,
@@ -3758,11 +3761,11 @@ def _commit_plugin_manifest(
         "base_pending_generation": base_pending_generation,
         "disabled_changed": disabled_doc is not None,
         "base_disabled_present": previous.get("disabled.json") is not None if disabled_doc is not None else False,
-        "base_disabled_digest": _disabled_entries_digest(prev_disabled_entries) if disabled_doc is not None else None,
+        "base_disabled_digest": rules.disabled_entries_digest(prev_disabled_entries) if disabled_doc is not None else None,
         "base_disabled_doc": previous.get("disabled.json") if disabled_doc is not None else None,
         "target_pending": manifest,
         "target_disabled": disabled_doc,
-        "target_disabled_digest": _disabled_entries_digest(_parse_disabled_doc(disabled_doc)) if disabled_doc is not None else None,
+        "target_disabled_digest": rules.disabled_entries_digest(rules.parse_disabled_doc(disabled_doc)) if disabled_doc is not None else None,
     }
     _update_plugin_settings(
         repo,
@@ -3859,7 +3862,7 @@ def _execute_plugin_mutation(
 ) -> dict[str, Any]:
     if action not in {"disable", "enable", "remove", "purge_disabled"}:
         raise APIError("WORKSPACE_INVALID_ACTION", "不支持的插件操作类型", 422)
-    clean_paths = list(dict.fromkeys(_validate_plugin_path(p) for p in paths))
+    clean_paths = list(dict.fromkeys(rules.validate_plugin_path(p) for p in paths))
     if not clean_paths:
         raise APIError("WORKSPACE_INVALID_PLUGIN", "请至少选择一个插件", 422)
 
@@ -3893,9 +3896,12 @@ def _execute_plugin_mutation(
     base_manifest = bundle["pending"] or bundle["head"]
     if base_manifest is None:
         raise APIError("WORKSPACE_NOT_FOUND", "尚未找到可编辑的插件清单（head.json / pending.json）", 404)
-    _validate_manifest_doc(base_manifest, label="pending/head")
+    rules.validate_manifest_doc(base_manifest, label="pending/head")
 
-    active_by_path = {str(p["path"]): _strip_manifest_plugin_entry(p) for p in base_manifest["plugins"] if isinstance(p, dict) and p.get("path")}
+    active_by_path = {
+        str(p["path"]): rules.strip_manifest_plugin_entry(p)
+        for p in base_manifest["plugins"] if isinstance(p, dict) and p.get("path")
+    }
     disabled_by_path = {d["entry"]["path"]: d for d in bundle["disabled"]}
     objects_map = bundle["objects"]
 
@@ -3939,7 +3945,7 @@ def _execute_plugin_mutation(
                     f"插件 {path} 的归档对象已不存在，无法离线恢复，请重新在 Manager 安装",
                     409,
                 )
-            active_by_path[path] = _strip_manifest_plugin_entry(entry)
+            active_by_path[path] = rules.strip_manifest_plugin_entry(entry)
             disabled_by_path.pop(path, None)
             disabled_changed = True
             changed_paths.append(path)
@@ -4169,7 +4175,7 @@ def apply_workflow_action(
             raise APIError("WORKSPACE_INVALID_ACTION", "仅支持从已停用归档目录恢复工作流", 422)
         if action == "trash" and source not in {"comfy", "archived", "warmup"}:
             raise APIError("WORKSPACE_INVALID_ACTION", "仅支持删除 Drive 中的原生/归档/预热工作流", 422)
-        relpath = _validate_workflow_relpath(item.get("path"), source=str(source))
+        relpath = rules.validate_workflow_relpath(item.get("path"), source=str(source))
         pair = (str(source), relpath)
         if pair not in seen:
             seen.add(pair)
@@ -4183,7 +4189,7 @@ def apply_workflow_action(
             raise APIError("WORKSPACE_INVALID_ACTION", "联动插件仅支持离线停用或卸载", 422)
         if not isinstance(also_plugins.get("paths"), list):
             raise APIError("WORKSPACE_INVALID_INPUT", "联动插件列表必须为数组", 422)
-        plugin_paths = list(dict.fromkeys(_validate_plugin_path(path) for path in also_plugins["paths"]))
+        plugin_paths = list(dict.fromkeys(rules.validate_plugin_path(path) for path in also_plugins["paths"]))
 
     with _offline_write_guard(repo, owner_id, reason=f"workflows:{action}") as write_lease:
         storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
@@ -4296,7 +4302,7 @@ def apply_workflow_action(
                             trashed_canvas_without_counterpart.append(relpath)
                 else:
                     dst_key = "archived" if action == "archive" else "comfy"
-                    dst_cat = _SOURCE_TO_CATEGORY[dst_key]
+                    dst_cat = rules.SOURCE_TO_CATEGORY[dst_key]
                     dst_view = views[dst_key]
                     ckey = drive_crypto.canonical_collision_key(relpath)
                     dst_canon = dst_view.by_canonical.get(ckey)
@@ -4605,7 +4611,7 @@ def rollback_plugins(
     account_id: str | None = None,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(generation, str) or not _HEX64_RE.fullmatch(generation):
+    if not isinstance(generation, str) or not rules.HEX64_RE.fullmatch(generation):
         raise APIError("WORKSPACE_INVALID_GENERATION", "目标快照 generation 必须为 64 位 SHA256", 422)
 
     with _offline_write_guard(repo, owner_id, reason="plugins:rollback") as write_lease:
@@ -4635,7 +4641,7 @@ def rollback_plugins(
                 target_doc = wdrive.download_json(hist_files[0]["id"], max_bytes=4 * 1024 * 1024)
             except ValueError as exc:
                 raise APIError("WORKSPACE_MANIFEST_INVALID", f"Drive 历史清单（{generation[:8]}）JSON 格式无效", 502) from exc
-            target_manifest = _validate_manifest_doc(
+            target_manifest = rules.validate_manifest_doc(
                 target_doc,
                 label=f"history/{generation[:8]}",
             )
@@ -4748,7 +4754,7 @@ def delete_env_caches(
                     continue
                 wdrive.delete_file_permanent(str(item["id"]))
                 deleted_files += 1
-                freed_bytes += _int_or_zero(item.get("size"))
+                freed_bytes += rules.int_or_zero(item.get("size"))
                 if key:
                     deleted_keys.add(key)
 
@@ -4773,13 +4779,13 @@ def cleanup_orphan_objects(
     repo,
     owner_id: str,
     *,
-    keep_history: int = DEFAULT_KEEP_HISTORY,
+    keep_history: int = rules.DEFAULT_KEEP_HISTORY,
     dry_run: bool = False,
     account_id: str | None = None,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    if type(keep_history) is not int or not 1 <= keep_history <= MAX_HISTORY_ENTRIES:
-        raise APIError("WORKSPACE_INVALID_INPUT", f"keep_history 必须为 1 到 {MAX_HISTORY_ENTRIES} 之间的整数", 422)
+    if type(keep_history) is not int or not 1 <= keep_history <= rules.MAX_HISTORY_ENTRIES:
+        raise APIError("WORKSPACE_INVALID_INPUT", f"keep_history 必须为 1 到 {rules.MAX_HISTORY_ENTRIES} 之间的整数", 422)
 
     def _run_scan_and_delete(
         storage: DriveStorage,
@@ -4810,7 +4816,7 @@ def cleanup_orphan_objects(
             return {"dry_run": dry_run, "keep_history": keep_history, "deleted_count": 0, "freed_bytes": 0, "items": []}
 
         bundle = _read_plugins_bundle(wdrive, children_map, pl_dir["id"], saved, strict=True, allow_saved_fallback=False)
-        report = _compute_orphan_objects(bundle, keep_history=keep_history)
+        report = rules.compute_orphan_objects(bundle, keep_history=keep_history)
         if dry_run:
             return {
                 "dry_run": True,
@@ -4890,7 +4896,7 @@ def read_workflow_content(
     """Read a native ComfyUI workflow JSON directly from Google Drive (plaintext or .cgsenc encrypted)."""
     if source not in _WORKFLOW_SOURCE_ROOTS:
         raise APIError("WORKSPACE_INVALID_SOURCE", "工作流来源无效，仅支持 comfy / archived / warmup", 422)
-    relpath = _validate_workflow_relpath(path, source=source)
+    relpath = rules.validate_workflow_relpath(path, source=source)
     storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
     if storage is None:
         raise APIError("DRIVE_NOT_CONNECTED", "尚未连接 Google Drive 账号", 503)
@@ -4917,7 +4923,7 @@ def read_workflow_content(
             if not matches:
                 raise APIError("WORKSPACE_NOT_FOUND", f"未找到工作流：{relpath}", 404)
             file_meta = matches[0]
-            known_size = _int_or_zero(file_meta.get("size")) or None
+            known_size = rules.int_or_zero(file_meta.get("size")) or None
             try:
                 parsed = wdrive.download_json(file_meta["id"], known_size=known_size)
             except ValueError as exc:
@@ -4929,8 +4935,8 @@ def read_workflow_content(
                 "path": relpath,
                 "workflow": parsed,
                 "file_id": file_meta["id"],
-                "size_bytes": _int_or_zero(file_meta.get("size")),
-                "modified_at": _iso_to_epoch(file_meta.get("modifiedTime")),
+                "size_bytes": rules.int_or_zero(file_meta.get("size")),
+                "modified_at": rules.iso_to_epoch(file_meta.get("modifiedTime")),
                 "drive_account_id": resolved_account_id,
                 "source_origin": "drive",
                 "encrypted": False,
@@ -5030,7 +5036,7 @@ def _write_workflow_offline_impl(
     account_id: str | None = None,
     drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
-    relpath = _validate_workflow_relpath(path, source=source)
+    relpath = rules.validate_workflow_relpath(path, source=source)
     if not isinstance(workflow, dict) or not workflow:
         raise APIError("WORKFLOW_INVALID_JSON", "请提供有效的工作流 JSON 对象", 422)
     try:
@@ -5042,7 +5048,7 @@ def _write_workflow_offline_impl(
     if encoded_size > max_import_bytes:
         raise APIError("WORKSPACE_FILE_TOO_LARGE", f"工作流 JSON 超过 {max_import_bytes // (1024 * 1024)} MiB 大小上限", 413)
 
-    cat = _SOURCE_TO_CATEGORY[source]
+    cat = rules.SOURCE_TO_CATEGORY[source]
     with _offline_write_guard(repo, owner_id, reason=reason) as write_lease:
         storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
         if storage is None:
@@ -5422,12 +5428,12 @@ def rename_workflow_offline(
     """Rename/move a workflow within its category offline, re-sealing encrypted files and verifying legacy copies (§5.4)."""
     if source not in _WORKFLOW_SOURCE_ROOTS:
         raise APIError("WORKSPACE_INVALID_SOURCE", "工作流来源无效，仅支持 comfy / archived / warmup", 422)
-    old_rel = _validate_workflow_relpath(path, source=source)
-    new_rel = _validate_workflow_relpath(new_path, source=source)
+    old_rel = rules.validate_workflow_relpath(path, source=source)
+    new_rel = rules.validate_workflow_relpath(new_path, source=source)
     if old_rel == new_rel:
         raise APIError("WORKSPACE_INVALID_PATH", "新旧工作流路径相同，无需重命名", 422)
 
-    cat = _SOURCE_TO_CATEGORY[source]
+    cat = rules.SOURCE_TO_CATEGORY[source]
     with _offline_write_guard(repo, owner_id, reason="workflows:rename") as write_lease:
         storage, owns_storage, resolved_account_id, _ = _open_drive_for(repo, owner_id, drive=drive, account_id=account_id)
         if storage is None:

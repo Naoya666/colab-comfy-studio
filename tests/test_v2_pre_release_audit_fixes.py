@@ -379,21 +379,21 @@ def test_p2_5_attribution_drive_account_isolation(tmp_path: Path):
 
 def test_p2_6_workspace_path_hardening_and_graph_depth_limit():
     from app.common import APIError
-    from app.gpu import native_workspace
+    from app.gpu import native_workspace_rules
 
     for bad in [".hidden.json", "sub/.secret.json", "bad:name.json", "ctrl\x01.json", "a" * 256 + ".json"]:
         with pytest.raises(APIError):
-            native_workspace._validate_workflow_relpath(bad)
+            native_workspace_rules.validate_workflow_relpath(bad)
 
     for bad_plugin in ["bad:dir", "ctrl\x07dir", "a" * 256]:
         with pytest.raises(APIError):
-            native_workspace._validate_plugin_path(bad_plugin)
+            native_workspace_rules.validate_plugin_path(bad_plugin)
 
     # Deeply nested subgraph (> 64 levels) must terminate cleanly without RecursionError
     nested: dict = {"nodes": [{"type": "KSampler", "widgets_values": []}]}
     for _ in range(90):
         nested = {"nodes": [], "definitions": {"subgraphs": [nested]}}
-    deps = native_workspace.extract_workflow_dependencies(
+    deps = native_workspace_rules.extract_workflow_dependencies(
         nested, telemetry_node_map={}, plugin_lookup={}, known_plugins=set()
     )
     assert isinstance(deps, dict) and "node_count" in deps

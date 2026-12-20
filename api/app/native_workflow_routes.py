@@ -19,6 +19,7 @@ from .gpu import (
     native_presets,
     native_workflow_prefs,
     native_workspace,
+    native_workspace_rules,
 )
 from .native_route_helpers import (
     _extract_api_graph_node_classes,
@@ -176,7 +177,7 @@ async def get_native_workflow_content(
 
     if account_id is not None and (not account_id.strip() or len(account_id) > 128):
         raise APIError("WORKSPACE_INVALID_INPUT", "account_id 格式无效", 422)
-    relpath = native_workspace._validate_workflow_relpath(path)
+    relpath = native_workspace_rules.validate_workflow_relpath(path)
     repo = request.app.state.repo
 
     # When Native ComfyUI is online and ready, prefer reading live comfy workflows from ComfyUI userdata.
@@ -1033,7 +1034,7 @@ async def export_native_workflow_tavern(
     if source not in {"comfy", "warmup"}:
         raise APIError("WORKSPACE_INVALID_SOURCE", "仅支持 comfy 或 warmup 目录中的工作流", 422)
     repo = request.app.state.repo
-    relpath = native_workspace._validate_workflow_relpath(path)
+    relpath = native_workspace_rules.validate_workflow_relpath(path)
     api_graph, _origin, drive_account_id, pref_item, _bound_path = await native_route_helpers._load_executable_api_for_workflow(
         request, repo, user["id"], source=source, path=relpath, account_id=account_id
     )

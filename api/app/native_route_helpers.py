@@ -17,7 +17,7 @@ import httpx
 from fastapi import Request
 
 from .common import APIError
-from .gpu import native, native_workflow_prefs, native_workspace
+from .gpu import native, native_workflow_prefs, native_workspace, native_workspace_rules
 from .native_proxy import get_native_gateway
 
 _ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -239,7 +239,7 @@ def _normalize_native_workflow_path(raw: Any) -> str:
     cleaned = raw.strip().replace("\\", "/")
     if not cleaned.lower().endswith(".json"):
         cleaned = f"{cleaned}.json"
-    return native_workspace._validate_workflow_relpath(cleaned)
+    return native_workspace_rules.validate_workflow_relpath(cleaned)
 
 
 def _extract_pure_api_graph(raw: Any) -> dict[str, Any] | None:
@@ -264,7 +264,7 @@ async def _load_workflow_doc_for_create(
     account_id: str | None = None,
 ) -> tuple[dict[str, Any], str, str | None]:
     """Load workflow JSON (preferring live ComfyUI for `comfy` when ready) -> (workflow, source_origin, drive_account_id)."""
-    relpath = native_workspace._validate_workflow_relpath(path)
+    relpath = native_workspace_rules.validate_workflow_relpath(path)
     if source == "comfy" and account_id is None:
         lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
         if (
@@ -314,7 +314,7 @@ async def _load_executable_api_for_workflow(
     and populating the cache on miss.
     Returns: (api_graph_or_None, source_origin, drive_account_id, pref_item, bound_api_path)
     """
-    relpath = native_workspace._validate_workflow_relpath(path)
+    relpath = native_workspace_rules.validate_workflow_relpath(path)
     drive_account_id = await asyncio.to_thread(
         native_workflow_prefs.resolve_drive_account_id, repo, owner_id, account_id=account_id
     )

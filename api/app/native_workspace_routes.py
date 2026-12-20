@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, Query, Request
 
 from .common import APIError, admin, current_user, ok
-from .gpu import native_workspace
+from .gpu import native_workspace, native_workspace_rules
 from .native_route_helpers import _optional_account_id, _require_bool
 
 router = APIRouter()
@@ -17,7 +17,9 @@ router = APIRouter()
 async def workspace_overview(
     request: Request,
     refresh: bool = False,
-    keep_history: int = Query(default=native_workspace.DEFAULT_KEEP_HISTORY, ge=1, le=native_workspace.MAX_HISTORY_ENTRIES),
+    keep_history: int = Query(
+        default=native_workspace_rules.DEFAULT_KEEP_HISTORY, ge=1, le=native_workspace_rules.MAX_HISTORY_ENTRIES
+    ),
     account_id: str | None = Query(default=None),
     user=Depends(current_user),
 ):
@@ -155,7 +157,7 @@ async def workspace_cleanup_orphans(body: dict, request: Request, user=Depends(c
     unknown = set(body) - {"keep_history", "dry_run", "account_id"}
     if unknown:
         raise APIError("WORKSPACE_INVALID_INPUT", "包含不支持的参数字段", 422)
-    keep_history = body.get("keep_history", native_workspace.DEFAULT_KEEP_HISTORY)
+    keep_history = body.get("keep_history", native_workspace_rules.DEFAULT_KEEP_HISTORY)
     dry_run = _require_bool(body, "dry_run", False)
     result = await asyncio.to_thread(
         native_workspace.cleanup_orphan_objects,

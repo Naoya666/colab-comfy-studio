@@ -41,9 +41,9 @@ class TestWorkflowAndPluginPathValidation:
         ],
     )
     def test_valid_workflow_relpaths_normalize(self, raw: str, expected: str):
-        assert native_workspace._validate_workflow_relpath(raw) == expected
+        assert native_workspace_rules.validate_workflow_relpath(raw) == expected
         for src in ("comfy", "archived", "warmup"):
-            assert native_workspace._validate_workflow_relpath(raw, source=src) == expected
+            assert native_workspace_rules.validate_workflow_relpath(raw, source=src) == expected
 
     @pytest.mark.parametrize(
         "bad",
@@ -75,7 +75,7 @@ class TestWorkflowAndPluginPathValidation:
     )
     def test_invalid_workflow_relpaths_rejected(self, bad: Any):
         with pytest.raises(APIError) as exc:
-            native_workspace._validate_workflow_relpath(bad)
+            native_workspace_rules.validate_workflow_relpath(bad)
         assert exc.value.code == "WORKSPACE_INVALID_PATH"
         assert exc.value.status == 422
 
@@ -90,7 +90,7 @@ class TestWorkflowAndPluginPathValidation:
     )
     def test_reserved_workflow_root_segments_rejected(self, reserved: str):
         with pytest.raises(APIError) as exc:
-            native_workspace._validate_workflow_relpath(reserved)
+            native_workspace_rules.validate_workflow_relpath(reserved)
         assert exc.value.code == "WORKSPACE_RESERVED_PATH"
         assert exc.value.status == 422
 
@@ -105,7 +105,7 @@ class TestWorkflowAndPluginPathValidation:
         ],
     )
     def test_valid_plugin_paths(self, raw: str, expected: str):
-        assert native_workspace._validate_plugin_path(raw) == expected
+        assert native_workspace_rules.validate_plugin_path(raw) == expected
 
     @pytest.mark.parametrize(
         "bad",
@@ -129,7 +129,7 @@ class TestWorkflowAndPluginPathValidation:
     )
     def test_invalid_plugin_paths_rejected(self, bad: Any):
         with pytest.raises(APIError) as exc:
-            native_workspace._validate_plugin_path(bad)
+            native_workspace_rules.validate_plugin_path(bad)
         assert exc.value.code == "WORKSPACE_INVALID_PLUGIN"
         assert exc.value.status == 422
 
@@ -153,10 +153,10 @@ class TestPluginMatchingAndManifestRules:
         ],
     )
     def test_strip_plugin_decorators(self, raw: str, expected: str):
-        assert native_workspace._strip_plugin_decorators(raw) == expected
+        assert native_workspace_rules.strip_plugin_decorators(raw) == expected
 
     def test_build_plugin_lookup_and_match_by_meta(self):
-        lookup = native_workspace._build_plugin_lookup(
+        lookup = native_workspace_rules.build_plugin_lookup(
             [
                 "comfyui-kjnodes",
                 ".disabled/comfyui-kjnodes",
@@ -174,14 +174,14 @@ class TestPluginMatchingAndManifestRules:
         assert "" not in lookup
 
         # Built-in comfy-core ignored in cnr_id
-        assert native_workspace._match_plugin_by_meta("comfy-core", None, lookup) is None
+        assert native_workspace_rules.match_plugin_by_meta("comfy-core", None, lookup) is None
         # Exact & owner/repo aux_id resolution
-        assert native_workspace._match_plugin_by_meta(None, "kijai/ComfyUI-KJNodes", lookup) == "comfyui-kjnodes"
-        assert native_workspace._match_plugin_by_meta("KJNodes", None, lookup) == "comfyui-kjnodes"
+        assert native_workspace_rules.match_plugin_by_meta(None, "kijai/ComfyUI-KJNodes", lookup) == "comfyui-kjnodes"
+        assert native_workspace_rules.match_plugin_by_meta("KJNodes", None, lookup) == "comfyui-kjnodes"
         # cnr_id takes precedence over aux_id
-        assert native_workspace._match_plugin_by_meta("LanPaint", "kijai/ComfyUI-KJNodes", lookup) == "LanPaint"
+        assert native_workspace_rules.match_plugin_by_meta("LanPaint", "kijai/ComfyUI-KJNodes", lookup) == "LanPaint"
         # Unmatched third-party
-        assert native_workspace._match_plugin_by_meta("unknown-pack", "author/unknown-pack", lookup) is None
+        assert native_workspace_rules.match_plugin_by_meta("unknown-pack", "author/unknown-pack", lookup) is None
 
     def test_manifest_validation_disabled_doc_and_orphan_computation(self):
         sha_a, sha_b, sha_c, sha_orphan = "a" * 64, "b" * 64, "c" * 64, "f" * 64
@@ -190,7 +190,7 @@ class TestPluginMatchingAndManifestRules:
         ]
         gen = np_mod.digest(plugins)
         doc = {"schema": 1, "plugins": plugins, "generation": gen}
-        assert native_workspace._validate_manifest_doc(doc, label="head.json") is doc
+        assert native_workspace_rules.validate_manifest_doc(doc, label="head.json") is doc
 
         for bad in (
             None,
@@ -199,7 +199,7 @@ class TestPluginMatchingAndManifestRules:
             {"schema": 1, "plugins": plugins, "generation": "0" * 64},
         ):
             with pytest.raises(APIError) as exc:
-                native_workspace._validate_manifest_doc(bad, label="test.json")
+                native_workspace_rules.validate_manifest_doc(bad, label="test.json")
             assert exc.value.code == "WORKSPACE_MANIFEST_INVALID"
             assert exc.value.status == 502
 
@@ -227,16 +227,16 @@ class TestPluginMatchingAndManifestRules:
                 {"entry": {"path": "alpha", "archive": sha_c}, "disabled_at": 1700000000},
             ],
         }
-        parsed = native_workspace._parse_disabled_doc(raw_disabled)
+        parsed = native_workspace_rules.parse_disabled_doc(raw_disabled)
         assert [row["entry"]["path"] for row in parsed] == ["alpha", "zeta"]
         assert parsed[0]["origin"] == "studio_offline"
         assert parsed[0]["disabled_at"] == 1700000000.0
         assert "disabled_reason" not in parsed[1]["entry"]
         assert "disabled_at" not in parsed[1]["entry"]
-        assert native_workspace._disabled_entries_digest(parsed) == native_workspace._disabled_entries_digest(
+        assert native_workspace_rules.disabled_entries_digest(parsed) == native_workspace_rules.disabled_entries_digest(
             list(reversed(parsed))
         )
-        assert native_workspace._parse_disabled_doc({"schema": 99, "plugins": []}) == []
+        assert native_workspace_rules.parse_disabled_doc({"schema": 99, "plugins": []}) == []
 
         bundle = {
             "head": {"plugins": [{"path": "LanPaint", "archive": sha_a}]},
@@ -260,7 +260,7 @@ class TestPluginMatchingAndManifestRules:
                 },
             },
         }
-        report_k1 = native_workspace._compute_orphan_objects(bundle, keep_history=1)
+        report_k1 = native_workspace_rules.compute_orphan_objects(bundle, keep_history=1)
         assert report_k1["keep_history"] == 1
         assert report_k1["protected_count"] == 3
         assert report_k1["protected_bytes"] == 600
@@ -268,7 +268,7 @@ class TestPluginMatchingAndManifestRules:
         assert report_k1["orphan_bytes"] == 400
         assert [it["sha256"] for it in report_k1["items"]] == [sha_orphan]
 
-        report_k2 = native_workspace._compute_orphan_objects(bundle, keep_history=2)
+        report_k2 = native_workspace_rules.compute_orphan_objects(bundle, keep_history=2)
         assert report_k2["orphan_count"] == 0
         assert report_k2["protected_count"] == 4
 
@@ -282,7 +282,7 @@ class TestWorkflowDependencyExtraction:
     def test_ui_graph_subgraphs_tiers_and_unresolved_dedup(self):
         plugin_paths = ["LanPaint", ".disabled/comfyui-kjnodes"]
         known_plugins = set(plugin_paths)
-        lookup = native_workspace._build_plugin_lookup(plugin_paths)
+        lookup = native_workspace_rules.build_plugin_lookup(plugin_paths)
         telemetry_map = {
             "LanPaint_KSampler": "LanPaint",
             # Telemetry refers to active name, but installed plugin is under .disabled/
@@ -316,7 +316,7 @@ class TestWorkflowDependencyExtraction:
                 ]
             },
         }
-        deps = native_workspace.extract_workflow_dependencies(
+        deps = native_workspace_rules.extract_workflow_dependencies(
             wf,
             telemetry_node_map=telemetry_map,
             plugin_lookup=lookup,
@@ -336,13 +336,13 @@ class TestWorkflowDependencyExtraction:
 
     def test_api_prompt_graph_and_non_dict_inputs(self):
         plugin_paths = ["LanPaint"]
-        lookup = native_workspace._build_plugin_lookup(plugin_paths)
+        lookup = native_workspace_rules.build_plugin_lookup(plugin_paths)
         api_prompt = {
             "1": {"class_type": "LanPaint_KSampler", "inputs": {}},
             "2": {"class_type": "KSampler", "inputs": {}},
             "meta": "ignored",
         }
-        deps = native_workspace.extract_workflow_dependencies(
+        deps = native_workspace_rules.extract_workflow_dependencies(
             api_prompt,
             telemetry_node_map={"LanPaint_KSampler": "LanPaint"},
             plugin_lookup=lookup,
@@ -355,7 +355,7 @@ class TestWorkflowDependencyExtraction:
             "unresolved_nodes": [],
         }
 
-        empty = native_workspace.extract_workflow_dependencies(
+        empty = native_workspace_rules.extract_workflow_dependencies(
             ["not", "a", "dict"],
             telemetry_node_map={},
             plugin_lookup={},

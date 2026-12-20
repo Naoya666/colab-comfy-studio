@@ -21,6 +21,7 @@ from app.gpu import (
     native_outputs,
     native_workflow_prefs,
     native_workspace,
+    native_workspace_rules,
 )
 from app.gpu.repository import Repository
 from app.native_outputs_routes import router as outputs_router
@@ -125,7 +126,7 @@ def env(monkeypatch):
     drive_files: dict[tuple[str, str], dict] = {}
 
     def fake_import_offline(repo_arg, owner_id, *, path, workflow, target="comfy", overwrite=False, account_id=None, drive=None):
-        norm = native_workspace._validate_workflow_relpath(path)
+        norm = native_workspace_rules.validate_workflow_relpath(path)
         key = (target, norm)
         if key in drive_files and not overwrite:
             raise APIError("WORKFLOW_CONFLICT", "exists", 409)
@@ -145,7 +146,7 @@ def env(monkeypatch):
         }
 
     def fake_read_content(repo_arg, owner_id, *, source, path, account_id=None, drive=None):
-        norm = native_workspace._validate_workflow_relpath(path)
+        norm = native_workspace_rules.validate_workflow_relpath(path)
         doc = drive_files.get((source, norm))
         if doc is None:
             raise APIError("WORKSPACE_NOT_FOUND", "not found", 404)

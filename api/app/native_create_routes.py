@@ -19,6 +19,7 @@ from .gpu import (
     native_presets,
     native_workflow_prefs,
     native_workspace,
+    native_workspace_rules,
 )
 from .native_route_helpers import (
     _extract_api_graph_node_classes,
@@ -75,7 +76,7 @@ async def get_native_create_schema(
         raise APIError("WORKSPACE_INVALID_INPUT", "account_id 格式无效", 422)
 
     repo = request.app.state.repo
-    relpath = native_workspace._validate_workflow_relpath(path)
+    relpath = native_workspace_rules.validate_workflow_relpath(path)
     api_graph, source_origin, drive_account_id, pref_item, bound_api_path = await native_route_helpers._load_executable_api_for_workflow(
         request, repo, user["id"], source=source, path=relpath, account_id=account_id
     )
