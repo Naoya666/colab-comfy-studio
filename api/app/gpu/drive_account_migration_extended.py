@@ -25,7 +25,7 @@ from app.db import (
 )
 from app.errors import APIError
 
-from . import drive_storage_governance, native, native_drive_scope, native_workspace
+from . import drive_storage_governance, native, native_drive_scope, native_workspace_rules
 from .drive import FOLDER_MIME, DriveStorage
 from .hashing import digest as plugin_digest
 from .model_library import ACTIVE as MODEL_ACTIVE_STATES
@@ -129,7 +129,7 @@ def _validate_disabled_doc(doc: Any) -> tuple[list[dict[str, Any]], set[str]]:
     """Validate ``disabled.json`` strictly and return ``(entries, referenced_archive_shas)``."""
     if not isinstance(doc, dict) or doc.get("schema") != 1 or not isinstance(doc.get("plugins"), list):
         raise APIError("PLUGIN_MANIFEST_INVALID", "插件停用清单（disabled.json）格式无效", 409)
-    parsed = native_workspace._parse_disabled_doc(doc)
+    parsed = native_workspace_rules.parse_disabled_doc(doc)
     if len(parsed) != len(doc["plugins"]):
         raise APIError("PLUGIN_MANIFEST_INVALID", "插件停用清单（disabled.json）包含无法解析或重复的条目", 409)
     referenced: set[str] = set()
