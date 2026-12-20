@@ -270,7 +270,7 @@ async def _fetch_native_telemetry(
         return None
 
     try:
-        async with _http_client(app, timeout=8) as client:
+        async with native_route_helpers._http_client(app, timeout=8) as client:
             stats_data, queue_data, state_data = await asyncio.gather(
                 _get_json(client, "/system_stats"),
                 _get_json(client, "/queue"),
@@ -529,7 +529,7 @@ async def check_native_api_workflow(body: dict, request: Request, user=Depends(c
     live_nodes: dict[str, Any] = {"checked": False, "missing_classes": [], "ready": False}
     if body.get("check_live_nodes", True):
         used_classes = sorted({str(node["class_type"]) for node in graph.values()})
-        live_info = await fetch_live_native_object_info(
+        live_info = await native_route_helpers.fetch_live_native_object_info(
             request.app, repo, owner, required=False, node_classes=used_classes
         )
         if isinstance(live_info, dict):
@@ -639,7 +639,7 @@ async def free_memory(
     deferred_by_queue = queue_running > 0
 
     try:
-        async with _http_client(request.app, timeout=15) as client:
+        async with native_route_helpers._http_client(request.app, timeout=15) as client:
             resp = await client.post(
                 url + "/free",
                 headers={**headers, "Origin": url},
@@ -826,7 +826,7 @@ async def status(request: Request, user=Depends(current_user)):
     if probe_backend:
         try:
             url, headers = await native.backend_async(repo, user["id"], lease, request.app)
-            async with _http_client(request.app, timeout=8) as client:
+            async with native_route_helpers._http_client(request.app, timeout=8) as client:
                 if lease.get("native_model_storage") or native.resolve_lease_connection_mode(lease) == native.SSH:
                     stats_res, metrics_res = await asyncio.gather(
                         client.get(url + "/system_stats", headers=headers, timeout=8),
@@ -1069,7 +1069,7 @@ def _merge_explicit_model_deps(
 
 @router.post("/model-preparation", status_code=202)
 async def prepare_models(body: dict, request: Request, user=Depends(current_user)):
-    repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
+    repo, lease = await asyncio.to_thread(native_route_helpers._local_lease, request, user["id"])
     has_workflow = "workflow" in body
     has_ref = "workflow_ref" in body
     if (set(body) - {"workflow", "workflow_ref", "dependencies"}
@@ -1084,7 +1084,9 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
         workflow = body["workflow"]
         if "prompt" not in workflow and "workflow" not in workflow:
             workflow = {"workflow": workflow} if "nodes" in workflow else {"prompt": workflow}
-        api_candidate = _extract_pure_api_graph(workflow.get("prompt") if isinstance(workflow, dict) else None)
+        api_candidate = native_route_helpers._extract_pure_api_graph(
+            workflow.get("prompt") if isinstance(workflow, dict) else None
+        )
         if api_candidate:
             auto_explicit = native_presets.explicit_dependencies_for_graph(api_candidate)
     elif workflow_ref is not None:
@@ -1127,7 +1129,7 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
     await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
     try:
         base, auth = await native.backend_async(repo, user["id"], lease, request.app)
-        async with _http_client(request.app) as client:
+        async with native_route_helpers._http_client(request.app) as client:
             result = await native_model_api.start(
                 client, base, native_model_api.headers(base, auth, lease, repo=repo), repo, lease,
                 workflow, effective_deps, visual=True, workflow_ref=workflow_ref,
@@ -1148,7 +1150,7 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
                         drive_account_id=drive_account_id,
                     )
                 elif job_id:
-                    _register_pending_workflow_prep(
+                    native_route_helpers._register_pending_workflow_prep(
                         user["id"],
                         str(lease.get("id") or ""),
                         job_id,
@@ -1165,9 +1167,9 @@ async def prepare_models(body: dict, request: Request, user=Depends(current_user
 
 @router.get("/storage")
 async def local_storage_overview(request: Request, user=Depends(current_user)):
-    repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
+    repo, lease = await asyncio.to_thread(native_route_helpers._local_lease, request, user["id"])
     base, auth = await native.backend_async(repo, user["id"], lease, request.app)
-    async with _http_client(request.app) as client:
+    async with native_route_helpers._http_client(request.app) as client:
         result = await native_model_api.rpc(
             client,
             "GET",
@@ -1197,12 +1199,12 @@ async def cleanup_local_storage(body: dict, request: Request, user=Depends(curre
     unknown = set(body) - allowed
     if unknown:
         raise APIError("NATIVE_STORAGE_INPUT", "包含不支持的清理参数", 422)
-    repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
+    repo, lease = await asyncio.to_thread(native_route_helpers._local_lease, request, user["id"])
     write_id = uuid4().hex
     await asyncio.to_thread(native.begin_write, repo, lease, write_id=write_id)
     try:
         base, auth = await native.backend_async(repo, user["id"], lease, request.app)
-        async with _http_client(request.app) as client:
+        async with native_route_helpers._http_client(request.app) as client:
             result = await native_model_api.rpc(
                 client,
                 "POST",
@@ -1222,18 +1224,20 @@ async def cleanup_local_storage(body: dict, request: Request, user=Depends(curre
 
 @router.get("/model-preparation/{ident}")
 async def model_preparation(ident: str, request: Request, user=Depends(current_user)):
-    repo, lease = await asyncio.to_thread(_local_lease, request, user["id"])
+    repo, lease = await asyncio.to_thread(native_route_helpers._local_lease, request, user["id"])
     if ident != "latest" and not re.fullmatch(r"[0-9a-f]{32}", ident):
         raise APIError("NATIVE_MODEL_PREPARATION_MISSING", "准备记录不存在", 404)
     base, auth = await native.backend_async(repo, user["id"], lease, request.app)
-    async with _http_client(request.app) as client:
+    async with native_route_helpers._http_client(request.app) as client:
         result = await native_model_api.rpc(client, "GET", base, native_model_api.headers(base, auth, lease, repo=repo),
                                             "/prepare/" + ident)
     if isinstance(result, dict):
         prep_state = result.get("state")
         resolved_id = str(result.get("id") or ("" if ident == "latest" else ident)).strip()
         if resolved_id and prep_state == "ready":
-            pending = _pop_pending_workflow_prep(user["id"], str(lease.get("id") or ""), resolved_id)
+            pending = native_route_helpers._pop_pending_workflow_prep(
+                user["id"], str(lease.get("id") or ""), resolved_id
+            )
             if pending is not None:
                 try:
                     await asyncio.to_thread(
@@ -1247,7 +1251,7 @@ async def model_preparation(ident: str, request: Request, user=Depends(current_u
                 except Exception:
                     pass
         elif resolved_id and prep_state in {"failed", "partial_disk_limit"}:
-            _pop_pending_workflow_prep(user["id"], str(lease.get("id") or ""), resolved_id)
+            native_route_helpers._pop_pending_workflow_prep(user["id"], str(lease.get("id") or ""), resolved_id)
     return ok(result, request)
 
 

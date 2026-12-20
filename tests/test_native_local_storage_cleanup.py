@@ -458,19 +458,17 @@ def test_native_routes_storage_and_cleanup_proxy_and_status_policy(monkeypatch):
             return httpx.Response(200, json={"deleted_models_count": 1, "storage": {"disk": {"free_bytes": 5678}}})
         return httpx.Response(404)
 
-    from app import native_routes
-
-    orig_http_client = native_routes._http_client
-
     from contextlib import asynccontextmanager
+
+    from app import native_route_helpers
 
     @asynccontextmanager
     async def fake_http_client(_app, timeout=20):
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
             yield c
 
-    monkeypatch.setattr(native_routes, "_http_client", fake_http_client)
-    try:
+    with monkeypatch.context() as patch:
+        patch.setattr(native_route_helpers, "_http_client", fake_http_client)
         with TestClient(app) as client:
             r_get = client.get("/api/gpu/native/storage")
             assert r_get.status_code == 200
@@ -487,10 +485,11 @@ def test_native_routes_storage_and_cleanup_proxy_and_status_policy(monkeypatch):
             lease["native_model_storage"]["model_storage_mode"] = "drive_mount"
             r_conflict = client.get("/api/gpu/native/storage")
             assert r_conflict.status_code == 409
-    finally:
-        monkeypatch.setattr(native_routes, "_http_client", orig_http_client)
 
-    assert [item[1] for item in recorded] == ["/studio_native/models/storage", "/studio_native/models/cleanup"]
+    assert [item[:2] for item in recorded] == [
+        ("GET", "/studio_native/models/storage"),
+        ("POST", "/studio_native/models/cleanup"),
+    ]
     assert all(item[2] == "chan-token" for item in recorded)
 
 
