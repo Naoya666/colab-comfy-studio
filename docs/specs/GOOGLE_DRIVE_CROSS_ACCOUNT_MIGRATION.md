@@ -1,6 +1,6 @@
 # Google Drive 跨账号数据迁移（搬家）技术设计方案
 
-> **状态**　实施前修订稿 v2，待评审。创建于 2026-12-19，修订于 2026-12-20。代码基线 `b3b4caf`。下文新增的接口、表和保护机制均为设计要求，尚未实现。
+> **状态**　Phase 0–4 已完成实施并通过隔离真机验收（2026-12-20，基线 `d6217f0` + 真机回归修复 2 项）。验收证据与实测峰值归档见 §10。
 >
 > **实施建议**　先建设物理盘访问与并发保护，再在隔离环境验证本机复制。默认保留源件。整批切流、源端回收、永久删除分别授权、分别验收。各阶段的开放条件见 §8。
 >
@@ -381,3 +381,25 @@ queued → preparing → running → awaiting_cutover → publishing → cutting
 | 发布顺序 | 拆分基础保护、本机隔离复制和业务切流。源端回收最后开放，云端中转独立验收。 |
 
 **评审通过的含义**是允许按 §8 顺序开发和验证。每项能力的上线仍取决于对应实现、测试与真机证据。
+
+## 10. 真机验收证据归档（2026-12-20）
+
+> 验收环境：`ssh bero` 独立隔离容器栈（`mig-accept-api/worker/watchdog`，镜像基线 `colab-gpu-studio:v0.5.4-d6217f0` + 2 项真机修复补丁），完全独立 `owner_id=mig-accept-20261220`、独立 SQLite DB / `DATA_DIR` / `DRIVE_VAULT_DIR`、能力开关 `DRIVE_ACCOUNT_MIGRATION_STAGE=phase4` / `DRIVE_MIGRATION_COLAB_CPU_ENABLED=1` / `DRIVE_MIGRATION_SOURCE_CLEANUP_ENABLED=1`。两端真实 Google Drive 物理账号（源 A `zh***@gmail.com` / `permissionId=05627441340682733724`，目标 B `ji***@gmail.com` / `permissionId=10203893506097524442`）+ 真实 Colab Pro 账号 C1（`26153643…`）与 C2（`2a67d49a…`）。生产 `AI-Studio/owner/` 全程只读零改动。
+
+### 10.1 真机验收矩阵
+
+| 套件 / 用例 | 实测覆盖内容 | 关键实测结果 | 结论 |
+| :--- | :--- | :--- | :---: |
+| **自动化基线** | Phase 0–4 后端单测 + 前端契约与单测 + 真机修复回归 | 后端迁移测试 `45 passed`（含 2 项新增真机回归）、Web 契约 + 迁移单测 `3/3 passed`、`ruff` 0 错 | 通过 |
+| **Suite A：Canary 三模式 + Colab CPU 中转** (`NATIVE_DRIVE_SUBDIR=native-comfy-mig-canary`) | T01 同物理号阻断、T03 幂等冲突 409、Canary `is_models_readonly=True` 写边界、混合明密文 + 5 MiB MP4 三模式（`preserve` 导只读钥 + 取消/`target_staged` 清理；`encrypt_plaintext_only` + 真实 Colab Pro 独占 CPU 中转 + 4 MiB 本机分流；`reencrypt_all` + 切流 + `scripts/cgs_decrypt.py` 离线恢复） | Mode 1 `8/8` (`44.2s`, 保留 B 只读钥与哨兵)；Mode 2 真实独占 Colab CPU 分配 `1` 次、5 MiB 走 `colab_cpu`（`peak_colab_staging=10.0 MiB`、`readback=5.0 MiB`、VPS 暂存仅 `837 B`）、小文件走 `local`、`8/8` (`68.7s`, 退租残留 `0`)；Mode 3 `8/8` (`46.2s`) 切流验收通过、`cgs_decrypt.py verify/decrypt` SHA-256 100% 一致 | 通过 |
+| **Suite B：全资产切流 + 真实 Colab T4 冷启动 B** (`owner_id=mig-accept-20261220`, `NATIVE_DRIVE_SUBDIR=native-comfy`) | 混合工作区、真实私有节点 `AcceptEchoNode` 归档 + 停用插件 + 历史清单、收藏/归因/图床/保留未收藏作品、共享权重 1x 去重（M1+M2）、真实 HuggingFace 外链模型 `convert_to_remote_only`（M3）、整组迁移数据集 D1 + 源端保留数据集 D2、选择性改绑（C1→B, C2 保留 A, 默认存储→B）、暂停 → 双向 `transport-preview` → 恢复、提交后禁取消 409、旧链接重定向/Range 206/批量 ZIP、绑定 `migration_validation_job_id` 真实 T4 冷启动 B | `15/15` (`74.4s`) 零错误完成切流与验收；旧重定向/新 ID/Range 206/批量 ZIP/保留读均通过；未绑定 `/native/start` 在 `validating` 态被 `409` 拦截；绑定冷启动真实 T4（`100.6s` 首启、`stdin` 保密取钥 `1,813.5 ms`），恢复全部工作流与私有节点 `AcceptEchoNode`，执行 `AcceptEchoNode → SaveImage` 生成新密文输出落盘 B（`cgs_kid=k_b1`、HTTP 解密 `428 B PNG`、A 新增 `0`），停机退租残留 `0` | 通过 |
+| **Suite B 收尾：限域回收 + 独立永久删除（T02 / T12）** | `source_trash` 预演/执行/报告、C2 仍指 A 时自动保护 `workspace`/`plugins`/`input`（10 项 `compute_account_still_writes_to_source`）、排除 M3 外链权重/保留作品/保留数据集/哨兵；独立 `trash_delete` 5 项负向守卫（拒 `trash_empty` 409、拒空名单 422、拒 A 无关历史垃圾 409、拒 B 文件 409、拒 C2 保护文件 409）、确认删除与重放幂等 | 5 项独立已迁源件带 `cgs_mig_trash` 凭证安全入回收站；5 项负向守卫全拦截；限域 `trash_delete` `5/5` 成功（`0` 失败），重放 `0` 新增删除，报告更新 `permanently_deleted=5, retained=10, trashed=0`；两端活跃与历史垃圾哨兵 100% 完好 | 通过 |
+| **Suite C：1 GiB 硬上限真机压测（T11）** (`api=640m + worker=288m + watchdog=96m = 1024 MiB`, `swap=0`) | 22 文件（32 MiB MP4 + 8 MiB MP4 + 20 小文件，共 `40.00 MiB`）真实 Drive `reencrypt_all` 本机搬运与暂存对账 | `22/22` 耗时 `130.7s`（`0` 失败、`0` 重试）；三容器合计稳态 **`290.60 MiB`** / 峰值 **`489.35 MiB`**（`api 120.61/253.20`、`worker 108.72/174.63`、`watchdog 61.27/61.52 MiB`，`peak_rss=141.10 MiB`）；cgroup v2 `memory.events` 全 `0`（`oom=0, oom_kill=0`）；暂存峰值 `64.01 MiB` → 结束 `0 B`（`staging_reconciled=true`） | 通过 |
+| **生产零影响核验** | 清理隔离测试容器与 `AI-Studio/mig-accept-20261220` 后复核生产 `AI-Studio/owner/`、目标盘 B 及活跃实例 | 生产 `AI-Studio/owner` 子目录 `8` 项、`native-comfy` (`8` 项, `digest=7dc1410fd403b90d`)、`models` (`24` 项, `digest=1636b77ce25a6c02`) 全部 **0 变化**；目标盘 B 恢复 `0` 测试残留；活跃 GPU 实例 `0` | 通过 |
+
+### 10.2 真机验收发现并修复的缺陷与已知限制
+
+1. **已修复（[model_library.py](../../api/app/gpu/model_library.py)）**：`ModelLibrary(repo, owner, drive=src_drive)` 在 `close()` 时误关调用方注入且 `_owns_client=True` 的物理 `DriveStorage.client`（离线单测注入共享 mock client 导致 `_owns_client=False` 未触发），造成真实 Drive 预演/切流后续分页列举报 `INCOMPLETE_ENUMERATION: Cannot send a request, as the client has been closed`。已通过 `self._owns_drive = drive is None` 修复并补齐回归单测。
+2. **已修复（[native_routes.py](../../api/app/native_routes.py)）**：`POST /api/gpu/native/start` 参数白名单遗漏 `migration_validation_job_id`，导致 `validating` 阶段无法通过 HTTP 启动绑定验收会话（返回 HTTP 422 `NATIVE_INPUT`）。已补齐白名单并补齐回归单测。
+3. **部署前须知**：当前 `bero` 现网容器镜像为 `colab-gpu-studio:v0.5.4-d6217f0`（尚未包含上述 2 项真机修复）；在现网正式发起跨账号搬家前，须将本次修复合入并重新构建部署镜像。
+4. **已知设计限制**：遵循 §6.4，若仍有未改绑的算力账号指向源账号 A，源端 `native_workspace` / `native_plugins` / `native_input` 会被自动保留（`compute_account_still_writes_to_source`）而不进入回收清单；需先全部改绑或确认不再依赖后方可回收。

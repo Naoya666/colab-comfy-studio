@@ -66,6 +66,7 @@ class ModelLibrary:
     def __init__(self, repo, owner, *, drive=None, http=None):
         self.repo, self.owner = repo, owner
         self._drive, self._http = drive, http
+        self._owns_drive = drive is None
 
     @property
     def drive(self):
@@ -107,7 +108,7 @@ class ModelLibrary:
     def close(self):
         if self._http:
             self._http.close()
-        if self._drive and self._drive._owns_client:
+        if self._drive and self._owns_drive and self._drive._owns_client:
             self._drive.client.close()
 
     def models(self):

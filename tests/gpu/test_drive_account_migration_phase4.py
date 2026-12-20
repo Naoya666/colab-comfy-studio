@@ -715,3 +715,96 @@ def test_t12_target_modified_lost_response_restore_retrash_replay_delete_and_rep
         assert dam.get_active_migration_guard(store, OWNER) is None
     finally:
         store.engine.dispose()
+
+
+def test_real_machine_regression_model_library_does_not_close_caller_owned_drive(tmp_path: Path):
+    """Regression: ModelLibrary(repo, owner, drive=caller_drive).close() must NOT close caller-owned Drive client."""
+    from app.gpu.drive import DriveStorage
+    from app.gpu.model_library import ModelLibrary
+
+    store = Store(f"sqlite:///{tmp_path / 'reg1.db'}")
+    try:
+        repo = Repository(store)
+        _create_account(repo, "acct-a", "Source A")
+
+        class _FakeGoogle:
+            def access_token(self, purpose: str = "drive", **kwargs):
+                return "tok-a"
+
+        caller_drive = DriveStorage(
+            {"id": "caller", "owner_id": OWNER},
+            repo,
+            OWNER,
+            account_id="acct-a",
+            client=None,
+            google=_FakeGoogle(),
+            _physical_account=True,
+        )
+        assert caller_drive._owns_client is True
+        assert caller_drive.client.is_closed is False
+
+        lib = ModelLibrary(repo, OWNER, drive=caller_drive)
+        lib.close()
+        assert caller_drive.client.is_closed is False, "ModelLibrary.close() must not close caller-injected drive client"
+        caller_drive.client.close()
+        assert caller_drive.client.is_closed is True
+
+        # Owned default drive (drive=None) must still be closed by ModelLibrary.close()
+        lib2 = ModelLibrary(repo, OWNER)
+        lib2._drive = DriveStorage(
+            {"id": "owned", "owner_id": OWNER},
+            repo,
+            OWNER,
+            account_id="acct-a",
+            client=None,
+            google=_FakeGoogle(),
+            _physical_account=True,
+        )
+        lib2._owns_drive = True
+        lib2.close()
+        assert lib2._drive.client.is_closed is True
+    finally:
+        store.engine.dispose()
+
+
+def test_real_machine_regression_native_start_route_accepts_migration_validation_job_id(tmp_path: Path, monkeypatch):
+    """Regression: POST /api/gpu/native/start must allow migration_validation_job_id without 422 NATIVE_INPUT."""
+    store, repo, _vault = _setup_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(app_settings, "studio_password", "secret-pass-reg")
+    monkeypatch.setattr(app_settings, "session_secret", "test-session-secret-reg")
+    monkeypatch.setattr(app_settings, "studio_api_token", "static-tok-reg")
+    monkeypatch.setattr(app_settings, "oidc_enabled", False)
+
+    captured: dict[str, object] = {}
+
+    def _fake_admit(r, owner_id, body, idem_key):
+        captured["owner_id"] = owner_id
+        captured["body"] = dict(body)
+        return {"id": "native-val-job-1", "state": "queued", "warnings": []}
+
+    from app.gpu import native as native_mod
+
+    monkeypatch.setattr(native_mod, "admit", _fake_admit)
+    try:
+        tok, _ = issue_studio_session(store)
+        fastapi_app.dependency_overrides[get_store] = lambda: store
+        fastapi_app.state.store = store
+        fastapi_app.state.repo = repo
+        try:
+            client = TestClient(fastapi_app)
+            resp = client.post(
+                "/api/gpu/native/start",
+                headers={"Authorization": f"Bearer {tok}", "Idempotency-Key": "reg-val-start-1"},
+                json={
+                    "account_id": "acct-b",
+                    "spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+                    "migration_validation_job_id": "migjob-test-123",
+                },
+            )
+            assert resp.status_code == 202, resp.text
+            assert captured.get("body", {}).get("migration_validation_job_id") == "migjob-test-123"
+        finally:
+            fastapi_app.dependency_overrides.pop(get_store, None)
+    finally:
+        store.engine.dispose()
+
