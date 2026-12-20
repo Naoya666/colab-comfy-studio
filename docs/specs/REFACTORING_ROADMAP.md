@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R3c 已完成，下一步进入 R3d（Scheduler 规格选择、分配重试与执行/清理拆分）**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R3d 已完成（R3 全部收官），下一步进入 R4a（Drive 跨账号迁移复制与控制职责拆分）**
 >
-> **下一步**　进入 R3d：先锁定 [scheduler.py](../../api/app/gpu/scheduler.py) 中规格选择、分配重试判断与执行/清理边界的契约测试，再沿用现有 `scheduler_*` 分工与注入的时钟/工厂分批拆分；保持每次 tick 的持久化边界不变、不扩大调度锁范围、外部 I/O 仍在锁外执行。
+> **下一步**　进入 R4a：先在 [drive_account_migration_copy.py](../../api/app/gpu/drive_account_migration_copy.py) 用模拟 Drive 锁定本地暂存、预算检查、断点上传与暂停/恢复/重试/取消的基线契约测试，再分批迁出并盘点 `drive_account_migration_*` 调用关系；保持未切流目标残留清理与切流后源端回收的授权条件独立。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -35,7 +35,7 @@
 | R1a 配置路由 | 已完成 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
 | R1b 空闲截止时间 | 已完成 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
 | R2 Web | 已完成（R2a/R2b/R2c） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
-| R3 Native 与调度 | 进行中（R3a/R3b/R3c 已完成） | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
+| R3 Native 与调度 | 已完成（R3a/R3b/R3c/R3d） | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
 | R4 Drive 与远端执行 | 待开始 | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
 | R5 收尾 | 待开始 | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
 
@@ -187,6 +187,7 @@ PY
 | 2026-12-20 · `2efaa1c` | R3a | 先补 68 项基线契约测试锁定路径校验、插件匹配、依赖提取及账号切换/TTL/在途失效缓存语义（`954a060`）；提取纯规则与依赖分析模块 `api/app/gpu/native_workspace_rules.py` 并迁移 `drive_account_migration_extended.py`（`1904d2e`）；提取零重依赖缓存与失效模块 `api/app/gpu/native_workspace_cache.py` 并解耦 4 个仅读/清缓存的后端调用方（`043f39e`）；补 4 项独立模块等价与子进程单向导入隔离守护（`2efaa1c`）；R3a 专项后端 138/138、全量离线 ruff 0 错、pytest **2,059/2,059**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3a 已完成。下一步进入 R3b，按 workspace、workflows、create 逐组迁移 `native_routes.py` HTTP 路由并分离准入判定 |
 | 2026-12-20 · `9cfc249` | R3b | 先补 7 项基线契约测试锁定 32 条路由单次注册/OpenAPI `operationId`、独立挂载与并发启动/重复提交/待命重试/SSH 准入（`f9b07de`）；按 workspace（`e210e52`）、workflows（`262503b`）、create（`bf6c2ff`）逐组迁出至 `native_workspace_routes.py`、`native_workflow_routes.py`、`native_create_routes.py` 与共享叶模块 `native_route_helpers.py`（`native_routes.py` 4,157 → 1,311 行）；将启动准入判定抽离至 `native_admission.py` 复用既有 SSH 资格检查并保留 `native.py` 事务/重读/写入顺序（`24afbcd`）；补 7 项独立准入单测与子进程无环隔离守护（`9cfc249`）；R3b 专项后端 296/296、全量离线 ruff 0 错、pytest **2,073/2,073**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3b 已完成。下一步进入 R3c，将保活、健康判断与停机排空分批隔离 |
 | 2026-12-20 · `d830eaa` | R3c | 先补 16 项基线契约测试锁定保活、健康告警、停机排空与最终释放按 owner 重读门禁（`d22f674`）；分批迁出 `native_keepalive.py`（`f6a8219`）、`native_health.py`（`bbce51a`）、`native_drain.py` 并加固 `scheduler.py` / `scheduler_watchdog.py` 最终释放前按 owner 重读租约与仅 `allow` 放行门禁（`a815ba6`，`native.py` 2,836 → 1,761 行）；补 4 项独立单测、非 `allow` 失败关闭守护与子进程无环/懒导入隔离守护（`d830eaa`，既有测试零修改）；R3c 专项后端 51/51（扩展生命周期专项 334/334）、全量离线 ruff 0 错、pytest **2,093/2,093**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3c 已完成。下一步进入 R3d，拆分 `scheduler.py` 规格选择、分配重试判断与执行/清理边界 |
+| 2026-12-20 · `c822e33` | R3d | 先补 6 项基线契约测试锁定规格选择、分配重试/未知结果恢复、进程重启恢复、锁外外部 I/O 与重复清理幂等（`49e9edb`）；沿用 `scheduler_*` 分工分批迁出 `scheduler_allocation.py`（`36c1f87`）、`scheduler_execution.py`（`1d7858b`）、`scheduler_cleanup.py`（`63bad28`）并将共享 job-kind 判定与阶段文案收敛至低依赖 `scheduler_core.py`（`a73481e`，`scheduler.py` 3,079 → 679 行）；补 3 项独立纯决策单测与子进程无环/worker 角色懒导入隔离守护（`c822e33`，既有测试零修改）；R3d 专项后端 83/83（清理扩展专项 193/193）、全量离线 ruff 0 错、pytest **2,102/2,102**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3d 已完成（R3 全部收官）。下一步进入 R4a，拆分 `drive_account_migration_copy.py` 暂存、预算、断点上传与控制操作 |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -394,3 +395,23 @@ PY
   - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R3c 无前端 UI 改动，未跑 `scripts/verify_offline.py` 与真机 Colab/Drive 验收。
 - **回退范围及在途任务风险**：回退可按逆序单独撤销 `d830eaa`（独立单测与隔离守护）、`a815ba6`（停机排空与释放门禁）、`bbce51a`（健康判断）与 `f6a8219`（保活），基线契约测试提交 `d22f674` 对原实现全部通过；本批未改变 `dispatch_lock`/`admission_lock` 锁序、数据库表结构或任何在线任务状态机，仅加固释放前按 owner 重读与严格 `allow` 放行门禁，无新增提前释放或重复扣费风险。
 - **下一步**：进入 R3d，先锁定 [scheduler.py](../../api/app/gpu/scheduler.py) 规格选择、分配重试判断与执行/清理边界的契约测试，再沿用既有 `scheduler_*` 分工分批拆分，保持每次 tick 持久化边界与锁外外部 I/O 约束不变。
+
+### R3d 实施记录（2026-12-20 · `49e9edb` / `36c1f87` / `1d7858b` / `63bad28` / `a73481e` / `c822e33`）
+
+- **日期 / 批次 / 基线与实现提交**：2026-12-20 / R3d / 基线 `9723d29`（R3c 收官），基线契约测试提交 `49e9edb`（先用既有 `Scheduler` 公开入口锁定 6 项规格选择、分配重试/未知分配恢复、进程重启恢复、锁外外部 I/O 与重复清理幂等测试），规格选择与分配重试提取提交 `36c1f87`，执行阶段提取提交 `1d7858b`，清理与失败结算提取提交 `63bad28`，共享 job-kind 判定收敛至 `scheduler_core.py` 提交 `a73481e`，独立纯决策单测与子进程无环/worker 角色隔离守护提交 `c822e33`。
+- **变更边界及保留入口**：
+  - 新建规格选择与分配重试模块 [scheduler_allocation.py](../../api/app/gpu/scheduler_allocation.py)（1,047 行），提取独立纯函数 `SpecIneligibleError`、`spec_key_string`、`spec_has_gpu`、`choose_matching_spec`、`build_error_diagnostics`、`classify_colab_create_error`（Option A 仅预 POST 临时异常重试一次 / 既定 `prior_unknown` 不得降级为未分配 / 未知结果进入核验）、`classify_recovery_outcome`，以及 `SchedulerAllocationMixin`（`_ensure_lease`、`_select_spec`、`_recover_unknown_create`、`_sample_allocation_baseline`、`_allocation`、`_allocation_failed`、`_prepare`）。
+  - 新建执行阶段模块 [scheduler_execution.py](../../api/app/gpu/scheduler_execution.py)（1,059 行），提取 `MAX_OUTPUT_BYTES`、`_START_RETRY_DELAYS`、`_START_BUDGET_SECONDS`、`_STAGE_TEXT`、纯函数 `encode_inline_outputs` 与 `build_result_metadata`，以及 `SchedulerExecutionMixin`（`_record_native_ssh_probe`、`_fail_native_ssh`、`_load`、`_note_restored`、`_weight_external_context`、`_model_cache`、`_lora_cache`、`_run`、`_result_metadata`、`_write_local_metadata`、`_upload`）。
+  - 新建清理与失败结算模块 [scheduler_cleanup.py](../../api/app/gpu/scheduler_cleanup.py)（683 行），提取纯函数 `classify_cleanup_reconciliation` 与 `SchedulerCleanupMixin`（`_trusted_plugin_cleanup`、`_begin_failure`、`_record_usage`、`_finish_cleanup`、`_notify_terminal_job`、`_cleanup`），完整保留 R3c 最终释放前按 owner 重读租约与仅 `allow` 放行门禁。
+  - 将共享纯 job-kind 判定（`is_reverse`、`borrowed_native`、`is_caption`、`borrowed_native_caption`、`is_lora_train`、`is_fizgig_native`、`is_training_job`）与阶段文案常量（`CAPTION_STAGE_TEXT`、`TRAIN_STAGE_TEXT`）收敛至零 Web/SSH 依赖的 [scheduler_core.py](../../api/app/gpu/scheduler_core.py)（466 → 534 行），并由 [scheduler_reverse.py](../../api/app/gpu/scheduler_reverse.py)、[scheduler_caption.py](../../api/app/gpu/scheduler_caption.py)、[scheduler_train.py](../../api/app/gpu/scheduler_train.py) 原样重导出，消除三份新模块对 `fastapi`/`starlette` 的传递依赖且无规则重复。
+  - [scheduler.py](../../api/app/gpu/scheduler.py) 缩减至 679 行（保留 `__init__`、注入时钟/工厂、`_set_state`、`_validate`、`_check_cu`、`_has_capacity_blocker`、`_advance`、轮转调度 `_claim_next_job`、`tick`、`cancel`、`stop` 及全部公开重导出），每次 `tick()` 的单阶段持久化边界、`dispatch_lock`/`admission_lock` 范围与锁外外部 I/O 语义完全不变。
+- **同一变更场景前后对照与依赖变化**：
+  - 变更场景：① 调整 GPU/CPU 规格匹配或分配重试/未知分配核验判定；② 调整执行启动重试、输出校验编码或原生 SSH 就绪交接；③ 调整释放重试退避、使用账务结算或清理核验文案。拆分前均需在 3,079 行的 `scheduler.py` 中穿梭于完整状态机之间；拆分后分别只需修改对应的独立模块（683–1,059 行，全部 `< 1,500` 行）及 [test_scheduler_r3d.py](../../tests/gpu/test_scheduler_r3d.py)，`scheduler.py` 降至 679 行（跌出 `>= 2,000` 行热点清单）。
+  - 文件行数与范围：共涉及 8 个产品文件——`api/app/gpu/scheduler.py` 3,079 → 679 行（-2,400 行），新增 `scheduler_allocation.py`（1,047 行）、`scheduler_execution.py`（1,059 行）、`scheduler_cleanup.py`（683 行），`scheduler_core.py` 466 → 534 行（+68 行），`scheduler_reverse.py` 430 → 423 行（-7 行）、`scheduler_caption.py` 578 → 560 行（-18 行）、`scheduler_train.py` 1,370 → 1,333 行（-37 行）；新增测试 825 行（`tests/gpu/test_scheduler_r3d.py`，9 项，既有测试文件零修改）。
+  - 依赖方向：`scheduler` → `scheduler_{core,instances,watchdog,reverse,caption,train,allocation,execution,cleanup}`；三份新模块彼此互不导入且均不反向导入 `scheduler`、`fastapi`、`starlette`、`asyncssh` 或 `PIL`。独立子进程同时守护：`worker.main(["watchdog", "--once"])` 与 `worker.main(["model-worker", "--once"])` 均不导入 `scheduler` 及三份新模块。
+- **专项与完整验证结果、既有失败、未验证项**：
+  - R3d 重点回归（`test_scheduler_r3d.py` 9 项、`test_v020_scheduler.py`、`test_allocation_retry.py`、`test_ccu_reconciliation.py`、`test_worker_roles.py`）：**83/83 通过**（0 失败，12.55s）；分配专项 **157/157 通过**、执行专项 **99/99 通过**、清理与生命周期专项 **193/193 通过**（含 3 subtests）。覆盖规格拒绝不静默切换、预 POST 单次重试、分配结果未知（缺失重试 / 存在清理 / 既定未知不降级）、进程重启（创建中 / 启动中）、锁外外部 I/O 与重复清理幂等无重复扣费。
+  - 完整离线验证（`c822e33`）：后端 `ruff check api packages/studio-client/src tests` 0 错；`pytest -q` **2,102 通过，0 失败，0 跳过**（3 subtests 通过，19 条弃用警告，269.20s，较 R3c 新增 9 项）；前端 `test:contract` 6/6、`node --test tests/*.test.mjs` **356 通过，0 失败，0 跳过**（3.01s）、`tsc -b && vite build` 通过（5.69s）。既有失败 0 项。
+  - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R3d 无前端 UI 改动，未跑 `scripts/verify_offline.py` 与真机 Colab/Drive 验收。
+- **回退范围及在途任务风险**：回退可按逆序单独撤销 `c822e33`、`a73481e`、`63bad28`（清理）、`1d7858b`（执行）与 `36c1f87`（分配），基线契约测试提交 `49e9edb` 对原 `scheduler.py` 全部通过；本批未改变持久化边界、锁边界、数据库结构或任何在线任务状态机，无新增重复分配、重复扣费或提前释放风险。
+- **下一步**：R3（R3a/R3b/R3c/R3d）已全部完成，下一步进入 R4a，先用模拟 Drive 锁定 [drive_account_migration_copy.py](../../api/app/gpu/drive_account_migration_copy.py) 的本地暂存、预算检查、断点上传及暂停/恢复/重试/取消契约测试，再分批迁出并核对清理授权边界。
