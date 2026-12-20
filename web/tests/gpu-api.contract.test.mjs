@@ -67,7 +67,7 @@ async function jsonBody(call) {
 test('exports the v2 account, instance, and native output client functions', () => {
   for (const name of [
     'getGoogleAccounts', 'createGoogleAccount', 'updateGoogleAccount',
-    'disconnectGoogleAccount', 'deleteGoogleAccount', 'startGoogleAccountAuth',
+    'disconnectGoogleAccount', 'deleteGoogleAccount', 'startGoogleAccountAuth', 'completeGoogleAccountAuth',
     'startColabCliAuth', 'completeColabCliAuth', 'importColabCliCredentials', 'getAccountRuntimes',
     'listGpuInstances', 'getGpuInstance', 'getInstanceJobs', 'getInstanceEvents',
     'setInstanceRetention', 'stopInstance', 'getNativeOutputs', 'restartNativeComfy',
@@ -110,6 +110,23 @@ test('account auth and runtime reads preserve the typed route contract', async (
   assert.equal(request.url, '/api/gpu/accounts/account%2F1/auth/colab/start');
   assert.equal(header(request, 'Idempotency-Key'), 'oauth-1');
   assert.deepEqual(JSON.parse(request.init.body), { purpose: 'colab' });
+
+  requests = [];
+  await api.completeGoogleAccountAuth(
+    'account/1',
+    'drive',
+    { callback_url: 'http://localhost:8000/api/gpu/auth/google/callback?state=st-1&code=4/0A-drive', state: 'st-1' },
+    'oauth-complete-1',
+  );
+  request = lastRequest();
+  assert.equal(request.url, '/api/gpu/accounts/account%2F1/auth/drive/complete');
+  assert.equal(request.init.method, 'POST');
+  assert.equal(header(request, 'Idempotency-Key'), 'oauth-complete-1');
+  assert.deepEqual(JSON.parse(request.init.body), {
+    purpose: 'drive',
+    callback_url: 'http://localhost:8000/api/gpu/auth/google/callback?state=st-1&code=4/0A-drive',
+    state: 'st-1',
+  });
 
   requests = [];
   await api.startColabCliAuth('account/1', 'cli-start-1');

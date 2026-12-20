@@ -42,3 +42,16 @@ test('SettingsPage and GoogleOAuthSetup clarify Drive Web OAuth requirement vs e
   assert.match(setup, /Colab CLI 授权（推荐）/);
   assert.match(setup, /Web OAuth 授权（实验性）/);
 });
+
+test('AccountDirectory uses GoogleWebOAuthDialog with copyable raw auth URL and manual callback fallback', () => {
+  const accounts = read('src/components/AccountDirectory.tsx');
+  const dialog = read('src/components/GoogleWebOAuthDialog.tsx');
+  assert.match(accounts, /GoogleWebOAuthDialog/);
+  assert.doesNotMatch(accounts, /window\.location\.assign/);
+  assert.match(dialog, /studio-google-web-oauth:/);
+  assert.match(dialog, /复制授权链接/);
+  assert.match(dialog, /新窗口打开/);
+  assert.match(dialog, /刷新授权状态/);
+  assert.match(dialog, /粘贴跳转后的回调链接手动完成/);
+  assert.match(dialog, /提交回调链接并连接/);
+});

@@ -249,8 +249,83 @@ def start_account_auth(
         previous = service._operation(key, operation_body)
         if previous is not None:
             return ok(previous, request)
-        result = service_google(request, user["id"], account_id).start(purpose)
+        google = service_google(request, user["id"], account_id)
+        try:
+            result = google.start(purpose)
+        finally:
+            close = getattr(google, "close", None)
+            if callable(close):
+                close()
         return ok(service._save_operation(key, operation_body, result, operation="oauth_start"), request)
+
+    return _invoke(request, action)
+
+
+@router.post("/{account_id}/auth/{purpose}/complete")
+def complete_account_auth(
+    account_id: str,
+    purpose: str,
+    body: dict,
+    request: Request = None,
+    user=Depends(get_current_user_for_tests),
+):
+    def action():
+        if purpose not in {"colab", "drive"}:
+            raise APIError("GOOGLE_PURPOSE_INVALID", "授权用途只能是 colab 或 drive", 422)
+        key = _idempotency(request)
+        if not isinstance(body, dict):
+            raise APIError("VALIDATION_ERROR", "授权参数必须是对象", 422)
+        requested = body.get("purpose")
+        if requested is not None and requested != purpose:
+            raise APIError("GOOGLE_PURPOSE_INVALID", "请求用途与路径不一致", 422)
+        callback_url = body.get("callback_url")
+        code = body.get("code")
+        state = body.get("state")
+        if callback_url is not None and not isinstance(callback_url, str):
+            raise APIError("VALIDATION_ERROR", "回调链接必须是字符串", 422)
+        if code is not None and not isinstance(code, str):
+            raise APIError("VALIDATION_ERROR", "授权码必须是字符串", 422)
+        if state is not None and not isinstance(state, str):
+            raise APIError("VALIDATION_ERROR", "授权会话标识 state 必须是字符串", 422)
+        cleaned_callback = (callback_url or "").strip()
+        cleaned_code = (code or "").strip()
+        cleaned_state = (state or "").strip()
+        if not cleaned_callback and not cleaned_code:
+            raise APIError("VALIDATION_ERROR", "请粘贴跳转后的完整回调链接或授权码", 422)
+        service = _service(request, user)
+        account = service.require(account_id)
+        if account.get("archived") or (account.get("enabled", True) is False and not account.get("archived_at")):
+            raise APIError("ACCOUNT_DISABLED", "该账号已停用，不能完成授权", 409)
+        operation_body = {
+            "account_id": account_id,
+            "purpose": purpose,
+            "auth_channel": "web_oauth",
+            "state": cleaned_state or None,
+            "input_hash": service._hash(cleaned_callback or cleaned_code),
+        }
+        previous = service._operation(key, operation_body)
+        if previous is not None:
+            return ok(previous, request)
+        google = service_google(request, user["id"], account_id)
+        try:
+            result = google.complete_web_oauth(
+                purpose,
+                callback_url=cleaned_callback or None,
+                code=cleaned_code or None,
+                state=cleaned_state or None,
+            )
+        finally:
+            close = getattr(google, "close", None)
+            if callable(close):
+                close()
+        payload = {
+            "account_id": account_id,
+            "purpose": result["purpose"],
+            "auth_channel": result.get("auth_channel") or "web_oauth",
+            "connected": result["connected"],
+            **({"message": result["message"]} if result.get("message") else {}),
+        }
+        return ok(service._save_operation(key, operation_body, payload, operation="oauth_complete"), request)
 
     return _invoke(request, action)
 

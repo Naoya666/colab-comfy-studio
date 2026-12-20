@@ -25,6 +25,7 @@ import {
   type AccountBindings,
   type CredentialAuthState,
   completeColabCliAuth,
+  completeGoogleAccountAuth,
   createGoogleAccount,
   deleteGoogleAccount,
   disconnectGoogleAccount,
@@ -41,6 +42,8 @@ import type {
   ColabCliAuthStartResponse,
   ColabCliImportRequest,
   GoogleAuthChannel,
+  GoogleWebOAuthCompleteResponse,
+  GoogleWebOAuthStartResponse,
 } from '../lib/v020-types';
 import { cuNumber, formatDateTime } from '../lib/ui-helpers';
 import { validateAccountAlias } from '../lib/account-selection';
@@ -51,6 +54,7 @@ import {
 } from '../lib/account-allocations';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { ColabCliAuthDialog } from './ColabCliAuthDialog';
+import { GoogleWebOAuthDialog } from './GoogleWebOAuthDialog';
 import styles from './v020.module.css';
 
 export type AccountStatus = 'connected' | 'needs_reauth' | 'disabled' | 'error' | string;
@@ -233,7 +237,17 @@ export interface AccountDirectoryApi {
     idempotencyKey: string,
     revokeRemote?: boolean,
   ) => Promise<{ account_id?: string; deleted?: boolean; cleared_defaults?: string[] }>;
-  startGpuAccountAuth: (accountId: string, purpose: 'colab' | 'drive', idempotencyKey: string) => Promise<{ authorization_url?: string } | string>;
+  startGpuAccountAuth: (
+    accountId: string,
+    purpose: 'colab' | 'drive',
+    idempotencyKey: string,
+  ) => Promise<GoogleWebOAuthStartResponse | string>;
+  completeGpuAccountAuth: (
+    accountId: string,
+    purpose: 'colab' | 'drive',
+    body: { callback_url?: string; code?: string; state?: string },
+    idempotencyKey: string,
+  ) => Promise<GoogleWebOAuthCompleteResponse>;
   startColabCliAuth: (accountId: string, idempotencyKey: string) => Promise<ColabCliAuthStartResponse>;
   completeColabCliAuth: (
     accountId: string,
@@ -290,6 +304,7 @@ const defaultAccountApi: AccountDirectoryApi = {
   deleteGpuAccount: (accountId, key, revokeRemote) =>
     deleteGoogleAccount(accountId, key, typeof revokeRemote === 'boolean' ? { revoke_remote: revokeRemote } : undefined),
   startGpuAccountAuth: (accountId, purpose, key) => startGoogleAccountAuth(accountId, purpose, key),
+  completeGpuAccountAuth: (accountId, purpose, body, key) => completeGoogleAccountAuth(accountId, purpose, body, key),
   startColabCliAuth: (accountId, key) => startColabCliAuth(accountId, key),
   completeColabCliAuth: (accountId, body, key) => completeColabCliAuth(accountId, body, key),
   importColabCliCredentials: (accountId, body, key) => importColabCliCredentials(accountId, body, key),
@@ -343,18 +358,6 @@ function shortCheckedAt(account: GpuAccount): string {
   return sameDay ? `${hh}:${mm} 检查` : `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm} 检查`;
 }
 
-function safeAuthRedirect(value: { authorization_url?: string } | string): string | null {
-  const candidate = typeof value === 'string' ? value : value.authorization_url;
-  if (!candidate || typeof window === 'undefined') return null;
-  try {
-    const url = new URL(candidate, window.location.origin);
-    if (url.protocol !== 'https:' && url.origin !== window.location.origin) return null;
-    return url.href;
-  } catch {
-    return null;
-  }
-}
-
 export function AccountDirectory({
   accounts: suppliedAccounts,
   accountsLoaded = false,
@@ -372,6 +375,7 @@ export function AccountDirectory({
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [configuringAccountId, setConfiguringAccountId] = useState<string | null>(null);
   const [cliAuthAccount, setCliAuthAccount] = useState<GpuAccount | null>(null);
+  const [webOAuthTarget, setWebOAuthTarget] = useState<{ account: GpuAccount; purpose: 'colab' | 'drive' } | null>(null);
   const [disconnecting, setDisconnecting] = useState<GpuAccount | null>(null);
   const [disconnectRevokeRemote, setDisconnectRevokeRemote] = useState(true);
   const [deleting, setDeleting] = useState<GpuAccount | null>(null);
@@ -612,19 +616,18 @@ export function AccountDirectory({
     } finally { setBusy(null); }
   }
 
-  async function authorize(account: GpuAccount, purpose: 'colab' | 'drive') {
-    const operation = `account-auth-${account.account_id}-${purpose}`;
+  const refreshAccountSnapshot = useCallback(async (accountId: string): Promise<GpuAccount | null> => {
+    const latest = await accountApi.getGpuAccounts();
+    replaceAccounts(latest);
+    return latest.find((item) => item.account_id === accountId) || null;
+  }, [accountApi, replaceAccounts]);
+
+  function authorize(account: GpuAccount, purpose: 'colab' | 'drive') {
     if (busy) return;
-    setBusy(operation); setError(''); setStatus(`正在准备 ${purpose === 'colab' ? 'Colab (Web OAuth 实验性)' : 'Drive'} 授权…`);
-    try {
-      const response = await accountApi.startGpuAccountAuth(account.account_id, purpose, keyFor(operation));
-      const target = safeAuthRedirect(response);
-      if (!target) throw new Error('授权地址无效或未返回；没有打开外部地址。');
-      finishKey(operation);
-      window.location.assign(target);
-    } catch (cause) {
-      setError(apiMessage(cause)); setStatus('授权尚未开始；再次重试会复用同一幂等键。'); setBusy(null);
-    }
+    setOpenMenuId(null);
+    setConfiguringAccountId(null);
+    setError('');
+    setWebOAuthTarget({ account, purpose });
   }
 
   function driveDependentsOf(account: GpuAccount): string[] {
@@ -1483,9 +1486,21 @@ export function AccountDirectory({
               '已绑定 Drive 存储来源。',
             );
           }}
-          onWebOAuthFallback={() => void authorize(cliAuthAccount, 'colab')}
+          onWebOAuthFallback={() => authorize(cliAuthAccount, 'colab')}
           onCompleted={refresh}
           onClose={() => setCliAuthAccount(null)}
+        />
+      )}
+
+      {webOAuthTarget && (
+        <GoogleWebOAuthDialog
+          account={accounts.find((item) => item.account_id === webOAuthTarget.account.account_id) || webOAuthTarget.account}
+          purpose={webOAuthTarget.purpose}
+          onStart={accountApi.startGpuAccountAuth}
+          onComplete={accountApi.completeGpuAccountAuth}
+          onCheckStatus={() => refreshAccountSnapshot(webOAuthTarget.account.account_id)}
+          onCompleted={refresh}
+          onClose={() => setWebOAuthTarget(null)}
         />
       )}
 

@@ -267,6 +267,42 @@ def _extract_authorization_code(raw: Any) -> str:
     return text
 
 
+def _extract_web_oauth_callback(raw: Any, *, fallback_state: str | None = None) -> tuple[str, str]:
+    if not isinstance(raw, str):
+        raise GoogleOAuthError("请粘贴跳转后的完整回调链接或有效授权码")
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        text = text[1:-1].strip()
+    if not text:
+        raise GoogleOAuthError("请粘贴跳转后的完整回调链接或有效授权码")
+
+    parsed_state = ""
+    if text.startswith(("http://", "https://")):
+        query = parse_qs(urlparse(text).query)
+        oauth_err = (query.get("error") or [""])[0].strip()
+        if oauth_err:
+            raise GoogleOAuthError(f"Google 授权未通过（{oauth_err[:64]}），请在授权页重新点击允许")
+        code = (query.get("code") or [""])[0].strip()
+        parsed_state = (query.get("state") or [""])[0].strip()
+    elif "code=" in text or "error=" in text or "state=" in text:
+        query = parse_qs(text.lstrip("?"))
+        oauth_err = (query.get("error") or [""])[0].strip()
+        if oauth_err:
+            raise GoogleOAuthError(f"Google 授权未通过（{oauth_err[:64]}），请在授权页重新点击允许")
+        code = (query.get("code") or [""])[0].strip()
+        parsed_state = (query.get("state") or [""])[0].strip()
+    else:
+        code = text
+
+    if not code or len(code) > 8192 or any(ch.isspace() for ch in code):
+        raise GoogleOAuthError("未从粘贴内容中识别到有效的授权码 code，请确认复制了跳转后的完整回调地址")
+
+    effective_state = parsed_state or (fallback_state.strip() if isinstance(fallback_state, str) else "")
+    if not effective_state or len(effective_state) > 512 or any(ch.isspace() for ch in effective_state):
+        raise GoogleOAuthError("缺少授权会话标识 state，请粘贴完整的回调链接或重新生成授权链接")
+    return code, effective_state
+
+
 class GoogleService:
     """Owner-bound Google OAuth service.
 
@@ -527,6 +563,7 @@ class GoogleService:
         state = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        expires_at = self.clock() + self.state_ttl_seconds
         self._create(
             "credentials",
             self.owner_id,
@@ -534,11 +571,13 @@ class GoogleService:
                 "provider": "google",
                 "purpose": "_oauth_state",
                 "oauth_purpose": purpose,
+                "auth_channel": "web_oauth",
                 **({"account_id": self.account_id} if self.account_id is not None else {}),
                 "state_hash": _safe_id(state),
                 "encrypted_code_verifier": encrypt_secret(verifier),
-                "expires_at": self.clock() + self.state_ttl_seconds,
+                "expires_at": expires_at,
                 "used_at": None,
+                "in_flight_until": None,
             },
         )
         query = urlencode(
@@ -554,7 +593,14 @@ class GoogleService:
                 "code_challenge_method": "S256",
             }
         )
-        return {"authorization_url": AUTH_URL + "?" + query, "state": state}
+        return {
+            "authorization_url": AUTH_URL + "?" + query,
+            "state": state,
+            "expires_at": expires_at,
+            "expires_in": self.state_ttl_seconds,
+            "purpose": purpose,
+            "redirect_uri": redirect,
+        }
 
     def _take_state(self, state: str) -> dict:
         if not isinstance(state, str) or not state or len(state) > 512:
@@ -565,17 +611,61 @@ class GoogleService:
             rows = [
                 r
                 for r in self._list("credentials")
-                if r.get("purpose") == "_oauth_state" and r.get("state_hash") == _safe_id(state)
+                if r.get("purpose") == "_oauth_state"
+                and r.get("auth_channel") != "colab_cli"
+                and r.get("state_hash") == _safe_id(state)
             ]
             if len(rows) != 1:
                 raise GoogleOAuthError("OAuth state无效或已过期")
             row = rows[0]
-            if row.get("used_at") or row.get("used") or float(row.get("expires_at", 0)) <= self.clock():
+            now = self.clock()
+            if (
+                row.get("used_at")
+                or row.get("used")
+                or float(row.get("expires_at", 0)) <= now
+                or float(row.get("in_flight_until") or 0) > now
+            ):
                 raise GoogleOAuthError("OAuth state无效或已过期")
             # Repository.dispatch_lock is the cross-process SQLite lock.  The
             # process lock keeps the intentionally minimal memory repo safe.
-            self._update("credentials", row["id"], {"used_at": self.clock()}, row.get("owner_id"))
+            self._update("credentials", row["id"], {"used_at": now}, row.get("owner_id"))
             return row
+
+    def _begin_web_oauth_state(self, purpose: str, state: str) -> dict:
+        if not isinstance(state, str) or not state or len(state) > 512:
+            raise GoogleOAuthError("授权会话无效或已过期，请重新生成授权链接")
+        with self._state_consume_guard():
+            rows = [
+                r
+                for r in self._list("credentials", self.owner_id)
+                if r.get("purpose") == "_oauth_state"
+                and r.get("auth_channel") in (None, "web_oauth")
+                and r.get("oauth_purpose") == purpose
+                and r.get("state_hash") == _safe_id(state)
+            ]
+            if len(rows) != 1:
+                raise GoogleOAuthError("授权会话无效、已过期或与当前账号/用途不匹配，请重新生成授权链接")
+            row = rows[0]
+            if self.account_id is not None and row.get("account_id") != self.account_id:
+                raise GoogleOAuthError("回调链接对应的账号与当前账号不匹配，请重新生成授权链接")
+            now = self.clock()
+            if row.get("used_at") or row.get("used"):
+                raise GoogleOAuthError(
+                    "该授权链接已完成使用或已失效；若另一台设备已完成授权，请点击「刷新授权状态」确认，否则请重新生成授权链接"
+                )
+            if float(row.get("expires_at", 0)) <= now:
+                raise GoogleOAuthError("授权链接已过期，请重新生成授权链接")
+            if float(row.get("in_flight_until") or 0) > now:
+                raise GoogleOAuthError("授权回调正在验证中，请稍候片刻")
+            self._update("credentials", row["id"], {"in_flight_until": now + 30}, self.owner_id)
+            return row
+
+    def _finish_web_oauth_state(self, row: dict, *, consumed: bool) -> None:
+        patch: dict[str, Any] = {"in_flight_until": None}
+        if consumed:
+            patch["used_at"] = self.clock()
+        with self._state_consume_guard():
+            self._update("credentials", row["id"], patch, self.owner_id)
 
     @contextmanager
     def _state_consume_guard(self):
@@ -589,32 +679,8 @@ class GoogleService:
                 return
             yield
 
-    def callback(self, code: str, state: str) -> dict:
-        if not isinstance(code, str) or not code or len(code) > 8192:
-            raise GoogleOAuthError("Google OAuth code无效")
-        row = self._take_state(state)
-        # The callback starts without an owner.  The consumed state is the
-        # only authority for selecting the owner's encrypted client config.
-        client_id, client_secret, redirect = self._config(row.get("owner_id"), row.get("account_id"))
+    def _persist_web_oauth_tokens(self, row: dict, payload: dict) -> dict:
         try:
-            verifier = decrypt_secret(row["encrypted_code_verifier"])
-            response = self._token_post(
-                TOKEN_URL,
-                data={
-                    "code": code,
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "redirect_uri": redirect,
-                    "grant_type": "authorization_code",
-                    "code_verifier": verifier,
-                },
-            )
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
-            raise GoogleOAuthError("Google OAuth token交换失败") from exc
-        if response.status_code < 200 or response.status_code >= 300:
-            raise GoogleOAuthError("Google OAuth token交换失败")
-        try:
-            payload = response.json()
             access = payload.get("access_token")
             refresh = payload.get("refresh_token")
             expires_in = int(payload.get("expires_in", 3600))
@@ -658,6 +724,94 @@ class GoogleService:
         if not connected:
             result["message"] = "Google权限不足，请重新授权"
         return result
+
+    def callback(self, code: str, state: str) -> dict:
+        if not isinstance(code, str) or not code or len(code) > 8192:
+            raise GoogleOAuthError("Google OAuth code无效")
+        row = self._take_state(state)
+        # The callback starts without an owner.  The consumed state is the
+        # only authority for selecting the owner's encrypted client config.
+        client_id, client_secret, redirect = self._config(row.get("owner_id"), row.get("account_id"))
+        try:
+            verifier = decrypt_secret(row["encrypted_code_verifier"])
+            response = self._token_post(
+                TOKEN_URL,
+                data={
+                    "code": code,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": redirect,
+                    "grant_type": "authorization_code",
+                    "code_verifier": verifier,
+                },
+            )
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            raise GoogleOAuthError("Google OAuth token交换失败") from exc
+        if response.status_code < 200 or response.status_code >= 300:
+            raise GoogleOAuthError("Google OAuth token交换失败")
+        try:
+            payload = response.json()
+        except (ValueError, TypeError, AttributeError):
+            raise GoogleOAuthError("Google OAuth响应无效")
+        return self._persist_web_oauth_tokens(row, payload)
+
+    def complete_web_oauth(
+        self,
+        purpose: str,
+        *,
+        callback_url: str | None = None,
+        code: str | None = None,
+        state: str | None = None,
+    ) -> dict:
+        if purpose not in _PURPOSES:
+            raise ValueError("Google OAuth purpose无效")
+        if not self.owner_id:
+            raise GoogleOAuthError("当前登录用户无效")
+        raw_input = callback_url if isinstance(callback_url, str) and callback_url.strip() else code
+        cleaned_code, effective_state = _extract_web_oauth_callback(raw_input, fallback_state=state)
+        row = self._begin_web_oauth_state(purpose, effective_state)
+        consumed = False
+        try:
+            client_id, client_secret, redirect = self._config(row.get("owner_id"), row.get("account_id"))
+            try:
+                verifier = decrypt_secret(row["encrypted_code_verifier"])
+                response = self._token_post(
+                    TOKEN_URL,
+                    data={
+                        "code": cleaned_code,
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "redirect_uri": redirect,
+                        "grant_type": "authorization_code",
+                        "code_verifier": verifier,
+                    },
+                )
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                raise GoogleOAuthError("Google OAuth 令牌交换失败，请检查网络连接后重试") from exc
+            if response.status_code < 200 or response.status_code >= 300:
+                err_code = None
+                try:
+                    err_body = response.json()
+                    if isinstance(err_body, dict):
+                        err_code = err_body.get("error")
+                except ValueError:
+                    err_code = None
+                if err_code == "invalid_grant":
+                    raise GoogleOAuthError(
+                        "回调链接或授权码无效、已过期，或已在另一台设备自动回调完成；请先刷新状态确认，或重新生成授权链接"
+                    )
+                if err_code == "invalid_client":
+                    raise GoogleConfigurationError("Google OAuth 应用配置不可用，请检查 Client ID 与 Client Secret")
+                raise GoogleOAuthError("Google OAuth 令牌交换失败，请核对回调链接或重新生成授权链接")
+            consumed = True
+            try:
+                payload = response.json()
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise GoogleOAuthError("Google OAuth响应无效") from exc
+            result = self._persist_web_oauth_tokens(row, payload)
+            return {**result, "auth_channel": "web_oauth"}
+        finally:
+            self._finish_web_oauth_state(row, consumed=consumed)
 
     def start_colab_cli(self) -> dict:
         if not self.owner_id:

@@ -11,6 +11,8 @@ import type {
   GoogleAccountUpdateRequest,
   GoogleAuthChannel,
   GoogleAuthPurpose,
+  GoogleWebOAuthCompleteResponse,
+  GoogleWebOAuthStartResponse,
   GpuExecutionPolicyV020,
   GpuInstance,
   GpuInstanceFilters,
@@ -42,6 +44,8 @@ export type {
   GoogleAccountUpdateRequest,
   GoogleAuthChannel,
   GoogleAuthPurpose,
+  GoogleWebOAuthCompleteResponse,
+  GoogleWebOAuthStartResponse,
   GpuInstance,
   GpuInstanceFilters,
   GpuInstancePool,
@@ -1843,9 +1847,19 @@ export const deleteGoogleAccount = (
   );
 };
 export const startGoogleAccountAuth = (accountId: string, purpose: GoogleAuthPurpose, idempotencyKey: string) =>
-  apiFetch<{ authorization_url: string; state?: string }>(
+  apiFetch<GoogleWebOAuthStartResponse>(
     `/api/gpu/accounts/${encodeURIComponent(accountId)}/auth/${purpose}/start`,
     write('POST', { purpose }, idempotencyKey),
+  );
+export const completeGoogleAccountAuth = (
+  accountId: string,
+  purpose: GoogleAuthPurpose,
+  body: { callback_url?: string; code?: string; state?: string },
+  idempotencyKey: string,
+) =>
+  apiFetch<GoogleWebOAuthCompleteResponse>(
+    `/api/gpu/accounts/${encodeURIComponent(accountId)}/auth/${purpose}/complete`,
+    write('POST', { purpose, ...body }, idempotencyKey),
   );
 export const startColabCliAuth = (accountId: string, idempotencyKey: string) =>
   apiFetch<ColabCliAuthStartResponse>(

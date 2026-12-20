@@ -93,6 +93,23 @@ export interface ColabCliAuthCompleteResponse {
   probe_error?: string | null;
 }
 
+export interface GoogleWebOAuthStartResponse {
+  authorization_url: string;
+  state?: string;
+  expires_at?: number;
+  expires_in?: number;
+  purpose?: GoogleAuthPurpose;
+  redirect_uri?: string;
+}
+
+export interface GoogleWebOAuthCompleteResponse {
+  account_id: string;
+  purpose: GoogleAuthPurpose;
+  auth_channel: 'web_oauth';
+  connected: boolean;
+  message?: string;
+}
+
 export interface ColabCliImportRequest {
   credentials_json?: Record<string, unknown> | string;
   refresh_token?: string;
