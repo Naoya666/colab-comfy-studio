@@ -1,0 +1,102 @@
+/* 添加模型弹窗专用样式（共用 .dialogBackdrop / .dialog 等样式保留在 gpu.module.css） */
+.modelAddDialog {
+  max-width: min(640px, calc(100vw - 32px));
+}
+.modelAddPrimaryGrid {
+  display: grid;
+  gap: 10px;
+}
+@media (min-width: 640px) {
+  .modelAddPrimaryGrid {
+    grid-template-columns: minmax(0, 1.7fr) minmax(150px, 0.9fr);
+    align-items: end;
+  }
+}
+.modelChoiceList {
+  display: grid;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.modelChoiceCard {
+  display: grid;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.modelChoiceCard[data-dup="exact"] {
+  border-color: var(--line-strong);
+}
+.modelChoiceCard[data-dup="name"] {
+  border-color: var(--warning-line);
+}
+.modelChoiceHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.modelChoiceMain {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.modelChoiceFooter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.modelDupBox {
+  display: grid;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--warning-line);
+  border-radius: var(--r-sm);
+  background: var(--warning-bg);
+}
+.modelDupBox[data-level="exact"] {
+  border-color: var(--line-strong);
+  background: var(--card);
+}
+.modelDupHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--warning);
+}
+.modelDupBox[data-level="exact"] .modelDupHead {
+  color: var(--text);
+}
+.modelDupList {
+  display: grid;
+  gap: 4px;
+}
+.modelDupRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.modelDupMeta {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+.modelDupName {
+  font-size: 0.8rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

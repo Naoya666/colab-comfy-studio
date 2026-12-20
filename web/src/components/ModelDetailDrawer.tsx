@@ -33,6 +33,7 @@ import {
 } from '../lib/model-library';
 import { ConfirmDialog } from './Feedback';
 import styles from '../gpu.module.css';
+import drawerStyles from './ModelDetailDrawer.module.css';
 
 type LibraryModelDetail = LibraryModel & {
   references?: { workflow_id: string; path?: string; source?: string }[];
@@ -350,7 +351,7 @@ export function ModelDetailDrawer({
 
         <div className={styles.drawerBody}>
           {/* Quick Maintenance Actions */}
-          <div className={styles.drawerQuickBar}>
+          <div className={drawerStyles.drawerQuickBar}>
             {isActiveTask && task ? (
               <button
                 type="button"
@@ -445,12 +446,12 @@ export function ModelDetailDrawer({
           {loading && !detail && <p className="muted small" role="status">正在加载完整详情…</p>}
 
           {/* Summary & Integrity */}
-          <section className={styles.drawerSection}>
+          <section className={drawerStyles.drawerSection}>
             <h4>文件与校验</h4>
             <dl className={styles.kv}>
               <dt>文件路径</dt>
-              <dd className={styles.drawerCopyVal}>
-                <span className={styles.monoInline}>{activeModel.relative_path || activeModel.filename}</span>
+              <dd className={drawerStyles.drawerCopyVal}>
+                <span className={drawerStyles.monoInline}>{activeModel.relative_path || activeModel.filename}</span>
                 <button
                   type="button"
                   className={styles.depCopyBtn}
@@ -462,8 +463,8 @@ export function ModelDetailDrawer({
                 </button>
               </dd>
               <dt>SHA-256</dt>
-              <dd className={styles.drawerCopyVal}>
-                <span className={styles.monoInline} title={activeModel.sha256 || undefined}>
+              <dd className={drawerStyles.drawerCopyVal}>
+                <span className={drawerStyles.monoInline} title={activeModel.sha256 || undefined}>
                   {activeModel.sha256 ? shortHash(activeModel.sha256) : '未计算'}
                 </span>
                 {activeModel.sha256 && (
@@ -481,8 +482,8 @@ export function ModelDetailDrawer({
               {activeModel.expected_sha256 && (
                 <>
                   <dt>预期 SHA-256</dt>
-                  <dd className={styles.drawerCopyVal}>
-                    <span className={styles.monoInline} title={activeModel.expected_sha256}>
+                  <dd className={drawerStyles.drawerCopyVal}>
+                    <span className={drawerStyles.monoInline} title={activeModel.expected_sha256}>
                       {shortHash(activeModel.expected_sha256)}
                     </span>
                     <button
@@ -521,7 +522,7 @@ export function ModelDetailDrawer({
           </section>
 
           {/* Workflow References (3-state) */}
-          <section className={styles.drawerSection}>
+          <section className={drawerStyles.drawerSection}>
             <div className={styles.storageRowHead}>
               <h4>工作流引用</h4>
               <span className={`pill ${refState === 'unreferenced' ? '' : refState === 'unknown' ? 'warn' : ''}`}>
@@ -556,7 +557,7 @@ export function ModelDetailDrawer({
           {/* External Source Binding */}
           {detail && detail.id === model.id && (
             <>
-              <section className={styles.drawerSection}>
+              <section className={drawerStyles.drawerSection}>
                 <h4>外部来源链接</h4>
                 <label className="field">
                   <input
@@ -581,7 +582,7 @@ export function ModelDetailDrawer({
               </section>
 
               {/* Editable Metadata */}
-              <section className={styles.drawerSection}>
+              <section className={drawerStyles.drawerSection}>
                 <h4>编辑信息</h4>
                 <label className="field">
                   显示名称
@@ -628,7 +629,7 @@ export function ModelDetailDrawer({
               </section>
 
               {/* Danger Zone */}
-              <section className={`${styles.drawerSection} ${styles.drawerDangerSection}`}>
+              <section className={`${drawerStyles.drawerSection} ${drawerStyles.drawerDangerSection}`}>
                 <h4>清理与删除</h4>
                 <p className="muted small">
                   {activeModel.managed_file

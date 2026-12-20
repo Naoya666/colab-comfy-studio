@@ -1,0 +1,37 @@
+/* 模型详情抽屉专用样式（共用 .drawerBackdrop / .drawer / .drawerHeader / .drawerBody 保留在 gpu.module.css） */
+.drawerQuickBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.drawerSection {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.drawerSection h4 {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 650;
+  color: var(--text-2);
+}
+.drawerDangerSection {
+  border-color: var(--danger-line);
+}
+.drawerCopyVal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+.monoInline {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}

@@ -16,6 +16,7 @@ import { accountAllowsAllocationSpec } from '../lib/account-allocations';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { libraryApi, type ModelTransferMode, type ModelTransferSettings } from '../lib/model-library';
 import styles from '../gpu.module.css';
+import settingsStyles from './ModelLibrarySettings.module.css';
 
 export type ModelStorageAccountOption = {
   id?: string;
@@ -116,14 +117,14 @@ function ModelSourceSettingsPanel({
   }
 
   return (
-    <div className={styles.modelSourceList}>
+    <div className={settingsStyles.modelSourceList}>
       {SOURCE_META.map(({ key, label, placeholder }) => {
         const configured = Boolean(status[key]);
         const inputVal = values[key] || '';
         const isBusy = busyKey === key;
         return (
-          <div key={key} className={styles.modelSourceItem}>
-            <div className={styles.modelSourceHead}>
+          <div key={key} className={settingsStyles.modelSourceItem}>
+            <div className={settingsStyles.modelSourceHead}>
               <span>{label}</span>
               <span className={`pill ${configured ? 'solid' : ''}`}>
                 {loading && !configured ? '读取中…' : configured ? '已配置（已脱敏）' : '未配置'}
@@ -487,7 +488,7 @@ function ModelTransferSettingsPanel({
           {smallEnabled && (
             <label className="field">
               小文件阈值（MB，≤ 此值走本机）
-              <div className={styles.modelThresholdRow}>
+              <div className={settingsStyles.modelThresholdRow}>
                 <input
                   type="number"
                   min={1}
@@ -596,7 +597,7 @@ export function ModelLibrarySettingsDialog({
   return (
     <div className={styles.dialogBackdrop} role="presentation" onClick={onClose}>
       <section
-        className={`${styles.dialog} ${styles.modelSettingsDialog}`}
+        className={`${styles.dialog} ${settingsStyles.modelSettingsDialog}`}
         role="dialog"
         aria-modal="true"
         aria-label="模型库设置"
@@ -609,8 +610,8 @@ export function ModelLibrarySettingsDialog({
           </button>
         </div>
 
-        <section className={styles.modelSettingsSection} aria-label="模型下载与校验方式">
-          <div className={styles.modelSettingsSectionHead}>
+        <section className={settingsStyles.modelSettingsSection} aria-label="模型下载与校验方式">
+          <div className={settingsStyles.modelSettingsSectionHead}>
             <h3>
               <Cpu size={15} strokeWidth={1.7} aria-hidden />
               模型下载与校验方式
@@ -624,8 +625,8 @@ export function ModelLibrarySettingsDialog({
           />
         </section>
 
-        <section className={styles.modelSettingsSection} aria-label="模型库 Drive 存储账号">
-          <div className={styles.modelSettingsSectionHead}>
+        <section className={settingsStyles.modelSettingsSection} aria-label="模型库 Drive 存储账号">
+          <div className={settingsStyles.modelSettingsSectionHead}>
             <h3>
               <HardDrive size={15} strokeWidth={1.7} aria-hidden />
               模型库 Drive 存储账号
@@ -634,8 +635,8 @@ export function ModelLibrarySettingsDialog({
           <ModelStorageSettingsPanel active={open} accounts={accounts} />
         </section>
 
-        <section className={styles.modelSettingsSection} aria-label="模型下载源凭据">
-          <div className={styles.modelSettingsSectionHead}>
+        <section className={settingsStyles.modelSettingsSection} aria-label="模型下载源凭据">
+          <div className={settingsStyles.modelSettingsSectionHead}>
             <h3>
               <KeyRound size={15} strokeWidth={1.7} aria-hidden />
               模型下载源凭据

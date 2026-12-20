@@ -54,6 +54,7 @@ import type { AccountBalanceLike } from '../lib/account-selection';
 import { ModelStorageBreakdown } from '../components/ModelStorageBreakdown';
 import { WorkflowDependencyInspector } from '../components/WorkflowDependencyInspector';
 import styles from '../gpu.module.css';
+import pageStyles from './ModelLibraryPage.module.css';
 
 const DEFAULT_TYPES: Record<string, string> = {
   checkpoints: '',
@@ -562,8 +563,8 @@ export function ModelLibraryPage({
       </p>
 
       {transferInstance && (
-        <div className={styles.modelTransferBanner} role="status" aria-label="Colab CPU 下载实例状态">
-          <div className={styles.modelTransferBannerInfo}>
+        <div className={pageStyles.modelTransferBanner} role="status" aria-label="Colab CPU 下载实例状态">
+          <div className={pageStyles.modelTransferBannerInfo}>
             <Cpu size={15} strokeWidth={1.8} aria-hidden />
             <strong>Colab CPU 云端下载实例</strong>
             <span className="pill">{transferInstance.account_alias || transferInstance.account_id || '自动账号'}</span>
@@ -629,7 +630,7 @@ export function ModelLibraryPage({
       />
 
       {error && (
-        <div className={styles.modelNoticeRow} data-tone="error" role="alert">
+        <div className={pageStyles.modelNoticeRow} data-tone="error" role="alert">
           <span>{error}</span>
           <button type="button" className={styles.iconGhost} aria-label="关闭错误提示" onClick={() => setError('')}>
             <X size={14} aria-hidden />
@@ -637,7 +638,7 @@ export function ModelLibraryPage({
         </div>
       )}
       {progress && (
-        <div className={styles.modelNoticeRow} role="status">
+        <div className={pageStyles.modelNoticeRow} role="status">
           <span>{progress}</span>
           <button type="button" className={styles.iconGhost} aria-label="关闭状态提示" onClick={() => setProgress('')}>
             <X size={14} aria-hidden />
@@ -645,9 +646,9 @@ export function ModelLibraryPage({
         </div>
       )}
       {sessionAddedView.items.length > 0 && (
-        <section className={styles.modelSessionQueue} aria-label="本次已入库模型记录" role="status">
-          <div className={styles.modelSessionQueueHead}>
-            <div className={styles.modelSessionQueueSummary}>
+        <section className={pageStyles.modelSessionQueue} aria-label="本次已入库模型记录" role="status">
+          <div className={pageStyles.modelSessionQueueHead}>
+            <div className={pageStyles.modelSessionQueueSummary}>
               <strong>本次已加入队列（{sessionAddedView.items.length} 个）</strong>
               {sessionAddedView.summaryParts.length > 0 && (
                 <span className="muted small">{sessionAddedView.summaryParts.join(' · ')}</span>
@@ -655,19 +656,19 @@ export function ModelLibraryPage({
             </div>
             <button
               type="button"
-              className={styles.modelSessionClearBtn}
+              className={pageStyles.modelSessionClearBtn}
               aria-label="清空本次入库记录"
               onClick={() => setSessionAdded([])}
             >
               清空
             </button>
           </div>
-          <div className={styles.modelSessionChipList}>
+          <div className={pageStyles.modelSessionChipList}>
             {sessionAddedView.items.map((item) => (
               <button
                 key={item.modelId}
                 type="button"
-                className={styles.modelSessionChip}
+                className={pageStyles.modelSessionChip}
                 data-tone={item.tone}
                 disabled={!item.model}
                 title={`${item.title} · ${item.statusLabel}${item.model ? '（点击查看详情）' : ''}`}
@@ -680,9 +681,9 @@ export function ModelLibraryPage({
                   }
                 }}
               >
-                <i className={styles.modelSessionDot} aria-hidden />
-                <span className={styles.modelSessionChipName}>{item.title}</span>
-                <span className={styles.modelSessionChipState}>{item.statusLabel}</span>
+                <i className={pageStyles.modelSessionDot} aria-hidden />
+                <span className={pageStyles.modelSessionChipName}>{item.title}</span>
+                <span className={pageStyles.modelSessionChipState}>{item.statusLabel}</span>
               </button>
             ))}
           </div>
@@ -690,11 +691,11 @@ export function ModelLibraryPage({
       )}
 
       {/* Unified Compact Asset Table Card */}
-      <section className={styles.modelInventoryCard} aria-label="模型清单">
+      <section className={pageStyles.modelInventoryCard} aria-label="模型清单">
         {selectedIds.size > 0 ? (
-          <div className={styles.modelBatchBar} role="region" aria-label="批量操作栏">
-            <div className={styles.modelBatchInfo}>
-              <label className={styles.modelCheckWrap}>
+          <div className={pageStyles.modelBatchBar} role="region" aria-label="批量操作栏">
+            <div className={pageStyles.modelBatchInfo}>
+              <label className={pageStyles.modelCheckWrap}>
                 <input
                   ref={selectAllRef}
                   type="checkbox"
@@ -704,7 +705,7 @@ export function ModelLibraryPage({
                 />
               </label>
               <strong>已选 {selectedIds.size} 项</strong>
-              <span className={styles.modelBatchBytes}>{bytesLabel(selectedBytes)}</span>
+              <span className={pageStyles.modelBatchBytes}>{bytesLabel(selectedBytes)}</span>
               <button
                 type="button"
                 className="button ghost small"
@@ -714,7 +715,7 @@ export function ModelLibraryPage({
                 取消选择
               </button>
             </div>
-            <div className={styles.modelBatchActions}>
+            <div className={pageStyles.modelBatchActions}>
               <button
                 type="button"
                 className="button secondary small"
@@ -753,9 +754,9 @@ export function ModelLibraryPage({
             </div>
           </div>
         ) : (
-          <div className={styles.modelToolbar}>
-            <div className={styles.modelToolbarLeft}>
-              <label className={styles.modelSearchBox}>
+          <div className={pageStyles.modelToolbar}>
+            <div className={pageStyles.modelToolbarLeft}>
+              <label className={pageStyles.modelSearchBox}>
                 <Search size={15} strokeWidth={1.7} aria-hidden />
                 <input
                   aria-label="搜索名称 / 文件名"
@@ -766,7 +767,7 @@ export function ModelLibraryPage({
                 {query && (
                   <button
                     type="button"
-                    className={styles.modelSearchClear}
+                    className={pageStyles.modelSearchClear}
                     aria-label="清空搜索"
                     onClick={() => setQuery('')}
                   >
@@ -777,7 +778,7 @@ export function ModelLibraryPage({
               {category && (
                 <button
                   type="button"
-                  className={styles.modelActiveCategoryChip}
+                  className={pageStyles.modelActiveCategoryChip}
                   title="点击清除类别筛选"
                   onClick={() => setCategory('')}
                 >
@@ -788,7 +789,7 @@ export function ModelLibraryPage({
               )}
             </div>
 
-            <div className={styles.modelToolbarRight}>
+            <div className={pageStyles.modelToolbarRight}>
               <button
                 type="button"
                 className={styles.depFilterChip}
@@ -833,7 +834,7 @@ export function ModelLibraryPage({
                 <option value="name_asc">按名称 A-Z</option>
                 <option value="status">按状态优先</option>
               </select>
-              <span className={styles.modelCountHint}>
+              <span className={pageStyles.modelCountHint}>
                 {visibleItems.length === allItems.length
                   ? `${allItems.length} 项`
                   : `${visibleItems.length} / ${allItems.length}`}
@@ -843,7 +844,7 @@ export function ModelLibraryPage({
         )}
 
         {visibleItems.length === 0 ? (
-          <div className={styles.modelEmptyState}>
+          <div className={pageStyles.modelEmptyState}>
             <strong>{allItems.length ? '暂无符合条件的模型' : '模型库为空'}</strong>
             <span className="muted small">
               {allItems.length
@@ -874,10 +875,10 @@ export function ModelLibraryPage({
             </div>
           </div>
         ) : (
-          <div className={styles.modelTable} role="table" aria-label="模型资产列表">
-            <div className={styles.modelTableHead} role="row">
-              <div className={styles.modelColCheck} role="columnheader">
-                <label className={styles.modelCheckWrap}>
+          <div className={pageStyles.modelTable} role="table" aria-label="模型资产列表">
+            <div className={pageStyles.modelTableHead} role="row">
+              <div className={pageStyles.modelColCheck} role="columnheader">
+                <label className={pageStyles.modelCheckWrap}>
                   <input
                     ref={selectedIds.size === 0 ? selectAllRef : undefined}
                     type="checkbox"
@@ -887,25 +888,25 @@ export function ModelLibraryPage({
                   />
                 </label>
               </div>
-              <div className={styles.modelColName} role="columnheader">模型</div>
-              <div className={styles.modelColType} role="columnheader">分类 / 架构</div>
-              <div className={styles.modelColRef} role="columnheader">引用</div>
-              <div className={styles.modelColStatus} role="columnheader">状态</div>
-              <div className={styles.modelColSize} role="columnheader">
+              <div className={pageStyles.modelColName} role="columnheader">模型</div>
+              <div className={pageStyles.modelColType} role="columnheader">分类 / 架构</div>
+              <div className={pageStyles.modelColRef} role="columnheader">引用</div>
+              <div className={pageStyles.modelColStatus} role="columnheader">状态</div>
+              <div className={pageStyles.modelColSize} role="columnheader">
                 <button
                   type="button"
-                  className={styles.modelSortColBtn}
+                  className={pageStyles.modelSortColBtn}
                   onClick={() => updateSortMode((curr) => (curr === 'size_desc' ? 'smart' : 'size_desc'))}
                 >
                   体积{sortMode === 'size_desc' || sortMode === 'smart' ? ' ↓' : ''}
                 </button>
               </div>
-              <div className={styles.modelColActions} role="columnheader">
+              <div className={pageStyles.modelColActions} role="columnheader">
                 <span className="muted small">操作</span>
               </div>
             </div>
 
-            <div className={styles.modelTableBody} role="rowgroup">
+            <div className={pageStyles.modelTableBody} role="rowgroup">
               {visibleItems.map((m, idx) => {
                 const task = taskByModelId.get(m.id);
                 const isActive = Boolean(task && ACTIVE_MODEL_STATES.has(task.state));
@@ -936,7 +937,7 @@ export function ModelLibraryPage({
                     key={m.id}
                     role="row"
                     tabIndex={0}
-                    className={styles.modelRow}
+                    className={pageStyles.modelRow}
                     data-selected={isSelected}
                     data-inspected={isInspected}
                     data-selecting={selectedIds.size > 0}
@@ -951,11 +952,11 @@ export function ModelLibraryPage({
                     }}
                   >
                     <div
-                      className={styles.modelColCheck}
+                      className={pageStyles.modelColCheck}
                       role="cell"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <label className={styles.modelCheckWrap}>
+                      <label className={pageStyles.modelCheckWrap}>
                         <input
                           type="checkbox"
                           aria-label={`选择 ${titles.primary}`}
@@ -965,33 +966,33 @@ export function ModelLibraryPage({
                       </label>
                     </div>
 
-                    <div className={styles.modelColName} role="cell">
-                      <div className={styles.modelTitleLine}>
+                    <div className={pageStyles.modelColName} role="cell">
+                      <div className={pageStyles.modelTitleLine}>
                         <i className={styles.legendDot} data-slot={slot} aria-hidden />
-                        <span className={styles.modelPrimaryName} title={titles.primary}>{titles.primary}</span>
+                        <span className={pageStyles.modelPrimaryName} title={titles.primary}>{titles.primary}</span>
                         {m.external_source?.status === 'verified' && (
-                          <span className={styles.modelVerifiedIcon} title="外部来源已验证">
+                          <span className={pageStyles.modelVerifiedIcon} title="外部来源已验证">
                             <CheckCircle2 size={13} strokeWidth={2} aria-hidden />
                           </span>
                         )}
                       </div>
                       {(titles.secondary || createdShort || (m.external_source?.status === 'unverified' && !isRemoteOnly)) && (
-                        <div className={styles.modelSubLine}>
+                        <div className={pageStyles.modelSubLine}>
                           {titles.secondary && (
-                            <span className={styles.modelSubPath} title={titles.secondary}>{titles.secondary}</span>
+                            <span className={pageStyles.modelSubPath} title={titles.secondary}>{titles.secondary}</span>
                           )}
                           {createdShort && (
-                            <span className={styles.modelSubTime} title={createdFull ? `入库时间：${createdFull}` : undefined}>
+                            <span className={pageStyles.modelSubTime} title={createdFull ? `入库时间：${createdFull}` : undefined}>
                               {createdShort} 入库
                             </span>
                           )}
                           {m.external_source?.status === 'unverified' && !isRemoteOnly && (
-                            <span className={styles.modelSubWarn}>来源待验证</span>
+                            <span className={pageStyles.modelSubWarn}>来源待验证</span>
                           )}
                         </div>
                       )}
                       {isActive && task && (
-                        <div className={styles.modelRowProgress}>
+                        <div className={pageStyles.modelRowProgress}>
                           <div className={styles.progress} data-indeterminate={!task.total}>
                             <span style={{ width: task.total ? `${Math.min(100, (task.bytes / task.total) * 100)}%` : undefined }} />
                           </div>
@@ -1004,14 +1005,14 @@ export function ModelLibraryPage({
                         </div>
                       )}
                       {m.error && !isActive && (
-                        <p className={styles.modelRowError} title={m.error}>{m.error}</p>
+                        <p className={pageStyles.modelRowError} title={m.error}>{m.error}</p>
                       )}
                     </div>
 
-                    <div className={styles.modelColType} role="cell" onClick={(e) => e.stopPropagation()}>
+                    <div className={pageStyles.modelColType} role="cell" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
-                        className={styles.modelTypeChip}
+                        className={pageStyles.modelTypeChip}
                         data-active={category === m.model_type}
                         title={`按 ${m.model_type} 筛选`}
                         onClick={() => setCategory(category === m.model_type ? '' : m.model_type)}
@@ -1019,21 +1020,21 @@ export function ModelLibraryPage({
                         {m.model_type}
                       </button>
                       {m.architecture && m.architecture !== 'unknown' && (
-                        <span className={styles.modelArchTag}>{m.architecture}</span>
+                        <span className={pageStyles.modelArchTag}>{m.architecture}</span>
                       )}
                       {refCount > 0 && (
-                        <span className={`${styles.modelRefBadge} ${styles.modelMobileOnly}`}>
+                        <span className={`${pageStyles.modelRefBadge} ${pageStyles.modelMobileOnly}`}>
                           {refCount} 引用
                         </span>
                       )}
-                      <span className={styles.modelMobileOnly}>
+                      <span className={pageStyles.modelMobileOnly}>
                         {isRemoteOnly ? (
-                          <span className={styles.modelStatusRemote} title="仅绑定外链（不占 Drive 空间），原生 ComfyUI 本地模式按需直下">
+                          <span className={pageStyles.modelStatusRemote} title="仅绑定外链（不占 Drive 空间），原生 ComfyUI 本地模式按需直下">
                             <Link2 size={12} aria-hidden />
                             仅外链
                           </span>
                         ) : statusTone === 'ready' ? (
-                          <span className={styles.modelStatusReady}>
+                          <span className={pageStyles.modelStatusReady}>
                             <i aria-hidden />
                             {COMPACT_STATUS_LABEL[effectiveState] || '已就绪'}
                           </span>
@@ -1045,24 +1046,24 @@ export function ModelLibraryPage({
                       </span>
                     </div>
 
-                    <div className={styles.modelColRef} role="cell">
+                    <div className={pageStyles.modelColRef} role="cell">
                       {refCount > 0 ? (
-                        <span className={styles.modelRefBadge} title={`被 ${refCount} 个工作流引用`}>
+                        <span className={pageStyles.modelRefBadge} title={`被 ${refCount} 个工作流引用`}>
                           {refCount} 引用
                         </span>
                       ) : (
-                        <span className={styles.modelMutedDash} title="暂无工作流引用">—</span>
+                        <span className={pageStyles.modelMutedDash} title="暂无工作流引用">—</span>
                       )}
                     </div>
 
-                    <div className={styles.modelColStatus} role="cell">
+                    <div className={pageStyles.modelColStatus} role="cell">
                       {isRemoteOnly ? (
-                        <span className={styles.modelStatusRemote} title="仅绑定外链（不占 Drive 空间），原生 ComfyUI 本地模式按需直下">
+                        <span className={pageStyles.modelStatusRemote} title="仅绑定外链（不占 Drive 空间），原生 ComfyUI 本地模式按需直下">
                           <Link2 size={12} aria-hidden />
                           仅外链
                         </span>
                       ) : statusTone === 'ready' ? (
-                        <span className={styles.modelStatusReady}>
+                        <span className={pageStyles.modelStatusReady}>
                           <i aria-hidden />
                           {COMPACT_STATUS_LABEL[effectiveState] || '已就绪'}
                         </span>
@@ -1073,22 +1074,22 @@ export function ModelLibraryPage({
                       )}
                     </div>
 
-                    <div className={styles.modelColSize} role="cell">
+                    <div className={pageStyles.modelColSize} role="cell">
                       <span
-                        className={styles.modelSizeText}
+                        className={pageStyles.modelSizeText}
                         title={isRemoteOnly ? '未占 Drive 空间（预计文件体积）' : undefined}
                       >
                         {displaySize > 0 ? bytesLabel(displaySize) : (isRemoteOnly ? '0 B (外链)' : bytesLabel(m.size))}
                       </span>
                       {sizeRatio > 0 && (
-                        <span className={styles.modelSizeTrack} aria-hidden="true">
+                        <span className={pageStyles.modelSizeTrack} aria-hidden="true">
                           <i style={{ width: `${sizeRatio}%` }} data-slot={slot} />
                         </span>
                       )}
                     </div>
 
                     <div
-                      className={styles.modelColActions}
+                      className={pageStyles.modelColActions}
                       role="cell"
                       data-row-menu="true"
                       onClick={(e) => e.stopPropagation()}
@@ -1125,7 +1126,7 @@ export function ModelLibraryPage({
                         </button>
                       ) : null}
 
-                      <div className={styles.rowMenuWrap}>
+                      <div className={pageStyles.rowMenuWrap}>
                         <button
                           type="button"
                           className={styles.iconGhost}
@@ -1146,7 +1147,7 @@ export function ModelLibraryPage({
                         </button>
 
                         {menuOpen && (
-                          <div className={styles.rowMenuPopover} data-up={flipUp} role="menu">
+                          <div className={pageStyles.rowMenuPopover} data-up={flipUp} role="menu">
                             <button
                               type="button"
                               role="menuitem"
@@ -1345,7 +1346,7 @@ export function ModelLibraryPage({
           <div className={styles.stack} style={{ gap: '8px' }}>
             {batchPlan.referencedModels.length > 0 && (
               <div className={styles.depNoticeStrip}>
-                <span className={styles.batchWarnLine}>
+                <span className={pageStyles.batchWarnLine}>
                   <AlertTriangle size={14} aria-hidden />
                   其中 <strong>{batchPlan.referencedModels.length} 个模型</strong>正被工作流引用，清理后对应工作流依赖将失效。
                 </span>
@@ -1362,10 +1363,10 @@ export function ModelLibraryPage({
               </p>
             )}
             {batchPlan.deletable.length > 0 && (
-              <div className={styles.batchPreviewList}>
+              <div className={pageStyles.batchPreviewList}>
                 {batchPlan.deletable.map(({ model: m, deletePhysical, fallbackReason }) => (
-                  <div key={m.id} className={styles.batchPreviewItem}>
-                    <div className={styles.batchPreviewName}>
+                  <div key={m.id} className={pageStyles.batchPreviewItem}>
+                    <div className={pageStyles.batchPreviewName}>
                       <span>{displayModelTitles(m).primary}</span>
                       <small className="muted">
                         {m.model_type} · {bytesLabel(m.size)}

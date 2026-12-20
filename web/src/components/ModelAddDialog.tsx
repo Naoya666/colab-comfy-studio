@@ -24,6 +24,7 @@ import {
   type ResolvedModelFile,
 } from '../lib/model-library';
 import styles from '../gpu.module.css';
+import dialogStyles from './ModelAddDialog.module.css';
 
 type AddTab = 'url' | 'upload' | 'drive';
 
@@ -39,20 +40,20 @@ function DuplicateAlert({
   const isExact = match.level === 'exact';
 
   return (
-    <div className={styles.modelDupBox} data-level={match.level} role="status">
-      <div className={styles.modelDupHead}>
+    <div className={dialogStyles.modelDupBox} data-level={match.level} role="status">
+      <div className={dialogStyles.modelDupHead}>
         <AlertTriangle size={14} strokeWidth={1.8} aria-hidden />
         <strong>
           {isExact ? `库内已有相同模型（${match.reason}）` : `检测到库内存在同名文件（${targets.length} 个）`}
         </strong>
       </div>
-      <div className={styles.modelDupList}>
+      <div className={dialogStyles.modelDupList}>
         {targets.slice(0, 3).map((existing) => {
           const title = displayModelTitles(existing);
           return (
-            <div key={existing.id} className={styles.modelDupRow}>
-              <div className={styles.modelDupMeta}>
-                <span className={styles.modelDupName}>{title.primary}</span>
+            <div key={existing.id} className={dialogStyles.modelDupRow}>
+              <div className={dialogStyles.modelDupMeta}>
+                <span className={dialogStyles.modelDupName}>{title.primary}</span>
                 <small className="muted">
                   {existing.model_type} · {bytesLabel(existing.size)} · {modelStatus[existing.state] || existing.state}
                 </small>
@@ -297,7 +298,7 @@ export function ModelAddDialog({
   return (
     <div className={styles.dialogBackdrop} role="presentation" onClick={() => { if (!busy) onClose(); }}>
       <section
-        className={`${styles.dialog} ${styles.modelAddDialog}`}
+        className={`${styles.dialog} ${dialogStyles.modelAddDialog}`}
         role="dialog"
         aria-modal="true"
         aria-label="添加模型"
@@ -348,7 +349,7 @@ export function ModelAddDialog({
 
         {tab === 'url' && (
           <div className={styles.stack}>
-            <div className={styles.modelAddPrimaryGrid}>
+            <div className={dialogStyles.modelAddPrimaryGrid}>
               <label className="field">
                 模型页面或 HTTPS 下载链接
                 <input
@@ -414,7 +415,7 @@ export function ModelAddDialog({
             </div>
 
             {choices.length > 0 && (
-              <div className={styles.modelChoiceList}>
+              <div className={dialogStyles.modelChoiceList}>
                 <div className={styles.storageRowHead}>
                   <strong className="small">解析结果（{choices.length} 个文件）</strong>
                   <span className="muted small">已自动比对现有模型库</span>
@@ -431,9 +432,9 @@ export function ModelAddDialog({
                   const sizeVal = Number(c.expected_size || c.reported_size || 0);
 
                   return (
-                    <div key={choiceKey} className={styles.modelChoiceCard} data-dup={dup.level}>
-                      <div className={styles.modelChoiceHead}>
-                        <div className={styles.modelChoiceMain}>
+                    <div key={choiceKey} className={dialogStyles.modelChoiceCard} data-dup={dup.level}>
+                      <div className={dialogStyles.modelChoiceHead}>
+                        <div className={dialogStyles.modelChoiceMain}>
                           <strong className={styles.depFileName}>{c.filename}</strong>
                           <div className={styles.depMetaRow}>
                             {c.version_name && <span className={styles.depTag}>{c.version_name}</span>}
@@ -460,7 +461,7 @@ export function ModelAddDialog({
 
                       {!alreadyAdded && <DuplicateAlert match={dup} onLocate={handleLocate} />}
 
-                      <div className={styles.modelChoiceFooter}>
+                      <div className={dialogStyles.modelChoiceFooter}>
                         {alreadyAdded ? (
                           <span className={styles.depDoneLine}>
                             <CheckCircle2 size={14} aria-hidden />
@@ -527,7 +528,7 @@ export function ModelAddDialog({
 
         {tab === 'upload' && (
           <div className={styles.stack}>
-            <div className={styles.modelAddPrimaryGrid}>
+            <div className={dialogStyles.modelAddPrimaryGrid}>
               <label className="field">
                 选择本地权重文件（直传 Drive）
                 <input
@@ -551,8 +552,8 @@ export function ModelAddDialog({
             </div>
 
             {selectedFile && (
-              <div className={styles.modelChoiceCard} data-dup={uploadDuplicate.level}>
-                <div className={styles.modelChoiceMain}>
+              <div className={dialogStyles.modelChoiceCard} data-dup={uploadDuplicate.level}>
+                <div className={dialogStyles.modelChoiceMain}>
                   <strong className={styles.depFileName}>{selectedFile.name}</strong>
                   <small className="muted">待上传大小：{bytesLabel(selectedFile.size)} · 目标分类：{type}</small>
                 </div>

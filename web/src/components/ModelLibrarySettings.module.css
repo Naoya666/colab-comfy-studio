@@ -1,0 +1,57 @@
+/* 模型库设置弹窗专用样式（共用 .dialogBackdrop / .dialog / .checkboxRow 保留在 gpu.module.css） */
+.modelSettingsDialog {
+  max-width: min(600px, calc(100vw - 32px));
+}
+.modelThresholdRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.modelThresholdRow input {
+  width: 120px;
+}
+.modelSettingsSection {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.modelSettingsSectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.modelSettingsSectionHead h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.94rem;
+  font-weight: 620;
+}
+.modelSourceList {
+  display: grid;
+  gap: 12px;
+}
+.modelSourceItem {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.modelSourceItem:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.modelSourceHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.86rem;
+  font-weight: 560;
+}
