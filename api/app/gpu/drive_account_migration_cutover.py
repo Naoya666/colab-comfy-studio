@@ -1190,6 +1190,16 @@ def preview_migration_cutover(
         key_prep = dict(job.key_prep_json or {})
         init_scope = dict(init_prev.scope_json or {})
 
+    from .drive_account_migration_colab import find_migration_relay_instances
+
+    unresolved_relays = find_migration_relay_instances(repo, owner_id, job_id=job_id, include_deleted=False)
+    if unresolved_relays:
+        raise APIError(
+            "RECONCILE_REQUIRED",
+            "存在尚未确认销毁的 Colab CPU 中转实例，为防止滞后请求并发写入已阻断切流，请待实例对账完成后再试",
+            409,
+        )
+
     # Validate item-level optional exclusions
     mandatory_excluded = [
         it.old_file_id for it in items if it.old_file_id in excl_fids and it.bucket != "native_outputs"
@@ -2268,6 +2278,16 @@ def execute_migration_cutover(
         owner_id,
         reason=f"drive_account_migration:{job_id}",
     )
+    from .drive_account_migration_colab import find_migration_relay_instances
+
+    if find_migration_relay_instances(repo, owner_id, job_id=job_id, include_deleted=False):
+        with contextlib.suppress(Exception):
+            native.release_workspace_write_lock(repo, owner_id, ws_lock_id)
+        raise APIError(
+            "RECONCILE_REQUIRED",
+            "存在尚未确认销毁的 Colab CPU 中转实例，禁止进入发布切流阶段",
+            409,
+        )
     owns_src = source_storage is None
     owns_dst = target_storage is None
     src_drive: DriveStorage | None = source_storage

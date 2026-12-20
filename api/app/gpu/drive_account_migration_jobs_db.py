@@ -224,6 +224,60 @@ def reclaim_stale_account_migration_jobs(
             job.version = int(job.version or 0) + 1
             job.updated_at = current
             recovered += 1
+
+        # Fence any live Colab CPU migration_relay leases/instances whose migration job is no longer running at its epoch (§3.3)
+        from .repository import GpuInstanceRow, GpuLeaseRow
+
+        now_ts = current.timestamp()
+        active_relays = list(
+            session.scalars(
+                select(GpuInstanceRow)
+                .where(GpuInstanceRow.state.not_in(("deleted",)))
+                .with_for_update()
+            ).all()
+        )
+        for inst_row in active_relays:
+            idata = dict(inst_row.data or {})
+            if idata.get("migration_relay") is not True:
+                continue
+            mig_jid = str(idata.get("migration_job_id") or "")
+            mig_epoch = int(idata.get("migration_lease_epoch") or -1)
+            mig_job = session.get(DriveAccountMigrationJobRow, mig_jid) if mig_jid else None
+            job_still_owns = bool(
+                mig_job is not None
+                and mig_job.state in {"preparing", "running"}
+                and mig_job.lease_token
+                and mig_job.lease_until is not None
+                and (mig_job.lease_until if mig_job.lease_until.tzinfo else mig_job.lease_until.replace(tzinfo=timezone.utc)) >= current
+                and int(mig_job.lease_epoch or 0) == mig_epoch
+            )
+            if job_still_owns:
+                continue
+            if inst_row.state != "releasing" or not idata.get("force_stop"):
+                idata["manual_stop_requested"] = True
+                idata["force_stop"] = True
+                idata["idle_deadline_at"] = None
+                idata["last_seen_at"] = now_ts
+                inst_row.data = idata
+                inst_row.state = "releasing"
+                inst_row.version = int(inst_row.version or 0) + 1
+                inst_row.updated_at = current
+                recovered += 1
+            lease_id = str(idata.get("lease_id") or "")
+            if lease_id:
+                lrow = session.get(GpuLeaseRow, lease_id, with_for_update=True)
+                if lrow is not None and lrow.state != "deleted":
+                    ldata = dict(lrow.data or {})
+                    if not ldata.get("force_stop"):
+                        ldata["force_stop"] = True
+                        ldata["idle_deadline_at"] = None
+                        ldata["deadline_epoch"] = now_ts
+                        ldata["last_seen"] = now_ts
+                        lrow.data = ldata
+                        if lrow.state not in {"cleanup_pending", "releasing"}:
+                            lrow.state = "cleanup_pending"
+                        lrow.version = int(lrow.version or 0) + 1
+                        lrow.updated_at = current
     return recovered
 
 

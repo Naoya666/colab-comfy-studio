@@ -241,11 +241,23 @@ def check_scope_idle(
     for inst in repo.list("instances", owner_id):
         if inst.get("runtime_deleted"):
             continue
+        if (
+            ignore_account_migration_job_id
+            and inst.get("migration_relay") is True
+            and str(inst.get("migration_job_id") or "") == str(ignore_account_migration_job_id)
+        ):
+            continue
         state = str(inst.get("state") or "").lower()
         if state in _ACTIVE_INSTANCE_STATES and _row_matches_scope_account(inst, scope):
             return False, "ACTIVE_SESSION_CONFLICT", "当前存在运行中或未释放的 ComfyUI 实例，请先排空并关闭会话"
 
     for lease in repo.list("leases", owner_id):
+        if (
+            ignore_account_migration_job_id
+            and lease.get("migration_relay") is True
+            and str(lease.get("migration_job_id") or "") == str(ignore_account_migration_job_id)
+        ):
+            continue
         state = str(lease.get("state") or "").lower()
         if state and state not in _TERMINAL_LEASE_STATES and _row_matches_scope_account(lease, scope):
             return False, "ACTIVE_SESSION_CONFLICT", "当前存在活跃或未清理的计算租约，请先关闭会话后再修改加密配置"

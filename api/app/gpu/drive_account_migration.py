@@ -6,6 +6,7 @@ Specification: ``docs/specs/GOOGLE_DRIVE_CROSS_ACCOUNT_MIGRATION.md``.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import secrets
 import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from sqlalchemy import func, select
@@ -72,7 +74,7 @@ from .train_repository import (
 # ---------------------------------------------------------------------------
 
 MIGRATION_STAGE_ENV = "DRIVE_ACCOUNT_MIGRATION_STAGE"
-DEFAULT_MIGRATION_STAGE = "phase2"
+DEFAULT_MIGRATION_STAGE = "phase3"
 STAGING_RESERVED_DIR = "_migration_staging"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
@@ -119,6 +121,8 @@ def current_migration_stage(override: str | None = None) -> str:
 
 def get_migration_capabilities(stage: str | None = None) -> dict[str, Any]:
     """Return active feature flags enforced simultaneously by HTTP routes and UI (§8)."""
+    from .drive_account_migration_colab import is_colab_cpu_feature_toggle_enabled
+
     resolved = current_migration_stage(stage)
     level = _STAGE_ORDER.get(resolved, 0)
     return {
@@ -128,7 +132,7 @@ def get_migration_capabilities(stage: str | None = None) -> dict[str, Any]:
         "copy_only_mode": level == 1,
         "cutover_enabled": level >= 2,
         "extended_assets_enabled": level >= 3,
-        "colab_cpu_enabled": level >= 4,
+        "colab_cpu_enabled": (level >= 4) and is_colab_cpu_feature_toggle_enabled(),
         "source_trash_enabled": level >= 5,
         "permanent_delete_enabled": level >= 5,
     }
@@ -373,10 +377,13 @@ def stop_migration_on_credential_revoke(
     store_or_repo,
     owner_id: str,
     account_id: str | None,
+    *,
+    purpose: str = "drive",
 ) -> bool:
-    """Immediately fence/pause an active migration when the user revokes OAuth credentials (§4.2).
+    """Immediately fence/pause an active migration when the user revokes OAuth credentials (§3.3, §4.2).
 
-    Never blocks credential revocation itself, and never drops uncommitted publish protection on B.
+    Never blocks credential revocation itself, immediately fences active Colab CPU relay leases,
+    and never drops uncommitted publish protection on B.
     """
     owner = str(owner_id or "").strip()
     acct = str(account_id or "").strip()
@@ -386,10 +393,11 @@ def stop_migration_on_credential_revoke(
     if not hasattr(store, "Session"):
         return False
     now = utcnow()
+    stopped_job_id: str | None = None
     with store.db_lock(), store.Session.begin() as session:
         store.begin_immediate(session)
         guard = session.get(DriveAccountMigrationGuardRow, owner)
-        if guard is None or acct not in {guard.source_account_id, guard.target_account_id}:
+        if guard is None:
             return False
         job = session.scalar(
             select(DriveAccountMigrationJobRow)
@@ -401,12 +409,24 @@ def stop_migration_on_credential_revoke(
         )
         if job is None or job.state in TERMINAL_JOB_STATES:
             return False
+
+        opts_j = dict(job.options_json or {})
+        eff_colab_acct = str(opts_j.get("effective_colab_account_id") or opts_j.get("colab_account_id") or "").strip()
+        if purpose == "colab":
+            if acct != eff_colab_acct or opts_j.get("transport") != "colab_cpu" or job.state not in {"queued", "preparing", "running"}:
+                return False
+        else:
+            if acct not in {guard.source_account_id, guard.target_account_id}:
+                return False
+
+        stopped_job_id = job.id
         # Fence any in-flight worker immediately
         job.lease_epoch = int(job.lease_epoch or 0) + 1
         job.lease_token = None
         job.lease_until = None
         prog = dict(job.progress_json or {})
         prog["revoked_account_id"] = acct
+        prog["revoked_purpose"] = purpose
         if job.state in {"queued", "preparing", "running"}:
             items = list(
                 session.scalars(
@@ -421,7 +441,8 @@ def stop_migration_on_credential_revoke(
             job.state = "paused"
             prog["stage"] = "paused"
             prog["pause_reason"] = "CREDENTIAL_REVOKED"
-            prog["pause_message"] = f"账号 {acct} 的 Google Drive 授权已被撤销，迁移已立即暂停"
+            auth_label = "Colab 算力" if purpose == "colab" else "Google Drive"
+            prog["pause_message"] = f"账号 {acct} 的 {auth_label} 授权已被撤销，迁移已立即暂停"
             if guard.guard_phase == "active":
                 guard.guard_phase = "paused"
                 guard.version = int(guard.version or 0) + 1
@@ -439,7 +460,13 @@ def stop_migration_on_credential_revoke(
         job.progress_json = prog
         job.version = int(job.version or 0) + 1
         job.updated_at = now
-        return True
+
+    if stopped_job_id:
+        from .drive_account_migration_colab import mark_migration_relay_instances_stopping
+
+        with contextlib.suppress(Exception):
+            mark_migration_relay_instances_stopping(Repository(store), owner, job_id=stopped_job_id)
+    return True
 
 
 def acquire_migration_guard_in_tx(
@@ -970,9 +997,22 @@ def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, 
     confirm_target_config_impact = bool(opts.get("confirm_target_config_impact", False))
     require_cutover = bool(opts.get("require_cutover", False))
 
+    raw_colab_acct = opts.get("colab_account_id")
+    if raw_colab_acct is None or raw_colab_acct == "":
+        colab_account_id = None
+    elif isinstance(raw_colab_acct, str) and raw_colab_acct.strip():
+        colab_account_id = raw_colab_acct.strip()
+    else:
+        raise APIError("VALIDATION_ERROR", "colab_account_id 必须为字符串或 null", 422)
+
+    raw_threshold = opts.get("small_file_local_threshold_mb", 4)
+    if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, int) or raw_threshold < 0:
+        raise APIError("VALIDATION_ERROR", "small_file_local_threshold_mb 必须为非负整数", 422)
+
     return {
         "encryption_mode": encryption_mode,
         "transport": transport,
+        "colab_account_id": colab_account_id if transport == "colab_cpu" else None,
         "source_disposition": source_disposition,
         "rebind_source_account_delegation": rebind_source,
         "rebind_account_ids": explicit_rebind_ids,
@@ -982,7 +1022,7 @@ def _normalize_preview_options(raw_options: dict[str, Any] | None) -> dict[str, 
         "require_cutover": require_cutover,
         "exclude_unreadable_optional": exclude_unreadable_opt,
         "excluded_file_ids": excluded_file_ids,
-        "small_file_local_threshold_mb": max(0, int(opts.get("small_file_local_threshold_mb", 4))),
+        "small_file_local_threshold_mb": raw_threshold,
         "include_scope": {
             "native_workspace": True,  # Mandatory (§2.2)
             "native_plugins": bool(raw_scope.get("native_plugins", True)),
@@ -1297,13 +1337,25 @@ def get_migration_eligibility(
     *,
     subdir: str | None = None,
     stage: str | None = None,
+    allow_custom_colab_provider: bool = False,
 ) -> dict[str, Any]:
-    """Return physical Drive accounts, delegation topology, encryption status, and phase capabilities (§7.2)."""
+    """Return physical Drive accounts, delegation topology, encryption status, phase capabilities, and Colab CPU readiness (§7.2)."""
+    from .drive_account_migration_colab import evaluate_colab_cpu_accounts
+
     resolved_subdir = native_drive_subdir(subdir)
+    caps = get_migration_capabilities(stage)
     svc = AccountService(repo, owner_id)
     store = _store_of(repo)
     accounts = svc.list()
     credentials = repo.list("credentials", owner_id)
+
+    cpu_eval = evaluate_colab_cpu_accounts(
+        repo,
+        owner_id,
+        colab_cpu_capability_enabled=bool(caps.get("colab_cpu_enabled")),
+        allow_custom_provider=allow_custom_colab_provider,
+    )
+    cpu_by_id = {str(e["account_id"]): e for e in cpu_eval["accounts"]}
 
     lib = ModelLibrary(repo, owner_id)
     try:
@@ -1364,13 +1416,19 @@ def get_migration_eligibility(
                 "can_be_target": own_usable and not bool(delegated_to),
                 "colab_connected": bool(acct.get("colab_connected")),
                 "allow_allocation": bool(acct.get("allow_allocation")),
+                "colab_cpu_qualified": bool((cpu_by_id.get(aid) or {}).get("qualified")),
+                "confidential_channel_supported": bool((cpu_by_id.get(aid) or {}).get("confidential_channel_supported")),
+                "allows_cpu_spec": bool((cpu_by_id.get(aid) or {}).get("allows_cpu_spec")),
+                "cu_guard_eligible": bool((cpu_by_id.get(aid) or {}).get("cu_guard_eligible")),
+                "colab_ineligible_reasons": list((cpu_by_id.get(aid) or {}).get("ineligible_reasons") or []),
             }
         )
 
     guard = get_active_migration_guard(store, owner_id)
     return {
         "subdir": resolved_subdir,
-        "capabilities": get_migration_capabilities(stage),
+        "capabilities": caps,
+        "colab_cpu": cpu_eval,
         "default_storage_account_id": default_storage_account_id,
         "resolved_default_storage_account_id": resolved_default_storage,
         "active_guard": guard,
@@ -1419,6 +1477,9 @@ def preview_account_migration(
     stage: str | None = None,
     now: datetime | None = None,
     verify_external_source_fn: Callable[..., tuple[bool, str | None]] | None = None,
+    allow_custom_colab_provider: bool = False,
+    disk_usage_fn: Callable[[Path], Any] | None = None,
+    colab_disk_budget_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only preview across physical accounts A and B with immutable DB snapshot persistence (§6.1).
 
@@ -2353,12 +2414,19 @@ def preview_account_migration(
                 plaintext_landing_bytes += tgt_sz
                 plaintext_landing_by_bucket[b_key] = plaintext_landing_by_bucket.get(b_key, 0) + tgt_sz
 
+            from .drive_account_migration_colab import resolve_item_effective_transport
+
             item["target_path"] = target_path
             item["target_size"] = tgt_sz
             item["target_key_id"] = target_kid
             pre_origin = str(item.get("target_origin") or "created")
             item["target_origin"] = pre_origin
-            item["effective_transport"] = opts["transport"]
+            item["effective_transport"] = resolve_item_effective_transport(
+                transport=opts["transport"],
+                small_file_local_threshold_mb=opts["small_file_local_threshold_mb"],
+                source_size=item.get("source_size"),
+                target_origin=pre_origin,
+            )
             item.setdefault("meta_json", {})["crypto_op"] = crypto_op
             if pre_origin != "reused":
                 estimated_target_bytes += tgt_sz
@@ -2424,6 +2492,7 @@ def preview_account_migration(
                     and int(existing_b.get("source_size") or 0) == int(item.get("source_size") or 0)
                 ):
                     item["target_origin"] = "reused"
+                    item["effective_transport"] = "none"
                     item["new_file_id"] = existing_b["old_file_id"]
                     item["target_digest"] = b_sha or None
                     estimated_target_bytes = max(0, estimated_target_bytes - int(item.get("target_size") or 0))
@@ -2540,14 +2609,74 @@ def preview_account_migration(
                 }
             )
 
-        # VPS staging disk check (source ciphertext + plaintext + target ciphertext + safety margin, §6.1)
-        staging_peak_bytes = max_single_target_bytes * 3 + (64 * 1024 * 1024)
+        # Per-backend staging peak, Colab CPU qualification & traffic breakdown (§2.3, §3.3, §6.1, T10, T11)
+        from .drive_account_migration_colab import (
+            DEFAULT_COLAB_VM_SCRATCH_BUDGET_BYTES,
+            build_colab_trust_boundary_disclosure,
+            compute_item_peak_staging_bytes,
+            evaluate_colab_cpu_accounts,
+        )
+        from .drive_account_migration_worker import DISK_RESERVE_BYTES as COLAB_VM_DISK_RESERVE_BYTES
+
+        max_vps_item_peak = 0
+        max_colab_item_peak = 0
+        has_local_created = False
+        has_colab_created = False
+        has_seal_on_colab = False
+        has_reencrypt_on_colab = False
+        est_vps_dl = 0
+        est_vps_ul = 0
+        est_colab_dl = 0
+        est_colab_ul = 0
+        est_readback = 0
+        local_files_count = 0
+        colab_files_count = 0
+        reused_files_count = 0
+
+        for it in items_to_persist:
+            origin_i = str(it.get("target_origin") or "created")
+            if origin_i in {"reused", "metadata_only"}:
+                it["effective_transport"] = "none"
+                reused_files_count += 1
+                continue
+            eff_t = str(it.get("effective_transport") or "local")
+            src_sz_i = max(0, int(it.get("source_size") or 0))
+            tgt_sz_i = max(0, int(it.get("target_size") or src_sz_i))
+            c_op_i = str((it.get("meta_json") or {}).get("crypto_op") or "plain_copy")
+            item_peak = compute_item_peak_staging_bytes(
+                crypto_op=c_op_i,
+                source_size=src_sz_i,
+                target_size=tgt_sz_i,
+                plain_size=it.get("plain_size"),
+            )
+            if eff_t == "colab_cpu":
+                has_colab_created = True
+                colab_files_count += 1
+                max_colab_item_peak = max(max_colab_item_peak, item_peak)
+                est_colab_dl += src_sz_i
+                est_colab_ul += tgt_sz_i
+                est_readback += tgt_sz_i
+                if c_op_i in {"seal_plaintext", "reencrypt_ciphertext"}:
+                    est_readback += src_sz_i
+                if c_op_i == "seal_plaintext":
+                    has_seal_on_colab = True
+                elif c_op_i == "reencrypt_ciphertext":
+                    has_reencrypt_on_colab = True
+            else:
+                has_local_created = True
+                local_files_count += 1
+                max_vps_item_peak = max(max_vps_item_peak, item_peak)
+                est_vps_dl += src_sz_i
+                est_vps_ul += tgt_sz_i
+
+        staging_peak_bytes = (max_vps_item_peak + (64 * 1024 * 1024)) if has_local_created else 0
         staging_dir = app_settings.data_dir / "migration-staging"
         try:
             probe_path = staging_dir if staging_dir.exists() else app_settings.data_dir
             probe_path.mkdir(parents=True, exist_ok=True)
-            disk_free = shutil.disk_usage(probe_path).free
-            if staging_peak_bytes > disk_free:
+            usage_fn = disk_usage_fn or shutil.disk_usage
+            disk_free = int(usage_fn(probe_path).free)
+            if has_local_created and staging_peak_bytes > disk_free:
                 blockers.append(
                     {
                         "code": "INSUFFICIENT_STAGING_DISK",
@@ -2558,6 +2687,51 @@ def preview_account_migration(
                 )
         except OSError:
             disk_free = None
+
+        colab_staging_peak_bytes = (
+            max_colab_item_peak + COLAB_VM_DISK_RESERVE_BYTES if has_colab_created else 0
+        )
+        vm_budget = int(colab_disk_budget_bytes or DEFAULT_COLAB_VM_SCRATCH_BUDGET_BYTES)
+        if has_colab_created and colab_staging_peak_bytes > vm_budget:
+            blockers.append(
+                {
+                    "code": "INSUFFICIENT_COLAB_DISK",
+                    "message": f"云端中转临时盘预计峰值（{colab_staging_peak_bytes} B）超出 Colab CPU 安全容量上限（{vm_budget} B）",
+                    "colab_staging_peak_bytes": colab_staging_peak_bytes,
+                    "colab_disk_budget_bytes": vm_budget,
+                }
+            )
+
+        colab_trust_boundary: dict[str, Any] | None = None
+        if opts["transport"] == "colab_cpu":
+            if caps.get("colab_cpu_enabled"):
+                cpu_eval = evaluate_colab_cpu_accounts(
+                    repo,
+                    owner_id,
+                    source_account_id=src_id,
+                    target_account_id=dst_id,
+                    requested_colab_account_id=opts.get("colab_account_id"),
+                    colab_cpu_capability_enabled=True,
+                    allow_custom_provider=allow_custom_colab_provider,
+                    clock=lambda: current.timestamp(),
+                )
+                warnings.extend(cpu_eval["selection_warnings"])
+                if cpu_eval["selection_blocker"] is not None:
+                    blockers.append(cpu_eval["selection_blocker"])
+                else:
+                    opts["effective_colab_account_id"] = cpu_eval["selected_account_id"]
+                colab_trust_boundary = build_colab_trust_boundary_disclosure(
+                    repo,
+                    owner_id,
+                    source_account_id=src_id,
+                    effective_colab_account_id=cpu_eval["selected_account_id"],
+                    effective_colab_account_alias=cpu_eval["selected_account_alias"],
+                    encryption_mode=enc_mode,
+                    colab_item_count=colab_files_count,
+                    has_seal_plaintext_on_colab=has_seal_on_colab,
+                    has_reencrypt_on_colab=has_reencrypt_on_colab,
+                    now_epoch=current.timestamp(),
+                )
 
         topology_snapshot = {
             "source_account_id": src_id,
@@ -2600,6 +2774,7 @@ def preview_account_migration(
             "datasets_report": datasets_report,
             "uncovered_dependencies": uncovered_deps,
             "cutover_eligible": cutover_eligible,
+            "colab_trust_boundary": colab_trust_boundary,
             "topology": topology_snapshot,
             "unscanned_scopes": unscanned_scopes,
         }
@@ -2613,15 +2788,26 @@ def preview_account_migration(
 
         estimates = {
             "total_files": len(items_to_persist),
+            "local_files_count": local_files_count,
+            "colab_cpu_files_count": colab_files_count,
+            "reused_files_count": reused_files_count,
             "total_source_bytes": total_source_bytes,
             "estimated_target_bytes": estimated_target_bytes,
             "required_target_bytes_with_headroom": required_target_bytes,
             "plaintext_landing_bytes": plaintext_landing_bytes,
             "plaintext_landing_by_bucket": plaintext_landing_by_bucket,
             "staging_peak_bytes": staging_peak_bytes,
+            "vps_staging_peak_bytes": staging_peak_bytes,
+            "colab_staging_peak_bytes": colab_staging_peak_bytes,
             "vps_disk_free_bytes": disk_free,
             "estimated_download_bytes": total_source_bytes,
             "estimated_upload_bytes": estimated_target_bytes,
+            "estimated_vps_download_bytes": est_vps_dl,
+            "estimated_vps_upload_bytes": est_vps_ul,
+            "estimated_colab_download_bytes": est_colab_dl,
+            "estimated_colab_upload_bytes": est_colab_ul,
+            "estimated_readback_bytes": est_readback,
+            "estimated_retry_allowance_bytes": int((total_source_bytes + estimated_target_bytes) * 0.05),
             "bucket_counts": bucket_counts,
             "bucket_bytes": bucket_bytes,
         }
@@ -2637,6 +2823,7 @@ def preview_account_migration(
                 "warnings": warnings,
                 "scope": scope_snapshot,
                 "options": opts,
+                "trust_boundary": colab_trust_boundary,
                 "estimates": estimates,
                 "capabilities": caps,
             }
@@ -2773,6 +2960,7 @@ def preview_account_migration(
             "warnings": warnings,
             "scope": scope_snapshot,
             "options": opts,
+            "trust_boundary": colab_trust_boundary,
             "estimates": estimates,
             "capabilities": caps,
         }
@@ -2903,7 +3091,17 @@ def consume_preview_and_create_job(
                 )
 
             expected_dst_kid = scope_doc.get("target_active_key_id")
-            opts_doc = prow.options_json if isinstance(prow.options_json, dict) else {}
+            opts_doc = dict(prow.options_json) if isinstance(prow.options_json, dict) else {}
+            if opts_doc.get("transport") == "colab_cpu":
+                require_migration_capability("colab_cpu_enabled")
+                if payload_dict.get("confirm_colab_trust_boundary") is not True:
+                    raise APIError(
+                        "COLAB_TRUST_BOUNDARY_CONFIRMATION_REQUIRED",
+                        "使用 Colab CPU 云端中转必须明确确认信任边界与令牌/密钥下发告知（confirm_colab_trust_boundary=true）",
+                        422,
+                    )
+                opts_doc["colab_trust_accepted"] = True
+                opts_doc["colab_trust_accepted_at"] = utc_isoformat(current)
             enc_mode = str(opts_doc.get("encryption_mode") or "preserve")
             if expected_dst_kid or enc_mode in {"encrypt_plaintext_only", "reencrypt_all"}:
                 vstore = vault or DriveVaultStore()
@@ -3876,8 +4074,12 @@ def _compute_available_actions(row: DriveAccountMigrationJobRow) -> list[str]:
         return actions
     if st in {"queued", "preparing", "running"}:
         actions.extend(["pause", "cancel"])
+        if st == "queued" and _STAGE_ORDER.get(caps["stage"], 0) >= 4:
+            actions.append("transport-preview")
     elif st == "paused":
         actions.extend(["resume", "retry-failed", "cancel"])
+        if _STAGE_ORDER.get(caps["stage"], 0) >= 4:
+            actions.append("transport-preview")
     elif st == "awaiting_cutover":
         actions.append("cancel")
         if row.phase_mode != "copy_only" and caps.get("cutover_enabled"):
@@ -4072,6 +4274,7 @@ from .drive_account_migration_copy import (  # noqa: E402, F401
     pause_migration_job,
     prepare_job_keys,
     preview_migration_cleanup,
+    preview_migration_transport,
     resume_migration_job,
     retry_failed_migration_items,
     run_account_migration_job,

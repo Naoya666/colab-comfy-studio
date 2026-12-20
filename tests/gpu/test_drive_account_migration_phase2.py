@@ -120,12 +120,17 @@ def _make_plugin_tar_gz(plugin_name: str, code_body: str = "NODE_CLASS_MAPPINGS 
     return raw, hashlib.sha256(raw).hexdigest()
 
 
-def _setup_env(tmp_path: Path, monkeypatch, *, subdir: str = SUBDIR) -> tuple[Store, Repository, DriveVaultStore]:
+def _setup_env(
+    tmp_path: Path, monkeypatch, *, subdir: str = SUBDIR, set_stage_env: bool = False
+) -> tuple[Store, Repository, DriveVaultStore]:
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(app_settings, "data_dir", data_dir)
     monkeypatch.setattr(app_settings, "drive_vault_dir", None)
-    monkeypatch.delenv("DRIVE_ACCOUNT_MIGRATION_STAGE", raising=False)
+    if set_stage_env:
+        monkeypatch.setenv("DRIVE_ACCOUNT_MIGRATION_STAGE", "phase2")
+    else:
+        monkeypatch.delenv("DRIVE_ACCOUNT_MIGRATION_STAGE", raising=False)
     monkeypatch.setenv("NATIVE_DRIVE_SUBDIR", subdir)
     drive_usage.invalidate_drive_usage_cache()
     native_outputs.invalidate_native_outputs_cache()
@@ -298,7 +303,7 @@ def _seed_default_storage(repo: Repository, account_id: str, *, owner_id: str = 
 
 
 def test_phase2_default_stage_and_canary_write_boundary(tmp_path: Path, monkeypatch):
-    store, repo, vault = _setup_env(tmp_path, monkeypatch, subdir="native-comfy-canary")
+    store, repo, vault = _setup_env(tmp_path, monkeypatch, subdir="native-comfy-canary", set_stage_env=True)
     try:
         caps = dam.get_migration_capabilities()
         assert caps["stage"] == "phase2"
@@ -1290,7 +1295,7 @@ def test_phase2_datasets_whole_group_atomicity_single_image_failure_drift_and_re
 
 
 def test_phase2_end_to_end_http_t08_t09_mixed_assets_and_third_account_c(tmp_path: Path, monkeypatch):
-    store, repo, vault = _setup_env(tmp_path, monkeypatch)
+    store, repo, vault = _setup_env(tmp_path, monkeypatch, set_stage_env=True)
     monkeypatch.setattr(app_settings, "studio_password", "secret-pass-p2")
     monkeypatch.setattr(app_settings, "session_secret", "test-session-secret-mig-p2")
     monkeypatch.setattr(app_settings, "studio_api_token", "static-tok-p2")

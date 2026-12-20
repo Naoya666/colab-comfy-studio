@@ -91,6 +91,7 @@ def job_pool(job: Mapping | None) -> str:
         snapshot.get("model_transfer") is True
         or job.get("job_kind") == "model_transfer"
         or job.get("model_id") == "system-model-transfer"
+        or job.get("migration_relay") is True
     ):
         return POOL_CPU_TRANSFER
     if (
@@ -310,6 +311,7 @@ class InstanceService:
         "venv_isolated", "vm_allocated_at", "domain_generation", "transfer_state", "transfer_history",
         "native_bootstrap_failed", "native_bootstrap_error", "ephemeral_standby", "quarantine_reason",
         "model_transfer", "current_model_task_id", "current_model_filename",
+        "migration_relay", "migration_job_id", "migration_lease_epoch",
         "auth_lost_at", "remote_delete_unconfirmed", "auth_loss_acknowledged_at",
         "active_mode", "training_active", "actual_spec", "soft_deadline_epoch",
         "fizgig_session_id", "train_run_id", "suspended_fizgig_session_id",

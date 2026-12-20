@@ -476,6 +476,12 @@ class SchedulerWatchdogMixin:
                 recovered += self._advance(claimed).get("state") != claimed.get("state")
             finally:
                 self._release_claim(job["id"], token, job["owner_id"])
+        try:
+            from .drive_account_migration_jobs_db import reclaim_stale_account_migration_jobs
+
+            recovered += reclaim_stale_account_migration_jobs(self.db_store, now_epoch=self.clock())
+        except Exception:  # noqa: BLE001 - isolate account migration reclaim from GPU watchdog
+            pass
         all_leases = self._leases_for(active_only=True)
         owner_job_ids = [lease.get("owner_job_id") for lease in all_leases if lease.get("owner_job_id")]
         if owner_job_ids:

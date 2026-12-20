@@ -2342,6 +2342,192 @@ class MCPGPUExecutor:
         result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
         return bool(isinstance(result, dict) and result.get("cleaned"))
 
+    def supports_confidential_stdin(self, handle: dict) -> bool:
+        from .native_external_adoption import is_external_adopted
+
+        if is_external_adopted(handle):
+            return False
+        tunnel_lease = self._tunnel_lease(handle)
+        if tunnel_lease is None or is_external_adopted(tunnel_lease):
+            return False
+        return True
+
+    def start_account_migration_relay(
+        self,
+        handle: dict,
+        job: dict,
+        execution_id: str,
+        payload: dict,
+        *,
+        secret_bundle: Any,
+        check_allowed: Callable[[], None] | None = None,
+    ) -> dict:
+        from .colab import StdinSecretDelivery, build_stdin_secret_challenge
+        from .drive_account_migration_colab import build_account_migration_relay_bootstrap_code
+        from .native_external_adoption import is_external_adopted
+
+        execution_id = _uuid4(execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        tunnel_lease = self._tunnel_lease(handle)
+        if tunnel_lease is None:
+            raise MCPError("跨账号搬家云端中转需要受控 Jupyter WSS stdin 保密通道，拒绝 execute_code 后端")
+        if is_external_adopted(handle) or is_external_adopted(tunnel_lease):
+            raise MCPError("跨账号搬家云端中转严禁使用 external_adopted 外部接管实例")
+        if str(tunnel_lease.get("id") or "") != str(secret_bundle.lease_id or ""):
+            raise MCPError("保密载荷租约与远端隧道租约不匹配")
+
+        wire_json = secret_bundle.to_wire_json()
+        prompt = build_stdin_secret_challenge(
+            lease_id=secret_bundle.lease_id,
+            execution_id=execution_id,
+        )
+        stdin_delivery = StdinSecretDelivery(
+            lease_id=secret_bundle.lease_id,
+            execution_id=execution_id,
+            expected_prompt=prompt,
+            secret_payload=wire_json,
+            secret_needles=secret_bundle.secret_needles(),
+        )
+        session = self._session(handle, job["id"])
+        code = build_account_migration_relay_bootstrap_code(
+            execution_id,
+            payload,
+            secret_delivery_prompt=prompt,
+        )
+        try:
+            result = self._exec_code_on_handle(
+                handle,
+                session,
+                execution_id,
+                code,
+                check_allowed=check_allowed,
+                stdin_delivery=stdin_delivery,
+            )
+        finally:
+            stdin_delivery.clear()
+            del wire_json
+
+        stdin_delivery.verify_completed(result if isinstance(result, dict) else None)
+        if not isinstance(result, dict) or not (result.get("started") or result.get("existing")):
+            err_msg = (result or {}).get("error_message") if isinstance(result, dict) else None
+            raise MCPError(str(err_msg or "Colab CPU 迁移中转启动失败"))
+        return {
+            "execution_id": execution_id,
+            "session": session,
+            "idempotent": bool(result.get("existing")),
+            "remote": result,
+        }
+
+    def reauth_account_migration_relay(
+        self,
+        handle: dict,
+        job: dict,
+        target_execution_id: str,
+        *,
+        lease_id: str,
+        source_access_token: str,
+        check_allowed: Callable[[], None] | None = None,
+    ) -> dict:
+        from .colab import StdinSecretDelivery, build_stdin_secret_challenge
+        from .drive_account_migration_colab import build_account_migration_relay_token_refresh_code
+        from .drive_account_migration_worker import MIGRATION_RELAY_TOKEN_REFRESH_FORMAT
+        from .native_external_adoption import is_external_adopted
+
+        target_execution_id = _uuid4(target_execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        if not source_access_token or not isinstance(source_access_token, str):
+            raise MCPError("补发源盘访问令牌不能为空")
+        tunnel_lease = self._tunnel_lease(handle)
+        if tunnel_lease is None or is_external_adopted(handle) or is_external_adopted(tunnel_lease):
+            raise MCPError("当前实例不具备受控保密通道资格，拒绝补发令牌")
+        if str(tunnel_lease.get("id") or "") != str(lease_id or ""):
+            raise MCPError("实例租约不匹配，拒绝补发访问令牌")
+        if tunnel_lease.get("state") != "active" or tunnel_lease.get("force_stop"):
+            raise MCPError("实例租约已停止或失效，拒绝补发访问令牌")
+
+        refresh_exec_id = str(uuid.uuid4())
+        prompt = build_stdin_secret_challenge(lease_id=lease_id, execution_id=refresh_exec_id)
+        wire_json = json.dumps(
+            {
+                "format": MIGRATION_RELAY_TOKEN_REFRESH_FORMAT,
+                "lease_id": lease_id,
+                "execution_id": target_execution_id,
+                "source_access_token": source_access_token,
+            },
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        stdin_delivery = StdinSecretDelivery(
+            lease_id=lease_id,
+            execution_id=refresh_exec_id,
+            expected_prompt=prompt,
+            secret_payload=wire_json,
+            secret_needles=(source_access_token,),
+        )
+        session = self._session(handle, job["id"])
+        code = build_account_migration_relay_token_refresh_code(
+            target_execution_id,
+            refresh_execution_id=refresh_exec_id,
+            secret_delivery_prompt=prompt,
+        )
+        try:
+            result = self._exec_code_on_handle(
+                handle,
+                session,
+                refresh_exec_id,
+                code,
+                check_allowed=check_allowed,
+                stdin_delivery=stdin_delivery,
+            )
+        finally:
+            stdin_delivery.clear()
+            del wire_json
+
+        stdin_delivery.verify_completed()
+        if not isinstance(result, dict) or result.get("delivered") is not True:
+            raise MCPError("受控内存管道补发访问令牌未完成")
+        return result
+
+    def poll_account_migration_relay(self, handle: dict, job: dict, execution_id: str) -> dict:
+        from .drive_account_migration_colab import build_account_migration_relay_poll_code
+
+        execution_id = _uuid4(execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        session = self._session(handle, job["id"])
+        code = build_account_migration_relay_poll_code(execution_id)
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        if not isinstance(result, dict):
+            raise MCPError("Colab 迁移中转状态响应无效")
+        if result.get("execution_id") not in {None, execution_id}:
+            raise MCPError("Colab 迁移中转执行标识不匹配")
+        return result
+
+    def cancel_account_migration_relay(self, handle: dict, job: dict, execution_id: str) -> bool:
+        from .drive_account_migration_colab import build_account_migration_relay_cancel_code
+
+        execution_id = _uuid4(execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        session = self._session(handle, job["id"])
+        code = build_account_migration_relay_cancel_code(execution_id)
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        return bool(isinstance(result, dict) and result.get("cancelled"))
+
+    def cleanup_account_migration_relay(self, handle: dict, job: dict, execution_id: str) -> bool:
+        from .drive_account_migration_colab import build_account_migration_relay_cleanup_code
+
+        execution_id = _uuid4(execution_id)
+        if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+            raise MCPError("job无效")
+        session = self._session(handle, job["id"])
+        code = build_account_migration_relay_cleanup_code(execution_id)
+        result = self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        return bool(isinstance(result, dict) and result.get("cleaned"))
+
     def close(self) -> None:
         if self._owns_client:
             self.client.close()

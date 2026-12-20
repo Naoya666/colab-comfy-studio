@@ -12,6 +12,9 @@ Phase rollout gates:
 - Phase 2: extended assets — Native plugins manifests & referenced object archives, 3-tier model library
   migration (``copy_files`` / ``convert_to_remote_only`` / ``skip`` with shared-weight deduplication),
   whole-dataset migration, and cross-account physical-drive retained reads.
+- Phase 3: optional Colab CPU relay — exclusive CPU runtime, Jupyter WSS ``stdin`` + anonymous pipe
+  confidential secret channel, bidirectional ``transport-preview`` + ``resume`` channel switching,
+  preemption/allocation-failure handling, and resumable upload reconciliation.
 """
 
 from __future__ import annotations
@@ -233,6 +236,30 @@ async def account_migration_resume_job(
     dam.require_migration_capability("copy_enabled")
     payload = _require_json_object({} if body is None else body)
     expected_version = _optional_expected_version(payload)
+    raw_tprev = payload.get("transport_preview_id", payload.get("preview_id"))
+    if raw_tprev is not None and not isinstance(raw_tprev, str):
+        raise APIError("VALIDATION_ERROR", "transport_preview_id 必须为字符串", 422)
+    transport_preview_id = raw_tprev.strip() if isinstance(raw_tprev, str) and raw_tprev.strip() else None
+
+    confirm_trust = payload.get("confirm_colab_trust_boundary", False)
+    if not isinstance(confirm_trust, bool):
+        raise APIError("VALIDATION_ERROR", "confirm_colab_trust_boundary 必须为布尔值", 422)
+
+    if transport_preview_id is not None:
+        from sqlalchemy import select
+
+        from .db import DriveAccountMigrationPreviewRow
+
+        with st.db_lock(), st.Session() as session:
+            tprow = session.scalar(
+                select(DriveAccountMigrationPreviewRow).where(
+                    DriveAccountMigrationPreviewRow.id == transport_preview_id,
+                    DriveAccountMigrationPreviewRow.owner_id == user["id"],
+                )
+            )
+            if tprow is not None and isinstance(tprow.options_json, dict) and tprow.options_json.get("transport") == "colab_cpu":
+                require_recent_reauth(request, user)
+
     repo = Repository(st)
     data = await asyncio.to_thread(
         dam.resume_migration_job,
@@ -241,6 +268,8 @@ async def account_migration_resume_job(
         job_id,
         idempotency_key=idempotency_key or "",
         expected_version=expected_version,
+        transport_preview_id=transport_preview_id,
+        confirm_colab_trust_boundary=confirm_trust,
     )
     return _no_store(data, request)
 
@@ -274,11 +303,41 @@ async def account_migration_retry_failed(
 async def account_migration_transport_preview(
     job_id: str,
     request: Request,
+    body: dict | None = Body(default=None),
     user=Depends(current_user),
+    st=Depends(get_store),
 ):
     admin(user)
-    dam.require_migration_capability("colab_cpu_enabled")
-    raise APIError("MIGRATION_PHASE_DISABLED", "当前阶段尚未开放通道变更预演接口", 403)
+    resolved_stage = dam.current_migration_stage()
+    if dam._STAGE_ORDER.get(resolved_stage, 0) < 4:
+        raise APIError(
+            "MIGRATION_PHASE_DISABLED",
+            f"当前迁移阶段（{resolved_stage}）尚未开放通道变更预演接口",
+            403,
+        )
+    payload = _require_json_object({} if body is None else body)
+    transport = payload.get("transport")
+    if not isinstance(transport, str) or not transport.strip():
+        raise APIError("VALIDATION_ERROR", "transport 必须为非空字符串", 422)
+    colab_account_id = payload.get("colab_account_id")
+    if colab_account_id is not None and not isinstance(colab_account_id, str):
+        raise APIError("VALIDATION_ERROR", "colab_account_id 必须为字符串或 null", 422)
+    threshold_mb = payload.get("small_file_local_threshold_mb")
+    if threshold_mb is not None and (isinstance(threshold_mb, bool) or not isinstance(threshold_mb, int) or threshold_mb < 0):
+        raise APIError("VALIDATION_ERROR", "small_file_local_threshold_mb 必须为非负整数", 422)
+
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.preview_migration_transport,
+        repo,
+        user["id"],
+        job_id,
+        transport=transport.strip(),
+        colab_account_id=colab_account_id,
+        small_file_local_threshold_mb=threshold_mb,
+        raw_payload=payload,
+    )
+    return _no_store(data, request)
 
 
 @router.post("/jobs/{job_id}/cutover-preview")
