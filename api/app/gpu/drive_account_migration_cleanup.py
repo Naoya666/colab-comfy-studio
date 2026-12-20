@@ -376,7 +376,7 @@ def verify_target_copy_safe_for_source_cleanup(
 ) -> tuple[bool, str | None]:
     """Verify Target B's physical copy, permissions, Vault key, and DB mapping remain completely intact (§6.4.2, §6.4.4, T12)."""
     from .drive_account_migration import _has_external_sharing, _parse_int_or_none
-    from .drive_account_migration_copy import _drive_content_revision_drifted
+    from .drive_encryption_migration import _drive_content_revision_drifted
 
     dst_acct = str(job.target_account_id)
     subdir = str(job.subdir or native_drive_subdir())
@@ -682,7 +682,7 @@ def preview_source_trash_cleanup(
         sweep_expired_migration_previews,
         verify_physical_identity_unchanged,
     )
-    from .drive_account_migration_copy import _drive_content_revision_drifted
+    from .drive_encryption_migration import _drive_content_revision_drifted
 
     require_migration_capability("source_trash_enabled")
     store = repo.store
@@ -1127,12 +1127,12 @@ def execute_source_trash_cleanup(
         verify_physical_identity_unchanged,
     )
     from .drive_account_migration_copy import (
-        _AccountMigrationLeaseContext,
         _assert_expected_version,
         _check_existing_command_in_tx,
-        _drive_content_revision_drifted,
         _require_idempotency_key,
     )
+    from .drive_account_migration_upload import _AccountMigrationLeaseContext
+    from .drive_encryption_migration import _drive_content_revision_drifted
 
     require_migration_capability("source_trash_enabled")
     if confirmed is not True:

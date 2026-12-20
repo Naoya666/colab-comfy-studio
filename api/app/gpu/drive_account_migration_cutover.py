@@ -68,20 +68,22 @@ from .drive_account_migration import (
     verify_physical_identity_unchanged,
 )
 from .drive_account_migration_copy import (
-    _AccountMigrationLeaseContext,
     _assert_expected_version,
     _check_existing_command_in_tx,
-    _create_verified_target_folder,
-    _fetch_file_meta,
-    _generate_single_file_id,
     _require_idempotency_key,
-    _stream_readback_hash,
-    _verify_source_item_unchanged,
 )
 from .drive_account_migration_jobs_db import compute_account_migration_item_counts
 from .drive_account_migration_staging import (
     _PauseAccountJobSignal,
     _RuntimeMetrics,
+)
+from .drive_account_migration_upload import (
+    _AccountMigrationLeaseContext,
+    _create_verified_target_folder,
+    _fetch_file_meta,
+    _generate_single_file_id,
+    _stream_readback_hash,
+    _verify_source_item_unchanged,
 )
 from .drive_encrypted_reader import DriveEncryptedReader, RemoteObjectMeta
 from .drive_vault import (

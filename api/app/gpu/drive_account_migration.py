@@ -2313,7 +2313,7 @@ def preview_account_migration(
         plugin_unreferenced_archive_ids: list[str] = []
         if caps.get("extended_assets_enabled"):
             from . import drive_account_migration_extended as ext_mig
-            from .drive_account_migration_copy import _fetch_file_meta
+            from .drive_account_migration_upload import _fetch_file_meta
 
             pl_res = ext_mig.inspect_plugins_for_preview(
                 store,
@@ -4388,7 +4388,6 @@ from .drive_account_migration_copy import (  # noqa: E402, F401
     resume_migration_job,
     retry_failed_migration_items,
     run_account_migration_job,
-    verify_job_scope_and_verified_targets,
 )
 from .drive_account_migration_cutover import (  # noqa: E402, F401
     accept_migration_job,
@@ -4398,4 +4397,7 @@ from .drive_account_migration_cutover import (  # noqa: E402, F401
     scan_target_formal_tree_readonly,
     validate_migration_job,
     withdraw_uncommitted_published_items,
+)
+from .drive_account_migration_upload import (  # noqa: E402, F401
+    verify_job_scope_and_verified_targets,
 )
