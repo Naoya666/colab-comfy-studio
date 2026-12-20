@@ -3,10 +3,16 @@ outcome recovery, process restart recovery, lock-free external I/O, and repeated
 """
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from app.db import Store
+from app.gpu import scheduler as scheduler_mod
+from app.gpu import scheduler_allocation, scheduler_cleanup, scheduler_execution
 from app.gpu.colab import ColabError
 from app.gpu.compute import ComputeError, GpuConfig
 from app.gpu.repository import Repository
@@ -611,3 +617,209 @@ def test_external_io_never_holds_dispatch_lock_and_repeated_cleanup_is_idempoten
         assert {"provider.create", "provider.inspect", "provider.delete", "executor.start", "executor.poll"} <= ops_checked
     finally:
         store.engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 5. Standalone pure decision unit tests, symbol parity & import isolation
+# ---------------------------------------------------------------------------
+
+
+def test_r3d_standalone_spec_selection_and_allocation_retry_classifiers():
+    t4_spec = {"key": dict(T4_KEY), "eligible": True}
+    cpu_spec = {"key": dict(CPU_TRANSFER_SPEC_KEY), "eligible": True}
+    assert scheduler_allocation.spec_has_gpu(t4_spec) is True
+    assert scheduler_allocation.spec_has_gpu(cpu_spec) is False
+    assert scheduler_allocation.choose_matching_spec(
+        {"requested_spec": {"key": dict(T4_KEY)}, "snapshot": {}},
+        [t4_spec, cpu_spec],
+    ) == t4_spec
+    assert scheduler_allocation.choose_matching_spec(
+        {"requested_spec": {"key": dict(T4_KEY)}, "snapshot": {"model_transfer": True}},
+        [t4_spec, cpu_spec],
+    ) == cpu_spec
+
+    # Pure pre-POST retry classification (Option A)
+    err_retryable = ColabError("502", phase="assign_get", remote_state_unknown=False, retryable_before_post=True)
+    assert scheduler_allocation.classify_colab_create_error(
+        err_retryable, attempts=1, create_retries=2, prior_unknown=False, tunnel_post_sent=False
+    ) == ("retry_pre_post", None)
+    assert scheduler_allocation.classify_colab_create_error(
+        err_retryable, attempts=2, create_retries=2, prior_unknown=False, tunnel_post_sent=False
+    ) == ("fail_unallocated", "pre_post_unallocated")
+    # Once tunnel_post_sent is True, refusal tag is explicit_provider_refusal
+    assert scheduler_allocation.classify_colab_create_error(
+        err_retryable, attempts=2, create_retries=2, prior_unknown=False, tunnel_post_sent=True
+    ) == ("fail_unallocated", "explicit_provider_refusal")
+    # Sticky prior_unknown never downgrades to unallocated
+    assert scheduler_allocation.classify_colab_create_error(
+        err_retryable, attempts=1, create_retries=2, prior_unknown=True, tunnel_post_sent=False
+    ) == ("fail_reconciling_prior_unknown", None)
+    # Unknown outcome triggers reconciliation
+    err_unknown = ColabError("timeout", phase="assign_post", remote_state_unknown=True)
+    assert scheduler_allocation.classify_colab_create_error(
+        err_unknown, attempts=1, create_retries=2, prior_unknown=False, tunnel_post_sent=True
+    ) == ("recover_unknown", None)
+
+    # Pure post-recovery decision
+    assert scheduler_allocation.classify_recovery_outcome("cleaned", "deleted", attempts=1, create_retries=2) == (
+        "fail",
+        {"reconciling": False, "reconciliation_result": "cleaned"},
+    )
+    assert scheduler_allocation.classify_recovery_outcome(False, "cleanup_pending", attempts=1, create_retries=2) == (
+        "fail",
+        {"reconciling": True},
+    )
+    assert scheduler_allocation.classify_recovery_outcome("absent", "creating", attempts=1, create_retries=2) == (
+        "retry",
+        {},
+    )
+    assert scheduler_allocation.classify_recovery_outcome("absent", "creating", attempts=3, create_retries=2) == (
+        "fail",
+        {"reconciling": False},
+    )
+
+    # Pure error diagnostics builder
+    diag = scheduler_allocation.build_error_diagnostics(
+        RuntimeError("boom"), fallback_code="gpu_create_failed", fallback_phase="create", elapsed=1.24, attempt=2
+    )
+    assert diag == {
+        "error_code": "gpu_create_failed",
+        "phase": "create",
+        "category": "internal",
+        "elapsed_seconds": 1.2,
+        "retry_attempt": 2,
+    }
+
+
+def test_r3d_standalone_execution_and_cleanup_helpers_and_parity():
+    # Single-source-of-truth re-export identity
+    assert scheduler_mod.SpecIneligibleError is scheduler_allocation.SpecIneligibleError
+    assert scheduler_mod.MAX_OUTPUT_BYTES == scheduler_execution.MAX_OUTPUT_BYTES
+    assert scheduler_mod._STAGE_TEXT is scheduler_execution._STAGE_TEXT
+    assert scheduler_mod._START_RETRY_DELAYS == scheduler_execution._START_RETRY_DELAYS
+    assert scheduler_mod._START_BUDGET_SECONDS == scheduler_execution._START_BUDGET_SECONDS
+
+    # Pure output encoding + byte-cap enforcement
+    encoded, total = scheduler_execution.encode_inline_outputs(
+        [{"filename": "a.txt", "content": "hello"}, {"filename": "b.bin", "content": b"\x01\x02"}],
+        max_bytes=16,
+    )
+    assert total == 7
+    assert all(item["content_encoding"] == "base64" for item in encoded)
+    with pytest.raises(ComputeError, match="100MB"):
+        scheduler_execution.encode_inline_outputs([{"filename": "big.bin", "content": b"x" * 20}], max_bytes=10)
+    with pytest.raises(ComputeError, match="empty"):
+        scheduler_execution.encode_inline_outputs([{"filename": "empty.bin", "content": b""}])
+
+    meta = scheduler_execution.build_result_metadata({"id": "j-meta", "snapshot": {"resolved_params": {"seed": 42}}})
+    assert meta["job_id"] == "j-meta"
+    assert len(meta["snapshot_sha256"]) == 64
+    assert meta["resolved_params"] == {"seed": 42}
+
+    # Pure cleanup reconciliation classification
+    assert scheduler_cleanup.classify_cleanup_reconciliation({"id": "j1"}, {}) == ("GPU cleanup completed", None)
+    msg_u, det_u = scheduler_cleanup.classify_cleanup_reconciliation(
+        {"error_details": {"error_code": "X", "reconciling": True}},
+        {"allocation_reconciliation": "exact_nbh_unassigned_and_absent"},
+    )
+    assert "未分配" in msg_u and det_u["reconciling"] is False and det_u["reconciliation_result"] == "confirmed_unassigned"
+    msg_l, det_l = scheduler_cleanup.classify_cleanup_reconciliation(
+        {"error_details": {"error_code": "X", "reconciling": True}},
+        {"tunnel_endpoint": "m-s-late"},
+    )
+    assert "延迟创建" in msg_l and det_l["reconciliation_result"] == "late_runtime_deleted"
+    _, det_p = scheduler_cleanup.classify_cleanup_reconciliation(
+        {"error_details": {"error_code": "X", "reconciling": False}},
+        {"allocation_reconciliation": "pre_post_unallocated"},
+    )
+    assert det_p["reconciliation_result"] == "pre_post_unallocated"
+
+
+def test_r3d_subprocess_acyclic_and_worker_role_import_isolation(tmp_path):
+    """Subprocess sys.modules guard: R3d extracted scheduler modules do not import scheduler.py
+    or heavy web/SSH stacks, and idle watchdog / model-worker ticks do not import any R3d modules."""
+    api_dir = Path(__file__).resolve().parents[2] / "api"
+    env = {**os.environ, "PYTHONPATH": str(api_dir)}
+
+    module_checks = [
+        (
+            "app.gpu.scheduler_allocation",
+            (
+                "app.gpu.scheduler",
+                "app.gpu.scheduler_execution",
+                "app.gpu.scheduler_cleanup",
+                "fastapi",
+                "starlette",
+                "asyncssh",
+                "PIL",
+            ),
+        ),
+        (
+            "app.gpu.scheduler_execution",
+            (
+                "app.gpu.scheduler",
+                "app.gpu.scheduler_allocation",
+                "app.gpu.scheduler_cleanup",
+                "fastapi",
+                "starlette",
+                "asyncssh",
+                "PIL",
+            ),
+        ),
+        (
+            "app.gpu.scheduler_cleanup",
+            (
+                "app.gpu.scheduler",
+                "app.gpu.scheduler_allocation",
+                "app.gpu.scheduler_execution",
+                "fastapi",
+                "starlette",
+                "asyncssh",
+                "PIL",
+            ),
+        ),
+    ]
+    for mod_name, forbidden in module_checks:
+        code = (
+            f"import importlib, json, sys\n"
+            f"importlib.import_module({mod_name!r})\n"
+            f"bad = [m for m in {list(forbidden)!r} if m in sys.modules]\n"
+            f"print(json.dumps(bad))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=20,
+        )
+        leaked = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert leaked == [], f"{mod_name} unexpectedly imported {leaked}"
+
+    # Watchdog and model-worker idle ticks must not import scheduler or any R3d mixin
+    for role in ("watchdog", "model-worker"):
+        db_path = tmp_path / f"{role}-r3d.db"
+        data_dir = tmp_path / f"{role}-r3d-data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        role_env = {**env, "DATABASE_URL": f"sqlite:///{db_path}", "DATA_DIR": str(data_dir)}
+        role_code = (
+            "import json, sys\n"
+            "from app import worker\n"
+            f"worker.main([{role!r}, '--once'])\n"
+            "bad = [m for m in ("
+            "'app.gpu.scheduler', 'app.gpu.scheduler_allocation', "
+            "'app.gpu.scheduler_execution', 'app.gpu.scheduler_cleanup'"
+            ") if m in sys.modules]\n"
+            "print(json.dumps(bad))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", role_code],
+            env=role_env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        leaked = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert leaked == [], f"{role} unexpectedly imported {leaked}"
