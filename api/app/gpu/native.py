@@ -20,7 +20,7 @@ from app.config import settings
 from app.errors import APIError
 from app.security import decrypt_secret
 
-from . import native_config, native_idle, native_keepalive
+from . import native_config, native_health, native_idle, native_keepalive
 from .compute import GpuConfig
 from .hashing import digest
 from .native_connection import (
@@ -37,8 +37,8 @@ from .node_persistence import NATIVE_FLAG_NAMES, env_flag
 log = logging.getLogger("studio.native")
 
 TERMINAL = {"completed", "failed", "cancelled", "rejected"}
-NATIVE_TUNNEL_ALERT_SECONDS = 600
-NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS = 300
+NATIVE_TUNNEL_ALERT_SECONDS = native_health.NATIVE_TUNNEL_ALERT_SECONDS
+NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS = native_health.NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS
 NATIVE_DRAIN_TIMEOUT_SECONDS = 180.0
 NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS = 30.0
 NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS = 30.0
@@ -614,59 +614,14 @@ def busy_state(client=None, *, repo=None, owner="owner", state_payload=None, fre
 
     Returns ``(status, reason)`` where ``status`` is ``"busy"``, ``"idle"``, or ``"unknown"``.
     """
-    try:
-        target = backend_target(repo, owner)
-        url, headers = target.base_url, target.headers
-        with target.client(timeout=8) if client is None else _borrow(client) as c:
-            q = c.get(url + "/queue", headers=headers)
-            q.raise_for_status()
-            data = q.json()
-            if not isinstance(data.get("queue_running"), list) or not isinstance(data.get("queue_pending"), list):
-                return "unknown", "queue_malformed"
-            if data["queue_running"] or data["queue_pending"]:
-                return "busy", "queue"
-            if state_payload is None:
-                state_path = "/studio_native/state?fresh=1" if fresh else "/studio_native/state"
-                state = c.get(url + state_path, headers=headers)
-                state.raise_for_status()
-                state_payload = state.json()
-            if target.session_ref and (not isinstance(state_payload, dict)
-                                       or state_payload.get("lease_id") != target.session_ref.lease_id):
-                return "unknown", "lease_identity"
-            if not isinstance(state_payload, dict):
-                return "unknown", "state_malformed"
-            plugins = state_payload.get("plugins")
-            if fresh:
-                if isinstance(plugins, dict):
-                    if plugins.get("durable") is False or plugins.get("backup_failed") is True:
-                        return "busy", "plugins_unsynced"
-                drive_sync = state_payload.get("drive_sync")
-                if isinstance(drive_sync, dict):
-                    if drive_sync.get("ok") is False or any(
-                        int(drive_sync.get(k) or 0) > 0
-                        for k in ("uploads_queued", "uploads_in_progress", "errored_files", "open_writes")
-                    ):
-                        return "busy", "drive_sync"
-            flag = state_payload.get("busy")
-            if flag is False:
-                return "idle", None
-            reason = state_payload.get("busy_reason")
-            # Sticky startup/dependency plugin errors leave plugins.durable=True and
-            # backup_failed=False; older runtimes still report busy_reason="plugins".
-            # Do not treat an already-durable plugin error as active work.
-            if (
-                flag is True
-                and reason == "plugins"
-                and isinstance(plugins, dict)
-                and plugins.get("durable") is True
-                and plugins.get("backup_failed") is not True
-            ):
-                return "idle", None
-            if flag is True and reason != "unknown":
-                return "busy", str(reason) if reason is not None else None
-            return "unknown", str(reason or "unknown")
-    except Exception:
-        return "unknown", "unreachable"
+    return native_health.probe_busy_state(
+        client=client,
+        repo=repo,
+        owner=owner,
+        state_payload=state_payload,
+        fresh=fresh,
+        target_resolver=backend_target,
+    )
 
 
 def busy(client=None, *, repo=None, owner="owner", state_payload=None):
@@ -1187,20 +1142,7 @@ def ready_models(repo, owner, account):
             and (m.get("drive_account_id") or default) == (account or default)]
 
 
-def _runtime_deleted(repo, lease):
-    """Only provider confirmation can distinguish a gone VM from a broken tunnel."""
-    handle = lease.get("handle")
-    if lease.get("provider") != "colab" or not lease.get("account_id") or not isinstance(handle, dict):
-        return False
-    from .colab import GoogleColabProvider, runtime_status
-
-    try:
-        handle = {**handle, "job_id": lease.get("owner_job_id"), "owner_job_id": lease.get("owner_job_id")}
-        with httpx.Client(timeout=10) as client:
-            provider = GoogleColabProvider(repo, lease["owner_id"], account_id=lease["account_id"], client=client)
-            return runtime_status(provider.inspect(handle)) == "missing"
-    except Exception:
-        return False  # Provider outages are not deletion evidence.
+_runtime_deleted = native_health.runtime_deleted
 
 
 _lease_identity = native_keepalive.lease_identity
@@ -1212,14 +1154,7 @@ record_runtime_check_hint = native_keepalive.record_runtime_check_hint
 
 def native_proxy_healthy(repo, owner: str = "owner", client=None) -> bool:
     """Lightweight check whether the native ComfyUI tunnel responds healthy right now."""
-    try:
-        target = backend_target(repo, owner)
-        url, headers = target.base_url, target.headers
-        with target.client(timeout=3.0) if client is None else _borrow(client) as c:
-            resp = c.get(url + "/system_stats", headers=headers)
-            return resp.status_code == 200 and isinstance(resp.json().get("system"), dict)
-    except Exception:
-        return False
+    return native_health.native_proxy_healthy(repo, owner=owner, client=client, target_resolver=backend_target)
 
 
 def _native_idle_minutes(lease: dict, *, repo=None, instance: dict | None = None) -> float:
@@ -1297,70 +1232,17 @@ def sync_idle_deadline(
     return new_deadline
 
 
-class PluginSyncError(ValueError):
-    """The runtime plugin manifest was invalid or its mirror could not be written."""
-
-
-def _log_native_health_failure(lease, operation, started, exc):
-    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-    log.info(
-        "native_health lease=%s operation=%s elapsed_s=%.3f error=%s http_status=%s",
-        lease["id"], operation, time.monotonic() - started, type(exc).__name__, status,
-    )
+PluginSyncError = native_health.PluginSyncError
+_log_native_health_failure = native_health.log_native_health_failure
 
 
 def _plugin_sync_health(repo, lease, client=None, state_payload=None):
-    started = time.monotonic()
-    try:
-        return sync_plugins(repo, lease, client=client, state_payload=state_payload), None
-    except Exception as exc:
-        _log_native_health_failure(lease, "plugin_metadata_sync", started, exc)
-        status = state_payload.get("plugins") if state_payload is not None else None
-        return status, str(exc) if isinstance(exc, PluginSyncError) else None
+    return native_health.plugin_sync_health(
+        repo, lease, client=client, state_payload=state_payload, sync_plugins_fn=sync_plugins
+    )
 
 
-def _update_native_health(repo, lease, now, tunnel_unknown, plugin_status, plugin_error):
-    from app import telegram_notify
-
-    patch = {}
-    unknown_since = lease.get("native_unknown_since")
-    if tunnel_unknown:
-        if not isinstance(unknown_since, (int, float)):
-            unknown_since = now
-            patch["native_unknown_since"] = now
-    elif unknown_since is not None:
-        patch["native_unknown_since"] = None
-
-    status = plugin_status if isinstance(plugin_status, dict) else {}
-    unsaved_since = None
-    if status.get("durable") is False:
-        unsaved_since = lease.get("native_plugin_unsaved_since")
-        if not isinstance(unsaved_since, (int, float)):
-            unsaved_since = now
-            patch["native_plugin_unsaved_since"] = now
-    elif lease.get("native_plugin_unsaved_since") is not None:
-        patch["native_plugin_unsaved_since"] = None
-
-    if status.get("backup_failed") is True:
-        plugin_error = "Colab 报告自定义节点归档失败，请查看插件持久化状态"
-    elif not plugin_error and unsaved_since is not None and now - unsaved_since >= NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS:
-        plugin_error = "Colab 连续至少 5 分钟报告自定义节点改动尚未持久化"
-    if lease.get("native_plugin_sync_error") != plugin_error:
-        patch["native_plugin_sync_error"] = plugin_error
-    if patch:
-        repo.update("leases", lease["id"], patch, lease["owner_id"])
-
-    if tunnel_unknown and now - unknown_since >= NATIVE_TUNNEL_ALERT_SECONDS:
-        mins = int(round((now - unknown_since) / 60))
-        telegram_notify.notify_native_health_alert(
-            repo, lease["owner_id"], lease_id=lease["id"], instance_id=lease.get("instance_id"),
-            kind="tunnel_unknown", detail=f"已连续约 {mins} 分钟无法读取原生 ComfyUI 状态", now=now,
-        )
-    if plugin_error:
-        telegram_notify.notify_native_health_alert(
-            repo, lease["owner_id"], lease_id=lease["id"], instance_id=lease.get("instance_id"),
-            kind="plugin_sync", detail=plugin_error, now=now,
-        )
+_update_native_health = native_health.update_native_health
 
 
 def _quarantine_native_lease(repo, lease, reason: str, *, clock=time.time) -> None:
@@ -2344,22 +2226,7 @@ def ready_for(repo=None, owner="owner", client=None, lease=None):
     return ready(client=client, repo=repo, owner=owner)
 
 
-def _read_runtime_state(client, url, headers, lease):
-    response = client.get(url + "/studio_native/state", headers=headers)
-    response.raise_for_status()
-    state_payload = response.json()
-    if not isinstance(state_payload, dict):
-        raise ValueError("Invalid runtime state payload")
-    expected_lease_id = lease.get("id")
-    if isinstance(expected_lease_id, str) and expected_lease_id and (
-        "lease_id" in state_payload or resolve_lease_connection_mode(lease) == SSH
-    ):
-        remote_lease_id = state_payload.get("lease_id")
-        if not isinstance(remote_lease_id, str) or remote_lease_id.strip() != expected_lease_id:
-            raise ValueError(
-                f"Runtime state lease_id mismatch: expected {expected_lease_id}, got {remote_lease_id!r}"
-            )
-    return state_payload
+_read_runtime_state = native_health.read_runtime_state
 
 
 def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=None):
