@@ -1,0 +1,191 @@
+# Colab GPU Studio 渐进式重构主线
+
+> 更新于 2026-12-20 · 代码基线 `02e7f8e` · 当前阶段 **R0，离线基线待补全**
+>
+> **下一步**　按第 5 节在未改动的代码上记录完整离线结果，然后执行 R1a。首个代码改动只补 Native 配置接口的契约测试。
+>
+> 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
+
+## 1. 这一轮要解决什么
+
+让一个业务规则只在一个地方维护。调整 Native 配置时，只需要理解配置路由、配置服务及其测试。调整实例空闲时间时，列表展示、续期与后台回收共用一套计算规则。增加一种 Drive 传输方式时，不能顺带改变切流和删除条件。
+
+日常修复、数据安全问题和兼容性修复继续进行，单独提交。涉及下表热点的大型新功能优先排在对应边界稳定之后。保持现有单体部署和进程分工，本轮不切换框架、不拆微服务、不改数据库结构、磁盘格式或公开协议。
+
+### 起点与衡量方式
+
+| 基线指标 | 数值 | 如何使用 |
+| --- | ---: | --- |
+| 产品代码 | 335,333 行 | 后端 188,787，Web 133,934，客户端 12,612 |
+| 测试 / 脚本与构建配置 / 数据库迁移 | 107,196 / 10,158 / 1,672 行 | 分开跟踪，新增回归测试不计入产品增长 |
+| ≥ 2,000 行的产品文件 | 46 个，共 149,264 行 | 占产品代码 44.5%，逐个判断职责和修改频率 |
+| ≥ 5,000 行的产品文件 | 5 个 | 涉及远端分发的脚本需先验证打包边界 |
+
+从 `7b47f44` 到 `02e7f8e` 的 395 次主线提交中，`gpu-api.ts` 被改动 81 次、`App.tsx` 75 次、`gpu.module.css` 70 次、`scheduler.py` 60 次、`native.py` 58 次、`native_routes.py` 55 次。提交次数用来选拆分对象，无法单独证明缺陷率或开发耗时。
+
+每批记录涉及的产品文件数、原文件和新模块行数、外部调用方、依赖方向及专项测试。**验收看改动能否局部完成**。选择一个真实变更或已有回归场景，列出以前和现在需要理解、修改的模块。若拆完仍需同步改两份规则、增加循环导入或依赖一组隐式共享状态，这一批尚未完成。新文件超过 1,500 行时说明保留理由或下一处可拆边界，作为评审提示。保留有分发约束的单文件并记录例外，避免为了数字切碎函数或压缩代码。
+
+## 2. 实施顺序与进度
+
+按表自上而下推进。每个编号可以包含多次独立提交，每次只迁移一组行为。完成一项就在本表更新状态，并在第 6 节追加证据和下一步。
+
+| 批次 | 状态 | 工作范围 | 完成条件 |
+| --- | --- | --- | --- |
+| R0 基线 | 进行中 | 记录规模、离线测试和既有失败，识别直接读源码的测试 | 有可复跑的完整基线，失败与环境限制逐项列明 |
+| R1a 配置路由 | 待开始 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
+| R1b 空闲截止时间 | 待开始 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
+| R2 Web | 待开始 | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
+| R3 Native 与调度 | 待开始 | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
+| R4 Drive 与远端执行 | 待开始 | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
+| R5 收尾 | 待开始 | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
+
+**通用做法**　先用现有公开入口锁定成功、拒绝、失败和重试行为。随后移动实现，保留原入口转发，再逐步迁移内部使用方。把新增测试和实现移动分开提交，方便审核与回退。避免在移动代码时混入格式化、依赖升级或策略调整。
+
+## 3. 首批实施卡
+
+### R1a　先迁四个配置操作
+
+[原路由](../../api/app/native_routes.py) 中的四个处理函数都调用 [native_config](../../api/app/gpu/native_config.py)，[设置向导](../../web/src/components/NativeSetupWizard.tsx) 直接访问这些路径。这里不涉及任务分配，适合作为首批。
+
+1. **先补测试**。在 [test_native_setup.py](../../tests/test_native_setup.py) 复用临时数据库和模拟诊断。检查 `/api/gpu/native/setup` 的 GET、PUT、DELETE 和 `/api/gpu/native/setup/diagnose` 的 POST。逐一核对方法、路径、状态码、响应字段、管理员校验、成功响应的 `Cache-Control: no-store` 及凭据脱敏。保留诊断空请求体、连接模式和 SSH 中继状态的传递。遍历应用路由（含子路由）检查重复注册，单看 OpenAPI 会漏掉被覆盖的重复项。
+2. **再移动实现**。建议新建 `api/app/native_setup_routes.py`，子路由仅声明相对路径。由原 `native_routes.router` 统一挂载一次，保留现有前缀、函数名和操作 ID。继续使用 `current_user`、`admin` 和会话用户 ID。保留异步诊断的线程切换。
+3. **控制范围**。保持 [main.py](../../api/app/main.py) 和独立挂载原 router 的测试入口不变。配置加密、缓存、启动准入、API 密钥管理及前端均留在原处。子路由不反向导入父路由。
+4. **验收**。运行第 5 节专项测试，比较拆分前后四项 OpenAPI 操作与真实请求结果。增加一个配置校验用例应只涉及配置服务与该组测试。回退时撤销路由移动提交，保留对旧入口同样成立的测试。
+
+### R1b　分离时间计算和受锁保护的写入
+
+从 [native.py](../../api/app/gpu/native.py) 的 `effective_idle_deadline` 提取纯计算函数，建议放在 `gpu/native_idle.py`。第一步把配置、仓储读取及回退顺序留在调用层，按需传入已经解析的分钟数。保留原函数签名，检查 [instances.py](../../api/app/gpu/instances.py)、[repository.py](../../api/app/gpu/repository.py) 和 [native_restart.py](../../api/app/gpu/native_restart.py) 三处调用。
+
+| 用例 | 必须保持的行为 |
+| --- | --- |
+| 租约未就绪、启动失败或已进入不可用状态 | 返回空值，不能凭空生成回收时间 |
+| 租约、实例、启动任务、所属任务、系统配置同时给出时长 | 按现有顺序回退，跳过布尔值、非有限数和非正时长，查询按 owner 隔离 |
+| 最后忙碌和写入时间不同，有手动延长和硬期限 | 取较晚活动时间加空闲时长，与手动延长取较晚值，再受最早有效硬期限限制 |
+| 没有有效活动时间 | 仍可单独使用有效延长时间，两者都缺失则返回空值 |
+| 实例已转移、手动停机、排空中或截止时间差不足一秒 | 保留原有实例写入保护，分别断言返回值、租约补丁和实例写入次数 |
+
+`sync_idle_deadline` 仍由持有 `dispatch_lock` 的调用方执行。测试固定时钟，比较新旧结果及数据库写入。不要把纯计算和续期、看门狗释放策略合并到同一次改动中。
+
+## 4. 后续边界与专项验收
+
+### R2　Web 按业务拆分
+
+- **R2a 请求层**。先梳理 [gpu-api.ts](../../web/src/lib/gpu-api.ts) 的 `apiFetch`、错误封装、会话与退出时重置降级状态的关系。抽出单向依赖的请求模块，再以反推接口为首组试点。现有调用可从旧入口导入，新业务模块直接依赖请求层。避免“旧入口重新导出业务模块，业务模块又导入旧入口”的环。比对请求 URL、参数、凭据、取消、超时和错误码。
+- **R2b 页面状态**。从 [App.tsx](../../web/src/App.tsx) 提取概览轮询，再分别迁移详情刷新与历史分页。保留旧后端降级、会话切换清理、请求取消和过期响应丢弃。验证快速切页不会重复轮询或用旧账号数据覆盖新会话。
+- **R2c 样式**。从 [gpu.module.css](../../web/src/gpu.module.css) 选一个独立面板开始，先列出共用类、主题变量和媒体查询。将该面板专用样式移到相邻 CSS Module，核对桌面、移动端、深浅主题及弹窗滚动。全局样式只保留共享部分。
+- **验收**。重点跑 `gpu-api.contract`、`oidc-auth`、`overview-history-pagination`、`compute-layout`、`mobile-ui-fixes` 对应的 Web 测试。部分测试直接读取源文件，先补等价的请求、DOM 或交互断言，再迁移路径相关断言。保留确有价值的架构检查，禁止靠删除断言或留空壳字符串通过测试。
+
+### R3　Native 生命周期与调度
+
+| 顺序 | 先拆什么 | 留在哪一层 | 重点回归 |
+| --- | --- | --- | --- |
+| R3a | [工作区](../../api/app/gpu/native_workspace.py) 的路径校验、插件匹配与依赖提取，再分离缓存失效 | Drive 连接、写锁续约和离线写入仍由工作区服务管理 | `test_native_workspace.py`、`test_drive_encrypted_workspace.py`，账号切换和缓存过期 |
+| R3b | 按 workspace、workflows、create 逐组迁移 HTTP 路由，再分离准入判定 | 复用 `native_admission.py` 已有 SSH 资格检查，事务、重读及写入顺序保留在协调函数 | `test_native_create.py`、`test_native_ssh.py`、`test_native_external_adoption.py`，并发启动与重复提交 |
+| R3c | 将保活、健康判断和停机排空分批隔离 | 最终释放前按 owner 重读租约，只有排空返回 `allow` 才允许释放，`wait` 延后，`quarantined` 保持隔离 | `test_native_stop_drain.py`、`test_native_health_alerts.py`、`test_worker_roles.py` |
+| R3d | [Scheduler](../../api/app/gpu/scheduler.py) 先拆规格选择、分配重试判断，再处理执行与清理 | 沿用现有 `scheduler_*` 分工及注入的时钟、工厂。每次 tick 的持久化边界不变，不扩大调度锁范围，外部 I/O 仍在锁外执行 | `test_v020_scheduler.py`、`test_allocation_retry.py`、`test_ccu_reconciliation.py`，覆盖分配结果未知、进程重启及重复清理 |
+
+涉及状态机时，逐例列出初态、输入、落库结果、外部调用次数及重试后的终态。不同业务对终态的定义分别保留。持续遵守 [CU 账务与熔断](../CU_ACCOUNTING_AND_FUSES.md)、[自动恢复](./GPU_AUTO_RECOVERY.md) 与 [控制面内存优化约束](./CONTROL_PLANE_MEMORY_OPTIMIZATION_IMPLEMENTATION.md)。
+
+### R4　Drive 和远端脚本
+
+1. **R4a 复制与控制**。在 [迁移复制模块](../../api/app/gpu/drive_account_migration_copy.py) 先分离本地暂存与预算检查、断点上传，再逐个迁出暂停、恢复、重试、取消。盘点已有 `drive_account_migration_*` 的调用关系，区分未切流的目标残留清理与切流后的源端回收。复用现有服务，不合并两者的授权条件。
+2. **R4b 失败恢复**。用模拟 Drive 覆盖传输中断、凭据失效、同一幂等键重放、版本冲突、源文件变化和错误账号。核对复制对象、检查点、事务提交与清理清单。物理盘与算力委托分别解析，默认保留源件。永久删除继续绑定已确认的作业、账号和文件清单。跑 `tests/gpu/test_drive_account_migration_*.py`、`tests/test_drive_storage_governance.py`、加密故障注入及 Web 迁移向导测试。
+3. **R4c 远端执行**。[mcp.py](../../api/app/gpu/mcp.py) 会读取并传输脚本源码，[native_runtime.py](../../api/app/gpu/native_runtime.py) 也会复制脚本。先核对各启动入口的文件清单，在不含仓库源码的临时目录验证导入和启动，再决定是否拆 `runtime_worker.py` 与 `native_drive_sync.py`。检查启动、恢复和清理路径，运行 `test_native_bootstrap_artifacts.py`、`test_native_mountless_boot.py` 与 `test_native_drive_sync.py`。无法保证独立分发时保留原文件，记录理由。
+
+专项规范见 [跨账号迁移](./GOOGLE_DRIVE_CROSS_ACCOUNT_MIGRATION.md)、[客户端加密](./DRIVE_CLIENT_SIDE_ENCRYPTION.md)、[Drive 同步](./NATIVE_COMFYUI_DRIVE_API_SYNC.md) 和 [运行时协议](../RUNTIME_PROTOCOL.md)。保持流式处理和资源上限，测试及日志不得记录真实凭据、密钥或用户文件内容。
+
+### R5　收尾与回退
+
+- 检查 HTTP、Web、CLI、MCP、后台进程、动态导入、测试替身和远端打包入口。确认无内部调用后再移除临时转发。公开兼容入口继续保留。对照 [CLI](../AGENT_CLI.md) 与 [MCP](../AGENT_MCP.md) 验证命令、工具名称、参数和输出。
+- 在同一环境复跑完整基线，记录新旧热点、已移除的重复规则、未拆文件及原因。出现新增失败、越权、重复外部操作或提前释放时，停止推进受影响的批次，保留复现测试，按依赖逆序撤销相关实现提交，复跑专项与完整验证。
+- 代码回退无法撤销已发生的云端操作。若涉及在途任务，先停止派发新任务，按作业记录核对远端对象、租约和检查点。不得用重复提交、清空数据库、直接释放实例或删除源件来恢复状态。
+
+## 5. 可复跑的验证
+
+在仓库根目录执行。R0 先在基线代码上跑一次完整离线验证。每次提交跑相关专项，每个批次结束再跑完整验证。记录提交、环境、通过 / 失败 / 跳过数及原因。基线已有失败单独跟踪；若影响本批结论，先定位或补充可独立验证的用例。
+
+### R1 快速检查
+
+已安装测试依赖时可直接使用项目虚拟环境。以下命令只覆盖首批相关行为。
+
+```bash
+.venv/bin/python -m pytest -q tests/test_native_setup.py tests/test_standalone_release.py \
+  tests/gpu/test_instance_renewal.py \
+  tests/test_native_comfy.py::test_native_idle_deadline_syncs_on_writes_busy_and_restart \
+  tests/test_native_comfy.py::test_native_idle_deadline_read_fallback_and_skip_clock_bump \
+  tests/test_native_comfy.py::test_watchdog_cleans_unprotected_native_lease_even_with_future_idle_deadline
+(cd web && node --test tests/native-setup.test.mjs tests/gpu-api.contract.test.mjs \
+  tests/overview-history-pagination.test.mjs tests/instance-renewal.test.mjs)
+```
+
+### 完整离线验证
+
+对齐 [CI 的测试任务](../../.github/workflows/ci.yml)，使用 Python 3.12、Node 22 和隔离测试库。依赖安装可能需要联网。直接执行下列命令即可验证，手动触发整个 CI 还会构建并推送镜像。
+
+```bash
+uv sync --locked --extra test
+npm --prefix web ci
+uv run --no-sync ruff check api packages/studio-client/src tests
+uv run --no-sync pytest -q
+npm --prefix web run test:contract
+(cd web && node --test tests/*.test.mjs)
+npm --prefix web run build
+```
+
+页面交互变更另跑 `uv run --no-sync python scripts/verify_offline.py`，补充受影响页面的桌面和移动端检查。涉及查询、轮询或进程导入时，按控制面内存优化记录复测对应场景。离线通过与真机验收分别记录，既往真机结果不能代替本次验证。
+
+### 规模复测
+
+将首行的 `HEAD` 换为 `02e7f8e` 可复现初始统计。按 Git 提交内的物理行计数，含注释和空行，排除文档、词库、锁文件和未跟踪产物。若新增语言或移动目录，同步调整口径并重算对照组。
+
+```bash
+python3 - HEAD <<'PY'
+import collections, pathlib, subprocess, sys
+
+rev = sys.argv[1]
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+groups = collections.Counter()
+product = {}
+for name in git("ls-tree", "-r", "--name-only", rev).decode().splitlines():
+    if name.startswith("docs/") or name == "web/src/data/builtin-prompts.ts":
+        continue
+    if pathlib.Path(name).suffix not in {".py", ".ts", ".tsx", ".css", ".mjs", ".js", ".sh", ".html"}:
+        continue
+    if name.startswith(("tests/", "web/tests/")):
+        group = "tests"
+    elif name.startswith("migrations/"):
+        group = "migrations"
+    elif name.startswith(("api/", "web/src/", "packages/")) or name == "web/index.html":
+        group = "product"
+    else:
+        group = "tools"
+    data = git("show", f"{rev}:{name}")
+    lines = data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
+    groups[group] += lines
+    if group == "product":
+        product[name] = lines
+print(git("rev-parse", "--short", rev).decode().strip(), dict(groups), sum(groups.values()))
+for limit in (1000, 2000, 3000, 5000):
+    sizes = [n for n in product.values() if n >= limit]
+    print(">=", limit, len(sizes), sum(sizes))
+PY
+```
+
+## 6. 实施记录
+
+| 日期 / 基线 | 批次 | 已验证 | 未完成 / 下一步 |
+| --- | --- | --- | --- |
+| 2026-12-20 · `02e7f8e` | R0 | 规模已复测。Python 3.12.16 首批专项 17 通过，1 条 Starlette TestClient 弃用警告。Node 22.23.2 专项 37 通过 | 尚未跑完整离线基线或实施拆分。先补完整结果，再开始 R1a 契约测试 |
+
+后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
+
+```text
+日期 / 批次 / 基线与实现提交
+变更边界及保留入口
+同一变更场景前后需要修改的模块、文件行数及依赖变化
+专项与完整验证结果、既有失败、未验证项
+回退范围及在途任务风险
+下一步
+```

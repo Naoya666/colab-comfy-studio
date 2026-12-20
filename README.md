@@ -242,6 +242,8 @@ docker compose exec api alembic upgrade head
 
 ## 开发与验证
 
+当前开发主线见[渐进式重构计划与验收记录](docs/specs/REFACTORING_ROADMAP.md)。每批从文档中的当前进度开始，按对应范围补齐测试、迁移实现并记录验证结果。
+
 后端采用 **Python 3.11+ / FastAPI / SQLAlchemy 2 / Alembic**（`uv` Workspace 管理后端与 `packages/studio-client`），前端采用 **React 19 / TypeScript / Vite 6**（`npm` 管理）。
 
 在仓库根目录执行完整离线自动化验证与构建（全程隔离本地库与 Mock，不申请真实 GPU、不消耗 CU）：
