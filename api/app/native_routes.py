@@ -29,42 +29,8 @@ from .gpu import (
 from .gpu.colab import RUNTIME_MISSING, RUNTIME_MISSING_MESSAGE
 from .job_history import job_timing_details
 from .native_proxy import get_native_gateway
-from .native_setup_routes import (
-    clear_setup as clear_setup,
-)
-from .native_setup_routes import (
-    diagnose_setup as diagnose_setup,
-)
-from .native_setup_routes import (
-    get_setup as get_setup,
-)
-from .native_setup_routes import (
-    router as _native_setup_router,
-)
-from .native_setup_routes import (
-    save_setup as save_setup,
-)
-from .native_workspace_routes import (
-    router as _native_workspace_router,
-)
-from .native_workspace_routes import (
-    workspace_cleanup_orphans as workspace_cleanup_orphans,
-)
-from .native_workspace_routes import (
-    workspace_delete_env_cache as workspace_delete_env_cache,
-)
-from .native_workspace_routes import (
-    workspace_overview as workspace_overview,
-)
-from .native_workspace_routes import (
-    workspace_plugins_action as workspace_plugins_action,
-)
-from .native_workspace_routes import (
-    workspace_plugins_rollback as workspace_plugins_rollback,
-)
-from .native_workspace_routes import (
-    workspace_workflows_action as workspace_workflows_action,
-)
+from .native_setup_routes import router as _native_setup_router
+from .native_workspace_routes import router as _native_workspace_router
 from .port_listeners import probe_port_available
 from .security import sign_session
 
@@ -74,58 +40,6 @@ router.include_router(_native_workspace_router)
 router.include_router(native_workflow_routes.router)
 router.include_router(native_create_routes.router)
 log = logging.getLogger(__name__)
-
-# Re-exported shared route helpers & workflow handlers for backward compatibility
-_ORIGINAL_ASYNC_CLIENT = native_route_helpers._ORIGINAL_ASYNC_CLIENT
-_PENDING_WORKFLOW_PREP_TTL = native_route_helpers._PENDING_WORKFLOW_PREP_TTL
-_PENDING_WORKFLOW_PREP_MAX = native_route_helpers._PENDING_WORKFLOW_PREP_MAX
-_PENDING_WORKFLOW_PREP_LOCK = native_route_helpers._PENDING_WORKFLOW_PREP_LOCK
-_PENDING_WORKFLOW_PREPS = native_route_helpers._PENDING_WORKFLOW_PREPS
-_register_pending_workflow_prep = native_route_helpers._register_pending_workflow_prep
-_pop_pending_workflow_prep = native_route_helpers._pop_pending_workflow_prep
-_http_client = native_route_helpers._http_client
-_require_bool = native_route_helpers._require_bool
-_optional_account_id = native_route_helpers._optional_account_id
-_local_lease = native_route_helpers._local_lease
-_require_ready_native_lease = native_route_helpers._require_ready_native_lease
-_extract_api_graph_node_classes = native_route_helpers._extract_api_graph_node_classes
-_fetch_scoped_object_info = native_route_helpers._fetch_scoped_object_info
-fetch_live_native_object_info = native_route_helpers.fetch_live_native_object_info
-_normalize_native_workflow_path = native_route_helpers._normalize_native_workflow_path
-_extract_pure_api_graph = native_route_helpers._extract_pure_api_graph
-_load_workflow_doc_for_create = native_route_helpers._load_workflow_doc_for_create
-_load_executable_api_for_workflow = native_route_helpers._load_executable_api_for_workflow
-
-_write_warmup_api_doc = native_workflow_routes._write_warmup_api_doc
-list_workflows = native_workflow_routes.list_workflows
-get_workflow_prefs = native_workflow_routes.get_workflow_prefs
-patch_workflow_prefs = native_workflow_routes.patch_workflow_prefs
-save_workflow = native_workflow_routes.save_workflow
-delete_workflow = native_workflow_routes.delete_workflow
-get_native_workflow_content = native_workflow_routes.get_native_workflow_content
-fetch_native_workflow_url = native_workflow_routes.fetch_native_workflow_url
-import_native_workflow = native_workflow_routes.import_native_workflow
-list_native_presets = native_workflow_routes.list_native_presets
-import_native_preset = native_workflow_routes.import_native_preset
-bind_native_workflow_api = native_workflow_routes.bind_native_workflow_api
-unbind_native_workflow_api = native_workflow_routes.unbind_native_workflow_api
-export_native_workflow_tavern = native_workflow_routes.export_native_workflow_tavern
-
-get_native_create_schema = native_create_routes.get_native_create_schema
-upload_native_create_image = native_create_routes.upload_native_create_image
-upload_native_create_video = native_create_routes.upload_native_create_video
-prepare_native_create_models = native_create_routes.prepare_native_create_models
-submit_native_create = native_create_routes.submit_native_create
-submit_native_create_batch = native_create_routes.submit_native_create_batch
-get_native_create_status = native_create_routes.get_native_create_status
-view_native_create_output = native_create_routes.view_native_create_output
-interrupt_native_create = native_create_routes.interrupt_native_create
-save_native_create_fixed_prompts = native_create_routes.save_native_create_fixed_prompts
-create_native_create_preset = native_create_routes.create_native_create_preset
-update_native_create_preset = native_create_routes.update_native_create_preset
-delete_native_create_preset = native_create_routes.delete_native_create_preset
-_detect_video_upload_mime = native_create_routes._detect_video_upload_mime
-_media_kind_for_filename = native_create_routes._media_kind_for_filename
 
 _TELEMETRY_CACHE_TTL = 4.0
 _TELEMETRY_LOCK = threading.Lock()

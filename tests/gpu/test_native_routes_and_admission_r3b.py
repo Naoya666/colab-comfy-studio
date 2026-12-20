@@ -13,13 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from app import (
-    native_create_routes,
-    native_route_helpers,
-    native_routes,
-    native_workflow_routes,
-    native_workspace_routes,
-)
+from app import native_routes
 from app.common import APIError
 from app.config import settings
 from app.db import Store
@@ -566,16 +560,6 @@ class TestExtractedAdmissionAndSubrouterGuards:
 
         canon_key, norm_spec = native_admission.normalize_native_spec(SPEC_L4)
         assert norm_spec == {"key": canon_key}
-
-    def test_parent_router_reexports_match_subrouter_handlers(self):
-        assert native_routes.workspace_overview is native_workspace_routes.workspace_overview
-        assert native_routes.workspace_workflows_action is native_workspace_routes.workspace_workflows_action
-        assert native_routes.list_workflows is native_workflow_routes.list_workflows
-        assert native_routes.import_native_workflow is native_workflow_routes.import_native_workflow
-        assert native_routes.list_native_presets is native_workflow_routes.list_native_presets
-        assert native_routes.get_native_create_schema is native_create_routes.get_native_create_schema
-        assert native_routes.submit_native_create is native_create_routes.submit_native_create
-        assert native_routes._http_client is native_route_helpers._http_client
 
     @pytest.mark.parametrize(
         ("module_name", "forbidden"),
