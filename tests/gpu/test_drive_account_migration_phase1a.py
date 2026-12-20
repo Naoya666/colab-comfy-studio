@@ -1274,19 +1274,20 @@ def test_t11_bounded_resources_disk_quota_pause_symlink_and_system_isolation(
         assert usage_b["diagnostics"]["migration_staging_count"] == 16
 
         # 5. Symlink & path traversal rejection on local staging helpers
-        from app.gpu.drive_account_migration_copy import _prepare_item_staging_dir
+        from app.gpu.drive_account_migration_staging import _ItemTransferFailure, _prepare_item_staging_dir
 
-        with pytest.raises( Exception ):
+        with pytest.raises(_ItemTransferFailure) as exc_path:
             _prepare_item_staging_dir("../escape", "item1")
+        assert exc_path.value.code == "STAGING_PATH_INVALID"
 
         sym_target = tmp_path / "outside_dir"
         sym_target.mkdir()
         bad_link = app_settings.data_dir / "migration-staging" / "symjob"
         bad_link.parent.mkdir(parents=True, exist_ok=True)
         bad_link.symlink_to(sym_target)
-        with pytest.raises(Exception) as exc_sym:
+        with pytest.raises(_ItemTransferFailure) as exc_sym:
             _prepare_item_staging_dir("symjob", "item1")
-        assert "SYMLINK" in getattr(exc_sym.value, "code", "")
+        assert exc_sym.value.code == "STAGING_SYMLINK_REJECTED"
         bad_link.unlink()
 
         # 6. Crash recovery during `prepare_job_keys` (after_vault_file_written before DB keys_ready)

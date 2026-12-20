@@ -1,7 +1,6 @@
 """R4a baseline contract tests for Drive cross-account migration copy, controls, and cleanup boundaries.
 
-Locks pre-refactor contracts via existing public and ``drive_account_migration_copy`` entrypoints
-with ``MockDriveV3`` so every subsequent extraction step can be verified and rolled back cleanly:
+Uses ``MockDriveV3`` to exercise the public migration service and its staging and upload helpers.
 1. Local staging security, leak reconciliation, streaming hashing, and disk budget checks.
 2. Resumable upload chunking, offset persistence, zero-byte upload, session URI validation,
    409 target reconciliation, and 410 expired-session recovery.
@@ -37,7 +36,9 @@ from app.db import (
 from app.errors import APIError
 from app.gpu import drive_account_migration as dam
 from app.gpu import drive_account_migration_copy as dam_copy
-from app.gpu import drive_usage
+from app.gpu import drive_account_migration_staging as dam_staging
+from app.gpu import drive_account_migration_upload as dam_upload
+from app.gpu import drive_usage, native
 from app.gpu.drive_vault import DriveVaultStore
 from app.gpu.repository import Repository
 from app.security import encrypt_secret
@@ -166,14 +167,14 @@ def test_r4a_staging_security_reconciliation_hashing_and_disk_budget(tmp_path: P
     _setup_env(tmp_path, monkeypatch)
 
     # Valid staging dir creation with 0o700 permissions
-    idir = dam_copy._prepare_item_staging_dir("job-r4a-01", "item-r4a-01")
+    idir = dam_staging._prepare_item_staging_dir("job-r4a-01", "item-r4a-01")
     assert idir.is_dir()
     if os.name != "nt":
         assert (os.stat(idir).st_mode & 0o777) == 0o700
 
     # Path traversal rejected
-    with pytest.raises(dam_copy._ItemTransferFailure) as exc_bad:
-        dam_copy._prepare_item_staging_dir("../escape", "item-1")
+    with pytest.raises(dam_staging._ItemTransferFailure) as exc_bad:
+        dam_staging._prepare_item_staging_dir("../escape", "item-1")
     assert exc_bad.value.code == "STAGING_PATH_INVALID"
 
     # Symlink rejection on item staging directory
@@ -182,8 +183,8 @@ def test_r4a_staging_security_reconciliation_hashing_and_disk_budget(tmp_path: P
     job_dir = idir.parent
     evil_item = job_dir / "item-symlink"
     evil_item.symlink_to(symlink_target)
-    with pytest.raises(dam_copy._ItemTransferFailure) as exc_sym:
-        dam_copy._prepare_item_staging_dir("job-r4a-01", "item-symlink")
+    with pytest.raises(dam_staging._ItemTransferFailure) as exc_sym:
+        dam_staging._prepare_item_staging_dir("job-r4a-01", "item-symlink")
     assert exc_sym.value.code == "STAGING_SYMLINK_REJECTED"
     evil_item.unlink()
 
@@ -191,7 +192,7 @@ def test_r4a_staging_security_reconciliation_hashing_and_disk_budget(tmp_path: P
     payload = b"stream-hash-payload-" * 4096
     data_file = idir / "staged.bin"
     data_file.write_bytes(payload)
-    sz, sha_hex, md5_hex = dam_copy._hash_regular_file_streaming(data_file)
+    sz, sha_hex, md5_hex = dam_staging._hash_regular_file_streaming(data_file)
     assert sz == len(payload)
     assert sha_hex == hashlib.sha256(payload).hexdigest()
     assert md5_hex == hashlib.md5(payload).hexdigest()
@@ -199,37 +200,37 @@ def test_r4a_staging_security_reconciliation_hashing_and_disk_budget(tmp_path: P
     link_file = idir / "link.bin"
     link_file.symlink_to(data_file)
     with pytest.raises(OSError):
-        dam_copy._hash_regular_file_streaming(link_file)
+        dam_staging._hash_regular_file_streaming(link_file)
     link_file.unlink()
 
     # Usage measurement, runtime metrics sampling, and snap-leak reconciliation
     snap_leak = idir / "source.snap"
     snap_leak.write_bytes(b"leaked-snapshot")
-    used_bytes, used_files = dam_copy._measure_job_staging_usage("job-r4a-01")
+    used_bytes, used_files = dam_staging._measure_job_staging_usage("job-r4a-01")
     assert used_files == 2
     assert used_bytes == len(payload) + len(b"leaked-snapshot")
 
-    metrics = dam_copy._RuntimeMetrics.from_progress({"download_bytes": 100, "retry_count": 1})
+    metrics = dam_staging._RuntimeMetrics.from_progress({"download_bytes": 100, "retry_count": 1})
     metrics.sample_memory_and_staging("job-r4a-01")
     patch = metrics.to_progress_patch()
     assert patch["download_bytes"] == 100
     assert patch["retry_count"] == 1
     assert patch["peak_staging_bytes"] >= used_bytes
 
-    rec_keep = dam_copy._reconcile_job_local_staging("job-r4a-01", expect_empty=False)
+    rec_keep = dam_staging._reconcile_job_local_staging("job-r4a-01", expect_empty=False)
     assert rec_keep["snap_leaks_detected"] is True
     assert not snap_leak.exists()
     assert rec_keep["remaining_files"] == 1
     assert rec_keep["remaining_bytes"] == len(payload)
 
-    rec_empty = dam_copy._reconcile_job_local_staging("job-r4a-01", expect_empty=True)
+    rec_empty = dam_staging._reconcile_job_local_staging("job-r4a-01", expect_empty=True)
     assert rec_empty["reconciled"] is True
     assert rec_empty["remaining_files"] == 0
     assert rec_empty["remaining_bytes"] == 0
 
     # Disk budget exact threshold check (free == required + margin passes; 1 byte short fails)
     margin = 1024
-    ok_exact, free_exact = dam_copy._check_local_disk_budget(
+    ok_exact, free_exact = dam_staging._check_local_disk_budget(
         required_bytes=4096,
         safety_margin_bytes=margin,
         disk_usage_fn=lambda _p: DiskUsage(10_000, 4_880, 5120),
@@ -237,7 +238,7 @@ def test_r4a_staging_security_reconciliation_hashing_and_disk_budget(tmp_path: P
     assert ok_exact is True
     assert free_exact == 5120
 
-    ok_short, free_short = dam_copy._check_local_disk_budget(
+    ok_short, free_short = dam_staging._check_local_disk_budget(
         required_bytes=4096,
         safety_margin_bytes=margin,
         disk_usage_fn=lambda _p: DiskUsage(10_000, 4_881, 5119),
@@ -261,15 +262,15 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
         dst_storage = drive_b.make_physical_drive_storage(repo, OWNER, account_id="acct-b")
 
         # Validate session URI trust boundary and Range header parsing
-        assert dam_copy._parse_range_confirmed_offset("bytes=0-262143") == 262144
-        assert dam_copy._parse_range_confirmed_offset("bytes=10-20") == 0
-        assert dam_copy._parse_range_confirmed_offset(None) == 0
+        assert dam_upload._parse_range_confirmed_offset("bytes=0-262143") == 262144
+        assert dam_upload._parse_range_confirmed_offset("bytes=10-20") == 0
+        assert dam_upload._parse_range_confirmed_offset(None) == 0
 
-        with pytest.raises(dam_copy._ItemTransferFailure) as exc_uri:
-            dam_copy._validate_resumable_session_uri(dst_storage, "https://evil.example.com/upload/session")
+        with pytest.raises(dam_staging._ItemTransferFailure) as exc_uri:
+            dam_upload._validate_resumable_session_uri(dst_storage, "https://evil.example.com/upload/session")
         assert exc_uri.value.code == "INVALID_UPLOAD_SESSION"
-        with pytest.raises(dam_copy._ItemTransferFailure) as exc_http:
-            dam_copy._validate_resumable_session_uri(dst_storage, "http://www.googleapis.com/upload/session")
+        with pytest.raises(dam_staging._ItemTransferFailure) as exc_http:
+            dam_upload._validate_resumable_session_uri(dst_storage, "http://www.googleapis.com/upload/session")
         assert exc_http.value.code == "INVALID_UPLOAD_SESSION"
 
         # Create a real job + lease context to exercise _resumable_upload_attempt directly
@@ -282,11 +283,11 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
             j_up = s.get(DriveAccountMigrationJobRow, job_id)
             assert j_up is not None
             j_up.state = "running"
-        ws_lock = dam_copy.native.acquire_workspace_write_lock(
+        ws_lock = native.acquire_workspace_write_lock(
             repo, OWNER, reason=f"drive_account_migration:{job_id}", ttl_seconds=120.0
         )
         try:
-            lease_ctx = dam_copy._AccountMigrationLeaseContext(
+            lease_ctx = dam_upload._AccountMigrationLeaseContext(
                 repo,
                 OWNER,
                 job_id,
@@ -307,7 +308,7 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
             digest = hashlib.sha256(payload).hexdigest()
             staged_path = tmp_path / "multi_chunk.bin"
             staged_path.write_bytes(payload)
-            pregen_id = dam_copy._generate_single_file_id(dst_storage)
+            pregen_id = dam_upload._generate_single_file_id(dst_storage)
             att_id = f"att-{uuid.uuid4().hex[:12]}"
             now = utcnow()
             with store.Session.begin() as s:
@@ -342,9 +343,9 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
                     if len(offsets_seen) == 1:
                         raise _StopMidUpload("interrupt after first 256 KiB")
 
-            metrics = dam_copy._RuntimeMetrics()
+            metrics = dam_staging._RuntimeMetrics()
             with pytest.raises(_StopMidUpload):
-                dam_copy._resumable_upload_attempt(
+                dam_upload._resumable_upload_attempt(
                     store,
                     dst_storage,
                     attempt_id=att_id,
@@ -370,7 +371,7 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
                 assert att_mid.upload_session_ref and "https://" not in att_mid.upload_session_ref
 
             # Resume from server-confirmed 256 KiB offset and finalize
-            final_meta = dam_copy._resumable_upload_attempt(
+            final_meta = dam_upload._resumable_upload_attempt(
                 store,
                 dst_storage,
                 attempt_id=att_id,
@@ -394,7 +395,7 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
             zero_path = tmp_path / "empty.bin"
             zero_path.write_bytes(b"")
             zero_digest = hashlib.sha256(b"").hexdigest()
-            zero_fid = dam_copy._generate_single_file_id(dst_storage)
+            zero_fid = dam_upload._generate_single_file_id(dst_storage)
             att_zero_id = f"att-{uuid.uuid4().hex[:12]}"
             with store.Session.begin() as s:
                 s.add(
@@ -416,7 +417,7 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
                         updated_at=now,
                     )
                 )
-            zero_meta = dam_copy._resumable_upload_attempt(
+            zero_meta = dam_upload._resumable_upload_attempt(
                 store,
                 dst_storage,
                 attempt_id=att_zero_id,
@@ -457,7 +458,7 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
                         updated_at=now,
                     )
                 )
-            rec_409 = dam_copy._resumable_upload_attempt(
+            rec_409 = dam_upload._resumable_upload_attempt(
                 store,
                 dst_storage,
                 attempt_id=att_409_ok,
@@ -475,8 +476,8 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
             )
             assert rec_409["id"] == pregen_id
 
-            with pytest.raises(dam_copy._ItemTransferFailure) as exc_409_bad:
-                dam_copy._resumable_upload_attempt(
+            with pytest.raises(dam_staging._ItemTransferFailure) as exc_409_bad:
+                dam_upload._resumable_upload_attempt(
                     store,
                     dst_storage,
                     attempt_id=att_409_ok,
@@ -499,7 +500,7 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
             fresh_digest = hashlib.sha256(fresh_payload).hexdigest()
             fresh_path = tmp_path / "fresh_410.bin"
             fresh_path.write_bytes(fresh_payload)
-            fresh_fid = dam_copy._generate_single_file_id(dst_storage)
+            fresh_fid = dam_upload._generate_single_file_id(dst_storage)
             att_410 = f"att-{uuid.uuid4().hex[:12]}"
             expired_uri = f"{dst_storage.upload_url}/files?uploadType=resumable&upload_id=expired-r4a"
             with store.Session.begin() as s:
@@ -523,7 +524,7 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
                         updated_at=now,
                     )
                 )
-            meta_410 = dam_copy._resumable_upload_attempt(
+            meta_410 = dam_upload._resumable_upload_attempt(
                 store,
                 dst_storage,
                 attempt_id=att_410,
@@ -542,7 +543,7 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
             assert meta_410["id"] == fresh_fid
             assert drive_b.get_bytes(fresh_fid) == fresh_payload
         finally:
-            dam_copy.native.release_workspace_write_lock(repo, OWNER, ws_lock)
+            native.release_workspace_write_lock(repo, OWNER, ws_lock)
     finally:
         store.engine.dispose()
 
@@ -730,7 +731,7 @@ def test_r4a_lifecycle_controls_pause_transport_resume_retry_and_cancel(tmp_path
         assert retried_replay["replayed"] is True
 
         # Cancel: cancels active upload session via DELETE, cleans local staging, releases guard, keeps source untouched!
-        stg_dir = dam_copy._prepare_item_staging_dir(job_id, "item-cancel-check")
+        stg_dir = dam_staging._prepare_item_staging_dir(job_id, "item-cancel-check")
         (stg_dir / "temp.bin").write_bytes(b"cleanup-on-cancel")
 
         dst_storage = drive_b.make_physical_drive_storage(repo, OWNER, account_id="acct-b")
@@ -791,7 +792,7 @@ def test_r4a_lifecycle_controls_pause_transport_resume_retry_and_cancel(tmp_path
         assert cancelled_replay["replayed"] is True
 
         # Local staging reconciled empty, guard released, upload session DELETE called
-        assert dam_copy._measure_job_staging_usage(job_id) == (0, 0)
+        assert dam_staging._measure_job_staging_usage(job_id) == (0, 0)
         with store.Session() as s:
             assert s.get(DriveAccountMigrationGuardRow, OWNER) is None
         assert any(r["method"] == "DELETE" for r in drive_b.request_log)
@@ -958,9 +959,10 @@ def test_r4a_cleanup_authorization_boundaries_remain_strictly_independent(tmp_pa
 def test_r4a_single_source_of_truth_symbol_identity():
     from app.gpu import drive_account_migration_cleanup as dam_cleanup
     from app.gpu import drive_account_migration_controls as dam_controls
-    from app.gpu import drive_account_migration_staging as dam_staging
     from app.gpu import drive_account_migration_target_cleanup as dam_tclean
-    from app.gpu import drive_account_migration_upload as dam_upload
+
+    assert dam.prepare_job_keys is dam_copy.prepare_job_keys
+    assert dam.run_account_migration_job is dam_copy.run_account_migration_job
 
     # Staging & signals parity
     for sym in (
@@ -1142,9 +1144,7 @@ def test_r4a_standalone_subprocess_import_isolation_and_zero_cycles(
 
 def test_r4a_standalone_pure_helpers_and_direct_target_cleanup_guards(tmp_path: Path, monkeypatch):
     from app.gpu import drive_account_migration_controls as dam_controls
-    from app.gpu import drive_account_migration_staging as dam_staging
     from app.gpu import drive_account_migration_target_cleanup as dam_tclean
-    from app.gpu import drive_account_migration_upload as dam_upload
 
     # Standalone staging helper checks
     assert dam_staging._parse_nonneg_int_or_none(0) == 0
