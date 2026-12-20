@@ -646,47 +646,18 @@ class TestWorkspaceCacheAndInvalidation:
 
 
 # ---------------------------------------------------------------------------
-# 5. Standalone module parity & unidirectional import isolation guards (R3a)
+# 5. Standalone cache behavior & unidirectional import isolation guards (R3a)
 # ---------------------------------------------------------------------------
 
 
-class TestExtractedModulesParityAndIsolation:
+class TestExtractedModulesAndIsolation:
     def setup_method(self):
         native_workspace_cache.invalidate_workspace_cache()
 
     def teardown_method(self):
         native_workspace_cache.invalidate_workspace_cache()
 
-    def test_reexports_share_exact_single_source_of_truth(self):
-        # Pure rules re-exports
-        assert native_workspace._validate_workflow_relpath is native_workspace_rules.validate_workflow_relpath
-        assert native_workspace._validate_plugin_path is native_workspace_rules.validate_plugin_path
-        assert native_workspace._normalize_alnum is native_workspace_rules.normalize_alnum
-        assert native_workspace._strip_plugin_decorators is native_workspace_rules.strip_plugin_decorators
-        assert native_workspace._build_plugin_lookup is native_workspace_rules.build_plugin_lookup
-        assert native_workspace._match_plugin_by_meta is native_workspace_rules.match_plugin_by_meta
-        assert native_workspace.extract_workflow_dependencies is native_workspace_rules.extract_workflow_dependencies
-        assert native_workspace._validate_manifest_doc is native_workspace_rules.validate_manifest_doc
-        assert native_workspace._parse_disabled_doc is native_workspace_rules.parse_disabled_doc
-        assert native_workspace._disabled_entries_digest is native_workspace_rules.disabled_entries_digest
-        assert native_workspace._compute_orphan_objects is native_workspace_rules.compute_orphan_objects
-
-        # Cache & invalidation re-exports share exact locks, dicts, and functions
-        assert native_workspace._OVERVIEW_LOCK is native_workspace_cache._OVERVIEW_LOCK
-        assert native_workspace._OVERVIEW_CACHE is native_workspace_cache._OVERVIEW_CACHE
-        assert native_workspace._OVERVIEW_GEN is native_workspace_cache._OVERVIEW_GEN
-        assert native_workspace._GLOBAL_OVERVIEW_GEN is native_workspace_cache._GLOBAL_OVERVIEW_GEN
-        assert native_workspace._HISTORY_CACHE_LOCK is native_workspace_cache._HISTORY_CACHE_LOCK
-        assert native_workspace._HISTORY_JSON_CACHE is native_workspace_cache._HISTORY_JSON_CACHE
-        assert native_workspace._BG_REFRESH_LOCK is native_workspace_cache._BG_REFRESH_LOCK
-        assert native_workspace._BG_REFRESH_INFLIGHT is native_workspace_cache._BG_REFRESH_INFLIGHT
-        assert native_workspace.invalidate_workspace_cache is native_workspace_cache.invalidate_workspace_cache
-        assert native_workspace._workspace_cache_key is native_workspace_cache.workspace_cache_key
-        assert native_workspace._load_persisted_workspace_cache is native_workspace_cache.load_persisted_workspace_cache
-        assert native_workspace._save_persisted_workspace_cache is native_workspace_cache.save_persisted_workspace_cache
-        assert native_workspace._mark_persisted_cache_invalidated is native_workspace_cache.mark_persisted_cache_invalidated
-
-    def test_standalone_cache_module_primitives_and_cross_entry_invalidation(self):
+    def test_standalone_cache_expiry_and_invalidation(self):
         key = ("owner-standalone", "acc-1", 5, "native-comfy", "sig-a")
         epoch = native_workspace_cache.capture_overview_epoch("owner-standalone")
         assert native_workspace_cache.commit_cached_overview_if_fresh(
@@ -703,7 +674,7 @@ class TestExtractedModulesParityAndIsolation:
         native_workspace_cache.set_cached_history_json(hist_key, {"schema": 1})
         assert native_workspace_cache.get_cached_history_json(hist_key) == {"schema": 1}
 
-        # Invalidating via standalone cache clears state visible through native_workspace
+        # Invalidation clears both the overview and the history cache
         native_workspace_cache.invalidate_workspace_cache("owner-standalone")
         assert native_workspace_cache.get_cached_overview(key, now=101.0) is None
         assert native_workspace_cache.get_cached_history_json(hist_key) is None

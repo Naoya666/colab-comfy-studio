@@ -54,52 +54,9 @@ from .node_persistence import digest
 
 log = logging.getLogger(__name__)
 
-# Re-exported pure rules & dependency extraction (single source of truth in native_workspace_rules.py)
-DEFAULT_KEEP_HISTORY = rules.DEFAULT_KEEP_HISTORY
-MAX_HISTORY_ENTRIES = rules.MAX_HISTORY_ENTRIES
-_HEX64_RE = rules.HEX64_RE
-_BUILTIN_VIRTUAL_NODES = rules.BUILTIN_VIRTUAL_NODES
-_BUILTIN_CNR_IDS = rules.BUILTIN_CNR_IDS
-_SOURCE_TO_CATEGORY = rules.SOURCE_TO_CATEGORY
-_RESERVED_WORKFLOW_ROOT_SEGMENTS = rules.RESERVED_WORKFLOW_ROOT_SEGMENTS
-_int_or_zero = rules.int_or_zero
-_iso_to_epoch = rules.iso_to_epoch
-_validate_workflow_relpath = rules.validate_workflow_relpath
-_validate_plugin_path = rules.validate_plugin_path
-_normalize_alnum = rules.normalize_alnum
-_strip_plugin_decorators = rules.strip_plugin_decorators
-_build_plugin_lookup = rules.build_plugin_lookup
-_match_plugin_by_meta = rules.match_plugin_by_meta
-extract_workflow_dependencies = rules.extract_workflow_dependencies
-_strip_manifest_plugin_entry = rules.strip_manifest_plugin_entry
-_validate_manifest_doc = rules.validate_manifest_doc
-_parse_disabled_doc = rules.parse_disabled_doc
-_disabled_entries_digest = rules.disabled_entries_digest
-_compute_orphan_objects = rules.compute_orphan_objects
-
 MAX_WORKFLOW_JSON_BYTES = 20 * 1024 * 1024
 ENV_CACHE_OVERSIZED_BYTES = 500 * 1024 * 1024
 CURRENT_ENV_CACHE_SCHEMA = 4
-
-# Re-exported cache & invalidation primitives (single source of truth in native_workspace_cache.py)
-OVERVIEW_CACHE_TTL_SECONDS = native_workspace_cache.OVERVIEW_CACHE_TTL_SECONDS
-PERSISTED_CACHE_SCHEMA = native_workspace_cache.PERSISTED_CACHE_SCHEMA
-PERSISTED_CACHE_KIND = native_workspace_cache.PERSISTED_CACHE_KIND
-MAX_PERSISTED_WORKFLOW_FILES = native_workspace_cache.MAX_PERSISTED_WORKFLOW_FILES
-_OVERVIEW_LOCK = native_workspace_cache._OVERVIEW_LOCK
-_OVERVIEW_CACHE = native_workspace_cache._OVERVIEW_CACHE
-_OVERVIEW_GEN = native_workspace_cache._OVERVIEW_GEN
-_GLOBAL_OVERVIEW_GEN = native_workspace_cache._GLOBAL_OVERVIEW_GEN
-_HISTORY_CACHE_LOCK = native_workspace_cache._HISTORY_CACHE_LOCK
-_HISTORY_JSON_CACHE = native_workspace_cache._HISTORY_JSON_CACHE
-_BG_REFRESH_LOCK = native_workspace_cache._BG_REFRESH_LOCK
-_BG_REFRESH_INFLIGHT = native_workspace_cache._BG_REFRESH_INFLIGHT
-_workspace_cache_key = native_workspace_cache.workspace_cache_key
-_load_persisted_workspace_cache = native_workspace_cache.load_persisted_workspace_cache
-_save_persisted_workspace_cache = native_workspace_cache.save_persisted_workspace_cache
-_mark_persisted_cache_invalidated = native_workspace_cache.mark_persisted_cache_invalidated
-_overview_epoch = native_workspace_cache.overview_epoch
-invalidate_workspace_cache = native_workspace_cache.invalidate_workspace_cache
 
 _WORKFLOW_PLAIN_ROOTS: dict[str, tuple[str, ...]] = {
     "comfy": ("user", "default", "workflows"),
