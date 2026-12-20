@@ -3,11 +3,13 @@ stop drain, lease protection, and owner-scoped final release gating.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -324,6 +326,92 @@ def test_record_runtime_check_hint_throttles_and_isolates_owner(tmp_path):
 # ---------------------------------------------------------------------------
 # 2. Health judgment contracts
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("borrowed", [True, False], ids=["borrowed", "owned"])
+@pytest.mark.parametrize("cancelled", [False, True], ids=["return", "cancel"])
+@pytest.mark.parametrize(
+    "operation,timeout,path",
+    [
+        ("ready", 8, "/system_stats"),
+        ("sync_plugins", 15, "/studio_native/state"),
+        ("sync_output_completions", 10, "/studio_native/sync/completions"),
+        ("drain_remote", 35, "/studio_native/sync/drain"),
+        ("native_proxy_healthy", 3, "/system_stats"),
+        ("probe_busy_state", 8, "/queue"),
+    ],
+)
+def test_native_http_client_lifecycle(tmp_path, monkeypatch, operation, timeout, path, borrowed, cancelled):
+    store, repo = _make_repo(tmp_path, "client.db")
+    lease = {
+        "id": "lease", "owner_id": "owner", "native_comfy": True,
+        "native_boot_id": "boot", "drive_account_id": "drive",
+    }
+    target = native.NativeBackendTarget("https://native.example", {"X-Test": "1"}, CLOUDFLARE)
+    resolver = Mock(return_value=target)
+    monkeypatch.setattr(native, "backend_target", resolver)
+    monkeypatch.setattr(native, "backend_for", lambda *_: (target.base_url, target.headers))
+    monkeypatch.setenv("NATIVE_FAST_CONTROL_PLANE", "0")
+    requests = []
+    # Probe functions handle ordinary network errors. Cancellation must escape the context unchanged.
+    cancellation = asyncio.CancelledError()
+
+    def respond(request):
+        requests.append(request.url.path)
+        if cancelled:
+            raise cancellation
+        if "X-Test" not in request.headers:
+            return httpx.Response(403)
+        return httpx.Response(200, json={
+            "system": {}, "busy": False, "plugins": {"durable": True},
+            "drained": True, "completions": [], "queue_running": [1], "queue_pending": [],
+        })
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(native.httpx, "Client", factory)
+    supplied = client if borrowed else None
+
+    def invoke():
+        if operation == "ready":
+            assert native.ready(client=supplied, repo=repo) is True
+        elif operation == "sync_plugins":
+            assert native.sync_plugins(repo, lease, client=supplied) == {"durable": True}
+        elif operation == "sync_output_completions":
+            assert native_drain.sync_output_completions(
+                repo, lease, client=supplied, backend_target_fn=resolver, is_default_backend_target=False,
+            ) == 0
+        elif operation == "drain_remote":
+            outcome, *_ = native_drain.drain_remote(
+                repo, lease, timeout=20, wait_open_writes_sec=5, client=supplied, backend_target_fn=resolver,
+            )
+            assert outcome == "drained"
+        elif operation == "native_proxy_healthy":
+            assert native_health.native_proxy_healthy(repo, client=supplied, target_resolver=resolver) is True
+        elif operation == "probe_busy_state":
+            assert native_health.probe_busy_state(client=supplied, target_resolver=resolver) == ("busy", "queue")
+
+    try:
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError) as exc:
+                invoke()
+            assert exc.value is cancellation
+        else:
+            invoke()
+        if operation == "ready" and not cancelled:
+            assert requests == [*native.UNAUTHENTICATED_TUNNEL_PROBES, "/system_stats", "/studio_native/state"]
+        else:
+            assert requests == [path]
+        if borrowed:
+            factory.assert_not_called()
+            assert not client.is_closed
+        else:
+            factory.assert_called_once()
+            assert factory.call_args.kwargs["timeout"] == timeout
+            assert client.is_closed
+    finally:
+        client.close()
+        store.engine.dispose()
 
 
 def test_health_thresholds_alerts_proxy_probe_and_state_identity(tmp_path, monkeypatch):
