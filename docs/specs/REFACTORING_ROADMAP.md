@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R2b 已完成（R2 进行中），下一步进入 R2c（样式按独立面板拆分）**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R2c 已完成（R2 全部收官），下一步进入 R3a（工作区路径校验、插件匹配与依赖提取）**
 >
-> **下一步**　进入 R2c：从 [gpu.module.css](../../web/src/gpu.module.css) 选一个独立面板开始，先梳理共用类、主题变量与媒体查询，再将该面板专用样式迁至相邻 CSS Module 并核对桌面、移动端、深浅主题及弹窗滚动。
+> **下一步**　进入 R3a：从 [native_workspace.py](../../api/app/gpu/native_workspace.py) 先梳理并锁定路径校验、插件匹配与依赖提取的契约测试，再拆分纯计算模块并分离缓存失效，Drive 连接、写锁续约与离线写入仍由工作区服务管理。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -34,7 +34,7 @@
 | R0 基线 | 已完成 | 记录规模、离线测试和既有失败，识别直接读源码的测试 | 有可复跑的完整基线，失败与环境限制逐项列明 |
 | R1a 配置路由 | 已完成 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
 | R1b 空闲截止时间 | 已完成 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
-| R2 Web | 进行中（R2a/R2b 已完成） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
+| R2 Web | 已完成（R2a/R2b/R2c） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
 | R3 Native 与调度 | 待开始 | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
 | R4 Drive 与远端执行 | 待开始 | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
 | R5 收尾 | 待开始 | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
@@ -183,6 +183,7 @@ PY
 | 2026-12-20 · `2312d67` | R1b | 先单独修复 `MockDriveV3:947` 偶发问题（`dbb0319`）；新增 19 项固定时钟空闲截止契约测试（`6bc4722`）；提取纯标准库模块 `api/app/gpu/native_idle.py`（`2312d67`）；R1b 专项后端 50/50、Web 37/37；全量离线 ruff 0 错、pytest **1,987/1,987 全绿**、Web `test:contract` 6/6、`node --test` 333/333、`vite build` 全部通过 | R1b 已完成（R1 全部收官）。下一步进入 R2a，梳理 `gpu-api.ts` 请求层并抽离单向请求模块 |
 | 2026-12-20 · `1f39a57` | R2a | 先补 8 项请求层与反推接口基线契约测试（`bbb8ec9`）；抽离零依赖请求层 `web/src/lib/api-client.ts`（含退出清理注册钩子 `registerLogoutCleanup`）、将 `RateSource` 归属叶子模块 `web/src/lib/rate-format.ts`、迁出反推试点 `web/src/lib/reverse-api.ts` 并迁移 8 处反推/OIDC 调用方（`4105b4e`）；补 3 项独立模块等价与无环依赖测试（`1f39a57`）；R2a 专项 Web 60/60、全量离线 ruff 0 错、pytest **1,987/1,987**、Web `test:contract` 6/6、`node --test` **344/344**、`tsc -b && vite build` 全部通过 | R2a 已完成。下一步进入 R2b，从 `App.tsx` 提取概览轮询与详情刷新状态 |
 | 2026-12-20 · `09911ab` | R2b | 先补 3 项 JSDOM 挂载运行时测试锁定 `useSmartPoll`、`InstanceCenter` 与 `TasksPanel` 分页行为（`e03e58c`）；从 `App.tsx` 抽出 `useMonitorOverview.ts` 与 `useJobDetailPoll.ts` 并补会话切换清理与快速切页不重复轮询验证（`d5bdf7c`）；从 `JobsPage.tsx` 与 `InstanceCenter.tsx` 抽出共用分页钩子 `useCursorHistory.ts`（`09911ab`）；R2b 专项 Web 79/79、全量离线 ruff 0 错、pytest **1,987/1,987**、Web `test:contract` 6/6、`node --test` **350/350**、`tsc -b && vite build` 全部通过 | R2b 已完成。下一步进入 R2c，从 `gpu.module.css` 选独立面板迁出相邻 CSS Module |
+| 2026-12-20 · `0b6eee7` | R2c | 先补 5 项 JSDOM 挂载与样式契约测试锁定模型库面板、添加/设置弹窗及详情抽屉的类名与滚动锁（`0831b95`）；从 `gpu.module.css` 迁出模型库家族 87 个专用类（-949 行）至 4 个相邻 CSS Module 并修复 `.modelTransferBanner` 未定义 `var(--surface)`（`9d32a77`）；补 1 项 CSS Module 隔离、主题变量与级联顺序守护测试（`0b6eee7`）；R2c 专项 Web 90/90、Playwright 桌面/移动/深浅主题与弹窗/抽屉滚动实测全过、`scripts/verify_offline.py` 全量离线（ruff 0 错、pytest **1,987/1,987**、`test:contract` 6/6、`node --test` **356/356**、`vite build`、`offline_browser_check` 72 屏 0 错 0 溢出）全部通过 | R2c 已完成（R2 全部收官）。下一步进入 R3a，拆 `native_workspace.py` 路径校验、插件匹配与依赖提取 |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -296,3 +297,35 @@ PY
   - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R2b 仅迁移状态与轮询钩子未改页面布局或样式，未跑 `scripts/verify_offline.py` 与真机验收。
 - **回退范围及在途任务风险**：回退可按逆序单独撤销 `09911ab`（游标分页钩子）或 `d5bdf7c`（概览与详情钩子），基线行为测试提交 `e03e58c` 对原实现全部通过；不涉及后端持久化、调度或云端操作，无在途任务风险。
 - **下一步**：进入 R2c，从 `web/src/gpu.module.css` 选一个独立面板先盘点共用类、主题变量和媒体查询，再将该面板专用样式迁至相邻 CSS Module 并核对桌面、移动端、深浅主题及弹窗滚动。
+
+### R2c 实施记录（2026-12-20 · `0831b95` / `9d32a77` / `0b6eee7`）
+
+- **日期 / 批次 / 基线与实现提交**：2026-12-20 / R2c / 基线 `97cfee8`（R2b 收官），基线样式与 DOM 挂载测试提交 `0831b95`（先用严格 CSS Module 插件 + JSDOM 锁定模型库面板、添加弹窗、设置弹窗与详情抽屉的渲染类名、滚动锁与媒体查询），相邻 CSS Module 迁出提交 `9d32a77`，隔离/主题变量/级联顺序守护测试提交 `0b6eee7`。
+- **变更边界及保留入口**：
+  - 选定模型库独立面板及其独占子浮层（[ModelLibraryPage.tsx](../../web/src/pages/ModelLibraryPage.tsx)、[ModelAddDialog.tsx](../../web/src/components/ModelAddDialog.tsx)、[ModelDetailDrawer.tsx](../../web/src/components/ModelDetailDrawer.tsx)、[ModelLibrarySettings.tsx](../../web/src/components/ModelLibrarySettings.tsx)）为 R2c 试点，先盘点出三类样式边界：
+    - **保留在 [gpu.module.css](../../web/src/gpu.module.css) 的共用类**：页面与表单基础（`stack`、`pageTitle`、`titleActions`、`cardHead`、`grid2`、`segmented`、`miniSelect`、`checkboxRow`、`iconGhost`、`progress`、`progressBlock`、`progressText`、`spin`、`kv`、`legendDot`、`storageRowHead`）、依赖状态徽标（`depBtnCount`、`depFilterChip`、`depNoticeStrip`、`depStatusBadge`、`depTag`、`depDoneLine`、`depFileName`、`depHashChip`、`depMetaRow`、`depCopyBtn`、`depProgressBox`）及跨页弹层/抽屉外壳（`dialogBackdrop`、`dialog`、`drawerBackdrop`、`drawer`、`drawerHeader`、`drawerTitleGroup`、`drawerTitleRow`、`drawerHeaderActions`、`drawerBody`、`jobDetailDrawer`）。
+    - **主题变量**：提取样式共依赖 20 个 CSS 变量（`--bg`、`--card`、`--card-2`、`--card-3`、`--danger`、`--danger-line`、`--line`、`--line-strong`、`--muted`、`--primary`、`--text`、`--text-2`、`--warning`、`--warning-bg`、`--warning-line`、`--workspace-accent`、`--r-sm`、`--r-md`、`--r-lg`、`--r-full`），全部在 [styles.css](../../web/src/styles.css) 的深色 `:root`、浅色 `:root[data-theme="light"]` 及 `@media (prefers-color-scheme: light)` 中成对定义；同步将 `.modelTransferBanner` 原先未定义的 `var(--surface)` 修正为 `var(--card)`，消除透明背景隐患。
+    - **媒体查询**：`@media (max-width: 960px)`（桌面 6 列表格切换为移动端卡片布局）与 `@media (max-width: 799px)`（`.modelSearchBox input { font-size: 16px }` 防 iOS 缩放）随 [ModelLibraryPage.module.css](../../web/src/pages/ModelLibraryPage.module.css) 迁出，原 `gpu.module.css` 该断点其余选择器 `.cuDateField input, .depInlineUrlForm input` 保持不变；`@media (min-width: 640px)`（`.modelAddPrimaryGrid` 双列排布）随 [ModelAddDialog.module.css](../../web/src/components/ModelAddDialog.module.css) 迁出。
+  - 新建 4 个互不重叠的相邻 CSS Module，共迁出 87 个专用类：
+    - [ModelLibraryPage.module.css](../../web/src/pages/ModelLibraryPage.module.css)（756 行，62 个类：通知行、会话入库队列、工具栏、搜索框、批量栏、紧凑表格/移动端网格、行操作菜单、批量删除预览滚动列表、Colab CPU 下载横幅）。
+    - [ModelAddDialog.module.css](../../web/src/components/ModelAddDialog.module.css)（102 行，13 个类：弹窗宽度覆写、主网格、多文件候选滚动列表、重复模型检测提示）。
+    - [ModelDetailDrawer.module.css](../../web/src/components/ModelDetailDrawer.module.css)（37 行，5 个类：`drawerQuickBar`、`drawerSection`、`drawerDangerSection`、`drawerCopyVal`、`monoInline`）。
+    - [ModelLibrarySettings.module.css](../../web/src/components/ModelLibrarySettings.module.css)（57 行，7 个类：`modelSettingsDialog`、`modelThresholdRow`、`modelSettingsSection`、`modelSettingsSectionHead`、`modelSourceList`、`modelSourceItem`、`modelSourceHead`）。
+  - 4 个 TSX 组件均先导入 `../gpu.module.css` 再导入相邻 `*.module.css`，保证 `.modelAddDialog`（640px）与 `.modelSettingsDialog`（600px）稳定覆写共用 `.dialog` 宽度。
+- **同一变更场景前后对照与依赖变化**：
+  - 变更场景：调整模型库表格列宽/移动端卡片断点、批量删除预览列表高度，或修改添加/设置弹窗和模型详情抽屉的局部样式。拆分前需在 10,335 行的 `gpu.module.css` 中跨 5076、6000、6302、6882 四处分散位置查找并冒全局回归风险；拆分后仅需修改对应相邻 CSS Module（37–756 行）与 [model-library-styles.test.mjs](../../web/tests/model-library-styles.test.mjs)，不再触碰 `gpu.module.css`。
+  - 文件行数与范围：共涉及 9 个产品文件——`web/src/gpu.module.css` 10,335 → 9,386 行（-949 行），新增 4 个相邻 CSS Module 共 952 行（756 + 102 + 37 + 57），4 个模型库 TSX 组件仅调整类名绑定；新增测试 549 行（`web/tests/model-library-styles.test.mjs`，计入测试不计入产品）。Vite 构建同步将 17.09 kB（gzip 3.44 kB）模型库样式自动拆入按需加载 chunk `ModelLibraryPage-*.css`。
+  - 依赖方向：4 个模型库 TSX 各自单向依赖共用 `gpu.module.css` 与自身相邻 `*.module.css`，87 个专用类两两不相交、与 `gpu.module.css` 零重复定义、零未用死类、零未定义主题变量，且不破坏任何已有读源码架构测试。
+- **专项与完整验证结果、既有失败、未验证项**：
+  - R2c 专项 Web 验证（`model-library-styles`、`gpu-api.contract`、`oidc-auth`、`overview-history-pagination`、`compute-layout`、`mobile-ui-fixes`、`settings-sections`、`drive-storage-governance`、`train-studio-stage3`、`account-selection-strategy`、`batch4-perf`、`frontend-enhancements`）：**90/90 通过**（0 失败，838ms）；其中 `model-library-styles.test.mjs` 6/6 通过。
+  - 真实浏览器 Playwright 专项实测（基于 `scripts/offline_server.py` + 本地拦截 mock 模型库数据，覆盖深/浅主题 × 桌面 1440×900 / 移动 390×720 共 4 组组合）：0 页面错误、0 水平溢出；桌面表头 `display: grid`、移动端表头 `display: none` 且搜索输入 `font-size: 16px`；`.modelTransferBanner` 背景色与卡片主题色完全对齐（深色 `rgb(15, 15, 15)` / 浅色 `rgb(246, 246, 246)`）；`ModelAddDialog` 桌面宽 640px / 移动 358px、`ModelLibrarySettingsDialog` 桌面宽 600px / 移动 358px 且内容可滚动（1084/790、1178/633）；`ModelDetailDrawer` 的 `.drawerBody` 可滚动（1217/792、1324/505）且保留 `overscroll-behavior: contain`、`.drawerSection`/`.drawerDangerSection` 深浅色正常；批量删除 `.batchPreviewList` 限高 `220px` 且内容可滚动（716/220、355/220）；全部弹窗/抽屉开启时正确设置 `data-modal-open="true"` 并在关闭后释放。
+  - 完整离线验证（`.venv/bin/python scripts/verify_offline.py`，输出至独立临时目录，零真实外部请求）：
+    - 后端 Lint（`ruff check`）：通过（0 错）。
+    - 后端全量测试（`pytest -q`）：**1,987 通过，0 失败，0 跳过**（3 subtests 通过，19 条弃用警告，260.68s）。
+    - 前端契约（`test:contract`）：**6/6 通过**。
+    - 前端单元与集成（`node --test tests/*.test.mjs`）：**356 通过，0 失败，0 跳过**（58 个测试文件，较 R2b 新增 6 项，3.17s）。
+    - 前端构建（`tsc -b && vite build`）：通过（5.22s，`ModelLibraryPage-*.css` 17.09 kB 独立懒加载产包）。
+    - 离线浏览器回归（`scripts/offline_browser_check.py`）：通过——72 屏（深/浅主题 × 6 宽度 × 6 主标签）0 页面错误、0 外部请求、0 水平溢出、软键盘视口无溢出、刷新后会话保持。既有失败 0 项。
+  - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；未执行真机 Colab/Drive 验收（R2c 仅涉及前端样式模块化，无后端或云端改动）。
+- **回退范围及在途任务风险**：回退仅需逆序撤销 `0b6eee7`（隔离测试）与 `9d32a77`（CSS Module 迁出），基线测试提交 `0831b95` 对原 `gpu.module.css` 同样 5/5 全部通过；本批不涉及后端状态机、数据库或云端实例，无在途任务风险。
+- **下一步**：R2（R2a/R2b/R2c）已全部完成，下一步进入 R3a，先为 [native_workspace.py](../../api/app/gpu/native_workspace.py) 的路径校验、插件匹配与依赖提取补齐契约测试，再拆分纯逻辑与缓存失效边界。
