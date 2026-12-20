@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R1b 已完成，下一步进入 R2a（Web 请求层）**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R2a 已完成（R2 进行中），下一步进入 R2b（页面状态与轮询）**
 >
-> **下一步**　进入 R2a：先梳理 [gpu-api.ts](../../web/src/lib/gpu-api.ts) 的 `apiFetch`、错误封装、会话与退出时重置降级状态的关系，抽出单向依赖的请求模块并以反推接口作为首组试点。
+> **下一步**　进入 R2b：从 [App.tsx](../../web/src/App.tsx) 提取概览轮询，再分别迁移详情刷新与历史分页，保留旧后端降级、会话切换清理、请求取消和过期响应丢弃。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -34,7 +34,7 @@
 | R0 基线 | 已完成 | 记录规模、离线测试和既有失败，识别直接读源码的测试 | 有可复跑的完整基线，失败与环境限制逐项列明 |
 | R1a 配置路由 | 已完成 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
 | R1b 空闲截止时间 | 已完成 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
-| R2 Web | 待开始 | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
+| R2 Web | 进行中（R2a 已完成） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
 | R3 Native 与调度 | 待开始 | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
 | R4 Drive 与远端执行 | 待开始 | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
 | R5 收尾 | 待开始 | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
@@ -181,6 +181,7 @@ PY
 | 2026-12-20 · `c1a5b90` | R0 | 规模复测与 `02e7f8e` 一致；ruff 0 错；pytest 1957 通过 / 1 偶发失败（已定位为 `MockDriveV3` 测试替身缺陷）；Web `test:contract` 6/6、`node --test` 333/333、`vite build` 全部通过；已完成直接读源码测试盘点 | R0 已完成。下一步开始 R1a，首个代码改动只补 `tests/test_native_setup.py` 契约测试 |
 | 2026-12-20 · `1cbb1e4` | R1a | 新增 5 项 setup 路由契约与去重测试（`581ff01`）；迁出 `api/app/native_setup_routes.py`（`1cbb1e4`）；OpenAPI 四项操作完全一致；R1 专项后端 67/67、Web 37/37；全量离线 ruff 0 错、pytest 1,962/1,963（1 项同源 `MockDriveV3` 偶发，单文件 11/11 通过）、Web 全量通过 | R1a 已完成。下一步进入 R1b，先补 `effective_idle_deadline` 与 `sync_idle_deadline` 契约测试 |
 | 2026-12-20 · `2312d67` | R1b | 先单独修复 `MockDriveV3:947` 偶发问题（`dbb0319`）；新增 19 项固定时钟空闲截止契约测试（`6bc4722`）；提取纯标准库模块 `api/app/gpu/native_idle.py`（`2312d67`）；R1b 专项后端 50/50、Web 37/37；全量离线 ruff 0 错、pytest **1,987/1,987 全绿**、Web `test:contract` 6/6、`node --test` 333/333、`vite build` 全部通过 | R1b 已完成（R1 全部收官）。下一步进入 R2a，梳理 `gpu-api.ts` 请求层并抽离单向请求模块 |
+| 2026-12-20 · `1f39a57` | R2a | 先补 8 项请求层与反推接口基线契约测试（`bbb8ec9`）；抽离零依赖请求层 `web/src/lib/api-client.ts`（含退出清理注册钩子 `registerLogoutCleanup`）、将 `RateSource` 归属叶子模块 `web/src/lib/rate-format.ts`、迁出反推试点 `web/src/lib/reverse-api.ts` 并迁移 8 处反推/OIDC 调用方（`4105b4e`）；补 3 项独立模块等价与无环依赖测试（`1f39a57`）；R2a 专项 Web 60/60、全量离线 ruff 0 错、pytest **1,987/1,987**、Web `test:contract` 6/6、`node --test` **344/344**、`tsc -b && vite build` 全部通过 | R2a 已完成。下一步进入 R2b，从 `App.tsx` 提取概览轮询与详情刷新状态 |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -255,3 +256,23 @@ PY
   - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R1b 无 UI 改动，未跑 `verify_offline.py` 与真机验收。
 - **回退范围及在途任务风险**：回退仅需撤销实现提取提交 `2312d67`，固定时钟契约测试提交 `6bc4722` 对原 `native.py` 同样全部通过；未改变数据库结构、锁边界或释放策略，无在途任务风险。
 - **下一步**：进入 R2a，梳理 `web/src/lib/gpu-api.ts` 的 `apiFetch`、错误封装与会话/登出降级状态关系，抽离单向依赖请求模块并以反推接口作为首组试点。
+
+### R2a 实施记录（2026-12-20 · `bbb8ec9` / `4105b4e` / `1f39a57`）
+
+- **日期 / 批次 / 基线与实现提交**：2026-12-20 / R2a / 基线 `5100323`（R1b 收官），基线契约测试提交 `bbb8ec9`（先用旧公开入口锁定 `apiFetch`、错误封装、会话/登出与降级重置及全部反推接口），请求层与反推试点抽离提交 `4105b4e`，独立模块等价与单向无环守护测试提交 `1f39a57`。
+- **变更边界及保留入口**：
+  - 新建零内部依赖请求基础设施模块 [api-client.ts](../../web/src/lib/api-client.ts)（305 行），承载 `API_BASE`、`ApiEnvelope`、`ApiError`、`apiMessage`、`unwrapGpuResponse`、`apiFetch`、`apiPost`、`apiWrite`、`sessionToken`、`isLoggedIn`、`logout`、`logoutSession`、`AuthConfig`、`getAuthConfig`、`restoreSession`、`buildOidcLoginUrl`、`login`、`reauthSession`，并新增 `registerLogoutCleanup` 钩子以解耦 `logout()` 与旧后端概览降级状态 `legacyRouteFallback` 的直接依赖。
+  - 将共享原子类型 `RateSource` 移入零依赖叶子模块 [rate-format.ts](../../web/src/lib/rate-format.ts)（58 行，不再反向导入 `gpu-api.ts`）。
+  - 新建反推试点业务模块 [reverse-api.ts](../../web/src/lib/reverse-api.ts)（369 行），完整承接全部 9 个反推请求函数（`getReverseCatalog`、`stageReverseImage`、`deleteReverseStage`、`previewReverseJob`、`createReverseJob`、`getReverseNativeSession`、`getHfReverseSettings`、`saveHfReverseSettings`、`testHfReverseSettings`）、3 个纯格式化/URL 函数（`reverseJobThumbnailUrl`、`formatReverseModelLabel`、`formatReverseStyleLabel`）、`REVERSE_STYLE_LABELS` 与反推类型定义。
+  - [gpu-api.ts](../../web/src/lib/gpu-api.ts) 在模块初始化时通过 `registerLogoutCleanup(resetLegacyOverviewFallback)` 注册退出重置，完整重导出 `api-client`、`rate-format` 与 `reverse-api` 的全部公开符号；其余现有调用方（`App.tsx`、`LoginScreen.tsx` 及其他 `*-api.ts`）无需改动即可继续从旧入口工作。
+  - 试点迁移 8 处反推/OIDC 调用方（[HfReverseSettings.tsx](../../web/src/components/HfReverseSettings.tsx)、[ReverseTagBreakdown.tsx](../../web/src/components/ReverseTagBreakdown.tsx)、[reverse-tag-filter.ts](../../web/src/lib/reverse-tag-filter.ts)、[oidc-auth.ts](../../web/src/lib/oidc-auth.ts)、[ImageReverseModal.tsx](../../web/src/components/ImageReverseModal.tsx)、[ImageSourceDropzone.tsx](../../web/src/components/ImageSourceDropzone.tsx)、[JobDetailInspector.tsx](../../web/src/components/JobDetailInspector.tsx)、[JobsPage.tsx](../../web/src/pages/JobsPage.tsx)），其中前 4 个文件已完全解除对 `gpu-api.ts` 的依赖。
+- **同一变更场景前后对照与依赖变化**：
+  - 变更场景：为反推接口（如 `getReverseCatalog`、`stageReverseImage`、`createReverseJob` 或 HF Space 配置）调整参数、超时或错误码。拆分前需在 3,059 行的 `gpu-api.ts` 中同时定位类型定义、请求函数与远端的设置函数；拆分后只需修改 369 行且仅依赖 `api-client` 与叶子模块的 `reverse-api.ts`、对应反推组件及 [api-client-and-reverse.contract.test.mjs](../../web/tests/api-client-and-reverse.contract.test.mjs)，无需打开 `gpu-api.ts`。
+  - 文件行数与范围：共涉及 12 个产品文件——`web/src/lib/gpu-api.ts` 3,059 → 2,623 行（-436 行），新增 `web/src/lib/api-client.ts`（305 行）与 `web/src/lib/reverse-api.ts`（369 行），`web/src/lib/rate-format.ts` 保持 58 行，8 个调用方仅调整导入路径；新增测试 618 行（`web/tests/api-client-and-reverse.contract.test.mjs`，计入测试不计入产品）。
+  - 依赖方向：`reverse-api.ts` → `api-client.ts` + 4 个零依赖叶子模块（`clipboard-paste`、`gpu-spec-order`、`rate-format`、`v020-types`）；`gpu-api.ts` → `api-client.ts` / `reverse-api.ts` / `rate-format.ts`。严格单向无环，已由专项测试递归校验直接与传递依赖。
+- **专项与完整验证结果、既有失败、未验证项**：
+  - R2a 专项 Web 验证（`api-client-and-reverse.contract`、`gpu-api.contract`、`oidc-auth`、`overview-history-pagination`、`compute-layout`、`mobile-ui-fixes`、`reverse-tag-filter`、`account-selection-strategy`）：**60/60 通过**（0 失败，474ms）；比对 `gpu-api` 与独立 `api-client`/`reverse-api` 的请求 URL、查询参数、凭据、FormData/JSON 头、Idempotency-Key、取消信号、超时（15s/30s/45s/60s）、错误码及 401/确认退出时重置降级状态全部一致。
+  - 完整离线验证（`1f39a57`）：后端 `ruff check` 0 错；`pytest -q` **1,987 通过，0 失败，0 跳过**（3 subtests 通过，19 条弃用警告，259.87s）；前端 `test:contract` 6/6、`node --test tests/*.test.mjs` **344 通过，0 失败，0 跳过**（56 个测试文件，较 R1b 新增 11 项，2.60s）；`tsc -b && vite build` 通过（6.64s，`reverse-api` 独立产包 1.74 kB）。既有失败 0 项。
+  - 未验证项：同 R0 环境说明，未联网执行 `uv sync`/`npm ci`；R2a 未改动页面渲染结构或交互流程，未运行 `scripts/verify_offline.py` 与真机验收。
+- **回退范围及在途任务风险**：回退仅需逆序撤销 `1f39a57`（独立模块测试）与 `4105b4e`（请求层与反推抽离），基线契约测试提交 `bbb8ec9` 对原 `gpu-api.ts` 仍全部通过；本批不涉及后端状态机、数据库或云端实例，无在途任务风险。
+- **下一步**：进入 R2b，从 `web/src/App.tsx` 提取概览轮询，再分别迁移详情刷新与历史分页，并先补齐页面状态与轮询的行为断言。
