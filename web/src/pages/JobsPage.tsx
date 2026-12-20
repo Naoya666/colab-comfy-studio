@@ -40,10 +40,8 @@ import {
   jobFilterToHistoryParams,
   jobSummaryId,
   matchesJobHistoryFilter,
-  mergeCursorPage,
-  overlayLiveSummaries,
-  refreshHistoryRows,
 } from '../lib/history-pagination';
+import { useCursorHistory } from '../hooks/useCursorHistory';
 import { isSystemJob } from '../lib/project-label';
 import { workflowTitle } from '../lib/workflow-copy';
 import { ConfirmDialog } from '../components/Feedback';
@@ -125,18 +123,6 @@ export function TasksPanel({
   const [filter, setFilter] = useState<Filter>('all');
   const [jobKind, setJobKind] = useState<'all' | 'reverse' | 'caption' | 'lora_train' | 'fizgig_native' | 'prompts'>('all');
   const [query, setQuery] = useState('');
-  const [historyItems, setHistoryItems] = useState<GpuJobSummary[]>([]);
-  const [historyNextCursor, setHistoryNextCursor] = useState<string | null>(null);
-  const [historyLoaded, setHistoryLoaded] = useState(false);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
-  const [historyError, setHistoryError] = useState('');
-  const historyRequestRef = useRef<AbortController | null>(null);
-  const historySeqRef = useRef(0);
-  useEffect(() => {
-    const updated = refreshHistoryRows(historyItems, jobs, jobSummaryId);
-    if (updated !== historyItems) setHistoryItems((prev) => prev === historyItems ? updated : prev);
-  }, [historyItems, jobs]);
   const [llmPage, setLlmPage] = useState<Awaited<ReturnType<typeof listLlmGenerations>> | null>(null);
   const llmItems = llmPage?.items || [];
   const llmRequest = useRef<AbortController | null>(null);
@@ -304,60 +290,41 @@ export function TasksPanel({
     });
   }
 
-  const loadGpuHistory = useCallback(async (cursor: string | null = null) => {
-    const isLoadMore = Boolean(cursor);
-    historyRequestRef.current?.abort();
-    const controller = new AbortController();
-    historyRequestRef.current = controller;
-    const seq = ++historySeqRef.current;
-    if (isLoadMore) {
-      setHistoryLoadingMore(true);
-    } else {
-      setHistoryLoading(true);
-    }
-    setHistoryError('');
-    try {
+  const fetchJobHistoryPage = useCallback(
+    (cursor: string | null, signal: AbortSignal) => {
       const params = jobFilterToHistoryParams(filter, showSystemJobs);
-      const page = await listGpuHistoryJobs({ limit: 20, cursor, ...params }, controller.signal);
-      if (controller.signal.aborted || seq !== historySeqRef.current) return;
-      setHistoryItems((prev) => (isLoadMore ? mergeCursorPage(prev, page.items, jobSummaryId) : mergeCursorPage([], page.items, jobSummaryId)));
-      setHistoryNextCursor(page.next_cursor);
-      setHistoryLoaded(true);
-    } catch (cause) {
-      if (!controller.signal.aborted && seq === historySeqRef.current) {
-        setHistoryError(apiMessage(cause));
-      }
-    } finally {
-      if (!controller.signal.aborted && seq === historySeqRef.current) {
-        setHistoryLoading(false);
-        setHistoryLoadingMore(false);
-      }
-    }
-  }, [filter, showSystemJobs]);
+      return listGpuHistoryJobs({ limit: 20, cursor, ...params }, signal);
+    },
+    [filter, showSystemJobs],
+  );
 
-  useEffect(() => {
-    if (!active || jobKind === 'prompts') return;
-    setHistoryNextCursor(null);
-    setLimit(30);
-    void loadGpuHistory(null);
-    return () => {
-      historyRequestRef.current?.abort();
-    };
-  }, [active, jobKind, loadGpuHistory, historyRefreshSeq]);
+  const matchesJobFilter = useCallback(
+    (item: GpuJobSummary) => matchesJobHistoryFilter(item, filter, showSystemJobs),
+    [filter, showSystemJobs],
+  );
+
+  const {
+    historyItems,
+    mergedItems: mergedGpuJobs,
+    historyNextCursor,
+    historyLoaded,
+    historyLoading,
+    historyLoadingMore,
+    historyError,
+    loadPage: loadGpuHistory,
+  } = useCursorHistory({
+    active: active && jobKind !== 'prompts',
+    liveItems: jobs,
+    refreshSeq: historyRefreshSeq,
+    keyOf: jobSummaryId,
+    matchesFilter: matchesJobFilter,
+    isActiveItem: isActiveJobSummary,
+    fetchPage: fetchJobHistoryPage,
+    onReset: () => setLimit(30),
+  });
 
   const stateOf = (job: GpuJobSummary) => String(job.state || 'queued').toLowerCase();
   const isActive = (job: GpuJobSummary) => !terminalStates.has(stateOf(job));
-
-  const mergedGpuJobs = useMemo(() => {
-    if (!historyLoaded) return jobs;
-    return overlayLiveSummaries(
-      historyItems,
-      jobs,
-      jobSummaryId,
-      (item) => matchesJobHistoryFilter(item, filter, showSystemJobs),
-      isActiveJobSummary,
-    );
-  }, [historyLoaded, historyItems, jobs, filter, showSystemJobs]);
 
   const allUniqueJobs = useMemo(() => {
     const seen = new Set<string>();

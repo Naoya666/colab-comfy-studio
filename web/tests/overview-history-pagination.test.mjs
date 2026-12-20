@@ -180,21 +180,24 @@ test('App switches periodic polling to overview endpoints, uses server counts, a
 test('JobsPage, InstanceCenter, ComputePage, and NativeComfyPage enforce pagination, on-demand billing, and Drive sync preservation', () => {
   const jobsPage = read('src/pages/JobsPage.tsx');
   const instanceCenter = read('src/components/InstanceCenter.tsx');
+  const historyHook = read('src/hooks/useCursorHistory.ts');
   const computePage = read('src/pages/ComputePage.tsx');
   const nativePage = read('src/pages/NativeComfyPage.tsx');
 
-  // JobsPage cursor pagination + filter reset + stale guard + no detail-only fields
+  // Shared cursor history hook owns cursor reset, stale-response sequence guard, and AbortController cleanup
+  assert.match(historyHook, /setHistoryNextCursor\(null\)/);
+  assert.match(historyHook, /historySeqRef/);
+  assert.match(historyHook, /historyRequestRef\.current\?\.abort\(\)/);
+
+  // JobsPage cursor pagination via useCursorHistory + no detail-only fields
   assert.match(jobsPage, /listGpuHistoryJobs\(/);
-  assert.match(jobsPage, /setHistoryNextCursor\(null\)/);
-  assert.match(jobsPage, /historySeqRef/);
-  assert.match(jobsPage, /historyRequestRef\.current\?\.abort\(\)/);
+  assert.match(jobsPage, /useCursorHistory\(/);
   assert.doesNotMatch(jobsPage, /reverse_result/);
   assert.doesNotMatch(jobsPage, /jobSize\(/);
 
-  // InstanceCenter cursor pagination + filter reset + deep link workbench target
+  // InstanceCenter cursor pagination via useCursorHistory + deep link workbench target
   assert.match(instanceCenter, /listGpuHistoryInstances\(/);
-  assert.match(instanceCenter, /setHistoryNextCursor\(null\)/);
-  assert.match(instanceCenter, /historySeqRef/);
+  assert.match(instanceCenter, /useCursorHistory\(/);
   assert.match(instanceCenter, /selectedInstanceId/);
   assert.match(instanceCenter, /加载更多历史实例/);
 

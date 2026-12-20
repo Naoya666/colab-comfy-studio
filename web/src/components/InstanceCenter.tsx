@@ -32,11 +32,9 @@ import {
   instanceSummaryId,
   isActiveInstanceSummary,
   matchesInstanceHistoryFilter,
-  mergeCursorPage,
-  overlayLiveSummaries,
-  refreshHistoryRows,
   type InstanceCenterFilter,
 } from '../lib/history-pagination';
+import { useCursorHistory } from '../hooks/useCursorHistory';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
 import { useSmartPoll } from '../lib/smart-poll';
 import { ConfirmDialog } from './Feedback';
@@ -173,18 +171,6 @@ export function InstanceCenter({
 }: InstanceCenterProps) {
   const [filter, setFilter] = useState<Filter>('all');
   const [expanded, setExpanded] = useState(false);
-  const [historyItems, setHistoryItems] = useState<GpuInstanceSummary[]>([]);
-  const [historyNextCursor, setHistoryNextCursor] = useState<string | null>(null);
-  const [historyLoaded, setHistoryLoaded] = useState(false);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
-  const [historyError, setHistoryError] = useState('');
-  const historyRequestRef = useRef<AbortController | null>(null);
-  const historySeqRef = useRef(0);
-  useEffect(() => {
-    const updated = refreshHistoryRows(historyItems, instances, instanceSummaryId);
-    if (updated !== historyItems) setHistoryItems((prev) => prev === historyItems ? updated : prev);
-  }, [historyItems, instances]);
   const [clearingHistory, setClearingHistory] = useState(false);
   const [authLostInstance, setAuthLostInstance] = useState<GpuInstanceSummary | null>(null);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
@@ -238,68 +224,45 @@ export function InstanceCenter({
     idleMs: 15000,
   });
 
-  const loadInstanceHistory = useCallback(async (cursor: string | null = null) => {
-    const isLoadMore = Boolean(cursor);
-    historyRequestRef.current?.abort();
-    const controller = new AbortController();
-    historyRequestRef.current = controller;
-    const seq = ++historySeqRef.current;
-    if (isLoadMore) {
-      setHistoryLoadingMore(true);
-    } else {
-      setHistoryLoading(true);
-    }
-    setHistoryError('');
-    try {
+  const fetchInstanceHistoryPage = useCallback(
+    (cursor: string | null, signal: AbortSignal) => {
       const params = instanceFilterToHistoryParams(filter);
-      const page = await listGpuHistoryInstances({ limit: 20, cursor, ...params }, controller.signal);
-      if (controller.signal.aborted || seq !== historySeqRef.current) return;
-      setHistoryItems((prev) => (
-        isLoadMore
-          ? mergeCursorPage(prev, page.items, instanceSummaryId)
-          : mergeCursorPage([], page.items, instanceSummaryId)
-      ));
-      setHistoryNextCursor(page.next_cursor);
-      setHistoryLoaded(true);
-    } catch (cause) {
-      if (!controller.signal.aborted && seq === historySeqRef.current) {
-        setHistoryError(apiMessage(cause));
-      }
-    } finally {
-      if (!controller.signal.aborted && seq === historySeqRef.current) {
-        setHistoryLoading(false);
-        setHistoryLoadingMore(false);
-      }
-    }
-  }, [filter]);
+      return listGpuHistoryInstances({ limit: 20, cursor, ...params }, signal);
+    },
+    [filter],
+  );
 
-  useEffect(() => {
-    if (!active) return;
-    setHistoryNextCursor(null);
-    void loadInstanceHistory(null);
-    return () => {
-      historyRequestRef.current?.abort();
-    };
-  }, [active, loadInstanceHistory, historyRefreshSeq]);
+  const matchesInstanceFilter = useCallback(
+    (item: GpuInstanceSummary) => matchesInstanceHistoryFilter(item, filter),
+    [filter],
+  );
+
+  const {
+    mergedItems: mergedInstances,
+    historyNextCursor,
+    historyLoading,
+    historyLoadingMore,
+    historyError,
+    loadPage: loadInstanceHistory,
+  } = useCursorHistory({
+    active,
+    liveItems: instances,
+    refreshSeq: historyRefreshSeq,
+    keyOf: instanceSummaryId,
+    matchesFilter: matchesInstanceFilter,
+    isActiveItem: isActiveInstanceSummary,
+    fetchPage: fetchInstanceHistoryPage,
+  });
 
   const rows = useMemo(() => {
-    const merged = historyLoaded
-      ? overlayLiveSummaries(
-        historyItems,
-        instances,
-        instanceSummaryId,
-        (item) => matchesInstanceHistoryFilter(item, filter),
-        isActiveInstanceSummary,
-      )
-      : instances;
     const seen = new Set<string>();
-    return merged.map(normalizedInstance).filter((item) => {
+    return mergedInstances.map(normalizedInstance).filter((item) => {
       const id = instanceId(item);
       if (!id || seen.has(id)) return false;
       seen.add(id);
       return true;
     }).sort((a, b) => (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0));
-  }, [historyLoaded, historyItems, instances, filter]);
+  }, [mergedInstances]);
 
   const activeWorkbenchTarget = useMemo<GpuInstanceSummary | null>(() => {
     const targetId = selectedInstanceId || (workbench ? instanceId(workbench) : '');

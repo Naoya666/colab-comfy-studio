@@ -129,7 +129,7 @@ export function mergeActiveWithRecent<T>(
   return result;
 }
 
-type HistorySummary = GpuJobSummary | GpuInstanceSummary;
+export type HistorySummary = GpuJobSummary | GpuInstanceSummary;
 
 function latestSummary<T extends HistorySummary>(current: T, incoming: T): T {
   if (current === incoming) return current;

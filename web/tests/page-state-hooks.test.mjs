@@ -27,6 +27,7 @@ const compiled = buildSync({
       export { useSmartPoll } from './src/lib/smart-poll';
       export { useMonitorOverview } from './src/hooks/useMonitorOverview';
       export { useJobDetailPoll } from './src/hooks/useJobDetailPoll';
+      export { useCursorHistory } from './src/hooks/useCursorHistory';
       export { InstanceCenter } from './src/components/InstanceCenter';
       export { TasksPanel } from './src/pages/JobsPage';
       export { logout, resetLegacyOverviewFallback, getLegacyOverviewFallbackState } from './src/lib/gpu-api';
@@ -62,6 +63,7 @@ const {
   useSmartPoll,
   useMonitorOverview,
   useJobDetailPoll,
+  useCursorHistory,
   InstanceCenter,
   TasksPanel,
   logout,
@@ -647,4 +649,84 @@ test('useJobDetailPoll polls only non-terminal jobs, stops on terminal transitio
   });
   assert.equal(latest.inspectedJob, null);
   assert.equal(latest.detailError, '');
+});
+
+test('useCursorHistory aborts on inactive transition, discards late responses, and overlays live updates', async (t) => {
+  const firstPage = createDeferred();
+  const calls = [];
+  let latest;
+
+  const keyOf = (item) => item.id;
+  const matchesFilter = () => true;
+  const isActiveItem = (item) => item.state === 'running';
+  const fetchPage = (cursor, signal) => {
+    calls.push({ cursor, signal });
+    if (calls.length === 1) return firstPage.promise;
+    return Promise.resolve({
+      items: [{ id: 'row-fresh', state: 'running', updated_at: '2026-12-20T02:00:00Z' }],
+      next_cursor: 'next-1',
+    });
+  };
+
+  function Harness({ active, liveItems, refreshSeq = 0 }) {
+    latest = useCursorHistory({
+      active,
+      liveItems,
+      refreshSeq,
+      keyOf,
+      matchesFilter,
+      isActiveItem,
+      fetchPage,
+    });
+    return null;
+  }
+
+  const root = createRoot(document.getElementById('root'));
+  t.after(async () => {
+    firstPage.resolve({ items: [], next_cursor: null });
+    await act(async () => root.unmount());
+  });
+
+  // Mount active -> starts request #1
+  await act(async () => {
+    root.render(createElement(Harness, { active: true, liveItems: [] }));
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].signal.aborted, false);
+
+  // Switch inactive before request #1 resolves -> aborts request #1
+  await act(async () => {
+    root.render(createElement(Harness, { active: false, liveItems: [] }));
+  });
+  assert.equal(calls[0].signal.aborted, true);
+
+  // Late response from aborted request #1 must not populate history
+  await act(async () => {
+    firstPage.resolve({ items: [{ id: 'row-stale', state: 'completed' }], next_cursor: 'stale' });
+    await Promise.resolve();
+  });
+  assert.equal(latest.historyLoaded, false);
+  assert.deepEqual(latest.historyItems, []);
+
+  // Re-activate -> loads fresh page #2, then live overview marks row-fresh completed -> terminal state preserved
+  await act(async () => {
+    root.render(createElement(Harness, { active: true, liveItems: [] }));
+  });
+  assert.equal(latest.historyLoaded, true);
+  assert.equal(latest.historyNextCursor, 'next-1');
+  assert.deepEqual(latest.mergedItems.map((r) => [r.id, r.state]), [['row-fresh', 'running']]);
+
+  await act(async () => {
+    root.render(createElement(Harness, {
+      active: true,
+      liveItems: [{ id: 'row-fresh', state: 'completed', updated_at: '2026-12-20T02:05:00Z' }],
+    }));
+  });
+  assert.deepEqual(latest.mergedItems.map((r) => [r.id, r.state]), [['row-fresh', 'completed']]);
+
+  // Even after overview evicts row-fresh from recent 20, loaded history keeps its terminal state
+  await act(async () => {
+    root.render(createElement(Harness, { active: true, liveItems: [] }));
+  });
+  assert.deepEqual(latest.mergedItems.map((r) => [r.id, r.state]), [['row-fresh', 'completed']]);
 });
