@@ -493,3 +493,57 @@ test('ModelLibrary imported stylesheets preserve responsive media queries, scrol
   assert.match(settingsCss, /\.modelSettingsDialog\s*\{[^}]*max-width:\s*min\(600px,\s*calc\(100vw - 32px\)\)/);
   assert.match(settingsCss, /\.modelSettingsSection\s*\{[^}]*background:\s*var\(--bg\)/);
 });
+
+test('ModelLibrary adjacent CSS Modules stay isolated from gpu.module.css, define only valid theme tokens, and preserve cascade order', () => {
+  const stylesCss = readFileSync(join(webRoot, 'src/styles.css'), 'utf8');
+  const gpuCss = readFileSync(join(webRoot, 'src/gpu.module.css'), 'utf8');
+  const gpuClasses = extractCssClasses(gpuCss);
+
+  // Extract CSS variables defined in :root (dark) and verify light overrides exist for color tokens
+  const definedVars = new Set(Array.from(stylesCss.matchAll(/(--[a-zA-Z0-9-]+)\s*:/g), (m) => m[1]));
+  const lightBlockMatch = stylesCss.match(/:root\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/);
+  assert.ok(lightBlockMatch, 'styles.css must define :root[data-theme="light"] block');
+  const lightVars = new Set(Array.from(lightBlockMatch[1].matchAll(/(--[a-zA-Z0-9-]+)\s*:/g), (m) => m[1]));
+  const systemLightBlockMatch = stylesCss.match(/@media\s*\(prefers-color-scheme:\s*light\)\s*\{[\s\S]*?:root\[data-theme="system"\]\s*\{([\s\S]*?)\n\s*\}/);
+  assert.ok(systemLightBlockMatch, 'styles.css must define prefers-color-scheme light fallback');
+
+  const pairs = [
+    { tsx: 'src/pages/ModelLibraryPage.tsx', css: 'src/pages/ModelLibraryPage.module.css', ident: 'pageStyles' },
+    { tsx: 'src/components/ModelAddDialog.tsx', css: 'src/components/ModelAddDialog.module.css', ident: 'dialogStyles' },
+    { tsx: 'src/components/ModelDetailDrawer.tsx', css: 'src/components/ModelDetailDrawer.module.css', ident: 'drawerStyles' },
+    { tsx: 'src/components/ModelLibrarySettings.tsx', css: 'src/components/ModelLibrarySettings.module.css', ident: 'settingsStyles' },
+  ];
+
+  const seenExtracted = new Map();
+  for (const { tsx, css, ident } of pairs) {
+    const tsxSrc = readFileSync(join(webRoot, tsx), 'utf8');
+    const cssSrc = readFileSync(join(webRoot, css), 'utf8');
+    const localClasses = extractCssClasses(cssSrc);
+    assert.ok(localClasses.size > 0, `${css} must define dedicated classes`);
+
+    // Import order: gpu.module.css before adjacent CSS module for predictable cascade
+    const gpuImportIdx = tsxSrc.indexOf("from '../gpu.module.css'");
+    const localImportIdx = tsxSrc.indexOf(`from './${basename(css)}'`);
+    assert.ok(gpuImportIdx > 0 && localImportIdx > gpuImportIdx, `${tsx} must import gpu.module.css before ${basename(css)}`);
+
+    // No duplicate definitions in gpu.module.css or across sibling modules, and every class is used
+    for (const cls of localClasses) {
+      assert.ok(!gpuClasses.has(cls), `dedicated class .${cls} (${css}) must not remain duplicated in gpu.module.css`);
+      assert.ok(!seenExtracted.has(cls), `dedicated class .${cls} duplicated between ${seenExtracted.get(cls)} and ${css}`);
+      seenExtracted.set(cls, css);
+      assert.ok(
+        new RegExp(`\\b${ident}\\.${cls}\\b`).test(tsxSrc),
+        `class .${cls} in ${css} should be referenced via ${ident}.${cls} in ${tsx}`,
+      );
+    }
+
+    // All CSS custom properties used in extracted module must be defined in styles.css
+    const usedVars = new Set(Array.from(cssSrc.matchAll(/var\((--[a-zA-Z0-9-]+)/g), (m) => m[1]));
+    for (const token of usedVars) {
+      assert.ok(definedVars.has(token), `${css} references undefined CSS variable ${token}`);
+      if (!token.startsWith('--r-') && !token.startsWith('--safe-')) {
+        assert.ok(lightVars.has(token), `color theme token ${token} used in ${css} must have a light theme value`);
+      }
+    }
+  }
+});
