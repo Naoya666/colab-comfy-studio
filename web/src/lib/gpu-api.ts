@@ -1,6 +1,62 @@
-import { fallbackImageFilename } from './clipboard-paste';
+import {
+  API_BASE,
+  ApiError,
+  apiFetch,
+  apiMessage,
+  apiPost,
+  apiWrite,
+  buildOidcLoginUrl,
+  getAuthConfig,
+  isLoggedIn,
+  login,
+  logout,
+  logoutSession,
+  reauthSession,
+  registerLogoutCleanup,
+  restoreSession,
+  sessionToken,
+  unwrapGpuResponse,
+  type ApiEnvelope,
+  type AuthConfig,
+} from './api-client';
 import type { GpuSpecKey } from './gpu-spec-order';
 import type { FixedPromptConfig, PromptComposition } from './fixed-prompts';
+import type { RateSource } from './rate-format';
+import {
+  REVERSE_STYLE_LABELS,
+  createReverseJob,
+  deleteReverseStage,
+  formatReverseModelLabel,
+  formatReverseStyleLabel,
+  getHfReverseSettings,
+  getReverseCatalog,
+  getReverseNativeSession,
+  previewReverseJob,
+  reverseJobThumbnailUrl,
+  saveHfReverseSettings,
+  stageReverseImage,
+  testHfReverseSettings,
+  type GpuJobSummaryReverseRequest,
+  type HfReverseSettings,
+  type HfReverseSettingsSaveRequest,
+  type HfReverseTestResult,
+  type ReverseBinding,
+  type ReverseCatalog,
+  type ReverseJobRecord,
+  type ReverseModel,
+  type ReverseNativeSession,
+  type ReversePreview,
+  type ReverseProvider,
+  type ReverseRatingItem,
+  type ReverseRequestInfo,
+  type ReverseResult,
+  type ReverseSelection,
+  type ReverseStage,
+  type ReverseStyle,
+  type ReverseSubmission,
+  type ReverseTagItem,
+  type ReverseTarget,
+} from './reverse-api';
 import type {
   AccountRuntime,
   ColabCliAuthCompleteResponse,
@@ -33,7 +89,64 @@ import type {
   WorkbenchActionResult,
 } from './v020-types';
 
+export {
+  API_BASE,
+  ApiError,
+  apiFetch,
+  apiMessage,
+  apiPost,
+  apiWrite,
+  buildOidcLoginUrl,
+  getAuthConfig,
+  isLoggedIn,
+  login,
+  logout,
+  logoutSession,
+  reauthSession,
+  registerLogoutCleanup,
+  restoreSession,
+  sessionToken,
+  unwrapGpuResponse,
+  type ApiEnvelope,
+  type AuthConfig,
+};
 export type { GpuSpecKey } from './gpu-spec-order';
+export type { RateSource } from './rate-format';
+export {
+  REVERSE_STYLE_LABELS,
+  createReverseJob,
+  deleteReverseStage,
+  formatReverseModelLabel,
+  formatReverseStyleLabel,
+  getHfReverseSettings,
+  getReverseCatalog,
+  getReverseNativeSession,
+  previewReverseJob,
+  reverseJobThumbnailUrl,
+  saveHfReverseSettings,
+  stageReverseImage,
+  testHfReverseSettings,
+  type GpuJobSummaryReverseRequest,
+  type HfReverseSettings,
+  type HfReverseSettingsSaveRequest,
+  type HfReverseTestResult,
+  type ReverseBinding,
+  type ReverseCatalog,
+  type ReverseJobRecord,
+  type ReverseModel,
+  type ReverseNativeSession,
+  type ReversePreview,
+  type ReverseProvider,
+  type ReverseRatingItem,
+  type ReverseRequestInfo,
+  type ReverseResult,
+  type ReverseSelection,
+  type ReverseStage,
+  type ReverseStyle,
+  type ReverseSubmission,
+  type ReverseTagItem,
+  type ReverseTarget,
+};
 export type {
   AccountRuntime,
   ColabCliAuthCompleteResponse,
@@ -67,7 +180,6 @@ export type {
 export type Provider = 'mock' | 'colab';
 export type ParamType = 'string' | 'text' | 'integer' | 'number' | 'boolean' | 'image' | 'video' | 'file' | 'json' | 'object' | 'array' | string;
 
-export interface ApiEnvelope<T> { data?: T; error?: { code?: string; message?: string; detail?: unknown } | string | null; request_id?: string; }
 export interface GpuModel { model_id: string; display_name: string; enabled: boolean; reason?: string; [key: string]: unknown; }
 export interface GpuOption { value: string | number | boolean; label?: string; }
 export interface GpuParameter {
@@ -92,7 +204,6 @@ export interface GpuParameter {
   description?: string;
   [key: string]: unknown;
 }
-export type RateSource = 'live' | 'dynamic' | 'reference' | 'fallback' | null;
 export interface GpuManifest {
   model_id?: string;
   title?: string;
@@ -235,268 +346,6 @@ export interface AllocationRetryState {
   updated_at?: number | null;
   history?: AllocationRetryHistoryItem[];
 }
-export type ReverseStyle = 'english_detailed' | 'english_concise' | 'danbooru_tags' | 'chinese_detailed' | 'workflow_json';
-export interface ReverseBinding {
-  workflow_id: string;
-  workflow_key?: string;
-  workflow_version: string | number;
-}
-export interface ReverseTagItem {
-  raw_tag?: string;
-  tag: string;
-  category?: 'general' | 'character' | 'rating';
-  score: number;
-}
-export interface ReverseRatingItem {
-  raw_tag?: string;
-  tag: string;
-  score: number;
-}
-export type ReverseProvider = Provider | 'hf_space' | 'llm_api';
-export interface HfReverseSettings {
-  default_space_url: string;
-  space_url: string;
-  effective_space_url: string;
-  is_custom_space: boolean;
-  hf_token_configured: boolean;
-  hf_token_hint?: string | null;
-  last_checked?: string | null;
-}
-export interface HfReverseSettingsSaveRequest {
-  space_url?: string;
-  hf_token?: string;
-  clear_token?: boolean;
-  reset_defaults?: boolean;
-}
-export interface HfReverseTestResult {
-  space_url: string;
-  runtime_url: string;
-  api_prefix: string;
-  has_predict: boolean;
-  checked_at: string;
-}
-export interface ReverseRequestInfo {
-  model_key: string;
-  model_label: string;
-  tag_model_key?: string | null;
-  tag_model_label?: string | null;
-  output_style: ReverseStyle;
-  workflow_binding?: ReverseBinding | null;
-  extra_instruction?: string;
-  wd14_general_threshold?: number;
-  wd14_character_threshold?: number;
-  wd14_general_mcut?: boolean;
-  wd14_character_mcut?: boolean;
-  wd14_keep_rating?: boolean;
-  wd14_replace_underscores?: boolean;
-  source_summary?: {
-    source_kind: 'upload' | 'url' | 'asset';
-    source_host?: string;
-    orig_width: number;
-    orig_height: number;
-    retained?: boolean;
-    has_thumbnail?: boolean;
-  };
-  target_mode: 'create_new' | 'reuse_instance' | 'hf_space' | 'llm_api';
-  effective_spec: GpuSpecKey;
-  borrowed_native: boolean;
-  hf_space_url?: string | null;
-  hf_space_custom?: boolean;
-  llm_provider_id?: string | null;
-  llm_provider_version?: number | null;
-  llm_provider_name?: string | null;
-  llm_canonical_target?: string | null;
-  llm_model?: string | null;
-  llm_preset_id?: string | null;
-  llm_preset_name?: string | null;
-}
-export interface ReverseResult {
-  prompt_text: string;
-  caption_text?: string | null;
-  tags_text?: string | null;
-  tag_model_key?: string | null;
-  tag_model_label?: string | null;
-  tag_engine?: string | null;
-  engine?: string;
-  model_key?: string;
-  output_style?: ReverseStyle;
-  format: 'text' | 'tags' | 'json' | 'dual';
-  json_valid?: boolean | null;
-  parsed_json?: unknown;
-  tags?: ReverseTagItem[] | null;
-  ratings?: ReverseRatingItem[] | null;
-  candidate_floor?: number | null;
-  general_candidate_floor?: number | null;
-  character_candidate_floor?: number | null;
-  effective_general_threshold?: number | null;
-  effective_character_threshold?: number | null;
-  general_mcut_applied?: boolean;
-  character_mcut_applied?: boolean;
-  candidates_truncated?: boolean;
-  empty_at_threshold?: boolean;
-  inference_seconds?: number;
-  thinking?: string | null;
-  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | null;
-  llm_provider_name?: string | null;
-  llm_model?: string | null;
-  llm_preset_id?: string | null;
-  llm_preset_name?: string | null;
-  truncated?: boolean;
-}
-export function reverseJobThumbnailUrl(jobId: string): string {
-  return `/api/gpu/reverse/jobs/${encodeURIComponent(jobId)}/thumbnail`;
-}
-export interface ReverseModel {
-  model_key: string;
-  label: string;
-  family: 'wd14' | 'joycaption' | 'qwen_vl' | 'llm_api';
-  engine?: string;
-  min_compute?: string;
-  min_vram_gb?: number;
-  output_styles: ReverseStyle[];
-}
-export interface ReverseCatalog {
-  models: ReverseModel[];
-  specs: {
-    key: GpuSpecKey;
-    name?: string;
-    hourly_rate?: number | null;
-    rate_source?: RateSource;
-    rate_sample_count?: number;
-    rate_stale_window?: boolean;
-    rate_latest_local_date?: string | null;
-    eligible_models: string[];
-  }[];
-  spec_error?: string | null;
-  hf_space?: HfReverseSettings;
-  llm_vision_providers?: {
-    id: string;
-    name: string;
-    version: number;
-    canonical_target: string;
-    model: string;
-    supports_vision: boolean;
-    state: string;
-  }[];
-  llm_defaults?: {
-    default_vision_provider_id?: string | null;
-    default_reverse_preset_id?: string | null;
-    image_max_edge?: number;
-  };
-  llm_reverse_max_edge?: number;
-}
-export interface ReverseStage {
-  staged_image_id: string;
-  orig_width: number;
-  orig_height: number;
-  expires_at: number;
-  thumbnail: string;
-  embedded_prompt: { detected: boolean; prompt_text?: string; format?: string };
-}
-export interface ReverseSelection {
-  model_key: string;
-  tag_model_key?: string | null;
-  provider: ReverseProvider;
-  compute_spec: GpuSpecKey | null;
-  account_id: string | null;
-  account_selection_strategy?: 'smart' | 'round_robin' | 'max_balance' | 'idle_first' | null;
-  lifecycle: 'save' | 'smart' | 'retain';
-  retain_idle_minutes: number;
-  max_runtime_minutes: number;
-  llm_provider_id?: string | null;
-  llm_preset_id?: string | null;
-  expected_provider_version?: number | null;
-  expected_target?: string | null;
-  expected_model?: string | null;
-}
-export interface ReverseTarget {
-  target_mode: ReverseRequestInfo['target_mode'];
-  target_instance_id?: string;
-  instance_pool: 'creation' | 'native' | 'hf_space' | 'llm_api';
-  instance_label?: string;
-  effective_spec?: GpuSpecKey;
-  hourly_rate?: number | null;
-  rate_source?: RateSource;
-  rate_sample_count?: number;
-  rate_stale_window?: boolean;
-  rate_latest_local_date?: string | null;
-  idle_deadline_at?: number | null;
-  spec_relation?: 'match' | 'upgrade' | 'downgrade';
-  cached_model_hit?: boolean;
-  space_url?: string;
-  is_custom_space?: boolean;
-  hf_token_configured?: boolean;
-  llm_provider_id?: string | null;
-  llm_provider_version?: number | null;
-  llm_provider_name?: string | null;
-  llm_canonical_target?: string | null;
-  llm_model?: string | null;
-  effective_max_edge?: number;
-  selectable: boolean;
-  reason?: string;
-  warning?: string;
-  will_shorten_lifetime?: boolean;
-  shortening_reasons?: string[];
-}
-export interface ReversePreview { create_new: ReverseTarget; reusable_instances: ReverseTarget[]; }
-export interface ReverseSubmission extends ReverseSelection {
-  staged_image_id: string;
-  output_style: ReverseStyle;
-  target_mode: ReverseTarget['target_mode'];
-  target_instance_id: string | null;
-  expected_space_url?: string;
-  confirm_lifetime_shortening: boolean;
-  workflow_id?: string;
-  workflow_version?: string | number;
-  extra_instruction: string;
-  wd14_general_threshold: number;
-  wd14_character_threshold: number;
-  wd14_general_mcut?: boolean;
-  wd14_character_mcut?: boolean;
-  wd14_keep_rating: boolean;
-  wd14_replace_underscores: boolean;
-}
-export const REVERSE_STYLE_LABELS: Record<ReverseStyle, string> = {
-  english_detailed: '详细英文', english_concise: '简洁英文', danbooru_tags: 'Danbooru 标签',
-  chinese_detailed: '详细中文', workflow_json: '工作流 JSON',
-};
-export function formatReverseModelLabel(request?: ReverseRequestInfo | GpuJobSummaryReverseRequest | null): string {
-  if (!request) return '图片反推';
-  const modelLabel = request.model_label || '图片反推';
-  if (
-    'tag_model_key' in request
-    && request.tag_model_key
-    && request.tag_model_key !== request.model_key
-    && request.tag_model_label
-  ) {
-    return `${modelLabel} + ${request.tag_model_label}`;
-  }
-  if (!('tag_model_key' in request) && request.tag_model_label && request.tag_model_label !== modelLabel) {
-    return `${modelLabel} + ${request.tag_model_label}`;
-  }
-  return modelLabel;
-}
-export function formatReverseStyleLabel(request?: ReverseRequestInfo | GpuJobSummaryReverseRequest | null): string {
-  if (!request || !request.output_style) return '';
-  const base = REVERSE_STYLE_LABELS[request.output_style] || request.output_style;
-  const hasTagModel = ('tag_model_key' in request && Boolean(request.tag_model_key)) || Boolean(request.tag_model_label);
-  return hasTagModel ? `${base} + Danbooru 标签` : base;
-}
-
-export interface GpuJobSummaryReverseRequest {
-  model_key?: string;
-  model_label?: string;
-  tag_model_label?: string | null;
-  output_style?: ReverseStyle;
-  target_mode?: ReverseRequestInfo['target_mode'];
-  effective_spec?: GpuSpecKey;
-  borrowed_native?: boolean;
-  hf_space_custom?: boolean;
-  source_summary?: {
-    has_thumbnail?: boolean;
-  };
-}
-
 export interface GpuJobSummaryCaptionRequest {
   dataset_name?: string;
   engine?: string;
@@ -1030,251 +879,9 @@ export interface DynamicRatesOverview {
 }
 export interface WorkflowBundle { manifest: GpuManifest; api_graph: Record<string, unknown>; object_info: Record<string, unknown>; editable_graph?: Record<string, unknown>; }
 
-const TOKEN_KEY = 'colab-gpu-studio-token';
-const API_BASE = (import.meta.env?.VITE_API_BASE_URL as string | undefined) ?? '';
+const post = apiPost;
+const write = apiWrite;
 
-export class ApiError extends Error {
-  constructor(message: string, public status = 0, public code = 'API_ERROR', public requestId?: string, public detail?: unknown) { super(message); this.name = 'ApiError'; }
-}
-function isRecord(value: unknown): value is Record<string, unknown> { return Boolean(value && typeof value === 'object' && !Array.isArray(value)); }
-export function sessionToken(): string { try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } }
-export function isLoggedIn(): boolean { return Boolean(sessionToken()); }
-export function logout(): void {
-  resetLegacyOverviewFallback();
-  try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* storage can be unavailable in private mode */ }
-  if (typeof window !== 'undefined') window.dispatchEvent(new Event('gpu-auth-expired'));
-}
-
-export async function logoutSession(timeoutMs = 8000): Promise<void> {
-  const headers = new Headers();
-  const token = sessionToken();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(`${API_BASE}/api/auth/logout`, {
-      method: 'POST',
-      headers,
-      credentials: 'include',
-      signal: controller.signal,
-    });
-    const body: unknown = await response.json().catch((cause) => {
-      if (controller.signal.aborted) throw cause;
-      return undefined;
-    });
-    if (!response.ok) {
-      const detail = isRecord(body) && isRecord(body.error) ? body.error.message : undefined;
-      const message = typeof detail === 'string' && detail.trim()
-        ? `${detail.trim()}（退出未确认，请重试）`
-        : `退出登录失败（HTTP ${response.status}），服务端登录状态可能仍有效，请重试`;
-      throw new ApiError(message, response.status, 'LOGOUT_FAILED');
-    }
-    if (response.redirected || !isRecord(body) || body.logged_out !== true) {
-      throw new ApiError('服务端未确认退出登录，请重试', response.status, 'LOGOUT_UNCONFIRMED');
-    }
-  } catch (cause) {
-    if (controller.signal.aborted) {
-      throw new ApiError('退出登录超时，服务端登录状态可能仍有效，请重试', 0, 'LOGOUT_TIMEOUT');
-    }
-    if (cause instanceof ApiError) throw cause;
-    throw new ApiError('无法连接服务，服务端登录状态可能仍有效，请重试退出', 0, 'LOGOUT_NETWORK_ERROR');
-  } finally {
-    window.clearTimeout(timeout);
-  }
-  logout();
-}
-
-/** GPU APIs use {data,error,request_id}; direct responses remain readable during backend rollout. */
-export function unwrapGpuResponse<T>(value: ApiEnvelope<T> | T): T {
-  if (!isRecord(value) || (!Object.prototype.hasOwnProperty.call(value, 'data') && !Object.prototype.hasOwnProperty.call(value, 'error'))) return value as T;
-  const envelope = value as ApiEnvelope<T>;
-  if (envelope.error) {
-    const error = typeof envelope.error === 'string' ? { message: envelope.error } : envelope.error;
-    throw new ApiError(error.message || 'GPU 服务请求失败', 200, error.code || 'GPU_API_ERROR', envelope.request_id, error.detail);
-  }
-  return envelope.data as T;
-}
-
-export async function apiFetch<T>(path: string, init: RequestInit = {}, timeoutMs = 15000): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (init.body && !(init.body instanceof FormData)) headers.set('Content-Type', 'application/json');
-  const token = sessionToken();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  const abortParent = () => controller.abort();
-  init.signal?.addEventListener('abort', abortParent, { once: true });
-  let response: Response;
-  try {
-    response = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials: 'include', signal: controller.signal });
-  } catch (cause) {
-    if (controller.signal.aborted) throw new ApiError(init.signal?.aborted ? '请求已取消' : '请求超时或网络中断，请刷新后再试', 0, 'NETWORK_TIMEOUT');
-    throw cause;
-  } finally {
-    window.clearTimeout(timeout);
-    init.signal?.removeEventListener('abort', abortParent);
-  }
-  const text = await response.text();
-  let body: unknown = undefined;
-  try { body = text ? JSON.parse(text) : undefined; } catch { body = text; }
-  if (!response.ok) {
-    const data = isRecord(body) ? body : {};
-    const error = isRecord(data.error) ? data.error : data;
-    if (response.status === 401) logout();
-    throw new ApiError(String(error.message || `请求失败（${response.status}）`), response.status, String(error.code || 'HTTP_ERROR'), typeof data.request_id === 'string' ? data.request_id : undefined, error.detail);
-  }
-  return unwrapGpuResponse<T>(body as ApiEnvelope<T> | T);
-}
-const post = (body: unknown): RequestInit => ({ method: 'POST', body: JSON.stringify(body) });
-const write = (method: 'POST' | 'PATCH', body: unknown, idempotencyKey: string): RequestInit => ({
-  method,
-  headers: { 'Idempotency-Key': idempotencyKey },
-  body: JSON.stringify(body),
-});
-export function apiMessage(error: unknown): string { return error instanceof Error ? error.message : '网络连接失败，请稍后重试'; }
-
-export interface AuthConfig {
-  oidc_enabled: boolean;
-  provider_name: string;
-  auto_redirect: boolean;
-  password_enabled: boolean;
-  login_url: string | null;
-}
-
-const DEFAULT_AUTH_CONFIG: AuthConfig = {
-  oidc_enabled: false,
-  provider_name: 'Authentik',
-  auto_redirect: false,
-  password_enabled: true,
-  login_url: null,
-};
-
-export async function getAuthConfig(timeoutMs = 8000): Promise<AuthConfig> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(`${API_BASE}/api/auth/config`, {
-      method: 'GET',
-      credentials: 'include',
-      signal: controller.signal,
-    });
-    if (!response.ok) return { ...DEFAULT_AUTH_CONFIG };
-    const body: unknown = await response.json().catch(() => undefined);
-    if (!isRecord(body)) return { ...DEFAULT_AUTH_CONFIG };
-    const oidcEnabled = body.oidc_enabled === true;
-    const providerName = typeof body.provider_name === 'string' && body.provider_name.trim()
-      ? body.provider_name.trim()
-      : 'Authentik';
-    const loginUrl = typeof body.login_url === 'string' && body.login_url.trim()
-      ? body.login_url.trim()
-      : null;
-    return {
-      oidc_enabled: oidcEnabled && Boolean(loginUrl),
-      provider_name: providerName,
-      auto_redirect: oidcEnabled && Boolean(loginUrl) && body.auto_redirect === true,
-      password_enabled: body.password_enabled !== false,
-      login_url: oidcEnabled ? loginUrl : null,
-    };
-  } catch {
-    return { ...DEFAULT_AUTH_CONFIG };
-  } finally {
-    window.clearTimeout(timeout);
-  }
-}
-
-export async function restoreSession(timeoutMs = 8000): Promise<string | null> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(`${API_BASE}/api/auth/session`, {
-      method: 'POST',
-      credentials: 'include',
-      signal: controller.signal,
-    });
-    if (!response.ok) return null;
-    const body: unknown = await response.json().catch(() => undefined);
-    if (!isRecord(body) || typeof body.access_token !== 'string' || !body.access_token) {
-      return null;
-    }
-    try {
-      sessionStorage.setItem(TOKEN_KEY, body.access_token);
-    } catch {
-      /* storage can be unavailable in private mode */
-    }
-    return body.access_token;
-  } catch {
-    return null;
-  } finally {
-    window.clearTimeout(timeout);
-  }
-}
-
-export function buildOidcLoginUrl(loginUrl: string, nextPath = '/', reauthenticate = false): string {
-  const base = `${API_BASE}${loginUrl}`;
-  const params = new URLSearchParams();
-  if (nextPath && nextPath !== '/') params.set('next', nextPath);
-  if (reauthenticate) params.set('reauthenticate', 'true');
-  const query = params.toString();
-  if (!query) return base;
-  const sep = base.includes('?') ? '&' : '?';
-  return `${base}${sep}${query}`;
-}
-
-export async function login(password: string): Promise<string> {
-  const result = await apiFetch<{ access_token?: string }>('/api/auth/login', post({ password }));
-  if (!result.access_token) throw new ApiError('登录响应没有本站 access_token');
-  sessionStorage.setItem(TOKEN_KEY, result.access_token);
-  return result.access_token;
-}
-
-export async function reauthSession(password: string, timeoutMs = 10000): Promise<{ access_token: string; reauth_expires_in: number }> {
-  const headers = new Headers({ 'Content-Type': 'application/json' });
-  const token = sessionToken();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  let response: Response;
-  try {
-    response = await fetch(`${API_BASE}/api/auth/reauth`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ password }),
-      credentials: 'include',
-      signal: controller.signal,
-    });
-  } catch (cause) {
-    if (controller.signal.aborted) throw new ApiError('重认证请求超时，请重试', 0, 'NETWORK_TIMEOUT');
-    throw cause;
-  } finally {
-    window.clearTimeout(timeout);
-  }
-  const text = await response.text();
-  let body: unknown = undefined;
-  try { body = text ? JSON.parse(text) : undefined; } catch { body = text; }
-  if (!response.ok) {
-    const data = isRecord(body) ? body : {};
-    const error = isRecord(data.error) ? data.error : data;
-    throw new ApiError(
-      String(error.message || `重认证失败（${response.status}）`),
-      response.status,
-      String(error.code || 'REAUTH_FAILED'),
-      typeof data.request_id === 'string' ? data.request_id : undefined,
-      error.detail,
-    );
-  }
-  if (!isRecord(body) || typeof body.access_token !== 'string' || !body.access_token) {
-    throw new ApiError('重认证响应缺少有效会话令牌', response.status, 'REAUTH_INVALID_RESPONSE');
-  }
-  try {
-    sessionStorage.setItem(TOKEN_KEY, body.access_token);
-  } catch {
-    /* storage can be unavailable in private mode */
-  }
-  return {
-    access_token: body.access_token,
-    reauth_expires_in: typeof body.reauth_expires_in === 'number' ? body.reauth_expires_in : 300,
-  };
-}
 const LEGACY_TERMINAL_JOB_STATES = new Set([
   'completed', 'succeeded', 'failed', 'failed_final', 'cancelled', 'cancelled_local', 'blocked',
 ]);
@@ -1297,6 +904,8 @@ export function resetLegacyOverviewFallback(): void {
   legacyRouteFallback.historyJobs = false;
   legacyRouteFallback.historyInstances = false;
 }
+
+registerLogoutCleanup(resetLegacyOverviewFallback);
 
 export function getLegacyOverviewFallbackState(): Readonly<typeof legacyRouteFallback> {
   return { ...legacyRouteFallback };
@@ -1694,39 +1303,6 @@ export const getGpuJobs = (signal?: AbortSignal) =>
 export const getGpuJob = (id: string, signal?: AbortSignal) =>
   apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}`, { cache: 'no-store', signal });
 export const cancelGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/cancel`, post({}));
-export const getReverseCatalog = (
-  provider: ReverseProvider,
-  accountId: string,
-  signal?: AbortSignal,
-  accountSelectionStrategy?: string,
-) =>
-  apiFetch<ReverseCatalog>(
-    `/api/gpu/reverse/catalog?${new URLSearchParams({
-      provider,
-      ...(accountId ? { account_id: accountId } : {}),
-      ...(!accountId && accountSelectionStrategy ? { account_selection_strategy: accountSelectionStrategy } : {}),
-    })}`,
-    { signal },
-    45000,
-  );
-export const stageReverseImage = (source: File | { source_kind: 'url'; url: string } | { source_kind: 'asset'; asset_id: string }) => {
-  if (source instanceof File) {
-    const form = new FormData();
-    form.append('image', source, source.name || fallbackImageFilename(source.type));
-    return apiFetch<ReverseStage>('/api/gpu/reverse/stage', { method: 'POST', body: form }, 45000);
-  }
-  return apiFetch<ReverseStage>('/api/gpu/reverse/stage', post(source), 45000);
-};
-export const deleteReverseStage = (id: string) =>
-  apiFetch<{ deleted: boolean }>(`/api/gpu/reverse/stage/${encodeURIComponent(id)}`, { method: 'DELETE' });
-export const previewReverseJob = (body: ReverseSelection) =>
-  apiFetch<ReversePreview>('/api/gpu/reverse/preview', post(body), 60000);
-export const createReverseJob = (body: ReverseSubmission, key: string) =>
-  apiFetch<GpuJob>('/api/gpu/reverse/jobs', write('POST', body, key), 60000);
-export const getReverseNativeSession = (jobId: string) =>
-  apiFetch<{ id: string; state: string; gpu_label: string; started_at: number; ended_at?: number;
-    actual_cu?: number | null; estimated_cu?: number | null }>(
-    `/api/gpu/reverse/jobs/${encodeURIComponent(jobId)}/native-session`);
 export const clearGpuJobHistory = (body: { scope?: 'all_terminal' | 'failed_cancelled' | 'mock'; job_ids?: string[]; include_system?: boolean } = {}) =>
   apiFetch<{ cleared: number; failed_ids?: string[]; failed_count?: number }>('/api/gpu/jobs/history/clear', post(body));
 export const getGpuUsage = (signal?: AbortSignal) => apiFetch<GpuUsage>('/api/gpu/usage', { cache: 'no-store', signal });
@@ -2847,18 +2423,6 @@ export const saveImgBedSettings = (body: ImgBedSettingsSaveRequest) =>
 
 export const testImgBedSettings = (body?: { base_url?: string; api_token?: string }) =>
   apiFetch<ImgBedTestResult>('/api/settings/imgbed/test', post(body || {}), 25000);
-
-export const getHfReverseSettings = () =>
-  apiFetch<HfReverseSettings>('/api/settings/reverse-hf-space', { cache: 'no-store' });
-
-export const saveHfReverseSettings = (body: HfReverseSettingsSaveRequest) =>
-  apiFetch<HfReverseSettings>('/api/settings/reverse-hf-space', {
-    method: 'PUT',
-    body: JSON.stringify(body),
-  });
-
-export const testHfReverseSettings = (body?: { space_url?: string; hf_token?: string; clear_token?: boolean }) =>
-  apiFetch<HfReverseTestResult>('/api/settings/reverse-hf-space/test', post(body || {}), 30000);
 
 export const uploadAssetToImgBed = (
   assetId: string,

@@ -1,4 +1,4 @@
-import type { AuthConfig } from './gpu-api';
+import type { AuthConfig } from './api-client';
 
 export const OIDC_RETURN_HASH_KEY = 'colab-gpu-studio-oidc-return-hash';
 export const OIDC_REDIRECT_AT_KEY = 'colab-gpu-studio-oidc-redirect-at';

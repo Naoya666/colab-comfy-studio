@@ -1,4 +1,4 @@
-import type { RateSource } from './gpu-api';
+export type RateSource = 'live' | 'dynamic' | 'reference' | 'fallback' | null;
 
 export interface RateSourceMeta {
   rate_source?: RateSource;

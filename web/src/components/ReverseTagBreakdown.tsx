@@ -11,7 +11,7 @@ import {
   type EvaluatedReverseTag,
   type ReverseFilterOptions,
 } from '../lib/reverse-tag-filter';
-import type { ReverseRatingItem, ReverseResult } from '../lib/gpu-api';
+import type { ReverseRatingItem, ReverseResult } from '../lib/reverse-api';
 import styles from '../gpu.module.css';
 
 const COMPACT_GENERAL_LIMIT = 12;

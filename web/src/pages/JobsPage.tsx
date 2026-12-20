@@ -4,15 +4,17 @@ import {
   Square, RotateCcw, Trash2, Layers, Eraser, Terminal, ScanText,
   SlidersHorizontal, X, Workflow, Cpu, ArrowLeftRight, Sparkles, Copy,
 } from 'lucide-react';
+import { apiMessage } from '../lib/api-client';
 import {
-  apiMessage,
-  formatReverseModelLabel,
-  formatReverseStyleLabel,
   listGpuHistoryJobs,
-  reverseJobThumbnailUrl,
   type GpuJobSummary,
   type GpuWorkflow,
 } from '../lib/gpu-api';
+import {
+  formatReverseModelLabel,
+  formatReverseStyleLabel,
+  reverseJobThumbnailUrl,
+} from '../lib/reverse-api';
 import {
   clearLlmGenerations,
   deleteLlmGeneration,

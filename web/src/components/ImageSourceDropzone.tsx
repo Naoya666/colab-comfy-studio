@@ -6,7 +6,8 @@ import {
   resolveImageClipboardPaste,
   type FileDropSource,
 } from '../lib/clipboard-paste';
-import { assetUrl, type GalleryAsset, type ReverseStage } from '../lib/gpu-api';
+import { assetUrl, type GalleryAsset } from '../lib/gpu-api';
+import type { ReverseStage } from '../lib/reverse-api';
 import styles from '../gpu.module.css';
 
 type SecondaryMode = 'none' | 'url' | 'gallery';

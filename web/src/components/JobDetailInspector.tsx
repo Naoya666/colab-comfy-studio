@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useState } from 'react';
 import { ArrowUpRight, Maximize2, X } from 'lucide-react';
-import { apiMessage, formatReverseStyleLabel, getReverseNativeSession, reverseJobThumbnailUrl, type GpuJob, type GpuWorkflow } from '../lib/gpu-api';
+import { apiMessage } from '../lib/api-client';
+import type { GpuJob, GpuWorkflow } from '../lib/gpu-api';
+import { formatReverseStyleLabel, getReverseNativeSession, reverseJobThumbnailUrl } from '../lib/reverse-api';
 import { formatInstanceTime } from '../lib/instance-time';
 import { jobDetailTimings, paramRows, promptCompositionRows, stageSecondsTotal, taskStatusNote } from '../lib/job-detail-copy';
 import { jobErrorMessage, jobErrorRows } from '../lib/job-error-copy';

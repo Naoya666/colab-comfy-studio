@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, Cloud, Plug, RotateCcw, Save } from 'lucide-react';
+import { apiMessage } from '../lib/api-client';
 import {
-  apiMessage,
   getHfReverseSettings,
   saveHfReverseSettings,
   testHfReverseSettings,
   type HfReverseSettings as HfReverseSettingsData,
-} from '../lib/gpu-api';
+} from '../lib/reverse-api';
 import { formatDateTime } from '../lib/ui-helpers';
 import { Card } from './ui';
 import styles from '../gpu.module.css';

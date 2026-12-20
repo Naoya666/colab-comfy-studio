@@ -1,6 +1,6 @@
 import { normalizeDanbooruKey } from './danbooru-tag-dict';
 import { joinPromptParts } from './fixed-prompts';
-import type { ReverseRatingItem, ReverseResult, ReverseTagItem } from './gpu-api';
+import type { ReverseRatingItem, ReverseResult, ReverseTagItem } from './reverse-api';
 
 export const BLOCKED_TAGS_STORAGE_KEY = 'studio.reverse.blocked_tags.v1';
 
