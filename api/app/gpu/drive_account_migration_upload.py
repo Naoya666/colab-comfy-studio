@@ -247,12 +247,6 @@ def _stream_download_to_path(
                         f"远端流式回读凭据已失效或权限不足（HTTP {resp.status_code}）",
                         target_state="paused",
                     )
-                if resp.status_code in {401, 403}:
-                    raise _PauseAccountJobSignal(
-                        "DRIVE_ACCOUNT_REAUTH_REQUIRED",
-                        f"源账号凭据已失效或权限不足（HTTP {resp.status_code}）",
-                        target_state="paused",
-                    )
                 if resp.status_code in {429, 500, 502, 503, 504} and try_idx + 1 < max_tries:
                     storage.sleeper(min(2**try_idx, 4))
                     continue
