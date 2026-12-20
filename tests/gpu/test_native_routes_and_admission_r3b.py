@@ -3,6 +3,9 @@ and native ComfyUI admission decisions (concurrency, idempotency, standby retry,
 """
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter
@@ -10,7 +13,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from app import native_routes
+from app import (
+    native_create_routes,
+    native_route_helpers,
+    native_routes,
+    native_workflow_routes,
+    native_workspace_routes,
+)
 from app.common import APIError
 from app.config import settings
 from app.db import Store
@@ -417,3 +426,194 @@ class TestNativeAdmissionContracts:
             assert events == []
         finally:
             store.engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 3. Standalone admission decision unit tests & sub-router isolation guards
+# ---------------------------------------------------------------------------
+
+
+class TestExtractedAdmissionAndSubrouterGuards:
+    def test_pure_admission_decision_helpers(self):
+        # 1. check_idempotent_replay
+        assert native_admission.check_idempotent_replay(None, "h1") is None
+        job = {"id": "j1", "native_request_hash": "h1"}
+        assert native_admission.check_idempotent_replay(job, "h1") is job
+        with pytest.raises(APIError) as exc_idem:
+            native_admission.check_idempotent_replay(job, "h2")
+        assert exc_idem.value.code == "IDEMPOTENCY_CONFLICT"
+
+        # 2. evaluate_native_instance_blocks
+        warnings = native_admission.evaluate_native_instance_blocks(
+            [
+                {"state": "deleted"},
+                {"state": "quarantined", "pool": "creation", "account_id": "acc-1"},
+                {"state": "quarantined", "pool": "native", "account_id": "acc-old", "auth_lost": True},
+            ],
+            account="acc-new",
+            pool_native="native",
+            instance_pool_of=lambda inst: inst.get("pool"),
+            auth_lost_quarantine=lambda inst: bool(inst.get("auth_lost")),
+        )
+        assert len(warnings) == 1
+        with pytest.raises(APIError) as exc_same_q:
+            native_admission.evaluate_native_instance_blocks(
+                [{"state": "quarantined", "pool": "native", "account_id": "acc-old", "auth_lost": True}],
+                account="acc-old",
+                pool_native="native",
+                instance_pool_of=lambda inst: inst.get("pool"),
+                auth_lost_quarantine=lambda inst: bool(inst.get("auth_lost")),
+            )
+        assert exc_same_q.value.code == "NATIVE_ACTIVE"
+
+        # 3. evaluate_standby_retry_candidate with fixed clock
+        live = {"state": "idle", "native_ready": False, "idle_deadline_at": 2000.0}
+        live_inst = {
+            "id": "inst-1",
+            "state": "retained_idle",
+            "account_id": "acc-1",
+            "native_bootstrap_failed": True,
+            "runtime_spec_reported": SPEC_L4,
+            "idle_deadline_at": 2000.0,
+        }
+        # Expired deadline -> not standby retry
+        assert native_admission.evaluate_standby_retry_candidate(
+            live, live_inst, SPEC_L4, account="acc-1", now=2000.0
+        ) == (None, "acc-1")
+        # Valid deadline -> returns standby instance
+        assert native_admission.evaluate_standby_retry_candidate(
+            live, live_inst, SPEC_L4, account=None, now=1500.0
+        ) == (live_inst, "acc-1")
+        # Mismatched spec -> 409 NATIVE_ACTIVE
+        with pytest.raises(APIError) as exc_spec:
+            native_admission.evaluate_standby_retry_candidate(
+                live, live_inst, SPEC_A100, account="acc-1", now=1500.0
+            )
+        assert exc_spec.value.code == "NATIVE_ACTIVE"
+
+        # 4. evaluate_existing_native_session
+        existing = {
+            "id": "job-live",
+            "account_id": "acc-1",
+            "requested_spec": SPEC_L4,
+            "execution_policy": {"retain_idle_minutes": 30, "max_runtime_minutes": 180, "model_storage_mode": "local"},
+        }
+        assert (
+            native_admission.evaluate_existing_native_session(
+                existing,
+                {"account_id": "acc-1", "spec": SPEC_L4},
+                account="acc-1",
+                timeouts={"retain_idle_minutes": 30, "max_runtime_minutes": 180},
+                storage={"model_storage_mode": "local"},
+                default_idle_minutes=30,
+                default_max_runtime_minutes=180,
+                model_storage_fn=lambda p: {"model_storage_mode": p.get("model_storage_mode", "local")},
+            )
+            is existing
+        )
+        with pytest.raises(APIError) as exc_api_key:
+            native_admission.evaluate_existing_native_session(
+                existing,
+                {"account_id": "acc-2", "spec": SPEC_L4},
+                account="acc-2",
+                timeouts={"retain_idle_minutes": 30, "max_runtime_minutes": 180},
+                storage={"model_storage_mode": "local"},
+                default_idle_minutes=30,
+                default_max_runtime_minutes=180,
+                model_storage_fn=lambda p: {"model_storage_mode": p.get("model_storage_mode", "local")},
+                api_key_id="k1",
+            )
+        assert exc_api_key.value.code == "NATIVE_ACTIVE"
+
+        # 5. find_lingering_native_lease & normalize_native_spec
+        leases = [
+            {"id": "l1", "native_comfy": True, "state": "deleted", "instance_id": "i1"},
+            {"id": "l2", "native_comfy": True, "state": "idle", "instance_id": "i-standby"},
+            {"id": "l3", "native_comfy": True, "state": "releasing", "instance_id": "i3"},
+        ]
+        assert native_admission.find_lingering_native_lease(leases, standby_retry_instance_id="i-standby")["id"] == "l3"
+        assert native_admission.find_lingering_native_lease(leases[:2], standby_retry_instance_id="i-standby") is None
+
+        canon_key, norm_spec = native_admission.normalize_native_spec(SPEC_L4)
+        assert norm_spec == {"key": canon_key}
+
+    def test_parent_router_reexports_match_subrouter_handlers(self):
+        assert native_routes.workspace_overview is native_workspace_routes.workspace_overview
+        assert native_routes.workspace_workflows_action is native_workspace_routes.workspace_workflows_action
+        assert native_routes.list_workflows is native_workflow_routes.list_workflows
+        assert native_routes.import_native_workflow is native_workflow_routes.import_native_workflow
+        assert native_routes.list_native_presets is native_workflow_routes.list_native_presets
+        assert native_routes.get_native_create_schema is native_create_routes.get_native_create_schema
+        assert native_routes.submit_native_create is native_create_routes.submit_native_create
+        assert native_routes._http_client is native_route_helpers._http_client
+
+    @pytest.mark.parametrize(
+        ("module_name", "forbidden"),
+        [
+            (
+                "app.native_route_helpers",
+                {
+                    "app.native_routes",
+                    "app.native_setup_routes",
+                    "app.native_workspace_routes",
+                    "app.native_workflow_routes",
+                    "app.native_create_routes",
+                },
+            ),
+            (
+                "app.native_workspace_routes",
+                {
+                    "app.native_routes",
+                    "app.native_setup_routes",
+                    "app.native_workflow_routes",
+                    "app.native_create_routes",
+                },
+            ),
+            (
+                "app.native_workflow_routes",
+                {
+                    "app.native_routes",
+                    "app.native_setup_routes",
+                    "app.native_workspace_routes",
+                    "app.native_create_routes",
+                },
+            ),
+            (
+                "app.native_create_routes",
+                {
+                    "app.native_routes",
+                    "app.native_setup_routes",
+                    "app.native_workspace_routes",
+                    "app.native_workflow_routes",
+                },
+            ),
+            (
+                "app.gpu.native_admission",
+                {
+                    "app.native_routes",
+                    "app.gpu.native",
+                    "fastapi",
+                    "starlette",
+                },
+            ),
+        ],
+    )
+    def test_r3b_modules_import_unidirectionally_without_cycles(self, module_name: str, forbidden: set[str]):
+        repo_root = Path(__file__).resolve().parents[2]
+        code = (
+            "import importlib, json, sys; "
+            f"importlib.import_module({module_name!r}); "
+            f"leaked = sorted(m for m in {sorted(forbidden)!r} if m in sys.modules); "
+            "print(json.dumps(leaked))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(repo_root / "api"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        leaked = json.loads(proc.stdout.strip())
+        assert leaked == [], f"{module_name} unexpectedly imported: {leaked}"
+
