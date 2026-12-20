@@ -3055,9 +3055,9 @@ def invalidate_migrated_references_caches(
         )
     elif norm_category in {"workflow", "archived", "warmup", "user", "input"}:
         try:
-            from . import native_workspace
+            from . import native_workspace_cache
 
-            native_workspace.invalidate_workspace_cache(
+            native_workspace_cache.invalidate_workspace_cache(
                 owner, repo=store_or_repo if hasattr(store_or_repo, "store") else None, drive_account_id=drive_account_id
             )
         except Exception:

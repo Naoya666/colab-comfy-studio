@@ -3929,7 +3929,7 @@ def replay_post_cutover_cache_invalidation(
         accounts_to_clear = list(summary.get("cache_invalidation_accounts") or [job.source_account_id, job.target_account_id])
         subdir = str(job.subdir or native_drive_subdir())
 
-    from . import google, native_config, native_outputs, native_workspace
+    from . import google, native_config, native_outputs, native_workspace_cache
     from .repository import Repository
 
     repo_for_cache = Repository(store) if hasattr(store, "Session") else None
@@ -3939,7 +3939,7 @@ def replay_post_cutover_cache_invalidation(
         drive_usage.invalidate_drive_usage_cache(owner_id, acct, store=store)
         google.invalidate_token_cache(store, owner_id, acct)
         try:
-            native_workspace.invalidate_workspace_cache(owner_id, repo=repo_for_cache, drive_account_id=acct)
+            native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo_for_cache, drive_account_id=acct)
         except Exception:
             pass
     try:

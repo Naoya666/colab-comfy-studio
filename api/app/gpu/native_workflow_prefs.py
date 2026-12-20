@@ -1899,14 +1899,14 @@ def build_workflow_lookup_index(
     - `by_recipe_digest`: unique `fingerprint.digest` -> {workflow_key, workflow_title}
     - `titles_by_key`: `workflow_key` -> display title
     """
-    from . import native_workspace
+    from . import native_workspace_cache
 
     resolved_acc = _resolve_read_only_drive_account_id(repo, owner_id, drive_account_id)
 
     prefs = load_prefs(repo, owner_id, resolved_acc)
     items_map = prefs["items"]
     api_cache = load_api_cache(repo, owner_id, resolved_acc)
-    ws_cache = native_workspace._load_persisted_workspace_cache(repo, owner_id, resolved_acc) or {}
+    ws_cache = native_workspace_cache.load_persisted_workspace_cache(repo, owner_id, resolved_acc) or {}
     ws_overview = ws_cache.get("overview_snapshot") if isinstance(ws_cache.get("overview_snapshot"), dict) else {}
     ws_workflows = ws_overview.get("workflows") if isinstance(ws_overview.get("workflows"), dict) else {}
 
@@ -2038,12 +2038,12 @@ def list_active_workflows_without_cover(
     drive_account_id: str | None = None,
 ) -> set[str]:
     """Return workflow_keys for visible active workflows (and unbound warmups) that currently have no cover."""
-    from . import native_workspace
+    from . import native_workspace_cache
 
     resolved_acc = _resolve_read_only_drive_account_id(repo, owner_id, drive_account_id)
     prefs = load_prefs(repo, owner_id, resolved_acc)
     items_map = prefs["items"]
-    ws_cache = native_workspace._load_persisted_workspace_cache(repo, owner_id, resolved_acc) or {}
+    ws_cache = native_workspace_cache.load_persisted_workspace_cache(repo, owner_id, resolved_acc) or {}
     ws_overview = ws_cache.get("overview_snapshot") if isinstance(ws_cache.get("overview_snapshot"), dict) else {}
     ws_workflows = ws_overview.get("workflows") if isinstance(ws_overview.get("workflows"), dict) else {}
 

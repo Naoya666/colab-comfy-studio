@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 from app.common import APIError
 
-from . import drive_crypto, drive_encryption_config, native, native_workspace_rules
+from . import drive_crypto, drive_encryption_config, native, native_workspace_cache, native_workspace_rules
 from .drive import FOLDER_MIME, DriveError, DriveStorage
 from .drive_encrypted_reader import (
     STATUS_MISSING_KEY,
@@ -46,7 +46,6 @@ from .drive_vault import DriveVaultError, DriveVaultStore, VaultScope
 from .google import GoogleError
 from .native_drive_client import supersedes_version_matches
 from .native_drive_scope import (
-    DEFAULT_NATIVE_DRIVE_SUBDIR,
     assert_drive_write_in_native_subdir,
     native_drive_subdir,
 )
@@ -80,17 +79,26 @@ _compute_orphan_objects = native_workspace_rules.compute_orphan_objects
 MAX_WORKFLOW_JSON_BYTES = 20 * 1024 * 1024
 ENV_CACHE_OVERSIZED_BYTES = 500 * 1024 * 1024
 CURRENT_ENV_CACHE_SCHEMA = 4
-OVERVIEW_CACHE_TTL_SECONDS = 30.0
-PERSISTED_CACHE_SCHEMA = 1
-PERSISTED_CACHE_KIND = "native_workspace_cache"
-MAX_PERSISTED_WORKFLOW_FILES = 2000
 
-_OVERVIEW_LOCK = threading.Lock()
-_OVERVIEW_CACHE: dict[tuple[str, str, int, str, str], tuple[float, dict[str, Any]]] = {}
-_HISTORY_CACHE_LOCK = threading.Lock()
-_HISTORY_JSON_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-_BG_REFRESH_LOCK = threading.Lock()
-_BG_REFRESH_INFLIGHT: set[tuple[str, str, int, str]] = set()
+# Re-exported cache & invalidation primitives (single source of truth in native_workspace_cache.py)
+OVERVIEW_CACHE_TTL_SECONDS = native_workspace_cache.OVERVIEW_CACHE_TTL_SECONDS
+PERSISTED_CACHE_SCHEMA = native_workspace_cache.PERSISTED_CACHE_SCHEMA
+PERSISTED_CACHE_KIND = native_workspace_cache.PERSISTED_CACHE_KIND
+MAX_PERSISTED_WORKFLOW_FILES = native_workspace_cache.MAX_PERSISTED_WORKFLOW_FILES
+_OVERVIEW_LOCK = native_workspace_cache._OVERVIEW_LOCK
+_OVERVIEW_CACHE = native_workspace_cache._OVERVIEW_CACHE
+_OVERVIEW_GEN = native_workspace_cache._OVERVIEW_GEN
+_GLOBAL_OVERVIEW_GEN = native_workspace_cache._GLOBAL_OVERVIEW_GEN
+_HISTORY_CACHE_LOCK = native_workspace_cache._HISTORY_CACHE_LOCK
+_HISTORY_JSON_CACHE = native_workspace_cache._HISTORY_JSON_CACHE
+_BG_REFRESH_LOCK = native_workspace_cache._BG_REFRESH_LOCK
+_BG_REFRESH_INFLIGHT = native_workspace_cache._BG_REFRESH_INFLIGHT
+_workspace_cache_key = native_workspace_cache.workspace_cache_key
+_load_persisted_workspace_cache = native_workspace_cache.load_persisted_workspace_cache
+_save_persisted_workspace_cache = native_workspace_cache.save_persisted_workspace_cache
+_mark_persisted_cache_invalidated = native_workspace_cache.mark_persisted_cache_invalidated
+_overview_epoch = native_workspace_cache.overview_epoch
+invalidate_workspace_cache = native_workspace_cache.invalidate_workspace_cache
 
 _WORKFLOW_PLAIN_ROOTS: dict[str, tuple[str, ...]] = {
     "comfy": ("user", "default", "workflows"),
@@ -114,138 +122,6 @@ _WORKFLOW_PLAIN_PARENT_RELPATH: dict[str, str] = {
 }
 
 
-def _workspace_cache_key(
-    owner_id: str,
-    drive_account_id: str | None = None,
-    *,
-    subdir: str | None = None,
-) -> str:
-    acc = drive_account_id.strip() if isinstance(drive_account_id, str) and drive_account_id.strip() else None
-    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
-    if resolved_subdir == DEFAULT_NATIVE_DRIVE_SUBDIR:
-        if not acc:
-            return "native-workspace-cache-" + digest(owner_id)[:32]
-        return "native-workspace-cache-" + digest(f"{owner_id}:{acc}")[:32]
-    scope = f"{owner_id}:{acc}:{resolved_subdir}" if acc else f"{owner_id}::{resolved_subdir}"
-    return "native-workspace-cache-" + digest(scope)[:32]
-
-
-def _load_persisted_workspace_cache(
-    repo,
-    owner_id: str,
-    drive_account_id: str | None = None,
-) -> dict[str, Any] | None:
-    try:
-        saved = repo.store.get("settings", _workspace_cache_key(owner_id, drive_account_id), owner_id)
-    except Exception:
-        return None
-    if (
-        not isinstance(saved, dict)
-        or saved.get("kind") != PERSISTED_CACHE_KIND
-        or saved.get("schema") != PERSISTED_CACHE_SCHEMA
-    ):
-        return None
-    if drive_account_id is not None and saved.get("drive_account_id") != drive_account_id:
-        return None
-    return saved
-
-
-def _save_persisted_workspace_cache(
-    repo,
-    owner_id: str,
-    drive_account_id: str | None,
-    *,
-    keep_history: int,
-    overview_payload: dict[str, Any],
-    workflow_files: dict[str, dict[str, Any]],
-    vault_signature: str | None = None,
-) -> None:
-    key = _workspace_cache_key(owner_id, drive_account_id)
-    trimmed_files = dict(list(workflow_files.items())[:MAX_PERSISTED_WORKFLOW_FILES])
-    doc = {
-        "schema": PERSISTED_CACHE_SCHEMA,
-        "kind": PERSISTED_CACHE_KIND,
-        "drive_account_id": drive_account_id,
-        "updated_at": time.time(),
-        "keep_history": int(keep_history),
-        "invalidated": False,
-        "vault_signature": vault_signature,
-        "workflow_files": trimmed_files,
-        "overview_snapshot": overview_payload,
-    }
-    try:
-        existing = repo.store.get("settings", key, owner_id)
-        if existing:
-            repo.store.update("settings", key, doc, owner_id)
-        else:
-            repo.store.create("settings", owner_id, doc, record_id=key)
-    except Exception:
-        log.debug("Failed persisting native workspace cache for owner=%s", owner_id, exc_info=True)
-
-
-def _mark_persisted_cache_invalidated(
-    repo,
-    owner_id: str,
-    drive_account_id: str | None = None,
-) -> None:
-    try:
-        rows = repo.store.list("settings", owner_id)
-    except Exception:
-        return
-    for row in rows:
-        if (
-            not isinstance(row, dict)
-            or row.get("kind") != PERSISTED_CACHE_KIND
-            or row.get("schema") != PERSISTED_CACHE_SCHEMA
-        ):
-            continue
-        if drive_account_id is not None and row.get("drive_account_id") != drive_account_id:
-            continue
-        rec_id = row.get("id")
-        if not isinstance(rec_id, str) or not rec_id:
-            continue
-        if row.get("invalidated") is True:
-            continue
-        try:
-            # Mark overview snapshot stale while preserving per-file workflow_files cache for fast incremental rebuilds.
-            patched = {**row, "invalidated": True, "updated_at": time.time()}
-            repo.store.update("settings", rec_id, patched, owner_id)
-        except Exception:
-            log.debug("Failed invalidating persisted workspace cache id=%s", rec_id, exc_info=True)
-
-
-_OVERVIEW_GEN: dict[str, int] = {}
-_GLOBAL_OVERVIEW_GEN: list[int] = [0]
-
-
-def _overview_epoch(owner_id: str) -> tuple[int, int]:
-    return (_GLOBAL_OVERVIEW_GEN[0], _OVERVIEW_GEN.get(owner_id, 0))
-
-
-def invalidate_workspace_cache(
-    owner_id: str | None = None,
-    *,
-    repo=None,
-    drive_account_id: str | None = None,
-) -> None:
-    with _OVERVIEW_LOCK:
-        if owner_id is None:
-            _GLOBAL_OVERVIEW_GEN[0] += 1
-            _OVERVIEW_CACHE.clear()
-        else:
-            _OVERVIEW_GEN[owner_id] = _OVERVIEW_GEN.get(owner_id, 0) + 1
-            for key in [k for k in _OVERVIEW_CACHE if k[0] == owner_id]:
-                _OVERVIEW_CACHE.pop(key, None)
-    with _HISTORY_CACHE_LOCK:
-        if owner_id is None:
-            _HISTORY_JSON_CACHE.clear()
-        else:
-            for key in [k for k in _HISTORY_JSON_CACHE if k[0] == owner_id]:
-                _HISTORY_JSON_CACHE.pop(key, None)
-    if repo is not None and owner_id is not None:
-        _mark_persisted_cache_invalidated(repo, owner_id, drive_account_id=drive_account_id)
-
-
 def _schedule_background_overview_refresh(
     repo,
     owner_id: str,
@@ -254,32 +130,20 @@ def _schedule_background_overview_refresh(
     *,
     subdir: str | None = None,
 ) -> bool:
-    resolved_subdir = subdir if subdir is not None else native_drive_subdir()
-    bg_key = (owner_id, str(account_id or "default"), int(keep_history), resolved_subdir)
-    with _BG_REFRESH_LOCK:
-        if bg_key in _BG_REFRESH_INFLIGHT:
-            return True
-        _BG_REFRESH_INFLIGHT.add(bg_key)
-
-    def _run() -> None:
-        try:
-            get_workspace_overview(
-                repo,
-                owner_id,
-                refresh=True,
-                keep_history=keep_history,
-                account_id=account_id,
-                background_refresh=False,
-            )
-        except Exception:
-            log.debug("Background workspace overview refresh failed for owner=%s", owner_id, exc_info=True)
-        finally:
-            with _BG_REFRESH_LOCK:
-                _BG_REFRESH_INFLIGHT.discard(bg_key)
-
-    thread = threading.Thread(target=_run, name="workspace-overview-refresh", daemon=True)
-    thread.start()
-    return True
+    return native_workspace_cache.schedule_background_overview_refresh(
+        lambda: get_workspace_overview(
+            repo,
+            owner_id,
+            refresh=True,
+            keep_history=keep_history,
+            account_id=account_id,
+            background_refresh=False,
+        ),
+        owner_id,
+        account_id,
+        keep_history,
+        subdir=subdir,
+    )
 
 
 def _settings_key(owner_id: str, drive_account_id: str | None = None) -> str:
@@ -2579,8 +2443,7 @@ def _read_plugins_bundle(
             def _load_hist(meta: dict[str, Any]) -> dict[str, Any] | None:
                 gen = str(meta["name"])[: -len(".json")]
                 hist_key = (wdrive.owner_id, str(wdrive.storage.account_id or "default"), gen, wdrive.native_subdir)
-                with _HISTORY_CACHE_LOCK:
-                    cached = _HISTORY_JSON_CACHE.get(hist_key)
+                cached = native_workspace_cache.get_cached_history_json(hist_key)
                 if cached is not None and not strict:
                     return cached
                 doc = _safe_load(meta, fail_fast=strict)
@@ -2591,8 +2454,7 @@ def _read_plugins_bundle(
                 if isinstance(doc, dict) and doc.get("schema") == 1 and isinstance(doc.get("plugins"), list):
                     if not doc.get("backed_up_at"):
                         doc = {**doc, "backed_up_at": _iso_to_epoch(meta.get("modifiedTime")) or 0.0}
-                    with _HISTORY_CACHE_LOCK:
-                        _HISTORY_JSON_CACHE[hist_key] = doc
+                    native_workspace_cache.set_cached_history_json(hist_key, doc)
                     return doc
                 return None
 
@@ -3366,23 +3228,21 @@ def get_workspace_overview(
     resolved_subdir = native_drive_subdir()
     vault_sig = _vault_cache_signature(repo, owner_id, resolved_account_id, resolved_subdir)
     cache_key = (owner_id, str(resolved_account_id or "default"), keep, resolved_subdir, vault_sig)
-    now = time.time()
     if not refresh and drive is None:
-        with _OVERVIEW_LOCK:
-            cached = _OVERVIEW_CACHE.get(cache_key)
-            if cached and now - cached[0] < OVERVIEW_CACHE_TTL_SECONDS:
-                if owns_storage:
-                    storage.close()
-                enriched = native_workflow_prefs.enrich_workspace_overview(cached[1], repo, owner_id)
-                return {
-                    **enriched,
-                    "offline_writable": offline_writable,
-                    "lock_reason": lock_reason,
-                    "recovery_plan_id": recovery_plan_id,
-                    "cache_source": "memory",
-                    "cache_stale": False,
-                    "cache_refreshing": False,
-                }
+        cached_payload = native_workspace_cache.get_cached_overview(cache_key)
+        if cached_payload is not None:
+            if owns_storage:
+                storage.close()
+            enriched = native_workflow_prefs.enrich_workspace_overview(cached_payload, repo, owner_id)
+            return {
+                **enriched,
+                "offline_writable": offline_writable,
+                "lock_reason": lock_reason,
+                "recovery_plan_id": recovery_plan_id,
+                "cache_source": "memory",
+                "cache_stale": False,
+                "cache_refreshing": False,
+            }
 
     persisted = _load_persisted_workspace_cache(repo, owner_id, resolved_account_id)
     persisted_vault_sig = persisted.get("vault_signature") if isinstance(persisted, dict) else None
@@ -3423,8 +3283,7 @@ def get_workspace_overview(
     )
     next_workflow_files: dict[str, dict[str, Any]] = {}
 
-    with _OVERVIEW_LOCK:
-        build_epoch = _overview_epoch(owner_id)
+    build_epoch = native_workspace_cache.capture_overview_epoch(owner_id)
 
     try:
         wdrive = _WorkspaceDrive(storage, owner_id)
@@ -3438,11 +3297,13 @@ def get_workspace_overview(
             cached_workflow_files=cached_workflow_files,
             out_workflow_files=next_workflow_files,
         )
-        still_fresh = True
-        with _OVERVIEW_LOCK:
-            still_fresh = _overview_epoch(owner_id) == build_epoch
-            if drive is None and still_fresh:
-                _OVERVIEW_CACHE[cache_key] = (time.time(), payload)
+        still_fresh = native_workspace_cache.commit_cached_overview_if_fresh(
+            owner_id,
+            cache_key,
+            payload,
+            build_epoch=build_epoch,
+            store_in_memory=(drive is None),
+        )
         if still_fresh:
             _save_persisted_workspace_cache(
                 repo,
@@ -3691,8 +3552,10 @@ def _reconcile_pending_plugin_commit(
         history_name = f"{target_gen}.json"
         if not wdrive.find_files_by_name(history_fid, history_name):
             wdrive.write_json_inplace(history_fid, history_name, target_pending)
-        with _HISTORY_CACHE_LOCK:
-            _HISTORY_JSON_CACHE[(owner_id, str(drive_account_id or wdrive.storage.account_id or "default"), target_gen, wdrive.native_subdir)] = target_pending
+        native_workspace_cache.set_cached_history_json(
+            (owner_id, str(drive_account_id or wdrive.storage.account_id or "default"), target_gen, wdrive.native_subdir),
+            target_pending,
+        )
 
     # Single-file pending.json commit (e.g. removing active-only plugins without touching disabled.json).
     if not disabled_changed:
@@ -3934,8 +3797,10 @@ def _commit_plugin_manifest(
             )
         raise
 
-    with _HISTORY_CACHE_LOCK:
-        _HISTORY_JSON_CACHE[(owner_id, str(drive_account_id or wdrive.storage.account_id or "default"), new_gen, wdrive.native_subdir)] = manifest
+    native_workspace_cache.set_cached_history_json(
+        (owner_id, str(drive_account_id or wdrive.storage.account_id or "default"), new_gen, wdrive.native_subdir),
+        manifest,
+    )
 
     # Mirror offline pending state to account-scoped VPS settings and clear pending_commit.
     _mirror_committed_manifest(

@@ -209,7 +209,7 @@ def confirm_remote_revoke(repo, owner, credential_id, version, status):
 
 
 def invalidate_drive_caches(owner, *, store=None, account_id=None):
-    from . import drive_storage_governance, native_workspace
+    from . import drive_storage_governance, native_workspace_cache
     from .drive_usage import invalidate_drive_usage_cache
     from .native_outputs import invalidate_native_outputs_cache
     from .repository import Repository
@@ -218,7 +218,7 @@ def invalidate_drive_caches(owner, *, store=None, account_id=None):
     invalidate_drive_usage_cache(owner)
     try:
         repo = store if hasattr(store, "store") else (Repository(store) if store is not None and hasattr(store, "Session") else None)
-        native_workspace.invalidate_workspace_cache(owner, repo=repo, drive_account_id=account_id)
+        native_workspace_cache.invalidate_workspace_cache(owner, repo=repo, drive_account_id=account_id)
     except Exception:
         pass
     try:
