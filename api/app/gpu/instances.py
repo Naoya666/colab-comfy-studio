@@ -2439,7 +2439,7 @@ class InstanceService:
     ):
         """Commit a Colab observation only while the inspected binding still owns the runtime."""
         from . import ccu
-        from .native import _lease_identity
+        from .native_keepalive import lease_identity as _lease_identity
 
         owner = lease_snapshot["owner_id"]
         lease_id = lease_snapshot["id"]

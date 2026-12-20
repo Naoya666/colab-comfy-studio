@@ -1643,7 +1643,7 @@ class Scheduler(
                 result = self._executor(job).poll(self._lease_handle(lease), executor_job)
             except Exception as exc:
                 if self._provider_name(job) == "colab":
-                    from .native import record_runtime_check_hint
+                    from .native_keepalive import record_runtime_check_hint
 
                     record_runtime_check_hint(self.store, lease["id"], job["owner_id"], now=self.clock())
                 retries = int(job.get('poll_retry_count') or 0) + 1

@@ -500,7 +500,7 @@ class SchedulerWatchdogMixin:
                 and not lease.get("cleanup_claim_token")
                 and observation != "stale"
             ):
-                from .native import keepalive_active_lease
+                from .native_keepalive import keepalive_active_lease
 
                 keepalive_active_lease(self.store, lease, self.clock, provider_factory=self._provider)
             associated = job_by_id.get(lease.get("owner_job_id"))
@@ -519,7 +519,7 @@ class SchedulerWatchdogMixin:
             if instance and instance.get("state") == "transferring" and not lease.get("force_stop"):
                 continue
             if lease.get("reverse_borrow_job_id") and observation != "missing":
-                from .native import keepalive_lease
+                from .native_keepalive import keepalive_lease
 
                 if lease.get("provider") == "colab":
                     keepalive_lease(self.store, lease, clock=self.clock, provider_factory=self.provider_factory)
@@ -572,7 +572,7 @@ class SchedulerWatchdogMixin:
                     )
                 )
                 if standby_keepalive_eligible:
-                    from .native import keepalive_lease
+                    from .native_keepalive import keepalive_lease
 
                     keepalive_lease(self.store, lease, self.clock, provider_factory=self._provider, smart=True)
                 continue
