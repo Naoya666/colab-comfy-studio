@@ -19,6 +19,7 @@ from app.gpu import (
     native_models,
     native_outputs,
     native_workspace,
+    native_workspace_cache,
 )
 from app.gpu.native_drive_scope import (
     DEFAULT_NATIVE_DRIVE_SUBDIR,
@@ -50,12 +51,12 @@ def _make_repo(tmp_path: Path) -> Repository:
 def _clean_caches(monkeypatch):
     monkeypatch.delenv("NATIVE_DRIVE_SUBDIR", raising=False)
     native_outputs.invalidate_native_outputs_cache()
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
     drive_usage.invalidate_drive_usage_cache()
     drive_storage_governance.invalidate_model_reference_cache()
     yield
     native_outputs.invalidate_native_outputs_cache()
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
     drive_usage.invalidate_drive_usage_cache()
     drive_storage_governance.invalidate_model_reference_cache()
 

@@ -56,7 +56,7 @@ from app.gpu import (
     drive_storage_governance,
     drive_usage,
     native_outputs,
-    native_workspace,
+    native_workspace_cache,
 )
 from app.gpu.drive import DriveStorage
 from app.gpu.drive_account_migration_jobs_db import reclaim_stale_account_migration_jobs
@@ -92,7 +92,7 @@ def _setup_env(tmp_path: Path, monkeypatch) -> tuple[Store, Repository, DriveVau
     monkeypatch.setenv("NATIVE_DRIVE_SUBDIR", SUBDIR)
     drive_usage.invalidate_drive_usage_cache()
     native_outputs.invalidate_native_outputs_cache()
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
 
     store = Store(f"sqlite:///{tmp_path / 'mig_phase4.db'}")
     repo = Repository(store)

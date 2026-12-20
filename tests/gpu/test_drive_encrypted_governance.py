@@ -24,6 +24,7 @@ from app.gpu import (
     native_drive_scope,
     native_outputs,
     native_workspace,
+    native_workspace_cache,
 )
 from app.gpu.accounts import AccountService
 from app.gpu.drive import FOLDER_MIME, DriveStorage
@@ -135,7 +136,7 @@ def env(tmp_path, monkeypatch):
     drive_usage.invalidate_drive_usage_cache()
     drive_storage_governance.invalidate_model_reference_cache()
     native_outputs.invalidate_native_outputs_cache()
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
 
     store = Store(f"sqlite:///{tmp_path / 'studio.db'}")
     repo = Repository(store)
@@ -149,7 +150,7 @@ def env(tmp_path, monkeypatch):
     drive_usage.invalidate_drive_usage_cache()
     drive_storage_governance.invalidate_model_reference_cache()
     native_outputs.invalidate_native_outputs_cache()
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
     store.engine.dispose()
 
 

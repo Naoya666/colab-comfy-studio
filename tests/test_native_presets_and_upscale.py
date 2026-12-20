@@ -333,7 +333,7 @@ def test_model_library_inspect_workflow_enriches_preset_hf_links(monkeypatch, tm
 
 
 def test_list_native_presets_ignores_orphaned_prefs_when_workspace_cache_authoritative(monkeypatch, tmp_path):
-    from app.gpu import native, native_workflow_prefs, native_workspace
+    from app.gpu import native, native_workflow_prefs, native_workspace_cache
 
     app, repo, headers = _setup(tmp_path, monkeypatch)
     monkeypatch.setattr(native, "active_lease", lambda r, o: None)
@@ -366,7 +366,7 @@ def test_list_native_presets_ignores_orphaned_prefs_when_workspace_cache_authori
 
     # Authoritative workspace cache: __accept_sdxl_t2i.json only exists in warmup (not active comfy),
     # presets/anima-base-t2i.json exists in active, and presets/upscale-fast.json exists only in warmup.
-    native_workspace._save_persisted_workspace_cache(
+    native_workspace_cache.save_persisted_workspace_cache(
         repo,
         "owner",
         "acc-1",

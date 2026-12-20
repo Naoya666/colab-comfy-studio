@@ -2747,7 +2747,7 @@ def _scan_drive_workflows(
                 **_entry_extra_fields(entry),
             }
             _bucket_for(source).append(item)
-            if out_cache_files is not None and len(out_cache_files) < MAX_PERSISTED_WORKFLOW_FILES:
+            if out_cache_files is not None and len(out_cache_files) < native_workspace_cache.MAX_PERSISTED_WORKFLOW_FILES:
                 out_cache_files[fid] = cached
         else:
             miss_tasks.append((source, entry))
@@ -2878,7 +2878,7 @@ def _scan_drive_workflows(
                 if (
                     cache_entry is not None
                     and out_cache_files is not None
-                    and len(out_cache_files) < MAX_PERSISTED_WORKFLOW_FILES
+                    and len(out_cache_files) < native_workspace_cache.MAX_PERSISTED_WORKFLOW_FILES
                 ):
                     out_cache_files[str(item["id"])] = cache_entry
 
@@ -3247,7 +3247,7 @@ def get_workspace_overview(
                 "cache_refreshing": False,
             }
 
-    persisted = _load_persisted_workspace_cache(repo, owner_id, resolved_account_id)
+    persisted = native_workspace_cache.load_persisted_workspace_cache(repo, owner_id, resolved_account_id)
     persisted_vault_sig = persisted.get("vault_signature") if isinstance(persisted, dict) else None
     vault_sig_matches = persisted_vault_sig is None or persisted_vault_sig == vault_sig
     if (
@@ -3308,7 +3308,7 @@ def get_workspace_overview(
             store_in_memory=(drive is None),
         )
         if still_fresh:
-            _save_persisted_workspace_cache(
+            native_workspace_cache.save_persisted_workspace_cache(
                 repo,
                 owner_id,
                 resolved_account_id,
@@ -3565,7 +3565,7 @@ def _reconcile_pending_plugin_commit(
         if cur_pending_gen == target_gen:
             _ensure_history_written()
             _mirror_and_clear(now)
-            invalidate_workspace_cache(owner_id, repo=repo)
+            native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return True
         _clear_journal()
@@ -3605,7 +3605,7 @@ def _reconcile_pending_plugin_commit(
         _ensure_history_written()
         wdrive.write_json_inplace(plugins_fid, "disabled.json", target_disabled)
         _mirror_and_clear(now)
-        invalidate_workspace_cache(owner_id, repo=repo)
+        native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
         invalidate_drive_usage_cache(owner_id)
         return True
 
@@ -3620,7 +3620,7 @@ def _reconcile_pending_plugin_commit(
             # Pre-staged disable without committed pending.json: undo pre-stage cleanly.
             wdrive.restore_json(plugins_fid, "disabled.json", base_disabled_doc)
             _clear_journal()
-            invalidate_workspace_cache(owner_id, repo=repo)
+            native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return True
         # Defensive roll-forward for enable / rollback / remove if disabled.json changed before pending.json.
@@ -3647,7 +3647,7 @@ def _reconcile_pending_plugin_commit(
         _ensure_history_written()
         wdrive.write_json_inplace(plugins_fid, "pending.json", target_pending)
         _mirror_and_clear(now)
-        invalidate_workspace_cache(owner_id, repo=repo)
+        native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
         invalidate_drive_usage_cache(owner_id)
         return True
 
@@ -3672,7 +3672,7 @@ def _reconcile_pending_plugin_commit(
                 },
             )
             _clear_journal()
-            invalidate_workspace_cache(owner_id, repo=repo)
+            native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return True
     if action == "disable" and cur_disabled_present and cur_disabled_digest == target_disabled_digest:
@@ -3680,7 +3680,7 @@ def _reconcile_pending_plugin_commit(
         if added_paths and added_paths.issubset(active_paths):
             wdrive.restore_json(plugins_fid, "disabled.json", base_disabled_doc)
             _clear_journal()
-            invalidate_workspace_cache(owner_id, repo=repo)
+            native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return True
 
@@ -3818,7 +3818,7 @@ def _commit_plugin_manifest(
         fail_on_lock_lost=False,
     )
 
-    invalidate_workspace_cache(owner_id, repo=repo)
+    native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
     invalidate_drive_usage_cache(owner_id)
     return manifest
 
@@ -3988,7 +3988,7 @@ def _execute_plugin_mutation(
                 "plugins": sorted(disabled_by_path.values(), key=lambda row: row["entry"]["path"]),
             },
         )
-        invalidate_workspace_cache(owner_id, repo=repo)
+        native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
         invalidate_drive_usage_cache(owner_id)
         return {
             "action": action,
@@ -4559,7 +4559,7 @@ def apply_workflow_action(
                         enc_reader._cache.invalidate(scope, cid)
                     except Exception:
                         pass
-                invalidate_workspace_cache(owner_id, repo=repo)
+                native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
 
             for cat, rel, fid in db_deleted:
@@ -4769,7 +4769,7 @@ def delete_env_caches(
             raise APIError("WORKSPACE_DRIVE_ERROR", f"清理构建缓存失败：{exc}", 502) from exc
         finally:
             if deleted_files > 0:
-                invalidate_workspace_cache(owner_id, repo=repo)
+                native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
             if owns_storage:
                 storage.close()
@@ -4838,7 +4838,7 @@ def cleanup_orphan_objects(
                 freed_bytes += item["size_bytes"]
         finally:
             if deleted_count > 0:
-                invalidate_workspace_cache(owner_id, repo=repo)
+                native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
 
         return {
@@ -5083,7 +5083,7 @@ def _write_workflow_offline_impl(
                     raise APIError("WORKFLOW_CONFLICT", f"工作流「{relpath}」已存在，如需覆盖请勾选覆盖选项", 409)
                 file_id = wdrive.write_json_inplace(parent_fid, parts[-1], workflow)
                 _cache_warmup_api_doc_best_effort(repo, owner_id, source, relpath, workflow, file_id, encoded_size, resolved_account_id)
-                invalidate_workspace_cache(owner_id, repo=repo)
+                native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
                 return {
                     "mode": "offline",
@@ -5259,7 +5259,7 @@ def _write_workflow_offline_impl(
                     supersedes=supersedes_rec,
                 )
                 _cache_warmup_api_doc_best_effort(repo, owner_id, source, relpath, workflow, file_id, encoded_size, resolved_account_id)
-                invalidate_workspace_cache(owner_id, repo=repo)
+                native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
                 invalidate_drive_usage_cache(owner_id)
                 return {
                     "mode": "offline",
@@ -5300,7 +5300,7 @@ def _write_workflow_offline_impl(
                 supersedes=None,
             )
             _cache_warmup_api_doc_best_effort(repo, owner_id, source, relpath, workflow, file_id, encoded_size, resolved_account_id)
-            invalidate_workspace_cache(owner_id, repo=repo)
+            native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
             invalidate_drive_usage_cache(owner_id)
             return {
                 "mode": "offline",
@@ -5557,7 +5557,7 @@ def rename_workflow_offline(
                             enc_reader._cache.invalidate(scope, cid)
                         except Exception:
                             pass
-                    invalidate_workspace_cache(owner_id, repo=repo)
+                    native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
                     invalidate_drive_usage_cache(owner_id)
 
                 rmeta = RemoteObjectMeta.from_drive_dict(created)
@@ -5625,7 +5625,7 @@ def rename_workflow_offline(
                             undo.append(partial(wdrive.trash_file, extra_id, trashed=False))
                             wdrive.trash_file(extra_id)
                 finally:
-                    invalidate_workspace_cache(owner_id, repo=repo)
+                    native_workspace_cache.invalidate_workspace_cache(owner_id, repo=repo)
                     invalidate_drive_usage_cache(owner_id)
 
                 rmeta = RemoteObjectMeta.from_drive_dict(updated) if isinstance(updated, dict) and updated.get("id") else None

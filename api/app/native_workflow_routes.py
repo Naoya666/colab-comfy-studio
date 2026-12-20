@@ -19,6 +19,7 @@ from .gpu import (
     native_presets,
     native_workflow_prefs,
     native_workspace,
+    native_workspace_cache,
     native_workspace_rules,
 )
 from .native_route_helpers import (
@@ -115,7 +116,7 @@ async def save_workflow(body: dict, request: Request, user=Depends(current_user)
                 client, "POST", base, native_model_api.headers(base, auth, lease, repo=repo), "/workflows",
                 body={"name": body["name"], "workflow": body["workflow"], "overwrite": body.get("overwrite", False)},
             )
-        await asyncio.to_thread(native_workspace.invalidate_workspace_cache, user["id"], repo=repo)
+        await asyncio.to_thread(native_workspace_cache.invalidate_workspace_cache, user["id"], repo=repo)
         saved_path = (result.get("path") if isinstance(result, dict) else None) or body["name"]
         drive_acct = await asyncio.to_thread(
             native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease,
@@ -147,7 +148,7 @@ async def delete_workflow(source: str, path: str, request: Request, user=Depends
                 client, "POST", base, native_model_api.headers(base, auth, lease, repo=repo), "/workflows/delete",
                 body={"source": source, "path": path},
             )
-        await asyncio.to_thread(native_workspace.invalidate_workspace_cache, user["id"], repo=repo)
+        await asyncio.to_thread(native_workspace_cache.invalidate_workspace_cache, user["id"], repo=repo)
         drive_acct = await asyncio.to_thread(
             native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease,
         )
@@ -362,7 +363,7 @@ async def _write_warmup_api_doc(
                     "/workflows",
                     body={"name": relpath, "workflow": api_graph, "overwrite": overwrite},
                 )
-            await asyncio.to_thread(native_workspace.invalidate_workspace_cache, owner_id, repo=repo)
+            await asyncio.to_thread(native_workspace_cache.invalidate_workspace_cache, owner_id, repo=repo)
             drive_account_id = await asyncio.to_thread(
                 native_workflow_prefs.resolve_drive_account_id, repo, owner_id, lease=lease
             )
@@ -530,7 +531,7 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
                 if resp.status_code >= 400:
                     raise APIError("NATIVE_WORKFLOW_PUSH_FAILED", f"在线写入原生 ComfyUI 失败（HTTP {resp.status_code}）", 502)
 
-            await asyncio.to_thread(native_workspace.invalidate_workspace_cache, user["id"], repo=repo)
+            await asyncio.to_thread(native_workspace_cache.invalidate_workspace_cache, user["id"], repo=repo)
             drive_account_id = await asyncio.to_thread(
                 native_workflow_prefs.resolve_drive_account_id, repo, user["id"], lease=lease
             )
@@ -658,7 +659,7 @@ async def list_native_presets(
     cache_authoritative = False
     try:
         ws_cache = await asyncio.to_thread(
-            native_workspace._load_persisted_workspace_cache, repo, user["id"], drive_account_id
+            native_workspace_cache.load_persisted_workspace_cache, repo, user["id"], drive_account_id
         )
         snap = (ws_cache or {}).get("overview_snapshot") or {}
         wfs = snap.get("workflows") if isinstance(snap.get("workflows"), dict) else None
@@ -818,7 +819,7 @@ async def bind_native_workflow_api(body: dict, request: Request, user=Depends(cu
     canvas_digest: str | None = None
     try:
         ws_cache = await asyncio.to_thread(
-            native_workspace._load_persisted_workspace_cache, repo, user["id"], drive_account_id
+            native_workspace_cache.load_persisted_workspace_cache, repo, user["id"], drive_account_id
         )
         snap = (ws_cache or {}).get("overview_snapshot") or {}
         for row in [*(snap.get("workflows", {}).get("active") or []), *(snap.get("workflows", {}).get("archived") or [])]:

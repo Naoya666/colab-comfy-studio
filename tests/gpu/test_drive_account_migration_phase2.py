@@ -67,7 +67,7 @@ from app.gpu import (
     drive_usage,
     native,
     native_outputs,
-    native_workspace,
+    native_workspace_cache,
 )
 from app.gpu.dataset_service import DatasetService
 from app.gpu.drive import DriveStorage
@@ -134,7 +134,7 @@ def _setup_env(
     monkeypatch.setenv("NATIVE_DRIVE_SUBDIR", subdir)
     drive_usage.invalidate_drive_usage_cache()
     native_outputs.invalidate_native_outputs_cache()
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
 
     store = Store(f"sqlite:///{tmp_path / 'mig_phase2.db'}")
     repo = Repository(store)

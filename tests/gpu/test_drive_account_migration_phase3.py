@@ -65,7 +65,7 @@ from app.gpu import (
     mcp,
     model_transfer_colab,
     native_outputs,
-    native_workspace,
+    native_workspace_cache,
 )
 from app.gpu import (
     drive_account_migration as dam,
@@ -126,7 +126,7 @@ def _setup_env(
     monkeypatch.setenv("NATIVE_DRIVE_SUBDIR", SUBDIR)
     drive_usage.invalidate_drive_usage_cache()
     native_outputs.invalidate_native_outputs_cache()
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
 
     store = Store(f"sqlite:///{tmp_path / 'mig_phase3.db'}")
     repo = Repository(store)

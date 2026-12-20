@@ -21,6 +21,7 @@ from app.gpu import (
     native_outputs,
     native_workflow_prefs,
     native_workspace,
+    native_workspace_cache,
     native_workspace_rules,
 )
 from app.gpu.repository import Repository
@@ -314,7 +315,7 @@ def test_attribution_auto_cover_external_tavern_and_gallery_filters(env, monkeyp
     client, repo, _ = env
 
     # Seed persisted workspace cache + binding + local API cache
-    native_workspace._save_persisted_workspace_cache(
+    native_workspace_cache.save_persisted_workspace_cache(
         repo,
         "owner",
         "acc-1",
@@ -522,7 +523,7 @@ def test_proxy_captures_canvas_api_without_overwriting_and_attributes_external_t
             "native_drive_account_id": "acc-1",
         },
     )
-    native_workspace._save_persisted_workspace_cache(
+    native_workspace_cache.save_persisted_workspace_cache(
         repo,
         "owner",
         "acc-1",
@@ -673,7 +674,7 @@ def test_lookup_index_prefers_visible_active_over_hidden_and_archived(env):
     # Persist workspace cache where:
     # 1) main.json (visible) and main-backup.json (hidden) share BOTH UUID and recipe digest
     # 2) twin-a.json and twin-b.json (both visible) share the same UUID but have DIFFERENT recipe digests
-    native_workspace._save_persisted_workspace_cache(
+    native_workspace_cache.save_persisted_workspace_cache(
         repo,
         "owner",
         "acc-1",
@@ -744,7 +745,7 @@ def test_streaming_png_sniffer_and_content_route_backfill(env, monkeypatch):
     from app import native_outputs_routes
 
     client, repo, _ = env
-    native_workspace._save_persisted_workspace_cache(
+    native_workspace_cache.save_persisted_workspace_cache(
         repo,
         "owner",
         "acc-1",
@@ -831,7 +832,7 @@ def test_streaming_png_sniffer_and_content_route_backfill(env, monkeypatch):
 
 def test_historical_range_backfill_endpoint_and_auto_cover(env, monkeypatch):
     client, repo, _ = env
-    native_workspace._save_persisted_workspace_cache(
+    native_workspace_cache.save_persisted_workspace_cache(
         repo,
         "owner",
         "acc-1",

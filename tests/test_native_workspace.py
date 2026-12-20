@@ -11,7 +11,7 @@ import pytest
 from app.common import APIError
 from app.config import settings
 from app.db import Store
-from app.gpu import native, native_workspace
+from app.gpu import native, native_workspace, native_workspace_cache
 from app.gpu import node_persistence as np_mod
 from app.gpu.drive import FOLDER_MIME, DriveStorage
 from app.gpu.google import GoogleService
@@ -407,7 +407,7 @@ def test_sync_plugins_fetches_telemetry_incrementally(tmp_path: Path, monkeypatc
 
 
 def test_workspace_overview_linked_cleanup_disable_enable_rollback_and_cache(tmp_path: Path):
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
     store = Store(f"sqlite:///{tmp_path}/studio.db")
     repo = Repository(store)
     backend = FakeDriveBackend()
@@ -814,7 +814,7 @@ def test_workspace_http_routes_auth_and_contract(tmp_path: Path, monkeypatch):
 
 
 def test_workspace_overview_persistent_sqlite_cache_and_incremental_parsing(tmp_path: Path, monkeypatch):
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
     store = Store(f"sqlite:///{tmp_path}/studio.db")
     repo = Repository(store)
     backend = FakeDriveBackend()
@@ -872,7 +872,7 @@ def test_workspace_overview_persistent_sqlite_cache_and_incremental_parsing(tmp_
     assert media_downloads == []
 
     # 3. Simulate VPS process restart (clear in-memory cache only): serves SQLite snapshot instantly with 0 Drive calls
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
     media_downloads.clear()
     ov3 = native_workspace.get_workspace_overview(repo, "owner", background_refresh=False)
     assert ov3["cache_source"] == "persisted"
@@ -901,7 +901,7 @@ def test_workspace_overview_persistent_sqlite_cache_and_incremental_parsing(tmp_
     assert wf_by_path["工作流1.json"]["node_count"] == 2
 
     # 6. Mutation invalidation marks persisted snapshot stale while preserving per-file cache
-    native_workspace.invalidate_workspace_cache("owner", repo=repo)
+    native_workspace_cache.invalidate_workspace_cache("owner", repo=repo)
     media_downloads.clear()
     ov6 = native_workspace.get_workspace_overview(repo, "owner", background_refresh=False)
     assert ov6["cache_source"] == "drive"
@@ -913,7 +913,7 @@ def test_workspace_overview_persistent_sqlite_cache_and_incremental_parsing(tmp_
 def test_trash_canvas_workflow_cleans_prefs_and_exclusive_companion_warmup(tmp_path: Path):
     from app.gpu import native_workflow_prefs
 
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
     store = Store(f"sqlite:///{tmp_path}/studio.db")
     repo = Repository(store)
     backend = FakeDriveBackend()

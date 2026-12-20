@@ -38,7 +38,7 @@ from app.db import (
 from app.errors import APIError
 from app.gpu import drive_account_migration as dam
 from app.gpu import drive_account_migration_upload as dam_upload
-from app.gpu import drive_storage_governance, drive_usage, native_outputs, native_workspace
+from app.gpu import drive_storage_governance, drive_usage, native_outputs, native_workspace_cache
 from app.gpu.drive import DriveStorage
 from app.gpu.drive_vault import DriveVaultStore
 from app.gpu.google import GoogleOAuthError, GoogleService
@@ -67,7 +67,7 @@ def _setup_env(
     monkeypatch.setenv("NATIVE_DRIVE_SUBDIR", SUBDIR)
     drive_usage.invalidate_drive_usage_cache()
     native_outputs.invalidate_native_outputs_cache()
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
 
     store = Store(f"sqlite:///{tmp_path / 'mig_r4b.db'}")
     repo = Repository(store)

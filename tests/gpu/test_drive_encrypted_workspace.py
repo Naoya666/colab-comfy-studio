@@ -21,6 +21,7 @@ from app.gpu import (
     native_models,
     native_workflow_prefs,
     native_workspace,
+    native_workspace_cache,
 )
 from app.gpu.drive import DriveStorage
 from app.gpu.drive_vault import DriveVaultStore, VaultScope
@@ -99,7 +100,7 @@ def _setup_env(
     monkeypatch.setattr(settings, "data_dir", data_dir)
     monkeypatch.setattr(settings, "drive_vault_dir", None)
     monkeypatch.setenv("NATIVE_DRIVE_SUBDIR", subdir)
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
 
     store = Store(f"sqlite:///{tmp_path / 'studio.db'}")
     repo = Repository(store)
@@ -284,7 +285,7 @@ def test_unified_logical_view_and_disaster_recovery_rebuild(tmp_path: Path, monk
         import shutil
 
         shutil.rmtree(cache_dir)
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
 
     dr_storage = _make_storage(fresh_repo, "owner-1", mock_drive, account_id="acc-1")
     dr_overview = native_workspace.get_workspace_overview(fresh_repo, "owner-1", refresh=True, drive=dr_storage)

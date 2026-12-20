@@ -21,7 +21,7 @@ from app.gpu.repository import Repository
 
 
 def _clear_all_caches() -> None:
-    native_workspace.invalidate_workspace_cache()
+    native_workspace_cache.invalidate_workspace_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -468,12 +468,12 @@ class TestWorkspaceCacheAndInvalidation:
         _clear_all_caches()
 
     def test_cache_key_scopes_owner_account_and_subdir(self):
-        k_default = native_workspace._workspace_cache_key("owner-1", None)
-        k_blank = native_workspace._workspace_cache_key("owner-1", "   ")
-        k_acc_a = native_workspace._workspace_cache_key("owner-1", "acc-A")
-        k_acc_b = native_workspace._workspace_cache_key("owner-1", "acc-B")
-        k_owner2 = native_workspace._workspace_cache_key("owner-2", "acc-A")
-        k_canary = native_workspace._workspace_cache_key("owner-1", "acc-A", subdir="native-comfy-canary")
+        k_default = native_workspace_cache.workspace_cache_key("owner-1", None)
+        k_blank = native_workspace_cache.workspace_cache_key("owner-1", "   ")
+        k_acc_a = native_workspace_cache.workspace_cache_key("owner-1", "acc-A")
+        k_acc_b = native_workspace_cache.workspace_cache_key("owner-1", "acc-B")
+        k_owner2 = native_workspace_cache.workspace_cache_key("owner-2", "acc-A")
+        k_canary = native_workspace_cache.workspace_cache_key("owner-1", "acc-A", subdir="native-comfy-canary")
 
         assert k_default == k_blank
         assert len({k_default, k_acc_a, k_acc_b, k_owner2, k_canary}) == 5
@@ -488,7 +488,7 @@ class TestWorkspaceCacheAndInvalidation:
                 ("owner-1", "acc-B", "wf-b"),
                 ("owner-2", "acc-A", "wf-o2"),
             ]:
-                native_workspace._save_persisted_workspace_cache(
+                native_workspace_cache.save_persisted_workspace_cache(
                     repo,
                     owner,
                     acc,
@@ -498,37 +498,37 @@ class TestWorkspaceCacheAndInvalidation:
                     vault_signature="sig-1",
                 )
             # Populate in-memory overview & history caches for both owners
-            with native_workspace._OVERVIEW_LOCK:
-                native_workspace._OVERVIEW_CACHE[("owner-1", "acc-A", 5, "native-comfy", "sig-1")] = (1000.0, {"a": 1})
-                native_workspace._OVERVIEW_CACHE[("owner-2", "acc-A", 5, "native-comfy", "sig-1")] = (1000.0, {"a": 2})
-            with native_workspace._HISTORY_CACHE_LOCK:
-                native_workspace._HISTORY_JSON_CACHE[("owner-1", "acc-A", "g1", "native-comfy")] = {"schema": 1}
-                native_workspace._HISTORY_JSON_CACHE[("owner-2", "acc-A", "g1", "native-comfy")] = {"schema": 1}
+            with native_workspace_cache._OVERVIEW_LOCK:
+                native_workspace_cache._OVERVIEW_CACHE[("owner-1", "acc-A", 5, "native-comfy", "sig-1")] = (1000.0, {"a": 1})
+                native_workspace_cache._OVERVIEW_CACHE[("owner-2", "acc-A", 5, "native-comfy", "sig-1")] = (1000.0, {"a": 2})
+            with native_workspace_cache._HISTORY_CACHE_LOCK:
+                native_workspace_cache._HISTORY_JSON_CACHE[("owner-1", "acc-A", "g1", "native-comfy")] = {"schema": 1}
+                native_workspace_cache._HISTORY_JSON_CACHE[("owner-2", "acc-A", "g1", "native-comfy")] = {"schema": 1}
 
             # 1. Invalidate only owner-1 / acc-A
-            native_workspace.invalidate_workspace_cache("owner-1", repo=repo, drive_account_id="acc-A")
+            native_workspace_cache.invalidate_workspace_cache("owner-1", repo=repo, drive_account_id="acc-A")
 
             # owner-1 memory cleared, owner-2 memory intact
-            with native_workspace._OVERVIEW_LOCK:
-                assert ("owner-1", "acc-A", 5, "native-comfy", "sig-1") not in native_workspace._OVERVIEW_CACHE
-                assert ("owner-2", "acc-A", 5, "native-comfy", "sig-1") in native_workspace._OVERVIEW_CACHE
-            with native_workspace._HISTORY_CACHE_LOCK:
-                assert ("owner-1", "acc-A", "g1", "native-comfy") not in native_workspace._HISTORY_JSON_CACHE
-                assert ("owner-2", "acc-A", "g1", "native-comfy") in native_workspace._HISTORY_JSON_CACHE
+            with native_workspace_cache._OVERVIEW_LOCK:
+                assert ("owner-1", "acc-A", 5, "native-comfy", "sig-1") not in native_workspace_cache._OVERVIEW_CACHE
+                assert ("owner-2", "acc-A", 5, "native-comfy", "sig-1") in native_workspace_cache._OVERVIEW_CACHE
+            with native_workspace_cache._HISTORY_CACHE_LOCK:
+                assert ("owner-1", "acc-A", "g1", "native-comfy") not in native_workspace_cache._HISTORY_JSON_CACHE
+                assert ("owner-2", "acc-A", "g1", "native-comfy") in native_workspace_cache._HISTORY_JSON_CACHE
 
             # Persisted: only owner-1/acc-A invalidated, workflow_files preserved; owner-1/acc-B and owner-2 untouched
-            p_o1_a = native_workspace._load_persisted_workspace_cache(repo, "owner-1", "acc-A")
-            p_o1_b = native_workspace._load_persisted_workspace_cache(repo, "owner-1", "acc-B")
-            p_o2_a = native_workspace._load_persisted_workspace_cache(repo, "owner-2", "acc-A")
+            p_o1_a = native_workspace_cache.load_persisted_workspace_cache(repo, "owner-1", "acc-A")
+            p_o1_b = native_workspace_cache.load_persisted_workspace_cache(repo, "owner-1", "acc-B")
+            p_o2_a = native_workspace_cache.load_persisted_workspace_cache(repo, "owner-2", "acc-A")
             assert p_o1_a is not None and p_o1_a["invalidated"] is True
             assert p_o1_a["workflow_files"] == {"wf-a": {"path": "wf-a.json"}}
             assert p_o1_b is not None and p_o1_b["invalidated"] is False
             assert p_o2_a is not None and p_o2_a["invalidated"] is False
 
             # 2. Invalidate all accounts of owner-1 (drive_account_id=None)
-            native_workspace.invalidate_workspace_cache("owner-1", repo=repo)
-            p_o1_b_after = native_workspace._load_persisted_workspace_cache(repo, "owner-1", "acc-B")
-            p_o2_a_after = native_workspace._load_persisted_workspace_cache(repo, "owner-2", "acc-A")
+            native_workspace_cache.invalidate_workspace_cache("owner-1", repo=repo)
+            p_o1_b_after = native_workspace_cache.load_persisted_workspace_cache(repo, "owner-1", "acc-B")
+            p_o2_a_after = native_workspace_cache.load_persisted_workspace_cache(repo, "owner-2", "acc-A")
             assert p_o1_b_after is not None and p_o1_b_after["invalidated"] is True
             assert p_o2_a_after is not None and p_o2_a_after["invalidated"] is False
         finally:
@@ -568,7 +568,7 @@ class TestWorkspaceCacheAndInvalidation:
             assert [w["path"] for w in ov_b1["workflows"]["active"]] == ["beta.json"]
 
             # 3. Within TTL (29.9s later) -> acc-A hits memory cache
-            now["ts"] += native_workspace.OVERVIEW_CACHE_TTL_SECONDS - 0.1
+            now["ts"] += native_workspace_cache.OVERVIEW_CACHE_TTL_SECONDS - 0.1
             ov_a2 = native_workspace.get_workspace_overview(repo, "owner", account_id="acc-A", background_refresh=False)
             assert ov_a2["cache_source"] == "memory"
             assert [w["path"] for w in ov_a2["workflows"]["active"]] == ["alpha.json"]
@@ -601,7 +601,7 @@ class TestWorkspaceCacheAndInvalidation:
         def racing_build(*args, **kwargs):
             result = orig_build(*args, **kwargs)
             # Simulate concurrent mutation invalidating cache while Drive scan was in flight
-            native_workspace.invalidate_workspace_cache("owner", repo=repo, drive_account_id="acc-A")
+            native_workspace_cache.invalidate_workspace_cache("owner", repo=repo, drive_account_id="acc-A")
             return result
 
         monkeypatch.setattr(native_workspace, "_open_drive_for", lambda *a, **kw: (st, False, "acc-A", "盘A"))
@@ -611,9 +611,9 @@ class TestWorkspaceCacheAndInvalidation:
             ov = native_workspace.get_workspace_overview(repo, "owner", account_id="acc-A", background_refresh=False)
             assert ov["cache_source"] == "drive"
             # Because invalidation happened mid-flight, neither memory nor persisted cache should be populated
-            with native_workspace._OVERVIEW_LOCK:
-                assert not any(k[0] == "owner" for k in native_workspace._OVERVIEW_CACHE)
-            assert native_workspace._load_persisted_workspace_cache(repo, "owner", "acc-A") is None
+            with native_workspace_cache._OVERVIEW_LOCK:
+                assert not any(k[0] == "owner" for k in native_workspace_cache._OVERVIEW_CACHE)
+            assert native_workspace_cache.load_persisted_workspace_cache(repo, "owner", "acc-A") is None
         finally:
             st.close()
             store.engine.dispose()
@@ -638,8 +638,8 @@ class TestWorkspaceCacheAndInvalidation:
         release.set()
         # Wait briefly for daemon thread cleanup
         for _ in range(100):
-            with native_workspace._BG_REFRESH_LOCK:
-                if not any(k[0] == "owner-bg" for k in native_workspace._BG_REFRESH_INFLIGHT):
+            with native_workspace_cache._BG_REFRESH_LOCK:
+                if not any(k[0] == "owner-bg" for k in native_workspace_cache._BG_REFRESH_INFLIGHT):
                     break
             threading.Event().wait(0.01)
         assert len(calls) == 1

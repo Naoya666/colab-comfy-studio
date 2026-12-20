@@ -19,6 +19,7 @@ from .gpu import (
     native_presets,
     native_workflow_prefs,
     native_workspace,
+    native_workspace_cache,
     native_workspace_rules,
 )
 from .native_route_helpers import (
@@ -89,7 +90,7 @@ async def get_native_create_schema(
     if source == "comfy":
         try:
             ws_cache = await asyncio.to_thread(
-                native_workspace._load_persisted_workspace_cache, repo, user["id"], drive_account_id
+                native_workspace_cache.load_persisted_workspace_cache, repo, user["id"], drive_account_id
             )
             snap = (ws_cache or {}).get("overview_snapshot") or {}
             for row in snap.get("workflows", {}).get("active") or []:
