@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-21 · 代码基线 `c1a5b90` · 当前阶段 **R5 收尾与回退核验，R5a 已完成**
+> 更新于 2026-12-21 · 代码基线 `c1a5b90` · 当前阶段 **R5 收尾与回退核验，R5a、R5b 已完成**
 >
-> **下一步**　按 [R5b](./REFACTORING_R5_IMPLEMENTATION.md#r5b) 清理 Native 父路由冗余绑定，复核 56 项操作和独立挂载。
+> **下一步**　按 [R5c](./REFACTORING_R5_IMPLEMENTATION.md#r5c) 清理迁移复制模块的过渡导入。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -37,7 +37,7 @@
 | R2 Web | 已完成（R2a/R2b/R2c） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
 | R3 Native 与调度 | 已完成（R3a/R3b/R3c/R3d） | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
 | R4 Drive 与远端执行 | 已完成（R4a/R4b/R4c） | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
-| R5 收尾 | 进行中（R5a 已完成） | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
+| R5 收尾 | 进行中（R5a、R5b 已完成） | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
 
 **通用做法**　先用现有公开入口锁定成功、拒绝、失败和重试行为。随后移动实现，保留原入口转发，再逐步迁移内部使用方。把新增测试和实现移动分开提交，方便审核与回退。避免在移动代码时混入格式化、依赖升级或策略调整。
 
@@ -191,7 +191,8 @@ PY
 | 2026-12-20 · `f0fb12f` | R4a | 先补 4 项模拟 Drive 基线契约测试锁定本地暂存、磁盘预算、断点上传、暂停/通道预演/恢复/重试/取消与两类清理独立授权（`a68cdab`）；分批迁出 `drive_account_migration_staging.py`（`1db15a1`）、`drive_account_migration_upload.py`（`9c10b68`）、逐个迁出暂停（`63eea62`）/通道预演与恢复（`38bc78a`）/重试（`5b647c9`）/取消（`f276660`）至 `drive_account_migration_controls.py`、隔离未切流目标残留清理至 `drive_account_migration_target_cleanup.py`（`123f73c`）并延迟新模块加密配置/修订比对导入（`a7fa119`，`drive_account_migration_copy.py` 6,034 → 2,855 行，跌出 ≥5,000 行清单）；补 7 项独立模块单一真源与子进程无环/轻依赖隔离守护（`f0fb12f`，既有测试零修改）；R4a 专项后端 **92/92**、全量离线 ruff 0 错、后端全量 `pytest -q` **2,113/2,113**、Web `test:contract` 6/6、`drive-account-migration.test.mjs` 3/3、`tsc -b && vite build` 通过（仅当前预装 `web/node_modules` 缺少 `jsdom` 导致 3 个 JSDOM 前端测试无法执行，与本次后端拆分无关，已如实记录） | R4a 已完成。下一步进入 R4b，用模拟 Drive 系统覆盖失败恢复、加密故障注入与清理清单核验 |
 | 2026-12-20 · `8e802a4` | R4b | 补齐上传分块/回读中途 401/403 统一转为 `DRIVE_ACCOUNT_REAUTH_REQUIRED` 安全暂停，并在 `resume_migration_job`、`preview_migration_cutover`、`execute_migration_cutover`（消费预演前）补齐物理账号绑定一致性校验（`dd8df5e`）；新增 6 项模拟 Drive 失败恢复与安全边界测试 `tests/gpu/test_drive_account_migration_r4b.py`（`8e802a4`，覆盖传输中断、凭据失效/撤销、全生命周期幂等重放与冲突、版本冲突、源文件漂移、错误账号/跨 owner/物理盘与算力委托分别解析、默认保留源件与限域永久删除绑定）；R4b 指定专项后端 **117/117**（迁移全集 + `test_drive_storage_governance.py` + `test_drive_encryption_fault_injection.py` + `test_drive_encrypted_governance.py` + `test_drive_encryption_worker_isolation.py`）、Web 迁移/加密/治理专项 **25/25**、`test:contract` 6/6、`tsc -b && vite build` 通过；全量离线 ruff 0 错、后端 `pytest -q` 2,118/2,119（1 项无关 R3b 并发线程 5s join 超时，单文件复跑 14/14 通过；`drive-migration-wizard.test.mjs` 同 R4a 受缺 `jsdom` 限制已如实记录） | R4b 已完成。下一步进入 R4c，核验远端执行脚本独立分发边界并评估 `runtime_worker.py` 与 `native_drive_sync.py` |
 | 2026-12-20 · `101767e` | R4c | 核对 MCP 分发及 Native 二次复制，共用脚本清单，修复省略存储模式时漏发本地模型模块。指定专项与独立分发测试 37/37，扩展回归 248/248，后端全量 2,126/2,126，Web 契约 6/6、测试 356/356、构建通过 | R4 已完成。两份远端脚本保留独立入口，进入 R5 |
-| 2026-12-21 · `21527b9` | [R5a](./REFACTORING_R5_IMPLEMENTATION.md#6-验收记录) | 删除 Drive 下载不可达授权分支，统一 Native 借用客户端上下文。Drive 专项 122/122，Native 专项 383/383，后端全量 2,155/2,155，Web 契约 6/6、测试 356/356、构建通过 | 末次尝试首次收到 401 的错误分类及下载提示另行处理。下一批为 R5b |
+| 2026-12-21 · `21527b9` | [R5a](./REFACTORING_R5_IMPLEMENTATION.md#6-验收记录) | 删除 Drive 下载不可达授权分支，统一 Native 借用客户端上下文。Drive 专项 122/122，Native 专项 383/383，后端全量 2,155/2,155，Web 契约 6/6、测试 356/356、构建通过 | 末次尝试首次收到 401 的错误分类及下载提示已由 `06f6fa5` 修复，Drive 专项 123/123 |
+| 2026-12-21 · `eed6e4d` | [R5b](./REFACTORING_R5_IMPLEMENTATION.md#6-验收记录) | 移除 Native 父路由 58 个绑定，56 项操作与独立挂载契约保持一致。专项 101/101，后端全量 2,155/2,155，Web 契约 6/6、测试 356/356、构建通过 | 下一批为 R5c |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
