@@ -4386,9 +4386,7 @@ from .drive_account_migration_controls import (  # noqa: E402, F401
     retry_failed_migration_items,
 )
 from .drive_account_migration_copy import (  # noqa: E402, F401
-    execute_migration_cleanup,
     prepare_job_keys,
-    preview_migration_cleanup,
     run_account_migration_job,
 )
 from .drive_account_migration_cutover import (  # noqa: E402, F401
@@ -4399,6 +4397,12 @@ from .drive_account_migration_cutover import (  # noqa: E402, F401
     scan_target_formal_tree_readonly,
     validate_migration_job,
     withdraw_uncommitted_published_items,
+)
+from .drive_account_migration_target_cleanup import (  # noqa: E402, F401
+    execute_migration_cleanup,
+    execute_target_staged_cleanup,
+    preview_migration_cleanup,
+    preview_target_staged_cleanup,
 )
 from .drive_account_migration_upload import (  # noqa: E402, F401
     verify_job_scope_and_verified_targets,
