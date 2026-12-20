@@ -72,7 +72,7 @@ from .train_repository import (
 # ---------------------------------------------------------------------------
 
 MIGRATION_STAGE_ENV = "DRIVE_ACCOUNT_MIGRATION_STAGE"
-DEFAULT_MIGRATION_STAGE = "phase1b"
+DEFAULT_MIGRATION_STAGE = "phase2"
 STAGING_RESERVED_DIR = "_migration_staging"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
@@ -1418,6 +1418,7 @@ def preview_account_migration(
     ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
     stage: str | None = None,
     now: datetime | None = None,
+    verify_external_source_fn: Callable[..., tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only preview across physical accounts A and B with immutable DB snapshot persistence (§6.1).
 
@@ -1675,7 +1676,7 @@ def preview_account_migration(
                 ("warmup", "native_workspace", "warmup"),
                 ("workflows-archived", "native_workspace", "archived"),
             ]
-            if scope_cfg["native_plugins"]:
+            if scope_cfg["native_plugins"] and not caps.get("extended_assets_enabled"):
                 folder_plan.append(("plugins", "native_plugins", "plugin"))
             if scope_cfg["native_outputs"]:
                 folder_plan.append(("output", "native_outputs", "output"))
@@ -2188,6 +2189,93 @@ def preview_account_migration(
                 }
             )
 
+        # Phase 2 extended assets inspection: plugins, 3-tier models, whole datasets (§5.1, §5.4, §5.5)
+        plugins_report: dict[str, Any] | None = None
+        models_report: dict[str, Any] | None = None
+        datasets_report: dict[str, Any] | None = None
+        plugin_unreferenced_archive_ids: list[str] = []
+        if caps.get("extended_assets_enabled"):
+            from . import drive_account_migration_extended as ext_mig
+            from .drive_account_migration_copy import _fetch_file_meta
+
+            pl_res = ext_mig.inspect_plugins_for_preview(
+                store,
+                owner_id=owner_id,
+                source_account_id=src_id,
+                target_account_id=dst_id,
+                src_drive=src_drive,
+                dst_drive=dst_drive,
+                src_subdir_id=src_subdir_id,
+                dst_subdir_id=dst_subdir_id,
+                src_permission_id=src_identity["permission_id"],
+                dst_permission_id=dst_identity["permission_id"],
+                include_plugins=bool(opts["include_scope"]["native_plugins"]),
+                list_children_fn=list_folder_children_complete,
+                has_external_sharing_fn=_has_external_sharing,
+            )
+            items_to_persist.extend(pl_res["items"])
+            refs_to_persist.extend(pl_res["refs"])
+            blockers.extend(pl_res["blockers"])
+            warnings.extend(pl_res["warnings"])
+            plugins_report = pl_res["report"]
+            plugin_unreferenced_archive_ids = list(pl_res["unreferenced_archive_ids"])
+
+            mod_res = ext_mig.inspect_models_for_preview(
+                repo,
+                owner_id=owner_id,
+                source_account_id=src_id,
+                target_account_id=dst_id,
+                subdir=resolved_subdir,
+                effective_default_storage=effective_default_storage,
+                src_drive=src_drive,
+                dst_drive=dst_drive,
+                dst_owner_folder_id=dst_identity["folders"].get("owner_folder_id"),
+                src_permission_id=src_identity["permission_id"],
+                dst_permission_id=dst_identity["permission_id"],
+                models_unlinked=bool(opts["include_scope"]["models_unlinked"]),
+                models_with_source_policy=str(opts["include_scope"]["models_with_source_policy"]),
+                list_children_fn=list_folder_children_complete,
+                has_external_sharing_fn=_has_external_sharing,
+                fetch_file_meta_fn=_fetch_file_meta,
+                verify_external_source_fn=verify_external_source_fn,
+            )
+            items_to_persist.extend(mod_res["items"])
+            refs_to_persist.extend(mod_res["refs"])
+            blockers.extend(mod_res["blockers"])
+            warnings.extend(mod_res["warnings"])
+            models_report = {
+                **mod_res["report"],
+                "copied_model_ids": mod_res["copied_model_ids"],
+                "converted_model_ids": mod_res["converted_model_ids"],
+                "retained_model_ids": mod_res["retained_model_ids"],
+                "non_ready_models": mod_res["non_ready_models"],
+                "existing_remote_only": mod_res["existing_remote_only"],
+            }
+
+            ds_res = ext_mig.inspect_datasets_for_preview(
+                store,
+                owner_id=owner_id,
+                source_account_id=src_id,
+                target_account_id=dst_id,
+                subdir=resolved_subdir,
+                effective_default_storage=effective_default_storage,
+                src_drive=src_drive,
+                dst_drive=dst_drive,
+                dst_owner_folder_id=dst_identity["folders"].get("owner_folder_id"),
+                src_permission_id=src_identity["permission_id"],
+                dst_permission_id=dst_identity["permission_id"],
+                include_datasets=bool(opts["include_scope"]["datasets"]),
+                requested_dataset_ids=list(opts["include_scope"]["dataset_ids"]),
+                list_children_fn=list_folder_children_complete,
+                has_external_sharing_fn=_has_external_sharing,
+                fetch_file_meta_fn=_fetch_file_meta,
+            )
+            items_to_persist.extend(ds_res["items"])
+            refs_to_persist.extend(ds_res["refs"])
+            blockers.extend(ds_res["blockers"])
+            warnings.extend(ds_res["warnings"])
+            datasets_report = ds_res["report"]
+
         # Quota, plaintext landing & staging peak budget checks (§2.1, §6.1)
         total_source_bytes = 0
         estimated_target_bytes = 0
@@ -2268,11 +2356,13 @@ def preview_account_migration(
             item["target_path"] = target_path
             item["target_size"] = tgt_sz
             item["target_key_id"] = target_kid
-            item["target_origin"] = "created"
+            pre_origin = str(item.get("target_origin") or "created")
+            item["target_origin"] = pre_origin
             item["effective_transport"] = opts["transport"]
             item.setdefault("meta_json", {})["crypto_op"] = crypto_op
-            estimated_target_bytes += tgt_sz
-            max_single_target_bytes = max(max_single_target_bytes, tgt_sz)
+            if pre_origin != "reused":
+                estimated_target_bytes += tgt_sz
+                max_single_target_bytes = max(max_single_target_bytes, tgt_sz)
 
         # Inspect Target B existing formal directories for conflicts or exact-digest reuse (§2.1, §6.1)
         from .drive_account_migration_cutover import (
@@ -2318,6 +2408,8 @@ def preview_account_migration(
             )
 
         for item in items_to_persist:
+            if (item.get("meta_json") or {}).get("target_root") == "owner":
+                continue
             tpath = str(item.get("target_path") or "")
             existing_b = dst_formal["by_relpath"].get(tpath)
             if existing_b is not None:
@@ -2502,6 +2594,10 @@ def preview_account_migration(
             "retained_outputs_versions": retained_outputs_versions,
             "selected_offloaded_ids": selected_offloaded_ids,
             "retained_offloaded_ids": retained_offloaded_ids,
+            "plugins_report": plugins_report,
+            "plugin_unreferenced_archive_ids": plugin_unreferenced_archive_ids,
+            "models_report": models_report,
+            "datasets_report": datasets_report,
             "uncovered_dependencies": uncovered_deps,
             "cutover_eligible": cutover_eligible,
             "topology": topology_snapshot,
@@ -2605,10 +2701,13 @@ def preview_account_migration(
                     updated_at=current,
                 )
             )
+            persisted_item_ids_by_old: dict[str, str] = {}
             for it in items_to_persist:
+                item_uid = uuid.uuid4().hex
+                persisted_item_ids_by_old[str(it["old_file_id"])] = item_uid
                 session.add(
                     DriveAccountMigrationItemRow(
-                        id=uuid.uuid4().hex,
+                        id=item_uid,
                         preview_id=preview_id,
                         job_id=None,
                         owner_id=owner_id,
@@ -2643,13 +2742,16 @@ def preview_account_migration(
                     )
                 )
             for ref in refs_to_persist:
+                resolved_item_id = ref.get("item_id")
+                if not resolved_item_id and ref.get("old_file_id_ref"):
+                    resolved_item_id = persisted_item_ids_by_old.get(str(ref["old_file_id_ref"]))
                 session.add(
                     DriveAccountMigrationRefRow(
                         id=uuid.uuid4().hex,
                         preview_id=preview_id,
                         job_id=None,
                         owner_id=owner_id,
-                        item_id=ref.get("item_id"),
+                        item_id=resolved_item_id,
                         entity_type=ref["entity_type"],
                         entity_id=ref["entity_id"],
                         role=ref["role"],
@@ -3353,7 +3455,51 @@ def execute_cross_account_cutover(
             )
             _maybe_fault("after_output_references")
 
-            # 4b. Batch update models (keeping stable model_id, verifying exact expected count)
+            # 3b. Migrate account-isolated plugin settings onto B (leaving A untouched, §5.1)
+            plugin_settings_migrated = False
+            pl_mig = plan.get("plugin_settings_migration")
+            if isinstance(pl_mig, dict) and pl_mig.get("source_settings_key") and pl_mig.get("target_settings_key"):
+                src_pl_key = str(pl_mig["source_settings_key"])
+                dst_pl_key = str(pl_mig["target_settings_key"])
+                src_pl_row = session.scalar(
+                    select(SettingRow)
+                    .where(SettingRow.id == src_pl_key, SettingRow.owner_id == owner)
+                    .with_for_update()
+                )
+                if src_pl_row is not None and isinstance(src_pl_row.data, dict):
+                    src_pl_data = dict(src_pl_row.data)
+                    if isinstance(src_pl_data.get("pending_commit"), dict) and src_pl_data["pending_commit"].get("id"):
+                        raise APIError(
+                            "PLUGIN_PENDING_MUTATION",
+                            "切流事务检测到源账号存在未完成的插件变更日志，已回滚",
+                            409,
+                        )
+                    dst_pl_row = session.scalar(
+                        select(SettingRow)
+                        .where(SettingRow.id == dst_pl_key, SettingRow.owner_id == owner)
+                        .with_for_update()
+                    )
+                    dst_prev_pl = dict(dst_pl_row.data or {}) if dst_pl_row is not None else {}
+                    merged_pl = {**dst_prev_pl, **src_pl_data, "drive_account_id": dst_acct, "updated_at": now_iso}
+                    merged_pl.pop("pending_commit", None)
+                    if dst_pl_row is None:
+                        session.add(
+                            SettingRow(
+                                id=dst_pl_key,
+                                owner_id=owner,
+                                data=merged_pl,
+                                version=0,
+                                created_at=current,
+                                updated_at=current,
+                            )
+                        )
+                    else:
+                        dst_pl_row.data = merged_pl
+                        dst_pl_row.version = int(dst_pl_row.version or 0) + 1
+                        dst_pl_row.updated_at = current
+                    plugin_settings_migrated = True
+
+            # 4b. Batch update models (keeping stable model_id, verifying exact expected count & version)
             models_updated = 0
             for mspec in model_updates:
                 mid = str(mspec.get("model_id") or "").strip()
@@ -3366,13 +3512,15 @@ def execute_cross_account_cutover(
                 )
                 if mrow is None:
                     raise APIError("DEPENDENCY_BLOCKED", f"待切流模型索引 {mid} 不存在，事务已回滚", 409)
+                if mspec.get("expected_version") is not None and int(mrow.version or 0) != int(mspec["expected_version"]):
+                    raise APIError("SOURCE_DRIFTED", f"模型索引 {mid} 版本已变化，事务已回滚", 409)
                 mpatch = dict(mspec.get("patch") or {})
                 patch_row(mrow, mpatch, now=current)
                 models_updated += 1
             if models_updated != len(model_updates):
                 raise APIError("CUTOVER_ROWCOUNT_MISMATCH", "模型索引更新行数不符，事务已回滚", 409)
 
-            # 4c. Batch update datasets & dataset items atomically
+            # 4c. Batch update datasets & dataset items atomically (prohibiting partial/mixed updates)
             datasets_updated = 0
             dataset_items_updated = 0
             for dspec in dataset_updates:
@@ -3386,12 +3534,19 @@ def execute_cross_account_cutover(
                 )
                 if drow is None or drow.state == "deleted":
                     raise APIError("DEPENDENCY_BLOCKED", f"待切流数据集 {did} 不存在或已删除，事务已回滚", 409)
+                if dspec.get("expected_version") is not None and int(drow.version or 0) != int(dspec["expected_version"]):
+                    raise APIError("DATASET_DRIFTED", f"数据集 {did} 版本在切流事务前发生变化，事务已回滚", 409)
                 dpatch = dict(dspec.get("patch") or {})
                 dpatch["drive_account_id"] = dst_acct
                 patch_row(drow, dpatch, now=current)
                 datasets_updated += 1
 
                 item_id_map = dspec.get("item_drive_file_map") if isinstance(dspec.get("item_drive_file_map"), dict) else {}
+                exp_member_vers = (
+                    dspec.get("expected_member_versions")
+                    if isinstance(dspec.get("expected_member_versions"), dict)
+                    else None
+                )
                 ds_items = session.scalars(
                     select(TrainDatasetItemRow).where(
                         TrainDatasetItemRow.owner_id == owner,
@@ -3399,6 +3554,12 @@ def execute_cross_account_cutover(
                         TrainDatasetItemRow.state != "deleted",
                     ).with_for_update()
                 ).all()
+                if item_id_map and {ds_item.id for ds_item in ds_items} != set(item_id_map.keys()):
+                    raise APIError(
+                        "DATASET_DRIFTED",
+                        f"数据集 {did} 成员集合在切流前发生变化，禁止部分更新数据集",
+                        409,
+                    )
                 for ds_item in ds_items:
                     if item_id_map and ds_item.id not in item_id_map:
                         raise APIError(
@@ -3406,6 +3567,13 @@ def execute_cross_account_cutover(
                             f"数据集 {did} 成员 {ds_item.id} 缺失目标映射，禁止部分更新数据集",
                             409,
                         )
+                    if exp_member_vers is not None and ds_item.id in exp_member_vers:
+                        if int(ds_item.version or 0) != int(exp_member_vers[ds_item.id]):
+                            raise APIError(
+                                "DATASET_DRIFTED",
+                                f"数据集 {did} 成员 {ds_item.id} 标注或版本已变化，事务已回滚",
+                                409,
+                            )
                     ipatch: dict[str, Any] = {"drive_account_id": dst_acct}
                     if ds_item.id in item_id_map:
                         ipatch["drive_file_id"] = item_id_map[ds_item.id]
@@ -3458,6 +3626,7 @@ def execute_cross_account_cutover(
                 "target_account_id": dst_acct,
                 "subdir": subdir,
                 "ref_summary": ref_summary,
+                "plugin_settings_migrated": plugin_settings_migrated,
                 "models_updated": models_updated,
                 "datasets_updated": datasets_updated,
                 "dataset_items_updated": dataset_items_updated,

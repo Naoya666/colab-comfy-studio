@@ -28,8 +28,26 @@ def runtime_context(repo, lease, *, credentials=True):
         job = repo.get("jobs", lease.get("native_bootstrap_job_id") or lease.get("owner_job_id"), owner) or {}
         mount_account = accounts.resolve_drive_account_id(job.get("drive_account_id") or job.get("account_id")) or default
     allowed = {library_account, mount_account}
+    full_catalog = native.local_catalog(repo, owner)
+
+    # Cross-account retained model reads (§5.4): include additional physical accounts that still hold
+    # ready models ONLY if the account has healthy own physical Drive credentials (never following delegation).
+    retained_physical_accounts: set[str] = set()
+    from .gpu.drive_usage import resolve_physical_drive_account
+
+    for row in full_catalog:
+        acct = row.get("account")
+        if not acct or acct in allowed or not row.get("drive_file_id"):
+            continue
+        try:
+            phys_id, _, _ = resolve_physical_drive_account(repo, owner, acct)
+            retained_physical_accounts.add(phys_id)
+        except Exception:
+            continue
+
+    allowed |= retained_physical_accounts
     catalog = [
-        row for row in native.local_catalog(repo, owner)
+        row for row in full_catalog
         if row["account"] in allowed or (not row.get("drive_file_id") and row.get("source"))
     ]
     download_priority = get_model_download_priority(repo, owner)
@@ -37,10 +55,12 @@ def runtime_context(repo, lease, *, credentials=True):
         return {"catalog": catalog, "download_priority": download_priority}
     drive_auth = {}
     for account in allowed:
+        strict_phys = account in retained_physical_accounts
         with httpx.Client(trust_env=False) as client:
             # The historical default account may use the pre-account credential slot.
-            for slot in (account, None) if account == default else (account,):
-                google = GoogleService(repo, owner, account_id=slot, client=client)
+            slots = (account,) if strict_phys else ((account, None) if account == default else (account,))
+            for slot in slots:
+                google = GoogleService(repo, owner, account_id=slot, client=client, strict_physical=strict_phys)
                 cred = google._credential("drive", account_id=slot)
                 if not cred or not cred.get("encrypted_refresh_token"):
                     continue

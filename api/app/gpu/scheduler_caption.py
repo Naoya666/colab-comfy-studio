@@ -79,11 +79,11 @@ class SchedulerCaptionMixin:
         if self._provider_name(job) != "colab":
             return None
         try:
-            storage = DriveStorage(
+            storage = DriveStorage.open_for_recorded_account(
                 job,
                 self.store,
-                owner_id=job["owner_id"],
-                account_id=job.get("drive_account_id"),
+                job["owner_id"],
+                job.get("drive_account_id"),
             )
             try:
                 return storage._access_token()

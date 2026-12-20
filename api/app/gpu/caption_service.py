@@ -322,11 +322,11 @@ def open_drive_readonly_stream(
 ) -> tuple[int, dict[str, str], Any]:
     """Open a zero-disk streaming GET/Range download directly from Google Drive API."""
     repo = Repository(store)
-    storage = DriveStorage(
+    storage = DriveStorage.open_for_recorded_account(
         {"id": f"caption-stream-{file_id[:16]}", "owner_id": owner_id, "drive_account_id": drive_account_id},
         repo,
-        owner_id=owner_id,
-        account_id=drive_account_id or None,
+        owner_id,
+        drive_account_id or None,
     )
     token = storage._access_token()
     url = f"{storage.base_url}/files/{quote(file_id, safe='')}"
@@ -1567,11 +1567,11 @@ def _run_free_cloud_caption_job(
         targets = list(run.get("target_items") or [])
         total = len(targets)
         drive_account_id = job.get("drive_account_id")
-        storage = DriveStorage(
+        storage = DriveStorage.open_for_recorded_account(
             {"id": job_id, "owner_id": owner_id, "drive_account_id": drive_account_id},
             repo,
-            owner_id=owner_id,
-            account_id=drive_account_id,
+            owner_id,
+            drive_account_id,
         )
         try:
             for seq, item in enumerate(targets, start=1):

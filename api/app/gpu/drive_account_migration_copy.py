@@ -1290,6 +1290,9 @@ def verify_job_scope_and_verified_targets(
         for ret_oid in scope_doc.get("retained_outputs_ids") or []:
             if ret_oid:
                 known_ids.add(str(ret_oid))
+        for orph_id in scope_doc.get("plugin_unreferenced_archive_ids") or []:
+            if orph_id:
+                known_ids.add(str(orph_id))
 
         drift = detect_scope_drift_after_pause(
             known_ids, current_remote_ids, core_remote_ids=core_remote_ids
@@ -2063,6 +2066,28 @@ def _process_single_migration_item(
                 raise _ItemDriftConflict("SOURCE_DRIFTED", "源文件在读取期间发生漂移修改，已隔离")
 
             if crypto_op == "plain_copy":
+                if imeta.get("plugin_archive"):
+                    from . import drive_account_migration_extended as ext_mig
+
+                    try:
+                        ext_mig.verify_plugin_archive_integrity(
+                            src_snap,
+                            expected_sha256=imeta.get("expected_archive_sha256"),
+                        )
+                    except APIError as exc:
+                        raise _ItemTransferFailure(exc.code, exc.message) from exc
+                exp_model_sha = str(imeta.get("expected_model_sha256") or "").strip().lower()
+                if exp_model_sha and dl_sha256.lower() != exp_model_sha:
+                    raise _ItemDriftConflict(
+                        "SOURCE_DRIFTED",
+                        f"模型权重流式 SHA-256 校验不符（预期 {exp_model_sha[:16]}，实际 {dl_sha256[:16]}）",
+                    )
+                exp_ds_sha = str(imeta.get("expected_dataset_sha256") or "").strip().lower()
+                if exp_ds_sha and dl_sha256.lower() != exp_ds_sha:
+                    raise _ItemDriftConflict(
+                        "SOURCE_DRIFTED",
+                        f"数据集图片流式 SHA-256 校验不符（预期 {exp_ds_sha[:16]}，实际 {dl_sha256[:16]}）",
+                    )
                 os.replace(src_snap, target_staged)
                 if os.name != "nt":
                     os.chmod(target_staged, 0o600)

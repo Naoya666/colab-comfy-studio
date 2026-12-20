@@ -9,6 +9,9 @@ Phase rollout gates:
 - Phase 1B: full native workspace & outputs cutover (``awaiting_cutover`` -> ``publishing`` -> ``cutting_over``
   -> ``validating`` -> ``completed``), delegation rebinding, third-account preservation, restart reconciliation,
   and post-commit validation/acceptance while keeping source files (``source_trash`` & Colab CPU remain disabled).
+- Phase 2: extended assets — Native plugins manifests & referenced object archives, 3-tier model library
+  migration (``copy_files`` / ``convert_to_remote_only`` / ``skip`` with shared-weight deduplication),
+  whole-dataset migration, and cross-account physical-drive retained reads.
 """
 
 from __future__ import annotations

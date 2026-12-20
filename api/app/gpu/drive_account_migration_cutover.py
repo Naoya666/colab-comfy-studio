@@ -21,6 +21,7 @@ from app.db import (
     DriveAccountMigrationItemRow,
     DriveAccountMigrationJobRow,
     DriveAccountMigrationPreviewRow,
+    DriveAccountMigrationRefRow,
     DriveWorkspaceEntryRow,
     NativeOffloadedOutputRow,
     SettingRow,
@@ -1021,6 +1022,87 @@ def _ensure_formal_target_folder_hierarchy(
     return owner_folder_id, parent_id
 
 
+def _ensure_formal_owner_folder_hierarchy(
+    dst_drive: DriveStorage,
+    *,
+    owner_id: str,
+    dst_permission_id: str,
+    folder_segments: list[str],
+    job_id: str,
+    folder_cache: dict[tuple[str, ...], str],
+    lease_ctx: _AccountMigrationLeaseContext,
+) -> tuple[str, str]:
+    """Ensure ``AI-Studio/<owner_id>/<folder_segments...>`` exists on Target B (models/, datasets/).
+
+    Returns ``(owner_folder_id, leaf_folder_id)``.
+    """
+    base_chain = ("AI-Studio", owner_id)
+    full_chain = (*base_chain, *folder_segments)
+
+    parent_id = "root"
+    owner_folder_id = ""
+    built: list[str] = []
+
+    for idx, seg in enumerate(full_chain):
+        built.append(seg)
+        cache_key = tuple(built)
+        if cache_key in folder_cache:
+            parent_id = folder_cache[cache_key]
+            if idx == 1:
+                owner_folder_id = parent_id
+            continue
+
+        lease_ctx.assert_alive_and_renew()
+        matches = list_folder_children_complete(
+            dst_drive,
+            parent_id,
+            include_trashed=False,
+            name_filter=seg,
+            folders_only=False,
+        )
+        folders = [m for m in matches if m.get("mimeType") == FOLDER_MIME]
+        non_folders = [m for m in matches if m.get("mimeType") != FOLDER_MIME]
+        if non_folders:
+            raise APIError(
+                "TARGET_DRIFTED",
+                f"目标目录路径「{'/'.join(built)}」出现同名文件冲突，已中止发布",
+                409,
+            )
+        if len(folders) > 1:
+            raise APIError(
+                "DUPLICATE_FOLDER_CONFLICT",
+                f"目标目录路径「{'/'.join(built)}」存在多个同名目录冲突，已中止发布",
+                409,
+            )
+        if len(folders) == 1:
+            node = folders[0]
+            if node.get("ownedByMe") is False or node.get("driveId") or _has_external_sharing(node, dst_permission_id):
+                raise APIError(
+                    "SHARED_TARGET_BLOCKED",
+                    f"目标目录「{'/'.join(built)}」存在外部共享或非目标账号所有，已中止发布",
+                    409,
+                )
+            fid = str(node["id"])
+        else:
+            prealloc_fid = _generate_single_file_id(dst_drive)
+            created = _create_verified_target_folder(
+                dst_drive,
+                parent_id=parent_id,
+                name=seg,
+                prealloc_id=prealloc_fid,
+                expected_permission_id=dst_permission_id,
+                app_properties={"cgs_mig_created": "1", "cgs_mig_pub_job": job_id},
+            )
+            fid = str(created["id"])
+
+        folder_cache[cache_key] = fid
+        parent_id = fid
+        if idx == 1:
+            owner_folder_id = fid
+
+    return owner_folder_id, parent_id
+
+
 def preview_migration_cutover(
     repo: Repository,
     owner_id: str,
@@ -1037,19 +1119,25 @@ def preview_migration_cutover(
     ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
     stage: str | None = None,
     now: datetime | None = None,
+    verify_external_source_fn: Callable[..., tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Read-only final pre-cutover verification & short-lived cutover preview issuance (§4.3, §7.2)."""
     require_migration_capability("cutover_enabled", stage=stage)
+    caps = get_migration_capabilities(stage)
     store = _store_of(repo)
     current = now or utcnow()
     sweep_expired_migration_previews(store, owner_id, now=current)
 
     excl_groups = {str(g).strip() for g in (excluded_groups or []) if str(g).strip()}
-    unknown_groups = excl_groups - {"native_outputs"}
+    unknown_groups = {
+        g
+        for g in excl_groups
+        if g != "native_outputs" and not (caps.get("extended_assets_enabled") and g.startswith("dataset:"))
+    }
     if unknown_groups:
         raise APIError(
             "DEPENDENCY_BLOCKED",
-            f"仅允许在切流预演跳过独立可选作品组（native_outputs），禁止跳过核心依赖组：{', '.join(sorted(unknown_groups))}",
+            f"仅允许在切流预演跳过独立可选作品组（native_outputs）或整组可选数据集（dataset:<id>），禁止跳过核心依赖组：{', '.join(sorted(unknown_groups))}",
             409,
         )
     excl_fids = {str(f).strip() for f in (excluded_file_ids or []) if str(f).strip()}
@@ -1082,6 +1170,13 @@ def preview_migration_cutover(
                 .order_by(DriveAccountMigrationItemRow.created_at.asc(), DriveAccountMigrationItemRow.id.asc())
             ).all()
         )
+        refs = list(
+            session.scalars(
+                select(DriveAccountMigrationRefRow)
+                .where(DriveAccountMigrationRefRow.job_id == job_id)
+                .order_by(DriveAccountMigrationRefRow.created_at.asc(), DriveAccountMigrationRefRow.id.asc())
+            ).all()
+        )
         src_id = str(job.source_account_id)
         dst_id = str(job.target_account_id)
         subdir = str(job.subdir)
@@ -1109,7 +1204,7 @@ def preview_migration_cutover(
     selected_items: list[DriveAccountMigrationItemRow] = []
     skipped_items: list[DriveAccountMigrationItemRow] = []
     for it in items:
-        if it.bucket in excl_groups or it.old_file_id in excl_fids:
+        if it.bucket in excl_groups or (it.group_id and it.group_id in excl_groups) or it.old_file_id in excl_fids:
             skipped_items.append(it)
         else:
             selected_items.append(it)
@@ -1304,6 +1399,7 @@ def preview_migration_cutover(
             | {str(x.get("old_file_id")) for x in (init_scope.get("superseded_plaintexts") or []) if isinstance(x, dict)}
             | {str(x.get("old_file_id")) for x in (init_scope.get("retained_unreadable") or []) if isinstance(x, dict)}
             | set(str(x) for x in (init_scope.get("retained_outputs_ids") or []))
+            | set(str(x) for x in (init_scope.get("plugin_unreferenced_archive_ids") or []))
             | set(str(x) for x in (opts.get("excluded_file_ids") or []))
         )
         if src_subdir_id:
@@ -1313,6 +1409,8 @@ def preview_migration_cutover(
                 src_top_map.setdefault(str(ch.get("name") or ""), []).append(ch)
             core_live_ids: set[str] = set()
             core_scan_plan = [("user", "user"), ("warmup", "warmup"), ("workflows-archived", "archived")]
+            if caps.get("extended_assets_enabled") and opts.get("include_scope", {}).get("native_plugins"):
+                core_scan_plan.append(("plugins", "plugin"))
             if opts.get("include_scope", {}).get("native_input") and (
                 (init_scope.get("source_encryption") or {}).get("input_sync_policy")
                 != drive_encryption_config.INPUT_SYNC_POLICY_EPHEMERAL
@@ -1362,6 +1460,8 @@ def preview_migration_cutover(
 
         for it in selected_items:
             if it.target_origin != "created":
+                continue
+            if (it.meta_json or {}).get("target_root") == "owner":
                 continue
             tpath = str(it.target_path or "")
             if tpath in dst_formal["by_relpath"]:
@@ -1497,6 +1597,78 @@ def preview_migration_cutover(
                 }
             )
 
+        # Phase 2 extended asset cutover planning: models, datasets, plugin settings (§5.1, §5.4, §5.5)
+        model_updates_plan: list[dict[str, Any]] = []
+        retained_model_ids: list[str] = []
+        dataset_updates_plan: list[dict[str, Any]] = []
+        retained_dataset_ids: list[str] = []
+        plugin_settings_migration: dict[str, Any] | None = None
+
+        if caps.get("extended_assets_enabled"):
+            from . import drive_account_migration_extended as ext_mig
+
+            selected_by_old = {str(it.old_file_id): it for it in selected_items}
+            model_updates_plan, retained_model_ids, mod_blks = ext_mig.build_model_cutover_plan(
+                repo,
+                owner_id=owner_id,
+                job_id=job_id,
+                source_account_id=src_id,
+                target_account_id=dst_id,
+                selected_items_by_old_id=selected_by_old,
+                refs=refs,
+                src_drive=src_drive,
+                fetch_file_meta_fn=_fetch_file_meta,
+                verify_external_source_fn=verify_external_source_fn,
+            )
+            blockers.extend(mod_blks)
+
+            dataset_updates_plan, retained_dataset_ids, ds_blks = ext_mig.verify_datasets_for_cutover(
+                store,
+                owner_id=owner_id,
+                source_account_id=src_id,
+                target_account_id=dst_id,
+                refs=refs,
+                selected_items=selected_items,
+                excluded_groups=excl_groups,
+                src_drive=src_drive,
+                fetch_file_meta_fn=_fetch_file_meta,
+            )
+            blockers.extend(ds_blks)
+
+            # Check owner-rooted Target B paths for unexpected conflicts before publishing
+            dst_owner_fid = live_dst_id["folders"].get("owner_folder_id")
+            if dst_owner_fid:
+                for it in selected_items:
+                    if it.target_origin != "created" or (it.meta_json or {}).get("target_root") != "owner":
+                        continue
+                    tpath = str(it.target_path or "").strip("/")
+                    segs = [s for s in tpath.split("/") if s]
+                    hit_b, hit_blks = ext_mig._lookup_child_path_readonly(
+                        dst_drive,
+                        dst_owner_fid,
+                        segs,
+                        permission_id=dst_pid,
+                        list_children_fn=list_folder_children_complete,
+                        has_external_sharing_fn=_has_external_sharing,
+                    )
+                    blockers.extend(hit_blks)
+                    if hit_b is not None and str(hit_b.get("id") or "") not in own_new_ids:
+                        blockers.append(
+                            {
+                                "code": "TARGET_DRIFTED",
+                                "file_id": it.old_file_id,
+                                "target_path": tpath,
+                                "message": f"目标正式路径「{tpath}」出现计划外同名文件（{hit_b.get('id')}），已阻断切流",
+                            }
+                        )
+
+            pl_ref = next((r for r in refs if r.entity_type == "plugin_settings"), None)
+            if pl_ref is not None and isinstance(pl_ref.mapping_json, dict):
+                plugin_settings_migration = dict(pl_ref.mapping_json)
+
+        covered_model_ids = {str(m["model_id"]) for m in model_updates_plan if m.get("model_id")}
+        covered_dataset_ids = {str(d["dataset_id"]) for d in dataset_updates_plan if d.get("dataset_id")}
+
         # Dry-run DB topology check via read-only rollback session
         with store.db_lock(), store.Session() as check_sess:
             try:
@@ -1508,6 +1680,10 @@ def preview_migration_cutover(
                     subdir=subdir,
                     rebind_account_ids=rebind_ids,
                     switch_default_storage=will_switch_default,
+                    covered_model_ids=covered_model_ids,
+                    retained_model_ids=set(retained_model_ids),
+                    covered_dataset_ids=covered_dataset_ids,
+                    retained_dataset_ids=set(retained_dataset_ids),
                     expected_default_storage_account_id=exp_default_storage if will_switch_default else None,
                 )
             except APIError as exc:
@@ -1570,6 +1746,10 @@ def preview_migration_cutover(
             "skipped_file_count": len(skipped_items),
             "retained_output_count_on_source": len(retained_output_locations),
             "selected_offloaded_count": len(selected_offloaded_ids),
+            "model_updates_count": len(model_updates_plan),
+            "retained_model_count": len(retained_model_ids),
+            "dataset_updates_count": len(dataset_updates_plan),
+            "retained_dataset_count": len(retained_dataset_ids),
             "rebind_account_ids": rebind_ids,
             "will_switch_default_storage": will_switch_default,
         }
@@ -1612,6 +1792,11 @@ def preview_migration_cutover(
             "output_file_ids": output_file_ids,
             "retained_output_ids": [r["file_id"] for r in retained_output_locations],
             "offloaded_file_ids": selected_offloaded_ids,
+            "model_updates": model_updates_plan,
+            "retained_model_ids": retained_model_ids,
+            "dataset_updates": dataset_updates_plan,
+            "retained_dataset_ids": retained_dataset_ids,
+            "plugin_settings_migration": plugin_settings_migration,
             "rebind_account_ids": sorted(rebind_ids),
             "switch_default_storage": will_switch_default,
             "target_encryption_config": target_enc_patch,
@@ -1637,6 +1822,11 @@ def preview_migration_cutover(
             "output_file_ids": output_file_ids,
             "retained_output_locations": retained_output_locations,
             "offloaded_file_ids": selected_offloaded_ids,
+            "model_updates": model_updates_plan,
+            "retained_model_ids": retained_model_ids,
+            "dataset_updates": dataset_updates_plan,
+            "retained_dataset_ids": retained_dataset_ids,
+            "plugin_settings_migration": plugin_settings_migration,
             "rebind_account_ids": rebind_ids,
             "switch_default_storage": will_switch_default,
             "diff": diff_summary,
@@ -1958,6 +2148,53 @@ def _run_automated_post_cutover_checks(
                     {"code": "RETAINED_SOURCE_UNREADABLE", "message": f"源盘 A 保留对象访问校验失败：{str(exc)[:140]}"}
                 )
         checks["retained_source_accessible"] = retained_ok
+
+        # 6. Phase 2 extended asset validation: plugins, models (copied/remote_only/retained), datasets (§4.5, §5.1, §5.4, §5.5)
+        from . import drive_account_migration_extended as ext_mig
+
+        plugin_items = [it for it in items if it.bucket == "native_plugins"]
+        if plugin_items and dst_drive is not None and checks.get("target_authorization"):
+            pl_ok, pl_fails = ext_mig.validate_migrated_plugins_on_target(
+                store,
+                owner_id=owner_id,
+                target_account_id=dst_id,
+                dst_drive=dst_drive,
+                dst_subdir_id=live_dst.get("folders", {}).get("subdir_folder_id"),
+                migrated_plugin_items=plugin_items,
+                list_children_fn=list_folder_children_complete,
+            )
+            checks["plugins_and_archives"] = pl_ok
+            failures.extend(pl_fails)
+
+        if src_drive is None:
+            with contextlib.suppress(Exception):
+                src_drive = DriveStorage.for_physical_account(repo, owner_id, src_id)
+
+        mod_ok, mod_fails = ext_mig.validate_migrated_and_retained_models(
+            repo,
+            owner_id=owner_id,
+            job_id=job_id,
+            source_account_id=src_id,
+            target_account_id=dst_id,
+            src_drive=src_drive,
+            dst_drive=dst_drive,
+            fetch_file_meta_fn=_fetch_file_meta,
+        )
+        checks["models_and_remote_sources"] = mod_ok
+        failures.extend(mod_fails)
+
+        ds_ok, ds_fails = ext_mig.validate_migrated_and_retained_datasets(
+            store,
+            owner_id=owner_id,
+            job_id=job_id,
+            source_account_id=src_id,
+            target_account_id=dst_id,
+            src_drive=src_drive,
+            dst_drive=dst_drive,
+            fetch_file_meta_fn=_fetch_file_meta,
+        )
+        checks["datasets_and_members"] = ds_ok
+        failures.extend(ds_fails)
 
         passed = len(failures) == 0
         return {
@@ -2369,16 +2606,27 @@ def execute_migration_cutover(
                         row.updated_at = utcnow()
                 else:
                     # Created item: ensure formal parent folder, verify no unexpected collision, record intent, move, verify!
-                    _, formal_parent_id = _ensure_formal_target_folder_hierarchy(
-                        dst_drive,
-                        owner_id=owner_id,
-                        subdir=subdir,
-                        dst_permission_id=dst_pid,
-                        folder_segments=parent_segs,
-                        job_id=job_id,
-                        folder_cache=folder_cache,
-                        lease_ctx=lease_ctx,
-                    )
+                    if imeta.get("target_root") == "owner":
+                        _, formal_parent_id = _ensure_formal_owner_folder_hierarchy(
+                            dst_drive,
+                            owner_id=owner_id,
+                            dst_permission_id=dst_pid,
+                            folder_segments=parent_segs,
+                            job_id=job_id,
+                            folder_cache=folder_cache,
+                            lease_ctx=lease_ctx,
+                        )
+                    else:
+                        _, formal_parent_id = _ensure_formal_target_folder_hierarchy(
+                            dst_drive,
+                            owner_id=owner_id,
+                            subdir=subdir,
+                            dst_permission_id=dst_pid,
+                            folder_segments=parent_segs,
+                            job_id=job_id,
+                            folder_cache=folder_cache,
+                            lease_ctx=lease_ctx,
+                        )
                     existing_same_name = list_folder_children_complete(
                         dst_drive, formal_parent_id, include_trashed=False, name_filter=formal_name
                     )
@@ -2435,7 +2683,7 @@ def execute_migration_cutover(
 
                     pub_ver = str(moved.get("version") or "") or pre_pub_version
                     pub_md5 = str(moved.get("md5Checksum") or imeta.get("target_remote_md5") or "") or None
-                    can_trash_src = bool(imeta.get("can_trash", True))
+                    can_trash_src = bool(imeta.get("can_trash", True)) and not bool(imeta.get("forbid_source_cleanup", False))
                     with store.db_lock(), store.Session.begin() as session:
                         store.begin_immediate(session)
                         lease_ctx.assert_fenced_in_session(session, allowed_states=("publishing",))
@@ -2491,6 +2739,32 @@ def execute_migration_cutover(
             if publish_fault_hook is not None:
                 publish_fault_hook("after_all_published_before_startup_verify", None)
 
+            # 4b. Ensure Target B datasets/<dataset_id>/images/ folders exist & record BOTH folder IDs (§5.5)
+            dataset_updates_for_tx: list[dict[str, Any]] = []
+            for raw_dspec in list(cut_doc.get("dataset_updates") or []):
+                dspec = dict(raw_dspec)
+                did = str(dspec.get("dataset_id") or "").strip()
+                if not did:
+                    continue
+                _, imgs_fid = _ensure_formal_owner_folder_hierarchy(
+                    dst_drive,
+                    owner_id=owner_id,
+                    dst_permission_id=dst_pid,
+                    folder_segments=["datasets", did, "images"],
+                    job_id=job_id,
+                    folder_cache=folder_cache,
+                    lease_ctx=lease_ctx,
+                )
+                ds_fid = folder_cache.get(("AI-Studio", owner_id, "datasets", did))
+                if not ds_fid or not imgs_fid:
+                    raise APIError("TARGET_DRIFTED", f"无法验证目标数据集目录 datasets/{did}/images", 409)
+                dspec["patch"] = {
+                    **dict(dspec.get("patch") or {}),
+                    "drive_folder_id": ds_fid,
+                    "drive_images_folder_id": imgs_fid,
+                }
+                dataset_updates_for_tx.append(dspec)
+
             # 5. Final pre-commit startup manifest & Vault key verification on Target B (§4.3 #2)
             lease_ctx.assert_alive_and_renew()
             target_enc_cfg = dict(cut_doc.get("target_encryption_config") or {})
@@ -2543,12 +2817,17 @@ def execute_migration_cutover(
                 "expected_prepared_vault_fingerprints": cut_doc["expected_prepared_vault_fingerprints"],
                 "expected_default_storage_account_id": cut_doc.get("expected_default_storage_account_id"),
                 "target_encryption_config": target_enc_cfg,
+                "plugin_settings_migration": cut_doc.get("plugin_settings_migration"),
                 "file_id_map": cut_doc.get("file_id_map") or {},
                 "output_file_ids": cut_doc.get("output_file_ids") or [],
                 "workspace_entries": workspace_entries_plan,
                 "migrated_output_locations": migrated_output_locations_plan,
                 "retained_output_locations": cut_doc.get("retained_output_locations") or [],
                 "offloaded_file_ids": cut_doc.get("offloaded_file_ids") or [],
+                "model_updates": cut_doc.get("model_updates") or [],
+                "retained_model_ids": cut_doc.get("retained_model_ids") or [],
+                "dataset_updates": dataset_updates_for_tx,
+                "retained_dataset_ids": cut_doc.get("retained_dataset_ids") or [],
                 "rebind_account_ids": cut_doc.get("rebind_account_ids") or [],
                 "switch_default_storage": bool(cut_doc.get("switch_default_storage", False)),
                 "migrate_workflow_prefs": True,

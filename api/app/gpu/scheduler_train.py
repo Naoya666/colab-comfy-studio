@@ -168,11 +168,11 @@ class SchedulerTrainMixin:
     def _train_drive_storage(self, job: dict[str, Any], drive_account_id: str | None) -> DriveStorage | None:
         if self._provider_name(job) != "colab" or not drive_account_id:
             return None
-        return DriveStorage(
+        return DriveStorage.open_for_recorded_account(
             job,
             self.store,
-            owner_id=job["owner_id"],
-            account_id=drive_account_id,
+            job["owner_id"],
+            drive_account_id,
         )
 
     def _train_drive_token(self, job: dict[str, Any], drive_account_id: str | None, *, force_refresh: bool = False) -> str | None:

@@ -78,6 +78,26 @@ class ModelLibrary:
             )
         return self._drive
 
+    def _drive_for_account(self, account_id: str | None) -> tuple[DriveStorage, bool]:
+        """Return ``(drive, owns_drive)`` pinned to ``account_id``'s physical Drive when specified (§5.4)."""
+        clean_acct = str(account_id or "").strip() or None
+        if self._drive is not None and (not clean_acct or getattr(self._drive, "account_id", None) == clean_acct):
+            return self._drive, False
+        if clean_acct:
+            try:
+                physical = DriveStorage.for_physical_account(
+                    self.repo,
+                    self.owner,
+                    clean_acct,
+                    job_id="model-library",
+                    timeout=httpx.Timeout(30.0, read=180.0, write=180.0),
+                )
+                return physical, True
+            except Exception:
+                if clean_acct != self.storage_account():
+                    raise
+        return self.drive, False
+
     @property
     def http(self):
         if self._http is None:
@@ -459,39 +479,49 @@ class ModelLibrary:
             self.update(task["model_id"], state=fallback_state, error="模型准备已取消，可重试")
         return self.repo.update("model_downloads", task_id, patch, self.owner)
 
-    def metadata(self, file_id):
-        response = self.drive._request("GET", self.drive.base_url + "/files/" + quote(file_id, safe=""), params={"fields": FIELDS})
-        if response.status_code == 404:
-            raise ModelError("Drive 文件不存在，请重新导入或下载")
-        meta = self.drive._ensure_ok(response, "模型元数据读取")
-        if meta.get("trashed") or meta.get("mimeType", "").startswith("application/vnd.google-apps.") or int(meta.get("size") or 0) <= 0:
-            raise ModelError("Drive 模型文件为空、已删除或是非权重文件")
-        return meta
+    def metadata(self, file_id, *, drive_account_id: str | None = None):
+        drive, owns = self._drive_for_account(drive_account_id)
+        try:
+            response = drive._request("GET", drive.base_url + "/files/" + quote(file_id, safe=""), params={"fields": FIELDS})
+            if response.status_code == 404:
+                raise ModelError("Drive 文件不存在，请重新导入或下载")
+            meta = drive._ensure_ok(response, "模型元数据读取")
+            if meta.get("trashed") or meta.get("mimeType", "").startswith("application/vnd.google-apps.") or int(meta.get("size") or 0) <= 0:
+                raise ModelError("Drive 模型文件为空、已删除或是非权重文件")
+            return meta
+        finally:
+            if owns:
+                drive.close()
 
-    def read_drive_prefix(self, file_id: str, max_bytes: int = 64) -> bytes:
+    def read_drive_prefix(self, file_id: str, max_bytes: int = 64, *, drive_account_id: str | None = None) -> bytes:
         cap = max(1, int(max_bytes))
-        response = self.drive._request(
-            "GET",
-            self.drive.base_url + "/files/" + quote(file_id, safe=""),
-            params={"alt": "media"},
-            headers={
-                "Range": f"bytes=0-{cap - 1}",
-                "Accept": "*/*",
-                "Accept-Encoding": "identity",
-            },
-        )
-        if response.status_code == 404:
-            raise ModelError("Drive 文件不存在，请重新导入或下载")
-        if response.status_code not in (200, 206):
-            raise ModelError(f"Drive 模型文件头校验失败（HTTP {response.status_code}）")
-        return (response.content or b"")[:cap]
+        drive, owns = self._drive_for_account(drive_account_id)
+        try:
+            response = drive._request(
+                "GET",
+                drive.base_url + "/files/" + quote(file_id, safe=""),
+                params={"alt": "media"},
+                headers={
+                    "Range": f"bytes=0-{cap - 1}",
+                    "Accept": "*/*",
+                    "Accept-Encoding": "identity",
+                },
+            )
+            if response.status_code == 404:
+                raise ModelError("Drive 文件不存在，请重新导入或下载")
+            if response.status_code not in (200, 206):
+                raise ModelError(f"Drive 模型文件头校验失败（HTTP {response.status_code}）")
+            return (response.content or b"")[:cap]
+        finally:
+            if owns:
+                drive.close()
 
     def check_remote(self, ident):
         row = self.get(ident)
         if not row.get("drive_file_id"):
             raise ModelError("模型尚未写入 Drive，请先准备模型")
         try:
-            meta = self.metadata(row["drive_file_id"])
+            meta = self.metadata(row["drive_file_id"], drive_account_id=row.get("drive_account_id"))
         except ModelError:
             self.update(ident, state="missing", error="Drive 文件缺失，请重新下载或导入")
             raise
@@ -573,8 +603,13 @@ class ModelLibrary:
                 raise ModelError("外部导入/历史缓存文件仅允许移除索引，请在 Drive 手动管理原文件")
             if any(m["id"] != ident and m.get("drive_file_id") == row["drive_file_id"] for m in self.models()):
                 raise ModelError("该物理文件仍被其他模型索引共享，不能删除")
-            response = self.drive._request("PATCH", self.drive.base_url + "/files/" + quote(row["drive_file_id"]), json_body={"trashed": True})
-            self.drive._ensure_ok(response, "模型删除")
+            drive, owns = self._drive_for_account(row.get("drive_account_id"))
+            try:
+                response = drive._request("PATCH", drive.base_url + "/files/" + quote(row["drive_file_id"]), json_body={"trashed": True})
+                drive._ensure_ok(response, "模型删除")
+            finally:
+                if owns:
+                    drive.close()
         self.repo.store.delete("gpu_model_library", ident, self.owner)
         return {"removed": ident, "references": 0}
 
@@ -1024,72 +1059,84 @@ class ModelTransfer:
             self.last_progress = now
 
     def read_drive(self, path):
-        meta = self.lib.metadata(self.model["drive_file_id"])
+        model_acct = self.model.get("drive_account_id")
+        meta = self.lib.metadata(self.model["drive_file_id"], drive_account_id=model_acct)
         total = int(meta["size"])
         self.ensure_space(path, total)
-        token = self.lib.drive.google.access_token("drive")
-        # Reuse the runtime's Google-only authenticated media transport; no token enters catalog.
-        from .runtime_worker import DriveCache
-        cache = DriveCache(token, self.lib.drive.model_cache()["folder_id"])
-        written = 0
-        sha, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
-        with cache._open("GET", f"https://www.googleapis.com/drive/v3/files/{quote(meta['id'])}?alt=media") as response, path.open("wb") as output:
-            for block in iter(lambda: response.read(BUFFER), b""):
-                written += len(block)
-                if written > total:
-                    raise ModelError("Drive 文件大小变化，请重试")
-                output.write(block)
-                sha.update(block)
-                md5.update(block)
-                if written % CHECKPOINT_BYTES == 0:
-                    self.flush_data(output)
-                self.progress("verifying", written, total)
-            self.flush_data(output)
-        if written != total:
-            raise ModelError("Drive 文件读取不完整，请重试")
-        return meta, (sha, md5, written)
+        drive, owns = self.lib._drive_for_account(model_acct)
+        try:
+            token = drive.google.access_token("drive")
+            # Reuse the runtime's Google-only authenticated media transport; no token enters catalog.
+            from .runtime_worker import DriveCache
+            cache = DriveCache(token, drive.model_cache()["folder_id"])
+            written = 0
+            sha, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
+            with cache._open("GET", f"https://www.googleapis.com/drive/v3/files/{quote(meta['id'])}?alt=media") as response, path.open("wb") as output:
+                for block in iter(lambda: response.read(BUFFER), b""):
+                    written += len(block)
+                    if written > total:
+                        raise ModelError("Drive 文件大小变化，请重试")
+                    output.write(block)
+                    sha.update(block)
+                    md5.update(block)
+                    if written % CHECKPOINT_BYTES == 0:
+                        self.flush_data(output)
+                    self.progress("verifying", written, total)
+                self.flush_data(output)
+            if written != total:
+                raise ModelError("Drive 文件读取不完整，请重试")
+            return meta, (sha, md5, written)
+        finally:
+            if owns:
+                drive.close()
 
     def read_drive_stream(self):
-        meta = self.lib.metadata(self.model["drive_file_id"])
+        model_acct = self.model.get("drive_account_id")
+        meta = self.lib.metadata(self.model["drive_file_id"], drive_account_id=model_acct)
         total = int(meta["size"])
         if total > max_file_bytes():
             raise ModelError("模型文件超过管理员设置的单文件大小限制")
-        token = self.lib.drive.google.access_token("drive")
-        from .runtime_worker import DriveCache
-        cache = DriveCache(token, self.lib.drive.model_cache()["folder_id"])
-        written = 0
-        sha, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
-        prefix = bytearray()
-        prefix_checked = False
-        with cache._open("GET", f"https://www.googleapis.com/drive/v3/files/{quote(meta['id'])}?alt=media") as response:
-            for block in iter(lambda: response.read(BUFFER), b""):
-                written += len(block)
-                if written > total:
-                    raise ModelError("Drive 文件大小变化，请重试")
-                if not prefix_checked:
-                    need = 64 - len(prefix)
-                    prefix.extend(block[:need])
-                    if len(prefix) >= 64:
-                        validate_weight_prefix(
-                            bytes(prefix),
-                            self.model["filename"],
-                            total,
-                            model_type=self.model.get("model_type"),
-                        )
-                        prefix_checked = True
-                sha.update(block)
-                md5.update(block)
-                self.progress("verifying", written, total)
-        if written != total:
-            raise ModelError("Drive 文件读取不完整，请重试")
-        if not prefix_checked:
-            validate_weight_prefix(
-                bytes(prefix),
-                self.model["filename"],
-                total,
-                model_type=self.model.get("model_type"),
-            )
-        return meta, (sha, md5, written)
+        drive, owns = self.lib._drive_for_account(model_acct)
+        try:
+            token = drive.google.access_token("drive")
+            from .runtime_worker import DriveCache
+            cache = DriveCache(token, drive.model_cache()["folder_id"])
+            written = 0
+            sha, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
+            prefix = bytearray()
+            prefix_checked = False
+            with cache._open("GET", f"https://www.googleapis.com/drive/v3/files/{quote(meta['id'])}?alt=media") as response:
+                for block in iter(lambda: response.read(BUFFER), b""):
+                    written += len(block)
+                    if written > total:
+                        raise ModelError("Drive 文件大小变化，请重试")
+                    if not prefix_checked:
+                        need = 64 - len(prefix)
+                        prefix.extend(block[:need])
+                        if len(prefix) >= 64:
+                            validate_weight_prefix(
+                                bytes(prefix),
+                                self.model["filename"],
+                                total,
+                                model_type=self.model.get("model_type"),
+                            )
+                            prefix_checked = True
+                    sha.update(block)
+                    md5.update(block)
+                    self.progress("verifying", written, total)
+            if written != total:
+                raise ModelError("Drive 文件读取不完整，请重试")
+            if not prefix_checked:
+                validate_weight_prefix(
+                    bytes(prefix),
+                    self.model["filename"],
+                    total,
+                    model_type=self.model.get("model_type"),
+                )
+            return meta, (sha, md5, written)
+        finally:
+            if owns:
+                drive.close()
 
     @staticmethod
     def _positive_int(value) -> int | None:
@@ -2100,7 +2147,8 @@ class ModelTransfer:
             remote_meta = None
             if (verify_existing and self.model.get("drive_file_id")
                     and not is_controlled_upscale_extension(self.model["filename"])):
-                remote = self.lib.metadata(self.model["drive_file_id"])
+                model_acct = self.model.get("drive_account_id")
+                remote = self.lib.metadata(self.model["drive_file_id"], drive_account_id=model_acct)
                 remote_meta = remote
                 native_hash = remote.get("sha256Checksum")
                 if isinstance(native_hash, str) and SHA.fullmatch(native_hash) and remote.get("md5Checksum"):
@@ -2108,14 +2156,21 @@ class ModelTransfer:
                     size = int(remote["size"])
                     if (expected and native_hash != expected) or (self.model.get("expected_size") and size != self.model["expected_size"]):
                         raise ModelError("Drive 原生 SHA-256 或大小不匹配，未提交 ready")
-                    prefix = self.lib.read_drive_prefix(remote["id"], 64)
+                    prefix = self.lib.read_drive_prefix(remote["id"], 64, drive_account_id=model_acct)
                     validate_weight_prefix(
                         prefix,
                         self.model["filename"],
                         size,
                         model_type=self.model.get("model_type"),
                     )
-                    self.finish(remote["id"], native_hash, size, remote["md5Checksum"], self.model.get("managed_file", False))
+                    self.finish(
+                        remote["id"],
+                        native_hash,
+                        size,
+                        remote["md5Checksum"],
+                        self.model.get("managed_file", False),
+                        storage_account_override=model_acct,
+                    )
                     return
             legacy = False
             if self.model.get("legacy_target") and self.model.get("expected_sha256") and not self.model.get("drive_file_id"):
@@ -2213,11 +2268,13 @@ class ModelTransfer:
                 meta = self.upload(path, sha, md5, size)
             self.progress("verifying", size, size, force=True)
             # Confirm remote commit, not just the final upload response.
-            remote = self.lib.metadata(meta["id"])
+            target_acct_for_meta = self.model.get("drive_account_id") if imported else None
+            remote = self.lib.metadata(meta["id"], drive_account_id=target_acct_for_meta)
             if not self.matches(remote, sha, md5, size):
                 raise ModelError("Drive 最终完整性检查失败，未提交 ready")
             self.finish(meta["id"], sha, size, md5, self.model.get("managed_file", False) if imported else True,
-                        source_verified=not imported)
+                        source_verified=not imported,
+                        storage_account_override=target_acct_for_meta)
         except TransferPaused:
             return
         except Exception as exc:
@@ -2257,13 +2314,17 @@ class ModelTransfer:
             if directory.exists() and (current.get("state") in {"ready", "cancelled"} or not path.exists()):
                 shutil.rmtree(directory, ignore_errors=True)
 
-    def finish(self, file_id, sha, size, md5, managed, *, source_verified=False):
+    def finish(self, file_id, sha, size, md5, managed, *, source_verified=False, storage_account_override=None):
         from .accounts import AccountService
 
         current = self.lib.repo.get("model_downloads", self.task["id"], self.lib.owner)
         if current.get("cancel_requested"):
             raise ModelError("模型准备已取消，可重试")
-        storage_account = getattr(self.lib.drive, "account_id", None) or AccountService.default_account_id(self.lib.owner)
+        storage_account = (
+            storage_account_override
+            or getattr(self.lib.drive, "account_id", None)
+            or AccountService.default_account_id(self.lib.owner)
+        )
         self.lib.update(self.model["id"], drive_account_id=storage_account, state="ready", drive_file_id=file_id, sha256=sha, size=size,
                         drive_md5=md5, managed_file=managed, error=None,
                         **({"source_verification": "verified"} if source_verified else {}),

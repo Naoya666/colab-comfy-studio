@@ -272,10 +272,11 @@ class TrainRunService:
         drive_file_id = None
         drive_run_folder_id = None
         if GpuConfig.from_env().real_enabled:
-            storage = DriveStorage(
+            storage = DriveStorage.open_for_recorded_account(
                 {"id": run_id, "owner_id": self.owner_id},
                 self.repo,
-                account_id=drive_account_id,
+                self.owner_id,
+                drive_account_id,
             )
             try:
                 owner_folder = storage._owner_folder()
@@ -342,7 +343,7 @@ class TrainRunService:
 
         manifest = run.get("manifest") or {}
         if manifest.get("drive_file_id") and manifest.get("sha256") and run.get("drive_account_id"):
-            storage = DriveStorage(run, self.repo, account_id=run["drive_account_id"])
+            storage = DriveStorage.open_for_recorded_account(run, self.repo, self.owner_id, run["drive_account_id"])
             try:
                 raw = storage.download_file_bytes(manifest["drive_file_id"])
                 if hashlib.sha256(raw).hexdigest() == manifest["sha256"]:
@@ -959,7 +960,7 @@ class TrainRunService:
         try:
             if storage is None:
                 if GpuConfig.from_env().real_enabled and run.get("drive_account_id"):
-                    storage = DriveStorage(run, self.repo, account_id=run["drive_account_id"])
+                    storage = DriveStorage.open_for_recorded_account(run, self.repo, self.owner_id, run["drive_account_id"])
                     owns_storage = True
                 else:
                     job = self.repo.get("jobs", run["job_id"], self.owner_id) if run.get("job_id") else None

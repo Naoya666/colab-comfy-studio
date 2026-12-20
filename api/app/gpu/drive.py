@@ -145,6 +145,44 @@ class DriveStorage:
             _physical_account=True,
         )
 
+    @classmethod
+    def open_for_recorded_account(
+        cls,
+        job,
+        store,
+        owner_id: str,
+        account_id: str | None,
+        *,
+        timeout: float | httpx.Timeout = 20.0,
+    ) -> DriveStorage:
+        """Open a DriveStorage for an asset's recorded ``drive_account_id`` without following delegation.
+
+        Used by datasets, training, and captioning so assets retained on Source A remain physically
+        readable/deletable even after A's compute delegation is rebound to Target B (§5.5).
+        """
+        clean_acct = str(account_id or "").strip() or None
+        if clean_acct:
+            acct_row = store.get("accounts", clean_acct, owner_id) if hasattr(store, "get") else None
+            if acct_row is not None and not acct_row.get("archived"):
+                creds = store.list("credentials", owner_id) if hasattr(store, "list") else []
+                has_own_drive_cred = any(
+                    c.get("purpose") == "drive"
+                    and c.get("provider", "google") == "google"
+                    and not c.get("revoked")
+                    and c.get("account_id") == clean_acct
+                    for c in creds
+                )
+                if has_own_drive_cred:
+                    job_id = str(job.get("id") or job.get("job_id") or "recorded-drive") if isinstance(job, dict) else str(job)
+                    return cls.for_physical_account(
+                        store,
+                        owner_id,
+                        clean_acct,
+                        job_id=job_id,
+                        timeout=timeout,
+                    )
+        return cls(job, store, owner_id, account_id=clean_acct, timeout=timeout)
+
     def _access_token(self, *, failed_token=None):
         if self._physical_mode and not self._injected_google:
             from .drive_usage import resolve_physical_drive_account

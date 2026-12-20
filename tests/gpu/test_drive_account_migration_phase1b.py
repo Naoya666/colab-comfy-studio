@@ -306,9 +306,9 @@ def _install_physical_drive_router(monkeypatch, mapping: dict[str, MockDriveV3])
 
 
 def test_phase1b_default_stage_uncovered_dependencies_and_oauth_revoke(tmp_path: Path, monkeypatch):
-    store, repo, vault = _setup_env(tmp_path, monkeypatch, set_stage_env=False)
+    store, repo, vault = _setup_env(tmp_path, monkeypatch, set_stage_env=True)
     try:
-        # Production default stage is now phase1b
+        # Phase 1b stage capabilities
         caps = dam.get_migration_capabilities()
         assert caps["stage"] == "phase1b"
         assert caps["preview_enabled"] is True
@@ -803,7 +803,7 @@ def test_t06_t07_publish_guard_crash_withdrawal_drift_and_validation_session(tmp
 
 
 def test_t08_http_end_to_end_favorites_imgbed_third_account_c_and_consecutive_hops(tmp_path: Path, monkeypatch):
-    store, repo, vault = _setup_env(tmp_path, monkeypatch, set_stage_env=False)
+    store, repo, vault = _setup_env(tmp_path, monkeypatch, set_stage_env=True)
     monkeypatch.setattr(app_settings, "studio_password", "secret-pass-p1b")
     monkeypatch.setattr(app_settings, "session_secret", "test-session-secret-mig-p1b")
     monkeypatch.setattr(app_settings, "studio_api_token", "static-tok-p1b")

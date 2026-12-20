@@ -370,11 +370,11 @@ class DatasetService:
             return injected_drive, False
         if not self._use_real_drive(drive_account_id, None):
             return None, False
-        storage = DriveStorage(
+        storage = DriveStorage.open_for_recorded_account(
             {"id": f"train-dataset:{self.owner_id}", "owner_id": self.owner_id},
             self.repo,
             self.owner_id,
-            account_id=drive_account_id,
+            drive_account_id,
         )
         return storage, True
 
