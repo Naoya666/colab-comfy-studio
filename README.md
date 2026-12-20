@@ -20,7 +20,7 @@ Colab GPU Studio 是一个基于 **原生 ComfyUI 统一架构（v2）** 的自�
 
 ## 核心特性
 
-[v0.5.4 更新说明与升级步骤](docs/RELEASE_NOTES_0.5.4.md) · 升级前请先确认原生实例的文件已同步到 Drive，并正常停止实例。
+[v0.5.5 更新说明与升级步骤](docs/RELEASE_NOTES_0.5.5.md) · 本版包含 Alembic 迁移至 `0021_drive_account_migration`，升级前请先备份数据库并停止活跃的原生实例。
 
 ### 1. 原生快捷创作工作台、内置预设与五大提示词工具
 
