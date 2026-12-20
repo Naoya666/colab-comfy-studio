@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Boxes,
   Cloud,
   CloudOff,
@@ -48,6 +49,8 @@ import {
 } from '../lib/drive-storage';
 import type { StorageFocus } from '../lib/route-state';
 import { formatDateTime } from '../lib/ui-helpers';
+import type { DriveMigrationPreset } from '../lib/drive-account-migration-api';
+import { DriveAccountMigrationWizard } from './DriveAccountMigrationWizard';
 import { DriveCleanupConfirmModal } from './DriveCleanupConfirmModal';
 import { ConfirmDialog } from './Feedback';
 import { formatStorageBytes } from './LocalStorageGovernance';
@@ -199,13 +202,22 @@ export function DriveStorageGovernance({
   focus,
   onOpenAccounts,
   onOpenNativeWorkspace,
+  onOpenGallery,
+  onOpenModels,
+  onOpenDatasets,
+  onOpenAccountMigration,
 }: {
   canEdit: boolean;
   compact?: boolean;
   focus?: StorageFocus;
   onOpenAccounts?: () => void;
   onOpenNativeWorkspace?: () => void;
+  onOpenGallery?: () => void;
+  onOpenModels?: () => void;
+  onOpenDatasets?: () => void;
+  onOpenAccountMigration?: (opts?: { sourceAccountId?: string; preset?: DriveMigrationPreset }) => void;
 }) {
+  const [localWizardOpen, setLocalWizardOpen] = useState(false);
   const [accountsData, setAccountsData] = useState<DriveStorageAccountsResponse | null>(null);
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
   const [overview, setOverview] = useState<DriveStorageOverview | null>(null);
@@ -1007,6 +1019,23 @@ export function DriveStorageGovernance({
                 );
               })}
             </div>
+            {canEdit && (
+              <button
+                type="button"
+                className="button secondary small"
+                style={{ flex: 'none' }}
+                onClick={() => {
+                  if (onOpenAccountMigration) {
+                    onOpenAccountMigration({ sourceAccountId: selectedAccountId || undefined });
+                  } else {
+                    setLocalWizardOpen(true);
+                  }
+                }}
+              >
+                <ArrowLeftRight size={13} aria-hidden />
+                跨账号搬家
+              </button>
+            )}
           </div>
         )}
 
@@ -2955,6 +2984,24 @@ export function DriveStorageGovernance({
         }}
         onConfirm={() => void handleConfirmWsCleanup()}
       />
+
+      {!onOpenAccountMigration && localWizardOpen && (
+        <DriveAccountMigrationWizard
+          open={localWizardOpen}
+          canEdit={canEdit}
+          initialSourceAccountId={selectedAccountId || undefined}
+          onClose={() => setLocalWizardOpen(false)}
+          onMutated={() => {
+            if (selectedAccountId) {
+              void loadAccountData(selectedAccountId, { refresh: true });
+            }
+          }}
+          onOpenGallery={onOpenGallery}
+          onOpenNativeWorkspace={onOpenNativeWorkspace}
+          onOpenModels={onOpenModels}
+          onOpenDatasets={onOpenDatasets}
+        />
+      )}
     </div>
   );
 }

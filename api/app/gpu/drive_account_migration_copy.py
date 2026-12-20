@@ -5377,11 +5377,13 @@ def preview_migration_cleanup(
     job_id: str,
     *,
     action: str = "target_staged",
+    source_storage: DriveStorage | None = None,
     target_storage: DriveStorage | None = None,
+    vault: DriveVaultStore | None = None,
     ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build an immutable cleanup preview strictly bound to ``(owner, job, action, physical_drive, candidates)`` (§6.3, §7.2).
+    """Build an immutable cleanup preview strictly bound to ``(owner, job, action, physical_drive, candidates)`` (§6.3, §6.4, §7.2).
 
     - ``action='source_trash'`` is strictly gated behind ``source_trash_enabled`` (Phase 4).
     - ``action='target_staged'`` requires ``copy_enabled`` and is allowed ONLY on ``copy_verified``,
@@ -5392,8 +5394,18 @@ def preview_migration_cleanup(
     """
     norm_action = str(action or "target_staged").strip().lower()
     if norm_action == "source_trash":
-        require_migration_capability("source_trash_enabled")
-        raise APIError("MIGRATION_PHASE_DISABLED", "源端回收接口尚未在当前阶段开放", 403)
+        from .drive_account_migration_cleanup import preview_source_trash_cleanup
+
+        return preview_source_trash_cleanup(
+            repo,
+            owner_id,
+            job_id,
+            source_storage=source_storage,
+            target_storage=target_storage,
+            vault=vault,
+            ttl_seconds=ttl_seconds,
+            now=now,
+        )
     if norm_action != "target_staged":
         raise APIError("VALIDATION_ERROR", f"不支持的清理预演动作：{action}", 422)
 
@@ -5731,22 +5743,40 @@ def execute_migration_cleanup(
     selected_file_ids: list[str] | None = None,
     cleanup_empty_created_dirs: bool = True,
     expected_version: int | None = None,
+    source_storage: DriveStorage | None = None,
     target_storage: DriveStorage | None = None,
+    vault: DriveVaultStore | None = None,
+    fault_hook: Callable[[str, dict[str, Any]], None] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Consume a ``target_staged_cleanup`` preview and move confirmed B staged copies to B's Trash (§6.3, §7.2, T07).
+    """Consume a ``target_staged_cleanup`` or ``source_trash_cleanup`` preview (§6.3, §6.4, §7.2, T07, T12).
 
     Invariants:
-    - NEVER permanently deletes (`DELETE`); ONLY calls ``PATCH {'trashed': True}`` on Target B!
-    - NEVER touches Source A!
+    - NEVER permanently deletes (`DELETE`); ONLY calls ``PATCH {'trashed': True}``!
+    - ``target_staged`` NEVER touches Source A; ``source_trash`` requires verified B copy safety!
     - Scope can only shrink (`selected_file_ids` must be a subset of preview's `eligible_items`).
     - Re-verifies every file's parent, name, revision, and checksum right before trashing; modified files are retained!
     - Job-created folders are trashed ONLY if created by this job and confirmed completely empty!
     """
     norm_action = str(action or "target_staged").strip().lower()
     if norm_action == "source_trash":
-        require_migration_capability("source_trash_enabled")
-        raise APIError("MIGRATION_PHASE_DISABLED", "源端回收接口尚未在当前阶段开放", 403)
+        from .drive_account_migration_cleanup import execute_source_trash_cleanup
+
+        return execute_source_trash_cleanup(
+            repo,
+            owner_id,
+            job_id,
+            preview_id=preview_id,
+            confirmed=confirmed,
+            idempotency_key=idempotency_key,
+            selected_file_ids=selected_file_ids,
+            expected_version=expected_version,
+            source_storage=source_storage,
+            target_storage=target_storage,
+            vault=vault,
+            fault_hook=fault_hook,
+            now=now,
+        )
     if norm_action != "target_staged":
         raise APIError("VALIDATION_ERROR", f"不支持的清理动作：{action}", 422)
 

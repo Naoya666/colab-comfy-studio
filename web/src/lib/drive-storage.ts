@@ -479,6 +479,8 @@ export function previewDriveCleanup(body: {
   action: DriveCleanupAction;
   delete_mode?: DriveDeleteMode;
   params?: Record<string, unknown>;
+  physical_account?: boolean;
+  migration_job_id?: string | null;
 }) {
   return apiFetch<DriveCleanupPreview>(
     '/api/gpu/storage/drive/cleanup/preview',
@@ -489,6 +491,8 @@ export function previewDriveCleanup(body: {
         action: body.action,
         delete_mode: body.delete_mode || DEFAULT_DRIVE_DELETE_MODE,
         params: body.params || {},
+        ...(body.physical_account ? { physical_account: true } : {}),
+        ...(body.migration_job_id ? { migration_job_id: body.migration_job_id } : {}),
       }),
     },
     60000,

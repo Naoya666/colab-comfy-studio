@@ -2615,6 +2615,7 @@ def execute_migration_cutover(
                     pub_md5 = str(meta_b.get("md5Checksum") or imeta.get("target_remote_md5") or "") or None
                     parents_b = list(meta_b.get("parents") or [])
                     formal_parent_id = parents_b[0] if parents_b else (it.target_parent_id or "")
+                    can_trash_src = bool(imeta.get("can_trash", True)) and not bool(imeta.get("forbid_source_cleanup", False))
                     with store.db_lock(), store.Session.begin() as session:
                         store.begin_immediate(session)
                         lease_ctx.assert_fenced_in_session(session, allowed_states=("publishing",))
@@ -2622,7 +2623,7 @@ def execute_migration_cutover(
                         assert row is not None
                         row.target_parent_id = formal_parent_id or row.target_parent_id
                         row.target_version = pub_ver
-                        row.cleanup_eligible = False
+                        row.cleanup_eligible = can_trash_src
                         row.updated_at = utcnow()
                 else:
                     # Created item: ensure formal parent folder, verify no unexpected collision, record intent, move, verify!
@@ -3077,13 +3078,16 @@ def accept_migration_job(
         if job is None:
             raise APIError("NOT_FOUND", "迁移作业不存在", 404)
         _assert_expected_version(job, expected_version)
-        if job.cutover_committed_at is None or job.state != "validating":
+        if job.cutover_committed_at is None or (
+            job.state != "validating"
+            and not (job.state == "awaiting_cleanup" and abandon_source_cleanup)
+        ):
             raise APIError(
                 "INVALID_JOB_STATE",
-                f"仅通过验收检查且处于 validating 的已提交作业允许确认验收（当前：{job.state}）",
+                f"仅通过验收检查且处于 validating（或放弃源端回收的 awaiting_cleanup）作业允许确认验收（当前：{job.state}）",
                 409,
             )
-        needs_live_val = (job.validation_json or {}).get("passed") is not True
+        needs_live_val = job.state == "validating" and (job.validation_json or {}).get("passed") is not True
 
     if needs_live_val:
         val_report = _run_automated_post_cutover_checks(
@@ -3173,15 +3177,21 @@ def accept_migration_job(
         next_state = "awaiting_cleanup" if enter_cleanup else "completed"
 
         kp = dict(job.key_prep_json or {})
+        prev_fin = dict(job.finalization_json or {})
         job.state = next_state
         job.lease_token = None
         job.lease_until = None
         job.progress_json = {**(job.progress_json or {}), "stage": next_state}
         job.finalization_json = {
-            **(job.finalization_json or {}),
-            "accepted_at": utc_isoformat(now),
+            **prev_fin,
+            "accepted_at": prev_fin.get("accepted_at") or utc_isoformat(now),
             "source_preserved": True,
             "source_disposition_effective": "trash_after_verify" if enter_cleanup else "keep",
+            **(
+                {"source_cleanup_abandoned_at": utc_isoformat(now)}
+                if abandon_source_cleanup
+                else {}
+            ),
             "retained_outputs_on_source": retained_on_source,
             "superseded_plaintexts": list(init_scope.get("superseded_plaintexts") or []),
             "retained_unreadable": list(init_scope.get("retained_unreadable") or []),

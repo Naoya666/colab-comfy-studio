@@ -108,12 +108,17 @@ def _make_png_bytes(color: tuple[int, int, int] = (30, 140, 210), size: tuple[in
     return buf.getvalue()
 
 
-def _setup_env(tmp_path: Path, monkeypatch, *, real_colab: bool = True) -> tuple[Store, Repository, DriveVaultStore]:
+def _setup_env(
+    tmp_path: Path, monkeypatch, *, real_colab: bool = True, set_stage_env: bool = False
+) -> tuple[Store, Repository, DriveVaultStore]:
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(app_settings, "data_dir", data_dir)
     monkeypatch.setattr(app_settings, "drive_vault_dir", None)
-    monkeypatch.delenv("DRIVE_ACCOUNT_MIGRATION_STAGE", raising=False)
+    if set_stage_env:
+        monkeypatch.setenv("DRIVE_ACCOUNT_MIGRATION_STAGE", "phase3")
+    else:
+        monkeypatch.delenv("DRIVE_ACCOUNT_MIGRATION_STAGE", raising=False)
     monkeypatch.delenv("DRIVE_MIGRATION_COLAB_CPU_ENABLED", raising=False)
     monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
     monkeypatch.setenv("CCU_SAMPLING_ENABLED", "0")
@@ -584,7 +589,7 @@ class _RealWorkerInProcessExecutor:
 
 
 def test_phase3_default_stage_independent_toggle_and_cpu_account_qualification(tmp_path: Path, monkeypatch):
-    store, repo, _vault = _setup_env(tmp_path, monkeypatch, real_colab=True)
+    store, repo, _vault = _setup_env(tmp_path, monkeypatch, real_colab=True, set_stage_env=True)
     try:
         caps = dam.get_migration_capabilities()
         assert caps["stage"] == "phase3"
@@ -1636,7 +1641,7 @@ def test_t05_colab_upload_409_lost_200_expired_session_anti_splice_and_vps_tampe
 
 
 def test_t10_t11_http_bidirectional_transport_switch_tight_disk_and_cutover(tmp_path: Path, monkeypatch):
-    store, repo, vault = _setup_env(tmp_path, monkeypatch, real_colab=True)
+    store, repo, vault = _setup_env(tmp_path, monkeypatch, real_colab=True, set_stage_env=True)
     monkeypatch.setattr(app_settings, "studio_password", "secret-pass-p3")
     monkeypatch.setattr(app_settings, "session_secret", "test-session-secret-mig-p3")
     monkeypatch.setattr(app_settings, "studio_api_token", "static-tok-p3")

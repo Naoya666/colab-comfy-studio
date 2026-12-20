@@ -1,0 +1,291 @@
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 20px 14px;
+  overflow-y: auto;
+}
+
+.dialog {
+  width: 100%;
+  max-width: 940px;
+  background: var(--card, #141416);
+  border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.16));
+  border-radius: var(--r-lg, 14px);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  display: grid;
+  gap: 16px;
+  padding: 18px 20px;
+  margin: auto 0;
+  min-width: 0;
+}
+
+.header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+}
+
+.titleGroup {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.titleGroup h2 {
+  margin: 0;
+  font-size: 1.06rem;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.stepper {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .stepper {
+    grid-template-columns: 1fr;
+  }
+}
+
+.stepBtn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-md, 10px);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+  background: var(--bg, transparent);
+  color: var(--muted);
+  font-size: 0.8rem;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.stepBtn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.stepBtn[data-active='true'] {
+  border-color: var(--text);
+  background: var(--card-2, rgba(255, 255, 255, 0.06));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.stepBtn[data-done='true'] {
+  color: var(--text-2);
+  border-color: var(--line-strong);
+}
+
+.stepIndex {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72rem;
+  flex: none;
+}
+
+.section {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 720px) {
+  .grid2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.panel {
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+  border-radius: var(--r-md, 10px);
+  padding: 12px 14px;
+  background: var(--bg, transparent);
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.panelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.panelHead h3,
+.panelHead h4 {
+  margin: 0;
+  font-size: 0.9rem;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.presetCard {
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+  border-radius: var(--r-md, 10px);
+  padding: 12px;
+  background: var(--bg, transparent);
+  text-align: left;
+  cursor: pointer;
+  display: grid;
+  gap: 6px;
+  color: var(--text);
+}
+
+.presetCard[data-selected='true'] {
+  border-color: var(--text);
+  background: var(--card-2, rgba(255, 255, 255, 0.06));
+}
+
+.kvList {
+  display: grid;
+  gap: 6px;
+  font-size: 0.82rem;
+}
+
+.kvRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-md, 10px);
+  border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.16));
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.notice[data-tone='warn'] {
+  border-color: var(--warning-line, rgba(245, 158, 11, 0.45));
+  background: var(--warning-bg, rgba(245, 158, 11, 0.08));
+}
+
+.notice[data-tone='danger'] {
+  border-color: var(--danger-line, rgba(239, 68, 68, 0.5));
+  background: var(--danger-bg, rgba(239, 68, 68, 0.1));
+}
+
+.notice[data-tone='ok'] {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.checkRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.83rem;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.checkRow input[type='checkbox'] {
+  margin-top: 3px;
+  flex: none;
+}
+
+.progressTrack {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--card-3, rgba(255, 255, 255, 0.08));
+  overflow: hidden;
+}
+
+.progressFill {
+  height: 100%;
+  background: var(--text);
+  transition: width 0.25s ease;
+}
+
+.itemList {
+  max-height: 240px;
+  overflow-y: auto;
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  padding-top: 8px;
+}
+
+.itemRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.79rem;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--card-2, rgba(255, 255, 255, 0.03));
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+}
+
+.actionGroup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.statGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+  gap: 8px;
+}
+
+.statBox {
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.1));
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: grid;
+  gap: 3px;
+}
+
+.statBox strong {
+  font-size: 0.94rem;
+  font-variant-numeric: tabular-nums;
+}

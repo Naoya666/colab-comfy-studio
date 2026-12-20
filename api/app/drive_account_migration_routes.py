@@ -15,6 +15,8 @@ Phase rollout gates:
 - Phase 3: optional Colab CPU relay — exclusive CPU runtime, Jupyter WSS ``stdin`` + anonymous pipe
   confidential secret channel, bidirectional ``transport-preview`` + ``resume`` channel switching,
   preemption/allocation-failure handling, and resumable upload reconciliation.
+- Phase 4: five-step wizard integration, job-scoped physical ``source_trash`` cleanup, crash/timeout
+  ``cleanup-reconcile``, per-ID ``source-cleanup-report``, and scoped ``trash_delete`` permanent deletion.
 """
 
 from __future__ import annotations
@@ -27,8 +29,24 @@ from fastapi.responses import JSONResponse
 from .common import APIError, admin, current_user, get_store, ok, require_recent_reauth
 from .gpu import drive_account_migration as dam
 from .gpu.repository import Repository
+from .oidc import is_oidc_configured, is_password_login_enabled
+from .studio_sessions import inspect_request_reauth
 
 router = APIRouter(prefix="/api/drive/account-migration", tags=["drive-account-migration"])
+
+
+def _reauth_summary(request: Request, store) -> dict:
+    info = inspect_request_reauth(
+        store,
+        request.headers.get("Authorization", ""),
+        cookie_token=request.cookies.get("studio_session", ""),
+        allow_cookie=request.method in {"GET", "HEAD"},
+    )
+    return {
+        **info,
+        "password_enabled": is_password_login_enabled(),
+        "oidc_enabled": is_oidc_configured(),
+    }
 
 
 def _no_store(data, request: Request, *, status: int = 200) -> JSONResponse:
@@ -68,6 +86,7 @@ async def account_migration_eligibility(
         user["id"],
         subdir=subdir,
     )
+    data["reauth"] = _reauth_summary(request, st)
     return _no_store(data, request)
 
 
@@ -567,5 +586,42 @@ async def account_migration_cleanup(
         selected_file_ids=selected_file_ids,
         cleanup_empty_created_dirs=cleanup_empty_dirs,
         expected_version=expected_version,
+    )
+    return _no_store(data, request)
+
+
+@router.post("/jobs/{job_id}/cleanup-reconcile")
+async def account_migration_cleanup_reconcile(
+    job_id: str,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    admin(user)
+    dam.require_migration_capability("source_trash_enabled")
+    repo = Repository(st)
+    data = await asyncio.to_thread(
+        dam.reconcile_source_trash_cleanup,
+        repo,
+        user["id"],
+        job_id,
+    )
+    return _no_store(data, request)
+
+
+@router.get("/jobs/{job_id}/source-cleanup-report")
+async def account_migration_source_cleanup_report(
+    job_id: str,
+    request: Request,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    admin(user)
+    dam.require_migration_capability("source_trash_enabled")
+    data = await asyncio.to_thread(
+        dam.build_source_cleanup_report,
+        st,
+        user["id"],
+        job_id,
     )
     return _no_store(data, request)

@@ -14,9 +14,11 @@ import {
   SlidersHorizontal,
   Sun,
 } from 'lucide-react';
+import { DriveAccountMigrationWizard } from '../components/DriveAccountMigrationWizard';
 import { DriveEncryptionSettings } from '../components/DriveEncryptionSettings';
 import { DriveStorageGovernance } from '../components/DriveStorageGovernance';
 import { LocalStorageGovernance } from '../components/LocalStorageGovernance';
+import type { DriveMigrationPreset } from '../lib/drive-account-migration-api';
 import type { GpuSettings, GpuSpecKey, GpuUsageOverview } from '../lib/gpu-api';
 import type { SettingsSection, StorageFocus, StorageTab } from '../lib/route-state';
 import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
@@ -113,6 +115,9 @@ export function SettingsPanel({
   onStorageTabChange,
   storageFocus,
   onOpenNativeWorkspace,
+  onOpenGallery,
+  onOpenModels,
+  onOpenDatasets,
   onLocalStorageMutated,
   onAccountsChange,
   onGpuOrderChange,
@@ -136,6 +141,9 @@ export function SettingsPanel({
   onStorageTabChange?: (tab: StorageTab) => void;
   storageFocus?: StorageFocus;
   onOpenNativeWorkspace?: () => void;
+  onOpenGallery?: () => void;
+  onOpenModels?: () => void;
+  onOpenDatasets?: () => void;
   onLocalStorageMutated?: () => void;
   onAccountsChange?: (accounts: GpuAccount[]) => void;
   onGpuOrderChange?: (orderedSpecs: GpuSpecKey[]) => void;
@@ -158,6 +166,11 @@ export function SettingsPanel({
   };
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [oauthOpen, setOauthOpen] = useState(false);
+  const [migrationWizard, setMigrationWizard] = useState<{
+    open: boolean;
+    sourceAccountId?: string;
+    preset?: DriveMigrationPreset;
+  }>({ open: false });
   const [orderedSpecs, setOrderedSpecs] = useState<GpuSpecKey[] | undefined>(undefined);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
@@ -334,6 +347,16 @@ export function SettingsPanel({
                     accounts={accounts}
                     accountsLoaded={accountsLoaded}
                     onAccountsChange={onAccountsChange}
+                    onOpenAccountMigration={
+                      canEditGuard
+                        ? (opts) =>
+                            setMigrationWizard({
+                              open: true,
+                              sourceAccountId: opts?.sourceAccountId,
+                              preset: 'privacy_isolation',
+                            })
+                        : undefined
+                    }
                   />
                 </div>
                 {!settings?.offline_mode && (
@@ -401,12 +424,29 @@ export function SettingsPanel({
                     focus={storageFocus}
                     onOpenAccounts={() => selectSection('accounts')}
                     onOpenNativeWorkspace={onOpenNativeWorkspace}
+                    onOpenGallery={onOpenGallery}
+                    onOpenModels={onOpenModels}
+                    onOpenDatasets={onOpenDatasets}
+                    onOpenAccountMigration={(opts) =>
+                      setMigrationWizard({
+                        open: true,
+                        sourceAccountId: opts?.sourceAccountId,
+                        preset: opts?.preset || 'privacy_isolation',
+                      })
+                    }
                   />
                   <DriveEncryptionSettings
                     canEdit={canEditGuard}
                     compact={!desktop}
                     accounts={activeAccounts}
                     onOpenAccounts={() => selectSection('accounts')}
+                    onOpenAccountMigration={(opts) =>
+                      setMigrationWizard({
+                        open: true,
+                        sourceAccountId: opts?.sourceAccountId,
+                        preset: opts?.preset || 'privacy_isolation',
+                      })
+                    }
                   />
                 </>
               ) : (
@@ -493,6 +533,32 @@ export function SettingsPanel({
           )}
         </div>
       </div>
+
+      {migrationWizard.open && (
+        <DriveAccountMigrationWizard
+          open={migrationWizard.open}
+          canEdit={canEditGuard}
+          initialSourceAccountId={migrationWizard.sourceAccountId}
+          initialPreset={migrationWizard.preset}
+          onClose={() => setMigrationWizard({ open: false })}
+          onOpenGallery={() => {
+            setMigrationWizard({ open: false });
+            onOpenGallery?.();
+          }}
+          onOpenNativeWorkspace={() => {
+            setMigrationWizard({ open: false });
+            onOpenNativeWorkspace?.();
+          }}
+          onOpenModels={() => {
+            setMigrationWizard({ open: false });
+            onOpenModels?.();
+          }}
+          onOpenDatasets={() => {
+            setMigrationWizard({ open: false });
+            onOpenDatasets?.();
+          }}
+        />
+      )}
     </div>
   );
 }

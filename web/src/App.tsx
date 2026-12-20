@@ -1262,6 +1262,16 @@ export default function App() {
               }}
               storageFocus={storageFocus}
               onOpenNativeWorkspace={() => navigate('原生 ComfyUI')}
+              onOpenGallery={() => navigate('作品')}
+              onOpenModels={() => {
+                setAssetsSubTab('models');
+                navigate('资产');
+              }}
+              onOpenDatasets={() => {
+                setShowTrainTab(true);
+                setTrainSubTab('datasets');
+                navigate('炼丹');
+              }}
               onLocalStorageMutated={() => {
                 void refreshJobs();
                 if (detailId) setDetailRefresh((value) => value + 1);

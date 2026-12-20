@@ -24,6 +24,7 @@ from ..db import (
     DriveAccountMigrationItemRow,
     DriveAccountMigrationJobRow,
     Store,
+    utc_isoformat,
     utcnow,
 )
 
@@ -163,7 +164,9 @@ def reclaim_stale_account_migration_jobs(
         stale_jobs = session.scalars(
             select(DriveAccountMigrationJobRow)
             .where(
-                DriveAccountMigrationJobRow.state.in_(("preparing", "running", "publishing", "cutting_over")),
+                DriveAccountMigrationJobRow.state.in_(
+                    ("preparing", "running", "publishing", "cutting_over", "trashing_source")
+                ),
                 DriveAccountMigrationJobRow.lease_until.is_not(None),
                 DriveAccountMigrationJobRow.lease_until < current,
             )
@@ -181,7 +184,25 @@ def reclaim_stale_account_migration_jobs(
             prog = {**(job.progress_json or {}), **counts}
             guard = session.get(DriveAccountMigrationGuardRow, job.owner_id)
 
-            if job.state in {"publishing", "cutting_over"}:
+            if job.state == "trashing_source":
+                for it in items:
+                    if it.checkpoint == "trash_intent" or str((it.trash_evidence_json or {}).get("state") or "") == "trash_intent":
+                        it.checkpoint = "uncertain_reconcile"
+                        it.trash_evidence_json = {
+                            **(it.trash_evidence_json or {}),
+                            "state": "uncertain_reconcile",
+                            "reason": "lease_expired_during_source_trash",
+                            "eligible_for_permanent_delete": False,
+                            "updated_at": utc_isoformat(current),
+                        }
+                        it.updated_at = current
+                prog["stage"] = "completed_with_errors"
+                prog["pause_reason"] = "SOURCE_TRASH_LEASE_EXPIRED"
+                prog["pause_message"] = "源端回收执行租约过期，未决条目已转入待对账（uncertain_reconcile）"
+                job.state = "completed_with_errors"
+                if guard is not None and guard.job_id == job.id:
+                    session.delete(guard)
+            elif job.state in {"publishing", "cutting_over"}:
                 if job.cutover_committed_at is not None:
                     prog["stage"] = "validating"
                     job.state = "validating"

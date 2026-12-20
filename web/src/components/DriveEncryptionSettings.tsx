@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   CheckCircle2,
   Download,
   KeyRound,
@@ -13,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { GpuAccount } from './AccountDirectory';
+import type { DriveMigrationPreset } from '../lib/drive-account-migration-api';
 import { DriveEncryptionMigration } from './DriveEncryptionMigration';
 import { Card, Segmented } from './ui';
 import {
@@ -49,11 +51,13 @@ export function DriveEncryptionSettings({
   compact = false,
   accounts = [],
   onOpenAccounts,
+  onOpenAccountMigration,
 }: {
   canEdit: boolean;
   compact?: boolean;
   accounts?: GpuAccount[];
   onOpenAccounts?: () => void;
+  onOpenAccountMigration?: (opts?: { sourceAccountId?: string; preset?: DriveMigrationPreset }) => void;
 }) {
   const driveAccounts = useMemo(
     () =>
@@ -343,6 +347,21 @@ export function DriveEncryptionSettings({
       aside={
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           {headerPill}
+          {canEdit && onOpenAccountMigration && (
+            <button
+              type="button"
+              className="button secondary small"
+              onClick={() =>
+                onOpenAccountMigration({
+                  sourceAccountId: statusData?.scope?.drive_account_id || selectedAccountId || undefined,
+                  preset: 'privacy_isolation',
+                })
+              }
+            >
+              <ArrowLeftRight size={13} strokeWidth={1.6} aria-hidden />
+              <span>跨账号搬家</span>
+            </button>
+          )}
           <button
             type="button"
             className="button ghost small"

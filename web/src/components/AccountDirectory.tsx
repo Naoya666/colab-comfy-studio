@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   ArchiveRestore,
+  ArrowLeftRight,
   HardDrive,
   KeyRound,
   MoreHorizontal,
@@ -256,6 +257,7 @@ export interface AccountDirectoryProps {
   onAccountsChange?: (accounts: GpuAccount[]) => void;
   /** Hide inner section title when embedded inside a parent Card that already provides a heading. */
   hideTitle?: boolean;
+  onOpenAccountMigration?: (opts?: { sourceAccountId?: string }) => void;
 }
 
 let idSequence = 0;
@@ -353,7 +355,15 @@ function safeAuthRedirect(value: { authorization_url?: string } | string): strin
   }
 }
 
-export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = false, balances = [], api, onAccountsChange, hideTitle = false }: AccountDirectoryProps) {
+export function AccountDirectory({
+  accounts: suppliedAccounts,
+  accountsLoaded = false,
+  balances = [],
+  api,
+  onAccountsChange,
+  hideTitle = false,
+  onOpenAccountMigration,
+}: AccountDirectoryProps) {
   const accountApi = useMemo(() => ({ ...defaultAccountApi, ...api }), [api]);
   const [accounts, setAccounts] = useState<GpuAccount[]>(suppliedAccounts || []);
   const [alias, setAlias] = useState('');
@@ -697,13 +707,37 @@ export function AccountDirectory({ accounts: suppliedAccounts, accountsLoaded = 
       {hideTitle ? (
         <div className={styles.toolbar}>
           <p className={styles.muted}>Colab 算力推荐使用 <strong>Colab CLI 授权</strong>（免开 GCP Colaboratory API，支持自用与异地交付授权码）；Google Drive 需通过下方自建 Web OAuth 应用授权，多算力号可复用同一个 Drive 账号。</p>
-          <button type="button" className={styles.iconButton} onClick={() => void refresh()} disabled={Boolean(busy)} aria-label="刷新账号" title="刷新账号"><RefreshCw size={16} aria-hidden /></button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+            {onOpenAccountMigration && (
+              <button
+                type="button"
+                className="button secondary small"
+                onClick={() => onOpenAccountMigration()}
+              >
+                <ArrowLeftRight size={14} aria-hidden />
+                跨账号数据搬家
+              </button>
+            )}
+            <button type="button" className={styles.iconButton} onClick={() => void refresh()} disabled={Boolean(busy)} aria-label="刷新账号" title="刷新账号"><RefreshCw size={16} aria-hidden /></button>
+          </div>
         </div>
       ) : (
         <>
           <header className={styles.sectionHeader}>
             <div><p className={styles.eyebrow}>设置 · 单一账号入口</p><h2>账号目录</h2></div>
-            <button type="button" className={styles.iconButton} onClick={() => void refresh()} disabled={Boolean(busy)} aria-label="刷新账号"><RefreshCw size={16} aria-hidden /></button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              {onOpenAccountMigration && (
+                <button
+                  type="button"
+                  className="button secondary small"
+                  onClick={() => onOpenAccountMigration()}
+                >
+                  <ArrowLeftRight size={14} aria-hidden />
+                  跨账号数据搬家
+                </button>
+              )}
+              <button type="button" className={styles.iconButton} onClick={() => void refresh()} disabled={Boolean(busy)} aria-label="刷新账号"><RefreshCw size={16} aria-hidden /></button>
+            </div>
           </header>
           <p className={styles.muted}>Colab 算力推荐使用 <strong>Colab CLI 授权</strong>（免开 GCP Colaboratory API，支持自用与异地交付授权码）；Google Drive 需通过下方自建 Web OAuth 应用授权，多算力号可复用同一个 Drive 账号。</p>
         </>

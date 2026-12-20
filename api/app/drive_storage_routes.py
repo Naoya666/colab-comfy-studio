@@ -6,7 +6,9 @@ import asyncio
 
 from fastapi import APIRouter, Depends, Header, Request
 
-from .common import APIError, admin, current_user, get_store, ok
+from .common import APIError, admin, current_user, get_store, ok, require_recent_reauth
+from .db import DriveCleanupPreviewRow
+from .gpu import drive_account_migration as dam
 from .gpu import drive_storage_governance, drive_usage
 from .gpu.repository import Repository
 
@@ -165,6 +167,12 @@ async def drive_storage_cleanup_preview(
     admin(user)
     if not isinstance(body, dict):
         raise APIError("VALIDATION_ERROR", "请求体必须为 JSON 对象", 422)
+    raw_mig_jid = body.get("migration_job_id")
+    if raw_mig_jid is not None and not isinstance(raw_mig_jid, str):
+        raise APIError("VALIDATION_ERROR", "migration_job_id 必须为字符串", 422)
+    mig_job_id = raw_mig_jid.strip() if isinstance(raw_mig_jid, str) and raw_mig_jid.strip() else None
+    if mig_job_id is not None:
+        dam.require_migration_capability("permanent_delete_enabled")
     repo = Repository(st)
     data = await asyncio.to_thread(
         drive_storage_governance.preview_cleanup,
@@ -174,6 +182,8 @@ async def drive_storage_cleanup_preview(
         action=str(body.get("action") or ""),
         delete_mode=str(body.get("delete_mode") or "trash"),
         params=body.get("params") if isinstance(body.get("params"), dict) else {},
+        physical_account=bool(body.get("physical_account")),
+        migration_job_id=mig_job_id,
     )
     return ok(data, request)
 
@@ -189,12 +199,26 @@ async def drive_storage_cleanup_execute(
     admin(user)
     if not isinstance(body, dict):
         raise APIError("VALIDATION_ERROR", "请求体必须为 JSON 对象", 422)
+    preview_id = str(body.get("preview_id") or "").strip()
+    if preview_id:
+        from sqlalchemy import select
+
+        with st.db_lock(), st.Session() as session:
+            prow = session.scalar(
+                select(DriveCleanupPreviewRow).where(
+                    DriveCleanupPreviewRow.id == preview_id,
+                    DriveCleanupPreviewRow.owner_id == user["id"],
+                )
+            )
+            if prow is not None and isinstance(prow.data, dict) and prow.data.get("migration_job_id"):
+                dam.require_migration_capability("permanent_delete_enabled")
+                require_recent_reauth(request, user)
     repo = Repository(st)
     job, http_status = await asyncio.to_thread(
         drive_storage_governance.execute_cleanup,
         repo,
         user["id"],
-        preview_id=str(body.get("preview_id") or ""),
+        preview_id=preview_id,
         confirmed=body.get("confirmed") is True,
         idempotency_key=str(idempotency_key or ""),
     )

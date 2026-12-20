@@ -74,7 +74,7 @@ from .train_repository import (
 # ---------------------------------------------------------------------------
 
 MIGRATION_STAGE_ENV = "DRIVE_ACCOUNT_MIGRATION_STAGE"
-DEFAULT_MIGRATION_STAGE = "phase3"
+DEFAULT_MIGRATION_STAGE = "phase4"
 STAGING_RESERVED_DIR = "_migration_staging"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
@@ -121,10 +121,14 @@ def current_migration_stage(override: str | None = None) -> str:
 
 def get_migration_capabilities(stage: str | None = None) -> dict[str, Any]:
     """Return active feature flags enforced simultaneously by HTTP routes and UI (§8)."""
+    from .drive_account_migration_cleanup import (
+        is_source_cleanup_feature_toggle_enabled as _is_source_cleanup_toggle_enabled,
+    )
     from .drive_account_migration_colab import is_colab_cpu_feature_toggle_enabled
 
     resolved = current_migration_stage(stage)
     level = _STAGE_ORDER.get(resolved, 0)
+    cleanup_toggle = _is_source_cleanup_toggle_enabled()
     return {
         "stage": resolved,
         "preview_enabled": level >= 0,
@@ -133,8 +137,8 @@ def get_migration_capabilities(stage: str | None = None) -> dict[str, Any]:
         "cutover_enabled": level >= 2,
         "extended_assets_enabled": level >= 3,
         "colab_cpu_enabled": (level >= 4) and is_colab_cpu_feature_toggle_enabled(),
-        "source_trash_enabled": level >= 5,
-        "permanent_delete_enabled": level >= 5,
+        "source_trash_enabled": (level >= 5) and cleanup_toggle,
+        "permanent_delete_enabled": (level >= 5) and cleanup_toggle,
     }
 
 
@@ -1425,6 +1429,38 @@ def get_migration_eligibility(
         )
 
     guard = get_active_migration_guard(store, owner_id)
+    dataset_entries: list[dict[str, Any]] = []
+    with store.db_lock(), store.Session() as session:
+        ds_rows = session.scalars(
+            select(TrainDatasetRow)
+            .where(
+                TrainDatasetRow.owner_id == owner_id,
+                TrainDatasetRow.state != "deleted",
+            )
+            .order_by(TrainDatasetRow.created_at.desc())
+        ).all()
+        for dsr in ds_rows:
+            ddata = dict(dsr.data or {})
+            item_cnt = (
+                session.scalar(
+                    select(func.count())
+                    .select_from(TrainDatasetItemRow)
+                    .where(
+                        TrainDatasetItemRow.owner_id == owner_id,
+                        TrainDatasetItemRow.dataset_id == dsr.id,
+                        TrainDatasetItemRow.state != "deleted",
+                    )
+                )
+                or 0
+            )
+            dataset_entries.append(
+                {
+                    "id": dsr.id,
+                    "name": str(ddata.get("name") or dsr.id),
+                    "drive_account_id": ddata.get("drive_account_id"),
+                    "item_count": int(item_cnt),
+                }
+            )
     return {
         "subdir": resolved_subdir,
         "capabilities": caps,
@@ -1433,6 +1469,7 @@ def get_migration_eligibility(
         "resolved_default_storage_account_id": resolved_default_storage,
         "active_guard": guard,
         "accounts": account_entries,
+        "datasets": dataset_entries,
     }
 
 
@@ -4038,6 +4075,23 @@ def validate_migration_source_trash_candidates(
             ):
                 rejected.append(fid)
                 continue
+            tev = dict(item.trash_evidence_json or {})
+            tstate = str(tev.get("state") or "")
+            if (
+                item.checkpoint in {"uncertain_reconcile", "trash_intent", "reconciled_external_trash"}
+                or tstate in {
+                    "uncertain_reconcile",
+                    "trash_intent",
+                    "unknown_404",
+                    "reconciled_external_trash",
+                    "permanently_deleted",
+                    "restricted",
+                    "failed",
+                }
+                or tev.get("eligible_for_permanent_delete") is False
+            ):
+                rejected.append(fid)
+                continue
             approved.append(
                 {
                     "item_id": item.id,
@@ -4049,6 +4103,7 @@ def validate_migration_source_trash_candidates(
                     "source_version": item.source_version,
                     "source_digest": item.source_digest,
                     "target_origin": item.target_origin,
+                    "trash_evidence": tev,
                 }
             )
 
@@ -4095,8 +4150,20 @@ def _compute_available_actions(row: DriveAccountMigrationJobRow) -> list[str]:
             actions.append("validate")
         elif row.cutover_committed_at is None:
             actions.append("cancel")
-    elif st == "awaiting_cleanup" and caps.get("source_trash_enabled"):
-        actions.append("cleanup-preview")
+    elif st == "awaiting_cleanup":
+        if caps.get("cutover_enabled"):
+            actions.append("accept")
+        if caps.get("source_trash_enabled"):
+            actions.extend(["cleanup-preview", "cleanup", "source-cleanup-report"])
+    elif st == "trashing_source":
+        if caps.get("source_trash_enabled"):
+            actions.extend(["cleanup-reconcile", "source-cleanup-report"])
+    elif st == "completed_with_errors":
+        if caps.get("source_trash_enabled"):
+            actions.extend(["cleanup-reconcile", "cleanup-preview", "cleanup", "source-cleanup-report"])
+    elif st == "completed":
+        if caps.get("source_trash_enabled"):
+            actions.append("source-cleanup-report")
     return actions
 
 
@@ -4137,6 +4204,21 @@ def public_migration_job(row: DriveAccountMigrationJobRow) -> dict[str, Any]:
 
 def public_migration_item(row: DriveAccountMigrationItemRow) -> dict[str, Any]:
     meta = dict(row.meta_json or {})
+    tev = dict(row.trash_evidence_json or {})
+    redacted_tev = (
+        {
+            "state": tev.get("state"),
+            "trashed_by_job": bool(tev.get("trashed_by_job")),
+            "eligible_for_permanent_delete": bool(tev.get("eligible_for_permanent_delete"))
+            if "eligible_for_permanent_delete" in tev
+            else None,
+            "trashed_at": tev.get("trashed_at"),
+            "permanently_deleted_at": tev.get("permanently_deleted_at"),
+            "reason": tev.get("reason"),
+        }
+        if tev
+        else None
+    )
     return {
         "id": row.id,
         "preview_id": row.preview_id,
@@ -4162,6 +4244,7 @@ def public_migration_item(row: DriveAccountMigrationItemRow) -> dict[str, Any]:
         "error_code": row.error_code,
         "error_message": meta.get("error_message"),
         "cleanup_eligible": bool(row.cleanup_eligible),
+        "trash_evidence": redacted_tev,
         "created_at": utc_isoformat(row.created_at),
         "updated_at": utc_isoformat(row.updated_at),
     }
@@ -4268,6 +4351,14 @@ def list_migration_job_items(
 # Phase 1A Execution, Control & Target Staged Cleanup Re-Exports
 # ---------------------------------------------------------------------------
 
+from .drive_account_migration_cleanup import (  # noqa: E402, F401
+    MIGRATION_SOURCE_CLEANUP_TOGGLE_ENV,
+    build_source_cleanup_report,
+    execute_source_trash_cleanup,
+    is_source_cleanup_feature_toggle_enabled,
+    preview_source_trash_cleanup,
+    reconcile_source_trash_cleanup,
+)
 from .drive_account_migration_copy import (  # noqa: E402, F401
     cancel_migration_job,
     execute_migration_cleanup,

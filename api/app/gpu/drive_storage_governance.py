@@ -1169,6 +1169,7 @@ def preview_cleanup(
     delete_mode: str = "trash",
     params: dict[str, Any] | None = None,
     drive: DriveStorage | None = None,
+    target_drive: DriveStorage | None = None,
     physical_account: bool = False,
     migration_job_id: str | None = None,
 ) -> dict[str, Any]:
@@ -1218,6 +1219,7 @@ def preview_cleanup(
             store, owner_id, account_id=resolved_account_id, operation="governance_cleanup"
         )
     else:
+        drive_account_migration.require_migration_capability("permanent_delete_enabled")
         approved_mig_items = drive_account_migration.validate_migration_source_trash_candidates(
             store,
             owner_id,
@@ -1231,6 +1233,17 @@ def preview_cleanup(
                     "请求清理的物理账号与迁移作业记录的源账号不一致，已拒绝",
                     409,
                 )
+        from .drive_account_migration_cleanup import assert_cleanup_workloads_idle
+
+        if approved_mig_items:
+            assert_cleanup_workloads_idle(
+                repo,
+                owner_id,
+                source_account_id=resolved_account_id,
+                target_account_id=str(approved_mig_items[0]["target_account_id"]),
+                subdir=native_drive_subdir(),
+                allow_job_id=scoped_mig_job_id,
+            )
         params["file_ids"] = [item["old_file_id"] for item in approved_mig_items]
 
     _sweep_expired_previews(store, owner_id)
@@ -1310,6 +1323,40 @@ def preview_cleanup(
             )
         if action in {"trash_empty", "trash_delete"}:
             warnings.append("清空 Studio 回收站属于永久删除，立即释放 Google Drive 配额且不可恢复。")
+
+        if scoped_mig_job_id is not None:
+            from .drive_account_migration_cleanup import (
+                _fetch_file_meta_safe,
+                verify_migration_permanent_delete_candidate,
+            )
+
+            verified_selected: list[dict[str, Any]] = []
+            rejection_reasons: list[str] = []
+            for item in selected:
+                fid_chk = str(item["id"])
+                st_k, _, live_meta_a, _ = _fetch_file_meta_safe(drive, fid_chk)
+                if st_k != "ok" or live_meta_a is None:
+                    protected_skipped_count += 1
+                    rejection_reasons.append("无法实时读取源盘回收站文件元数据")
+                    continue
+                ok_cand, rej_reason = verify_migration_permanent_delete_candidate(
+                    repo,
+                    owner_id,
+                    migration_job_id=scoped_mig_job_id,
+                    old_file_id=fid_chk,
+                    live_source_meta=live_meta_a,
+                    target_drive=target_drive,
+                )
+                if not ok_cand:
+                    protected_skipped_count += 1
+                    if rej_reason:
+                        rejection_reasons.append(rej_reason)
+                    continue
+                verified_selected.append(item)
+            if not verified_selected and protected_skipped_count > 0:
+                detail = rejection_reasons[0] if rejection_reasons else "所选文件未通过迁移回收凭证或目标副本安全校验"
+                raise APIError("TRASH_SCOPE_RESTRICTED", detail, 409)
+            selected = verified_selected
 
         for item in selected:
             candidates.append(
@@ -1851,6 +1898,7 @@ def _remote_delete_or_trash(
     *,
     remote_op: str,
     owner_folder_id: str | None,
+    forbid_404_as_success: bool = False,
 ) -> tuple[str, str | None]:
     """Perform Drive trash / permanent_delete / untrash with strict 404 & transport semantics.
 
@@ -1877,6 +1925,8 @@ def _remote_delete_or_trash(
     if 200 <= resp.status_code < 300:
         return "succeeded", None
     if resp.status_code == 404:
+        if forbid_404_as_success:
+            return "uncertain", "Drive 返回 404，按跨账号迁移安全规范不直接视为删除成功，转入待对账"
         if remote_op in {"trash", "permanent_delete"} and _probe_owner_folder_healthy(drive, owner_folder_id):
             return "succeeded", None
         return "uncertain", "Drive 返回 404 且根目录可达性异常，状态待对账"
@@ -1898,6 +1948,9 @@ def _execute_single_item(
     item_id: str,
     item_data: dict[str, Any],
     drive: DriveStorage | None = None,
+    target_drive: DriveStorage | None = None,
+    physical_account: bool = False,
+    migration_job_id: str | None = None,
 ) -> None:
     store = _store_of(repo)
     target_id = str(item_data.get("target_id") or "")
@@ -1909,11 +1962,16 @@ def _execute_single_item(
     resolved_subdir = native_drive_subdir()
     canary_mode = is_canary_drive_subdir(resolved_subdir)
     try:
-        storage = drive or DriveStorage(
-            {"id": f"cleanup-{job_id}", "owner_id": owner_id},
-            repo,
-            account_id=account_id,
-        )
+        if drive is not None:
+            storage = drive
+        elif (physical_account or migration_job_id) and account_id:
+            storage = DriveStorage.for_physical_account(repo, owner_id, account_id)
+        else:
+            storage = DriveStorage(
+                {"id": f"cleanup-{job_id}", "owner_id": owner_id},
+                repo,
+                account_id=account_id,
+            )
         assert_drive_account_matches(storage, account_id)
         if action in {"trash_empty", "trash_delete", "trash_restore"}:
             # Re-verify live Drive metadata before touching any trash item!
@@ -1952,6 +2010,39 @@ def _execute_single_item(
                 _update_item_state(store, item_id, state="skipped", patch={"skip_reason": "无恢复权限，已跳过"})
                 return
 
+            if migration_job_id:
+                from .drive_account_migration_cleanup import (
+                    _fetch_file_meta_safe,
+                    record_migration_permanent_delete_outcome,
+                    verify_migration_permanent_delete_candidate,
+                )
+
+                st_full, _, full_meta, _ = _fetch_file_meta_safe(storage, drive_file_id)
+                if st_full != "ok" or full_meta is None:
+                    _update_item_state(
+                        store,
+                        item_id,
+                        state="uncertain_reconcile",
+                        patch={"attempt_count": 1, "last_error": "执行前无法完整读取回收凭证元数据，待对账"},
+                    )
+                    return
+                ok_mig, mig_reason = verify_migration_permanent_delete_candidate(
+                    repo,
+                    owner_id,
+                    migration_job_id=migration_job_id,
+                    old_file_id=drive_file_id,
+                    live_source_meta=full_meta,
+                    target_drive=target_drive,
+                )
+                if not ok_mig:
+                    _update_item_state(
+                        store,
+                        item_id,
+                        state="skipped",
+                        patch={"skip_reason": mig_reason or "未通过迁移永久删除复核"},
+                    )
+                    return
+
             # Re-verify ownership proof via parent chain or Studio index
             proven = False
             trash_rel_path = ""
@@ -1980,13 +2071,37 @@ def _execute_single_item(
                 drive_file_id,
                 remote_op=op_name,
                 owner_folder_id=owner_folder_id,
+                forbid_404_as_success=bool(migration_job_id),
             )
             if outcome == "succeeded":
                 _update_item_state(store, item_id, state="succeeded")
+                if migration_job_id and op_name == "permanent_delete":
+                    from .drive_account_migration_cleanup import record_migration_permanent_delete_outcome
+
+                    record_migration_permanent_delete_outcome(
+                        store,
+                        owner_id,
+                        migration_job_id=migration_job_id,
+                        cleanup_job_id=job_id,
+                        old_file_id=drive_file_id,
+                        outcome="succeeded",
+                    )
             elif outcome == "failed":
                 _update_item_state(store, item_id, state="failed", patch={"last_error": msg})
             else:
                 _update_item_state(store, item_id, state="uncertain_reconcile", patch={"last_error": msg})
+                if migration_job_id and op_name == "permanent_delete":
+                    from .drive_account_migration_cleanup import record_migration_permanent_delete_outcome
+
+                    record_migration_permanent_delete_outcome(
+                        store,
+                        owner_id,
+                        migration_job_id=migration_job_id,
+                        cleanup_job_id=job_id,
+                        old_file_id=drive_file_id,
+                        outcome="uncertain",
+                        reason=msg,
+                    )
             return
 
         if action in {"models_offload_remote", "models_delete"}:
@@ -2212,6 +2327,7 @@ def _run_cleanup_job(
     job_id: str,
     *,
     drive: DriveStorage | None = None,
+    target_drive: DriveStorage | None = None,
 ) -> dict[str, Any]:
     store = _store_of(repo)
     with store.db_lock():
@@ -2226,6 +2342,8 @@ def _run_cleanup_job(
             action = str(job_data.get("action") or "")
             delete_mode = str(job_data.get("delete_mode") or "trash")
             params = dict(job_data.get("params") or {})
+            is_physical = bool(job_data.get("physical_account"))
+            mig_job_id = str(job_data.get("migration_job_id") or "").strip() or None
             job_row.state = "running"
             job_row.data = {**job_data, "started_at": utc_isoformat(utcnow())}
             job_row.version += 1
@@ -2242,7 +2360,7 @@ def _run_cleanup_job(
 
     try:
         if items:
-            workers = 1 if (drive is not None or len(items) == 1) else min(MAX_WORKERS, len(items))
+            workers = 1 if (drive is not None or target_drive is not None or mig_job_id is not None or len(items) == 1) else min(MAX_WORKERS, len(items))
             if workers <= 1:
                 for item_id, item_data in items:
                     _execute_single_item(
@@ -2257,6 +2375,9 @@ def _run_cleanup_job(
                         item_id=item_id,
                         item_data=item_data,
                         drive=drive,
+                        target_drive=target_drive,
+                        physical_account=is_physical,
+                        migration_job_id=mig_job_id,
                     )
             else:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2274,6 +2395,9 @@ def _run_cleanup_job(
                             item_id=item_id,
                             item_data=item_data,
                             drive=None,
+                            target_drive=None,
+                            physical_account=is_physical,
+                            migration_job_id=mig_job_id,
                         ): item_id
                         for item_id, item_data in items
                     }
@@ -2311,6 +2435,7 @@ def execute_cleanup(
     confirmed: bool,
     idempotency_key: str,
     drive: DriveStorage | None = None,
+    target_drive: DriveStorage | None = None,
     force_sync: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Execute a preview_id-bound cleanup job with Idempotency-Key deduplication.
@@ -2403,6 +2528,13 @@ def execute_cleanup(
                     drive_account_migration.assert_no_active_account_migration(
                         store, owner_id, account_id=resolved_account_id, operation="governance_cleanup"
                     )
+                else:
+                    from . import drive_account_migration
+
+                    drive_account_migration.require_migration_capability("permanent_delete_enabled")
+                    drive_account_migration.assert_no_active_account_migration(
+                        store, owner_id, account_id=resolved_account_id, operation="governance_cleanup"
+                    )
                 # Re-verify strict account usability before consuming preview (no silent fallback)
                 if drive is None and resolved_account_id:
                     if is_physical_preview:
@@ -2432,6 +2564,8 @@ def execute_cleanup(
                         "account_alias": pdata.get("account_alias"),
                         "owner_folder_id": pdata.get("owner_folder_id"),
                         "params": pdata.get("params") or {},
+                        "physical_account": is_physical_preview,
+                        **({"migration_job_id": mig_job_id} if mig_job_id else {}),
                         "total_count": candidate_count,
                         "processed_count": 0,
                         "succeeded_count": 0,
@@ -2505,8 +2639,8 @@ def execute_cleanup(
         raise
 
     # 3. Run synchronously for small batches (<= 30 items) or asynchronously in background thread for > 30
-    if force_sync or drive is not None or candidate_count <= SYNC_EXECUTION_THRESHOLD:
-        done = _run_cleanup_job(repo, owner_id, job_id, drive=drive)
+    if force_sync or drive is not None or target_drive is not None or candidate_count <= SYNC_EXECUTION_THRESHOLD:
+        done = _run_cleanup_job(repo, owner_id, job_id, drive=drive, target_drive=target_drive)
         return done, 200
 
     worker = threading.Thread(
@@ -2575,6 +2709,8 @@ def reconcile_cleanup_job(
             account_id = job_row.account_id
             owner_folder_id = job_data.get("owner_folder_id")
             action = str(job_data.get("action") or "")
+            is_physical = bool(job_data.get("physical_account"))
+            mig_job_id = str(job_data.get("migration_job_id") or "").strip() or None
             job_row.state = "reconciling"
             job_row.updated_at = utcnow()
             pending_items = [
@@ -2590,11 +2726,16 @@ def reconcile_cleanup_job(
     if not pending_items:
         return _finalize_job_state(store, job_id)
 
-    storage = drive or DriveStorage(
-        {"id": f"reconcile-{job_id}", "owner_id": owner_id},
-        repo,
-        account_id=account_id,
-    )
+    if drive is not None:
+        storage = drive
+    elif (is_physical or mig_job_id) and account_id:
+        storage = DriveStorage.for_physical_account(repo, owner_id, account_id)
+    else:
+        storage = DriveStorage(
+            {"id": f"reconcile-{job_id}", "owner_id": owner_id},
+            repo,
+            account_id=account_id,
+        )
     owns_storage = drive is None
     try:
         for item_id, prev_state, idata in pending_items:
@@ -2693,6 +2834,36 @@ def reconcile_cleanup_job(
                     _update_item_state(store, item_id, state="succeeded", patch={"reconcile_note": "已对账确认文件已从回收站恢复"})
                 else:
                     _update_item_state(store, item_id, state="failed", patch={"last_error": "对账确认文件仍在回收站中", "reconcile_note": "still_trashed"})
+            elif mig_job_id and remote_op == "permanent_delete":
+                # §1.1, §6.4.3, §6.4.5: Under drive.file, HTTP 404 cannot prove permanent deletion -> keep unknown/uncertain!
+                if remote_state == "deleted":
+                    _update_item_state(
+                        store,
+                        item_id,
+                        state="uncertain_reconcile",
+                        patch={
+                            "last_error": "Drive 返回 404，在 drive.file 授权边界下无法证明永久删除，归入未知状态",
+                            "reconcile_note": "drive_404_cannot_prove_deleted_under_drive_file",
+                        },
+                    )
+                    from .drive_account_migration_cleanup import record_migration_permanent_delete_outcome
+
+                    record_migration_permanent_delete_outcome(
+                        store,
+                        owner_id,
+                        migration_job_id=mig_job_id,
+                        cleanup_job_id=job_id,
+                        old_file_id=drive_file_id,
+                        outcome="uncertain",
+                        reason="404_not_assumed_deleted",
+                    )
+                else:
+                    _update_item_state(
+                        store,
+                        item_id,
+                        state="failed",
+                        patch={"last_error": "对账确认远端文件仍存在于源盘回收站中", "reconcile_note": "remote_still_present"},
+                    )
             else:
                 if removed:
                     _update_item_state(store, item_id, state="succeeded", patch={"reconcile_note": "已对账确认远端文件已移除"})
