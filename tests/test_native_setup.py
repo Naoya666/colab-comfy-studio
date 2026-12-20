@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+from collections import Counter
 
 import httpx
 import pytest
-from app import offline
+from app import native_routes, offline
 from app.config import settings
 from app.db import Store
 from app.gpu import native, native_config
@@ -17,6 +19,8 @@ from app.gpu.repository import Repository
 from app.main import app
 from app.security import encrypt_secret
 from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from starlette.routing import Mount
 from starlette.testclient import TestClient
 
 from tests.studio_auth import issue_test_studio_session
@@ -416,3 +420,276 @@ def test_admit_succeeds_with_db_only_credentials(env_app):
     )
     assert job["snapshot"]["manifest"]["comfy_commit"] == native_config.RECOMMENDED_COMFY_COMMIT
     assert job["snapshot"]["native_comfy"] is True
+
+
+def _collect_route_methods(routes, prefix: str = "") -> Counter[tuple[str, str]]:
+    counts: Counter[tuple[str, str]] = Counter()
+    for route in routes:
+        if hasattr(route, "effective_route_contexts"):
+            for ctx in route.effective_route_contexts():
+                full_path = f"{prefix.rstrip('/')}/{ctx.path.lstrip('/')}" if prefix else ctx.path
+                for method in ctx.methods or ():
+                    if method not in {"HEAD", "OPTIONS"}:
+                        counts[(method.upper(), full_path)] += 1
+            continue
+        route_path = getattr(route, "path", "") or ""
+        full_path = f"{prefix.rstrip('/')}/{route_path.lstrip('/')}" if prefix else route_path
+        if isinstance(route, Mount) or hasattr(route, "routes"):
+            nested = getattr(route, "routes", None)
+            if nested is not None:
+                counts.update(_collect_route_methods(nested, full_path))
+                continue
+        methods = getattr(route, "methods", None) or ()
+        for method in methods:
+            if method in {"HEAD", "OPTIONS"}:
+                continue
+            counts[(method.upper(), full_path)] += 1
+    return counts
+
+
+def test_native_setup_routes_registered_once_and_openapi_contract():
+    expected_routes = (
+        ("GET", "/api/gpu/native/setup"),
+        ("PUT", "/api/gpu/native/setup"),
+        ("DELETE", "/api/gpu/native/setup"),
+        ("POST", "/api/gpu/native/setup/diagnose"),
+    )
+
+    app_counts = _collect_route_methods(app.routes)
+    for key in expected_routes:
+        assert app_counts[key] == 1, f"expected {key} registered once on app, got {app_counts[key]}"
+
+    standalone = FastAPI()
+    standalone.include_router(native_routes.router)
+    standalone_counts = _collect_route_methods(standalone.routes)
+    for key in expected_routes:
+        assert standalone_counts[key] == 1, f"expected {key} registered once on standalone router, got {standalone_counts[key]}"
+
+    schema = app.openapi()["paths"]
+    setup_ops = schema["/api/gpu/native/setup"]
+    assert set(setup_ops.keys()) == {"get", "put", "delete"}
+    assert setup_ops["get"]["summary"] == "Get Setup"
+    assert setup_ops["get"]["operationId"] == "get_setup_api_gpu_native_setup_get"
+    assert setup_ops["put"]["summary"] == "Save Setup"
+    assert setup_ops["put"]["operationId"] == "save_setup_api_gpu_native_setup_put"
+    assert setup_ops["put"]["requestBody"]["required"] is True
+    assert setup_ops["delete"]["summary"] == "Clear Setup"
+    assert setup_ops["delete"]["operationId"] == "clear_setup_api_gpu_native_setup_delete"
+
+    diag_ops = schema["/api/gpu/native/setup/diagnose"]
+    assert set(diag_ops.keys()) == {"post"}
+    assert diag_ops["post"]["summary"] == "Diagnose Setup"
+    assert diag_ops["post"]["operationId"] == "diagnose_setup_api_gpu_native_setup_diagnose_post"
+    assert diag_ops["post"]["requestBody"].get("required", False) is False
+
+
+def test_native_setup_endpoints_contract_headers_redaction_and_session_uid(env_app):
+    fastapi_app, repo, _ = env_app
+    admin_token = issue_test_studio_session(fastapi_app.state.store, "admin-setup-user", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    expected_keys = {
+        "connection_mode",
+        "connection_configured",
+        "tunnel_configured",
+        "configured",
+        "web_ui_configured",
+        "has_db_override",
+        "updated_at",
+        "recommended_commit",
+        "site_url",
+        "bind_port",
+        "active_session_locked",
+        "values",
+        "secrets",
+        "sources",
+        "prerequisites",
+    }
+
+    tok = _cf_token(tunnel="33333333-3333-3333-3333-333333333333", secret="top-secret-tunnel")
+    secret_val = "top-secret-access-client-secret"
+
+    with TestClient(fastapi_app) as client:
+        r_get = client.get("/api/gpu/native/setup", headers=admin_headers)
+        assert r_get.status_code == 200
+        assert r_get.headers.get("Cache-Control") == "no-store"
+        get_body = r_get.json()
+        assert get_body["error"] is None
+        assert isinstance(get_body["request_id"], str) and get_body["request_id"]
+        assert expected_keys.issubset(get_body["data"].keys())
+
+        r_put = client.put(
+            "/api/gpu/native/setup",
+            headers=admin_headers,
+            json={
+                "native_comfy_url": "https://alice-comfy.example.test",
+                "native_comfy_backend_url": "https://alice-backend.example.test",
+                "native_comfy_commit": native_config.RECOMMENDED_COMFY_COMMIT,
+                "access_client_id": "alice-cid.access",
+                "access_client_secret": secret_val,
+                "tunnel_token": tok,
+            },
+        )
+        assert r_put.status_code == 200
+        assert r_put.headers.get("Cache-Control") == "no-store"
+        put_body = r_put.json()
+        assert put_body["error"] is None
+        assert expected_keys.issubset(put_body["data"].keys())
+        assert put_body["data"]["has_db_override"] is True
+        assert put_body["data"]["values"]["access_client_id"] == "alice-cid.access"
+        assert put_body["data"]["secrets"]["access_client_secret_configured"] is True
+        assert put_body["data"]["secrets"]["tunnel_token_configured"] is True
+        assert secret_val not in r_put.text
+        assert tok not in r_put.text
+
+        # Stored under session user's ID, not hardcoded "owner"
+        assert repo.store.get("settings", "native-setup:admin-setup-user", "admin-setup-user") is not None
+        assert repo.store.get("settings", "native-setup:owner", "owner") is None
+
+        r_get2 = client.get("/api/gpu/native/setup", headers=admin_headers)
+        assert r_get2.status_code == 200
+        assert r_get2.headers.get("Cache-Control") == "no-store"
+        assert r_get2.json()["data"]["values"]["native_comfy_url"] == "https://alice-comfy.example.test"
+        assert secret_val not in r_get2.text
+        assert tok not in r_get2.text
+
+        r_del = client.delete("/api/gpu/native/setup", headers=admin_headers)
+        assert r_del.status_code == 200
+        assert r_del.headers.get("Cache-Control") == "no-store"
+        del_body = r_del.json()
+        assert del_body["error"] is None
+        assert expected_keys.issubset(del_body["data"].keys())
+        assert del_body["data"]["has_db_override"] is False
+        assert secret_val not in r_del.text
+        assert tok not in r_del.text
+        assert repo.store.get("settings", "native-setup:admin-setup-user", "admin-setup-user") is None
+
+
+def test_native_setup_endpoints_auth_and_admin_guard(env_app):
+    fastapi_app, _, _ = env_app
+    user_token = issue_test_studio_session(fastapi_app.state.store, "guest-user", "user")
+    user_headers = {"Authorization": f"Bearer {user_token}"}
+
+    calls = (
+        ("GET", "/api/gpu/native/setup", None),
+        ("PUT", "/api/gpu/native/setup", {"native_comfy_url": ""}),
+        ("DELETE", "/api/gpu/native/setup", None),
+        ("POST", "/api/gpu/native/setup/diagnose", None),
+    )
+
+    with TestClient(fastapi_app) as client:
+        for method, path, payload in calls:
+            unauth = client.request(method, path, json=payload)
+            assert unauth.status_code == 401, f"{method} {path} should reject unauthenticated with 401"
+            assert unauth.json()["error"]["code"] == "UNAUTHENTICATED"
+
+            forbidden = client.request(method, path, headers=user_headers, json=payload)
+            assert forbidden.status_code == 403, f"{method} {path} should reject non-admin with 403"
+            assert forbidden.json()["error"]["code"] == "FORBIDDEN"
+
+
+def test_native_setup_diagnose_route_contract_empty_body_forwarding_and_thread_offload(env_app, monkeypatch):
+    fastapi_app, _, _ = env_app
+    admin_token = issue_test_studio_session(fastapi_app.state.store, "admin-diag-user", "admin")
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    recorded: list[dict] = []
+
+    def fake_diagnose(call_repo, owner, *, connection_mode=None, relay_listening=None):
+        try:
+            asyncio.get_running_loop()
+            off_event_loop = False
+        except RuntimeError:
+            off_event_loop = True
+        recorded.append({
+            "repo": call_repo,
+            "owner": owner,
+            "connection_mode": connection_mode,
+            "relay_listening": relay_listening,
+            "off_event_loop": off_event_loop,
+        })
+        return {
+            "ok": True,
+            "has_warnings": False,
+            "connection_mode": connection_mode or "cloudflare",
+            "checks": [{"id": "stub", "status": "pass", "detail": "ok"}],
+        }
+
+    monkeypatch.setattr(native_config, "diagnose_setup", fake_diagnose)
+
+    with TestClient(fastapi_app) as client:
+        active_repo = fastapi_app.state.repo
+        had_relay_attr = "native_ssh_relay_listening" in fastapi_app.state._state
+        old_relay_val = fastapi_app.state._state.get("native_ssh_relay_listening")
+        try:
+            # 1. Empty body with no relay_listening state set
+            fastapi_app.state._state.pop("native_ssh_relay_listening", None)
+            r_empty = client.post("/api/gpu/native/setup/diagnose", headers=admin_headers)
+            assert r_empty.status_code == 200
+            assert r_empty.headers.get("Cache-Control") == "no-store"
+            body1 = r_empty.json()
+            assert body1["error"] is None
+            assert body1["data"]["ok"] is True
+            assert body1["data"]["checks"] == [{"id": "stub", "status": "pass", "detail": "ok"}]
+
+            # 2. Explicit connection_mode and relay_listening=True
+            fastapi_app.state.native_ssh_relay_listening = True
+            r_ssh_up = client.post(
+                "/api/gpu/native/setup/diagnose",
+                headers=admin_headers,
+                json={"connection_mode": "ssh"},
+            )
+            assert r_ssh_up.status_code == 200
+            assert r_ssh_up.headers.get("Cache-Control") == "no-store"
+            assert r_ssh_up.json()["data"]["connection_mode"] == "ssh"
+
+            # 3. Explicit relay_listening=False preserved (not collapsed to None)
+            fastapi_app.state.native_ssh_relay_listening = False
+            r_ssh_down = client.post(
+                "/api/gpu/native/setup/diagnose",
+                headers=admin_headers,
+                json={"connection_mode": "ssh"},
+            )
+            assert r_ssh_down.status_code == 200
+            assert r_ssh_down.headers.get("Cache-Control") == "no-store"
+        finally:
+            if had_relay_attr:
+                fastapi_app.state.native_ssh_relay_listening = old_relay_val
+            else:
+                fastapi_app.state._state.pop("native_ssh_relay_listening", None)
+
+    assert len(recorded) == 3
+    assert recorded[0] == {
+        "repo": active_repo,
+        "owner": "admin-diag-user",
+        "connection_mode": None,
+        "relay_listening": None,
+        "off_event_loop": True,
+    }
+    assert recorded[1] == {
+        "repo": active_repo,
+        "owner": "admin-diag-user",
+        "connection_mode": "ssh",
+        "relay_listening": True,
+        "off_event_loop": True,
+    }
+    assert recorded[2] == {
+        "repo": active_repo,
+        "owner": "admin-diag-user",
+        "connection_mode": "ssh",
+        "relay_listening": False,
+        "off_event_loop": True,
+    }
+
+
+def test_native_setup_works_when_mounting_native_router_standalone(env_app):
+    fastapi_app, repo, _ = env_app
+    standalone = FastAPI()
+    standalone.state.store = fastapi_app.state.store
+    standalone.state.repo = repo
+    standalone.include_router(native_routes.router)
+
+    with TestClient(standalone) as client:
+        r = client.get("/api/gpu/native/setup", headers=_auth())
+        assert r.status_code == 200
+        assert r.headers.get("Cache-Control") == "no-store"
+        assert r.json()["error"] is None
+        assert "values" in r.json()["data"]
