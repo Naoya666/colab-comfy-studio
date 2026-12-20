@@ -7,7 +7,6 @@ from typing import Any
 
 import httpx
 import pytest
-from app import native_routes
 from app.common import APIError
 from app.config import settings
 from app.db import Store
@@ -332,8 +331,10 @@ def test_online_import_read_and_transitioning_guard(tmp_path: Path, monkeypatch)
             return httpx.Response(200, json=SAMPLE_UI_GRAPH)
         return httpx.Response(404)
 
+    from app import native_route_helpers
+
     transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(native_routes, "_http_client", lambda _app: httpx.AsyncClient(transport=transport))
+    monkeypatch.setattr(native_route_helpers, "_http_client", lambda _app: httpx.AsyncClient(transport=transport))
     monkeypatch.setattr(native, "begin_write", lambda *_a, **_kw: None)
     monkeypatch.setattr(native, "update_write", lambda *_a, **_kw: None)
 

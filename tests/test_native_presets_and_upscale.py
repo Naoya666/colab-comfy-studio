@@ -156,7 +156,7 @@ def test_seedvr2_and_moss_refine_and_minimax_optional_images():
 
 
 def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
-    from app import native_model_api, native_routes
+    from app import native_model_api
     from app.gpu import native, native_workflow_prefs, native_workspace
 
     app, _repo, headers = _setup(tmp_path, monkeypatch)
@@ -179,10 +179,12 @@ def test_preset_routes_import_schema_and_auto_prepare(monkeypatch, tmp_path):
         )
         return {"mode": "offline", "source": "warmup", "path": api_path, "drive_account_id": "acc-default"}
 
+    from app import native_workflow_routes
+
     monkeypatch.setattr(native, "active_lease", lambda repo, owner_id: None)
     monkeypatch.setattr(native_workflow_prefs, "resolve_drive_account_id", lambda *a, **kw: "acc-default")
     monkeypatch.setattr(native_workspace, "import_workflow_offline", fake_import_offline)
-    monkeypatch.setattr(native_routes, "_write_warmup_api_doc", fake_write_warmup)
+    monkeypatch.setattr(native_workflow_routes, "_write_warmup_api_doc", fake_write_warmup)
 
     with TestClient(app) as client:
         # 1. List presets before import
