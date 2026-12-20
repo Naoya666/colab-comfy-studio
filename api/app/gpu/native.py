@@ -20,7 +20,7 @@ from app.config import settings
 from app.errors import APIError
 from app.security import decrypt_secret
 
-from . import native_config
+from . import native_config, native_idle
 from .compute import GpuConfig
 from .hashing import digest
 from .native_connection import (
@@ -271,7 +271,7 @@ def close_ssh_session(lease):
         pass
 
 
-_INACTIVE_LEASE_STATES = ("deleted", "quarantined", "releasing", "deleting")
+_INACTIVE_LEASE_STATES = native_idle.INACTIVE_LEASE_STATES
 WORKSPACE_WRITE_LOCK_TTL_SECONDS = 90.0
 
 
@@ -1675,17 +1675,12 @@ def native_proxy_healthy(repo, owner: str = "owner", client=None) -> bool:
 
 
 def _native_idle_minutes(lease: dict, *, repo=None, instance: dict | None = None) -> float:
-    for candidate in (
+    direct = native_idle.first_positive_number(
         lease.get("native_idle_minutes"),
         (instance or {}).get("retain_idle_minutes"),
-    ):
-        if (
-            isinstance(candidate, (int, float))
-            and not isinstance(candidate, bool)
-            and math.isfinite(float(candidate))
-            and float(candidate) > 0
-        ):
-            return float(candidate)
+    )
+    if direct is not None:
+        return direct
     if repo is not None and hasattr(repo, "get"):
         owner_id = lease.get("owner_id")
         for job_field in ("native_bootstrap_job_id", "owner_job_id"):
@@ -1697,13 +1692,9 @@ def _native_idle_minutes(lease: dict, *, repo=None, instance: dict | None = None
             except Exception:
                 job = None
             val = ((job or {}).get("execution_policy") or {}).get("retain_idle_minutes")
-            if (
-                isinstance(val, (int, float))
-                and not isinstance(val, bool)
-                and math.isfinite(float(val))
-                and float(val) > 0
-            ):
-                return float(val)
+            parsed = native_idle.valid_positive_number(val)
+            if parsed is not None:
+                return parsed
     return float(settings.native_comfy_idle_minutes)
 
 
@@ -1716,47 +1707,11 @@ def effective_idle_deadline(
     """Compute the live idle reclamation deadline for an active native ComfyUI lease."""
     if not isinstance(lease, dict):
         return None
-    if (
-        not lease.get("native_comfy")
-        or not lease.get("native_ready")
-        or lease.get("native_bootstrap_failed")
-        or lease.get("state") in _INACTIVE_LEASE_STATES
-    ):
-        return None
-    if isinstance(instance, dict) and (
-        instance.get("native_bootstrap_failed")
-        or instance.get("runtime_deleted")
-        or instance.get("state") in {"deleted", "releasing", "cleanup_pending", "quarantined"}
-    ):
-        return None
-    activity_candidates = [
-        float(v)
-        for v in (lease.get("native_last_busy"), lease.get("native_last_write"))
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
-    ]
-    base_candidates: list[float] = []
-    if activity_candidates:
-        last = max(activity_candidates)
-        idle_minutes = _native_idle_minutes(lease, repo=repo, instance=instance)
-        base_candidates.append(last + idle_minutes * 60.0)
-    extended_until = lease.get("native_idle_extended_until")
-    if isinstance(extended_until, (int, float)) and not isinstance(extended_until, bool) and math.isfinite(float(extended_until)):
-        base_candidates.append(float(extended_until))
-    if not base_candidates:
-        return None
-    deadline = max(base_candidates)
-    hard_candidates = [
-        float(v)
-        for v in (
-            lease.get("deadline_epoch"),
-            lease.get("hard_deadline_at"),
-            (instance or {}).get("hard_deadline_at"),
-        )
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) > 0
-    ]
-    if hard_candidates:
-        deadline = min(deadline, min(hard_candidates))
-    return deadline
+    return native_idle.compute_idle_deadline(
+        lease,
+        instance=instance,
+        resolve_idle_minutes=lambda: _native_idle_minutes(lease, repo=repo, instance=instance),
+    )
 
 
 def sync_idle_deadline(
@@ -1787,26 +1742,10 @@ def sync_idle_deadline(
     if (
         repo is not None
         and hasattr(repo, "update")
-        and isinstance(instance_id, str)
-        and instance_id
         and owner_id
-        and isinstance(inst, dict)
-        and inst.get("id") == instance_id
-        and inst.get("lease_id") in (None, lease.get("id"))
-        and inst.get("state") not in {"deleted", "releasing", "cleanup_pending", "quarantined", "transferring"}
-        and not inst.get("manual_stop_requested")
-        and not inst.get("native_draining")
-        and not inst.get("native_bootstrap_failed")
+        and native_idle.should_sync_instance_idle_deadline(lease, inst, new_deadline=new_deadline)
     ):
-        old_idle = inst.get("idle_deadline_at")
-        should_sync = (
-            not isinstance(old_idle, (int, float))
-            or isinstance(old_idle, bool)
-            or not math.isfinite(float(old_idle))
-            or abs(new_deadline - float(old_idle)) >= 1.0
-        )
-        if should_sync:
-            repo.update("instances", instance_id, {"idle_deadline_at": new_deadline}, owner_id)
+        repo.update("instances", instance_id, {"idle_deadline_at": new_deadline}, owner_id)
     return new_deadline
 
 
