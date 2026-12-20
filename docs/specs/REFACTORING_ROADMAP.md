@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R4b 已完成，下一步进入 R4c（远端执行脚本独立分发边界核验与拆分评估）**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90` · 当前阶段 **R4 已完成，下一步进入 R5（收尾与回退核验）**
 >
-> **下一步**　进入 R4c：核对 [mcp.py](../../api/app/gpu/mcp.py) 与 [native_runtime.py](../../api/app/gpu/native_runtime.py) 的远端脚本分发文件清单，在不含仓库源码的临时目录验证独立导入与启动，再评估是否拆分 `runtime_worker.py` 与 `native_drive_sync.py`，检查启动、恢复和清理路径并跑通 `test_native_bootstrap_artifacts.py`、`test_native_mountless_boot.py` 与 `test_native_drive_sync.py`。
+> **下一步**　按 R5 盘点公开入口、内部转发和远端分发例外，核对 CLI 与 MCP 契约，在相同环境复测规模与完整离线基线，整理保留清单和回退顺序。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -36,7 +36,7 @@
 | R1b 空闲截止时间 | 已完成 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
 | R2 Web | 已完成（R2a/R2b/R2c） | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
 | R3 Native 与调度 | 已完成（R3a/R3b/R3c/R3d） | 拆工作区、准入、租约保护和调度决策 | 每个决策有单独测试，未增加重复分配、扣费或提前释放路径 |
-| R4 Drive 与远端执行 | 进行中（R4a/R4b 已完成，待 R4c） | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
+| R4 Drive 与远端执行 | 已完成（R4a/R4b/R4c） | 拆迁移复制、命令、清理职责，核验远端脚本依赖 | 中断可恢复，清理仍需独立确认，远端产物可独立加载 |
 | R5 收尾 | 待开始 | 清理已无调用方的内部转发、重复实现和失效测试 | 完整回归通过或既有例外有记录，提交前后对照和保留清单齐全 |
 
 **通用做法**　先用现有公开入口锁定成功、拒绝、失败和重试行为。随后移动实现，保留原入口转发，再逐步迁移内部使用方。把新增测试和实现移动分开提交，方便审核与回退。避免在移动代码时混入格式化、依赖升级或策略调整。
@@ -190,6 +190,7 @@ PY
 | 2026-12-20 · `c822e33` | R3d | 先补 6 项基线契约测试锁定规格选择、分配重试/未知结果恢复、进程重启恢复、锁外外部 I/O 与重复清理幂等（`49e9edb`）；沿用 `scheduler_*` 分工分批迁出 `scheduler_allocation.py`（`36c1f87`）、`scheduler_execution.py`（`1d7858b`）、`scheduler_cleanup.py`（`63bad28`）并将共享 job-kind 判定与阶段文案收敛至低依赖 `scheduler_core.py`（`a73481e`，`scheduler.py` 3,079 → 679 行）；补 3 项独立纯决策单测与子进程无环/worker 角色懒导入隔离守护（`c822e33`，既有测试零修改）；R3d 专项后端 83/83（清理扩展专项 193/193）、全量离线 ruff 0 错、pytest **2,102/2,102**、Web `test:contract` 6/6、`node --test` 356/356、`tsc -b && vite build` 全部通过 | R3d 已完成（R3 全部收官）。下一步进入 R4a，拆分 `drive_account_migration_copy.py` 暂存、预算、断点上传与控制操作 |
 | 2026-12-20 · `f0fb12f` | R4a | 先补 4 项模拟 Drive 基线契约测试锁定本地暂存、磁盘预算、断点上传、暂停/通道预演/恢复/重试/取消与两类清理独立授权（`a68cdab`）；分批迁出 `drive_account_migration_staging.py`（`1db15a1`）、`drive_account_migration_upload.py`（`9c10b68`）、逐个迁出暂停（`63eea62`）/通道预演与恢复（`38bc78a`）/重试（`5b647c9`）/取消（`f276660`）至 `drive_account_migration_controls.py`、隔离未切流目标残留清理至 `drive_account_migration_target_cleanup.py`（`123f73c`）并延迟新模块加密配置/修订比对导入（`a7fa119`，`drive_account_migration_copy.py` 6,034 → 2,855 行，跌出 ≥5,000 行清单）；补 7 项独立模块单一真源与子进程无环/轻依赖隔离守护（`f0fb12f`，既有测试零修改）；R4a 专项后端 **92/92**、全量离线 ruff 0 错、后端全量 `pytest -q` **2,113/2,113**、Web `test:contract` 6/6、`drive-account-migration.test.mjs` 3/3、`tsc -b && vite build` 通过（仅当前预装 `web/node_modules` 缺少 `jsdom` 导致 3 个 JSDOM 前端测试无法执行，与本次后端拆分无关，已如实记录） | R4a 已完成。下一步进入 R4b，用模拟 Drive 系统覆盖失败恢复、加密故障注入与清理清单核验 |
 | 2026-12-20 · `8e802a4` | R4b | 补齐上传分块/回读中途 401/403 统一转为 `DRIVE_ACCOUNT_REAUTH_REQUIRED` 安全暂停，并在 `resume_migration_job`、`preview_migration_cutover`、`execute_migration_cutover`（消费预演前）补齐物理账号绑定一致性校验（`dd8df5e`）；新增 6 项模拟 Drive 失败恢复与安全边界测试 `tests/gpu/test_drive_account_migration_r4b.py`（`8e802a4`，覆盖传输中断、凭据失效/撤销、全生命周期幂等重放与冲突、版本冲突、源文件漂移、错误账号/跨 owner/物理盘与算力委托分别解析、默认保留源件与限域永久删除绑定）；R4b 指定专项后端 **117/117**（迁移全集 + `test_drive_storage_governance.py` + `test_drive_encryption_fault_injection.py` + `test_drive_encrypted_governance.py` + `test_drive_encryption_worker_isolation.py`）、Web 迁移/加密/治理专项 **25/25**、`test:contract` 6/6、`tsc -b && vite build` 通过；全量离线 ruff 0 错、后端 `pytest -q` 2,118/2,119（1 项无关 R3b 并发线程 5s join 超时，单文件复跑 14/14 通过；`drive-migration-wizard.test.mjs` 同 R4a 受缺 `jsdom` 限制已如实记录） | R4b 已完成。下一步进入 R4c，核验远端执行脚本独立分发边界并评估 `runtime_worker.py` 与 `native_drive_sync.py` |
+| 2026-12-20 · `101767e` | R4c | 核对 MCP 分发及 Native 二次复制，共用脚本清单，修复省略存储模式时漏发本地模型模块。指定专项与独立分发测试 37/37，扩展回归 248/248，后端全量 2,126/2,126，Web 契约 6/6、测试 356/356、构建通过 | R4 已完成。两份远端脚本保留独立入口，进入 R5 |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -473,3 +474,38 @@ PY
   - 环境限制与未验证项：同 R4a 说明，当前离线环境预装的 `web/node_modules` 缺少 `jsdom`（未联网运行 `npm --prefix web ci`），导致依赖 `jsdom` 的 [drive-migration-wizard.test.mjs](../../web/tests/drive-migration-wizard.test.mjs) 无法在本离线容器执行（R4b 未修改任何 `web/` 文件，纯 Node 迁移向导与 API 契约测试 [drive-account-migration.test.mjs](../../web/tests/drive-account-migration.test.mjs) 3/3 全部通过）；未联网执行 `uv sync`，R4b 无前端 UI 改动未跑 `scripts/verify_offline.py` 与真机 Colab/Drive 验收。
 - **回退范围及在途任务风险**：回退可按逆序单独撤销 `8e802a4`（测试）与 `dd8df5e`（401/403 暂停与物理账号前置守卫）；本批仅收紧凭据失效暂停与错误账号拦截条件，未修改数据库结构、检查点格式或删除策略，无新增在途任务或数据损坏风险。
 - **下一步**：进入 R4c，核对 [mcp.py](../../api/app/gpu/mcp.py) 与 [native_runtime.py](../../api/app/gpu/native_runtime.py) 的远端脚本分发清单，在不含仓库源码的临时目录验证独立加载和启动，再评估 `runtime_worker.py` 与 `native_drive_sync.py` 是否适合拆分并跑通 `test_native_bootstrap_artifacts.py`、`test_native_mountless_boot.py` 与 `test_native_drive_sync.py`。
+
+### R4c 实施记录（2026-12-20 · `5dacfa6` / `971db83` / `101767e`）
+
+基线 `d620816`。先在 [独立分发测试](../../tests/gpu/test_remote_distribution.py) 锁定现有入口和二次复制（`5dacfa6`），再复现默认配置漏发文件（`971db83`，6 通过、1 失败），最后统一分发规则（`101767e`）。涉及 2 个产品文件，[mcp.py](../../api/app/gpu/mcp.py) 2,546 → 2,532 行，[native_runtime.py](../../api/app/gpu/native_runtime.py) 2,043 → 2,051 行。新增测试 222 行。
+
+**分发清单**　下表列出当前仓库实际下发或复制的 Python 文件。普通任务与 Native 均由 `MCPGPUExecutor.start` 调用 `build_bootstrap_code`。反推、打标、模型传输各有自己的启动入口。
+
+| 入口 | 分发或复用的文件 |
+| --- | --- |
+| 普通任务，精简模式 | `runtime_worker.py`、`reverse_vm.py`。后者供任务启动时清理过期输入 |
+| 普通任务关闭精简模式，或 Native 明文 / 加密启动 | 在上述两文件基础上增加 `native_runtime.py`、`node_persistence.py`、`native_drive_client.py`、`native_drive_sync.py`、`drive_crypto.py`。后两者沿用存在时打包的逻辑，需交钥时缺少加密模块会拒绝启动 |
+| 本地模型 | 显式 `local` 或 Native 省略模式时，额外发送 `native_models.py`、`model_dependencies.py`、`model_sources.py` |
+| Native 冷启动二次复制 | `native/` 先接收持久化、Drive 客户端、同步及加密四个文件，再接收本地模型三文件和 `runtime_worker.py`。另生成 `probe.py`、`watchdog.py` 和 ComfyUI 的状态扩展及启动保护脚本 |
+| Native 恢复 | 已有 `state.json` 时核对连接方式、存储模式、commit、Comfy 和 Manager。Watchdog 自愈和 `build_rekey_sync_code` 依赖持久目录中的脚本与启动参数，不再下发源码 |
+| 图片反推 / 批量打标 | 内联执行 `reverse_vm.py`，落盘 `reverse_worker.py`、`reverse_models.py`、`runtime_worker.py`。打标另加 `caption_batch_worker.py` |
+| 模型传输 | `model_transfer_worker.py`、`model_sources.py`，使用单独的 `model-transfer/<execution_id>/` 目录 |
+
+**局部变更验证**　原先 MCP 只在显式指定 `local` 时发送三个模型文件，远端却默认按 `local` 复制。省略字段时，冷启动会在复制时找不到文件。现在由 `native_runtime.py` 维护默认模式、模型清单和 Drive 文件选择，MCP 按需读取，普通精简任务不加载 Native 引导模块。增减现有分组内的脚本只需修改该模块及独立清单断言。控制面不导入同步守护和本地模型实现，远端不依赖 `app` 包。
+
+**保留单文件的理由**
+
+- [runtime_worker.py](../../api/app/gpu/runtime_worker.py) 保持 5,310 行。精简任务、反推、打标和 Native 模型目录携带的同级模块不同。后者仅复用模型缓存等能力，不能假定执行目录中的 `reverse_vm.py` 仍可见。增加顶层必需依赖会改变这些入口及独立 CLI 的加载条件。
+- [native_drive_sync.py](../../api/app/gpu/native_drive_sync.py) 保持 5,578 行。未启用加密时，与 `native_drive_client.py` 两文件即可在 `python -S` 下导入。恢复时可能只有原持久目录，加密模块按需加载。增加必需文件前要先解决旧目录如何获取匹配版本的问题。本批不改变启动参数、队列格式或清理条件。
+
+**验证**
+
+- Python 3.12.16。运行 `.venv/bin/python -m pytest -q tests/test_native_bootstrap_artifacts.py tests/gpu/test_native_mountless_boot.py tests/gpu/test_native_drive_sync.py tests/gpu/test_remote_distribution.py`，指定 30 项及新增 7 项全部通过。子进程工作目录仅含下发产物与测试数据，`-S` 跳过可编辑安装，仅在需要第三方库时显式加入依赖目录。
+- 真实启动代码重放未重复派生进程。用无效输入在模型下载和 GPU 计算前验证各 worker 的拒绝路径。Native 冷启动模拟系统安装与检出，在创建虚拟环境前验证两轮复制。持久目录独立导入模型和加密模块，启动同步守护、请求本机状态、停止再恢复。缺少密钥时 `hydrate` 和保存的 `serve` 命令均拒绝明文回退。
+- 扩展回归 **248/248**（包含上述 37 项），覆盖 MCP、加密交钥与重新取钥、Watchdog、断点恢复、停机排空与清理、进程角色懒导入及三类专用 worker。另在临时目录模拟 GPU 与 Comfy 接口，复用已有服务得到 `native-ready.json`，以一条未完成上传验证清理返回 `aborted_unsynced`，队列文件仍在。
+- 单独复测最小文件集。在无仓库导入路径的目录中，仅放 `runtime_worker.py` 可导入并执行 `workbench` 和 `teardown` 的无效请求校验。仅放同步守护与客户端可导入并执行 `serve --help`。另模拟缺少可选脚本的旧目录，确认要求交钥时缺少 `drive_crypto.py` 会拒绝启动，MCP 仍要求客户端文件存在。
+- Web 使用 Node 22.23.2，`test:contract` 6/6、`node --test tests/*.test.mjs` 356/356、`tsc -b && vite build` 通过。本次环境已安装 `jsdom`。构建有既有分块大小提示。
+- 后端完整离线验证（`101767e`）通过。`ruff check api packages/studio-client/src tests` 0 错，`.venv/bin/python -m pytest -q` **2,126 通过、0 失败、0 跳过**（另有 3 个子测试通过，19 条既有弃用警告，283.02 秒）。R4b 记录的并发超时未复现。
+- 使用预装虚拟环境与 Web 依赖，未重新安装。未改页面交互，未运行 `verify_offline.py`。本次为离线验收，未连接真实 Colab、Drive 或 GPU。
+
+**回退与下一步**　撤销 `101767e` 会恢复原分发规则及默认模式漏发问题。已有远端目录不会随代码回退而更新，在途任务继续按原标记恢复和排空，避免重复启动或删除未同步目录。R4 收官，下一步按 R5 检查调用方、保留入口及完整回归对照。
