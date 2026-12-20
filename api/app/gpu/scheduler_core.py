@@ -59,6 +59,10 @@ def borrowed_native_caption(job: dict[str, Any] | None) -> bool:
     return is_caption(job) and job.get("cu_accounting_mode") == "native_session_reference"
 
 
+def _is_borrowed_native_job(job: dict[str, Any] | None) -> bool:
+    return borrowed_native(job) or borrowed_native_caption(job)
+
+
 def is_lora_train(job: dict[str, Any] | None) -> bool:
     if not isinstance(job, dict):
         return False
@@ -109,20 +113,6 @@ def lease_identity(lease: dict) -> tuple:
             "native_bootstrap_job_id",
         )
     )
-
-
-def _is_reverse_job(job: dict | None) -> bool:
-    return bool(isinstance(job, dict) and job.get("job_kind") == "image_reverse")
-
-
-def _is_caption_job(job: dict | None) -> bool:
-    return bool(isinstance(job, dict) and job.get("job_kind") == "dataset_caption")
-
-
-def _is_borrowed_native_job(job: dict | None) -> bool:
-    return (_is_reverse_job(job) or _is_caption_job(job)) and (job or {}).get(
-        "cu_accounting_mode"
-    ) == "native_session_reference"
 
 
 class SchedulerCoreMixin:
@@ -341,7 +331,7 @@ class SchedulerCoreMixin:
 
     def _expired(self, job: dict) -> bool:
         if (
-            (_is_reverse_job(job) or _is_caption_job(job))
+            (is_reverse(job) or is_caption(job))
             and job.get("state") in {"queued", "validating", "waiting_for_capacity"}
             and self.clock() >= float(job.get("reverse_queue_deadline") or float("inf"))
         ):
@@ -488,7 +478,7 @@ class SchedulerCoreMixin:
         ):
             return "stale"
         if status == "missing":
-            if _is_reverse_job(job_snapshot):
+            if is_reverse(job_snapshot):
                 from . import allocation_retry
 
                 now_check = self.clock()
