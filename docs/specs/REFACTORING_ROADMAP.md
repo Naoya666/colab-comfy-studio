@@ -1,8 +1,8 @@
 # Colab GPU Studio 渐进式重构主线
 
-> 更新于 2026-12-20 · 代码基线 `02e7f8e` · 当前阶段 **R0，离线基线待补全**
+> 更新于 2026-12-20 · 代码基线 `c1a5b90`（规模与 `02e7f8e` 一致） · 当前阶段 **R0 已完成，下一步进入 R1a**
 >
-> **下一步**　按第 5 节在未改动的代码上记录完整离线结果，然后执行 R1a。首个代码改动只补 Native 配置接口的契约测试。
+> **下一步**　进入 R1a：先在 [test_native_setup.py](../../tests/test_native_setup.py) 补齐 `/api/gpu/native/setup` 四项操作的契约测试与路由重复注册检查，再单独提交路由迁移。
 >
 > 本文同时记录范围、顺序和验收进度。已有功能规范仍定义业务行为。出现冲突时先记录差异，把行为变更单独评审。
 
@@ -31,7 +31,7 @@
 
 | 批次 | 状态 | 工作范围 | 完成条件 |
 | --- | --- | --- | --- |
-| R0 基线 | 进行中 | 记录规模、离线测试和既有失败，识别直接读源码的测试 | 有可复跑的完整基线，失败与环境限制逐项列明 |
+| R0 基线 | 已完成 | 记录规模、离线测试和既有失败，识别直接读源码的测试 | 有可复跑的完整基线，失败与环境限制逐项列明 |
 | R1a 配置路由 | 待开始 | 从 `native_routes.py` 迁出 setup 四个操作 | 旧入口可用、四项操作各注册一次、权限及响应一致 |
 | R1b 空闲截止时间 | 待开始 | 从 `native.py` 提取计算规则 | 续期、读取、重启和回收结果一致，写入仍受原锁保护 |
 | R2 Web | 待开始 | 分离请求基础设施、业务 API、页面轮询和样式 | 一个功能可独立修改，不再同时改三个全局文件 |
@@ -178,6 +178,7 @@ PY
 | 日期 / 基线 | 批次 | 已验证 | 未完成 / 下一步 |
 | --- | --- | --- | --- |
 | 2026-12-20 · `02e7f8e` | R0 | 规模已复测。Python 3.12.16 首批专项 17 通过，1 条 Starlette TestClient 弃用警告。Node 22.23.2 专项 37 通过 | 尚未跑完整离线基线或实施拆分。先补完整结果，再开始 R1a 契约测试 |
+| 2026-12-20 · `c1a5b90` | R0 | 规模复测与 `02e7f8e` 一致；ruff 0 错；pytest 1957 通过 / 1 偶发失败（已定位为 `MockDriveV3` 测试替身缺陷）；Web `test:contract` 6/6、`node --test` 333/333、`vite build` 全部通过；已完成直接读源码测试盘点 | R0 已完成。下一步开始 R1a，首个代码改动只补 `tests/test_native_setup.py` 契约测试 |
 
 后续每批按下列格式追加。只填写实际取得的证据，未执行项标注原因。
 
@@ -189,3 +190,34 @@ PY
 回退范围及在途任务风险
 下一步
 ```
+
+### R0 完整基线记录（2026-12-20 · `c1a5b90`）
+
+- **日期 / 批次 / 基线与实现提交**：2026-12-20 / R0 / 基线 `c1a5b90`（`v0.5.5`，相对 `02e7f8e` 仅增补本路线图与版本元数据，产品代码未变）；本步仅更新路线图文档，无代码改动。
+- **规模复测（`c1a5b90`）**：总计 454,359 行，与 `02e7f8e` 完全一致——产品代码 335,333 行（`api/` 188,787、`web/src/` + `web/index.html` 133,934、`packages/` 12,612），测试 107,196 行，脚本与构建配置 10,158 行，数据库迁移 1,672 行。产品文件分布：`>= 1,000` 行 109 个（238,665 行）、`>= 2,000` 行 46 个（149,264 行）、`>= 3,000` 行 21 个（88,934 行）、`>= 5,000` 行 5 个（33,423 行）。
+- **完整离线验证结果**：
+  - 后端 Lint（`.venv/bin/ruff check api packages/studio-client/src tests`，ruff 0.17.3）：通过（0 错）。
+  - 后端全量测试（`.venv/bin/python -m pytest -q`，Python 3.12.16 / pytest 9.2.0）：**1,957 通过，1 失败，0 跳过**，3 个 subtests 通过，19 条警告（1 条 Starlette `TestClient` 弃用警告 + 18 条 Alembic `path_separator` 弃用警告），耗时 264.77s。
+  - 前端契约检查（`npm --prefix web run test:contract`，Node v22.23.2）：6/6 脚本全部通过（`gpu-contract-check`、`gpu-diagnostics-check`、`moss-layout-check`、`prompt-parser-check`、`native-workflows-api-check`、`native-external-adoption-check`；esbuild 对 `src/lib/gpu-api.ts:1034` 产出 2 条 `empty-import-meta` 警告）。
+  - 前端单元与集成测试（`(cd web && node --test tests/*.test.mjs)`）：**333 通过，0 失败，0 跳过**（55 个测试文件，耗时 2.85s）。
+  - 前端构建（`npm --prefix web run build`）：`tsc -b && vite build` 通过（5.79s；`NativeCreatePage` chunk 524.52 kB 触发 Vite 体积提示）。
+- **既有失败（1 项，已定位根因）**：
+  - `tests/gpu/test_drive_encrypted_workspace.py::test_protected_state_edit_rename_archive_restore_and_fresh_key_material` 在全量回归中抛出 `APIError('WORKSPACE_NOT_FOUND', '未找到工作流：studio/hero.json', 404)`。
+  - 复现特征：单跑该文件 11/11 通过；顺序跑 `tests/gpu/` 前 30 个文件（336 例）通过；连续单独复跑 30 次在第 22 次于第 487 行再次失败（`studio/hero_v2.json`）。
+  - 根因：`tests/gpu/mock_drive_v3.py:947` 解析 `uploadType=multipart` 请求体时使用 `.rstrip(b"\r\n")` 而非 `.removesuffix(b"\r\n")`。当 `.cgsenc` 密文随机 16 字节 AES-GCM 标签末字节恰好为 `0x0D` 或 `0x0A`（每次 multipart 上传概率 `2/256 ≈ 0.78%`）时，Mock 截断 1 字节导致 `Container size mismatch: actual=637, expected=638`，工作流被逻辑视图隔离。属测试替身缺陷而非产品缺陷，不影响 R1a/R1b；后续可在独立测试修复提交中改用 `removesuffix(b"\r\n")`，避免干扰 R3a/R4 回归。
+- **环境限制与未验证项**：
+  - 本机 `PATH` 未安装 `uv` CLI（系统默认 `python3` 为 3.11.2），后端验证直接使用已就绪的项目 `.venv`（Python 3.12.16）及现有 `web/node_modules`，未联网重跑 `uv sync --locked --extra test` 与 `npm --prefix web ci`。
+  - R0 无页面或交互改动，未执行 `scripts/verify_offline.py`（环境已安装 `.venv` Playwright，默认 `chromium-1248` 二进制缺失但存在 `~/.cache/ms-playwright/chromium-1208` 回退路径）及真机 Colab/Drive 验收。
+- **直接读源码测试盘点**：
+  - **Web 测试（`web/tests/*.test.mjs`，共 55 个）**：41 个调用 `readFile`/`readFileSync` 直接读取前端源码（其中 9 个纯静态读源码断言、32 个“读源码 + esbuild/运行时执行”混合），仅 14 个纯运行时不读源码；**0 个**读取后端 `api/` 文件。与 R2 热点直接耦合的测试分布：
+    - 读 `src/App.tsx`（17 个）：`batch4-perf`、`compute-layout`、`drive-account-migration`、`drive-storage-governance`、`frontend-enhancements`、`gallery-pagination`、`gpu-api.contract`、`gpu-status-popover`、`llm-assistant`、`mobile-ui-fixes`、`overview-history-pagination`、`settings-sections`、`train-studio-stage1`、`train-studio-stage2`、`train-studio-stage3`、`v020-ui-integration`、`v050-audit-fixes`。
+    - 读 `src/lib/gpu-api.ts`（7 个）：`frontend-enhancements`、`gallery-pagination`、`gallery-search-and-storage`、`gpu-api.contract`、`instance-inspector`、`model-download-priority`、`oidc-auth`。
+    - 读 `src/gpu.module.css`（7 个）：`batch4-perf`、`clipboard-paste`、`compute-layout`、`frontend-enhancements`、`llm-assistant`、`mobile-ui-fixes`、`settings-sections`。
+    - 另有多项直接读取页面文件：`SettingsPage.tsx`（13）、`NativeComfyPage.tsx`（7）、`ComputePage.tsx`（5）、`NativeCreatePage.tsx`（3）。
+  - **Web 契约脚本（`web/scripts/*.mjs`，共 6 个）**：4 个直接读源码——`gpu-contract-check.mjs`（读 `src/lib/gpu-api.ts`、`src/lib/native-create-api.ts`、`src/App.tsx` 并检查 7 个文件路径存在）、`native-external-adoption-check.mjs`（读 `NativeExternalAdoptionPanel.tsx`、`NativeComfyPage.tsx`）、`native-workflows-api-check.mjs`（读 `NativeWorkflowManagerPage.tsx`）、`prompt-parser-check.mjs`（读 `prompt-parser.ts`、`prompt-batch-params.ts`）。R2 拆分前需按第 4 节先补等价行为/DOM 断言再迁移路径断言。
+  - **Python 测试（`tests/**/test_*.py`，共 166 个）**：6 个直接读取或解析仓库源码/发布配置，且**没有任何测试对 `native_routes.py`、`native.py`、`native_workspace.py` 或 `scheduler.py` 做脆弱源码文本断言**：
+    - 远端独立分发守护（R4c 保留）：`tests/gpu/test_native_drive_client.py`（`ast.parse` 校验 `native_drive_client.py` 纯标准库导入）、`tests/gpu/test_native_drive_sync.py`（`ast.parse` 校验 + 拷贝至 `tmp_path` 在 `python -S` 下独立导入）、`tests/gpu/test_drive_encryption_colab_bootstrap.py`（以独立脚本启动 `api/app/gpu/runtime_worker.py`）。
+    - 发布合规与脚本检查：`tests/test_standalone_release.py`（读 `scripts/init_env.py`、`.env.example`、`web/src/App.tsx`、`web/src/lib/gpu-api.ts` 查品牌残留）、`tests/test_release_audit_fixes.py`（读 `SOURCE_MANIFEST.sha256`、`requirements.lock`、`pyproject.toml`、`web/package*.json`、`uv.lock`、`docker-compose.example.yml`）、`tests/test_client_audit_fixes.py`（读 `docs/AGENT_CLI.md`、`scripts/offline_browser_check.py`）。
+    - 另需在 R3/R4 保留的进程懒导入隔离守护（子进程检查 `sys.modules`，不读源码文本）：`tests/test_worker_roles.py`、`tests/gpu/test_drive_account_migration_phase1a.py`、`tests/gpu/test_drive_encryption_worker_isolation.py`。
+- **回退范围及在途任务风险**：仅更新路线图基线记录，无产品代码或数据库改动，无在途任务风险。
+- **下一步**：启动 R1a，首个代码提交仅在 `tests/test_native_setup.py` 补齐 `/api/gpu/native/setup` 与 `/api/gpu/native/setup/diagnose` 契约测试及路由重复注册检查。
