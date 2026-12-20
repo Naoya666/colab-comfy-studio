@@ -1246,6 +1246,10 @@ def preview_migration_cutover(
     dst_drive = target_storage or DriveStorage.for_physical_account(repo, owner_id, dst_id)
 
     try:
+        if str(getattr(src_drive, "account_id", "")) != src_id:
+            raise APIError("PHYSICAL_ACCOUNT_CHANGED", "源物理存储客户端账号不匹配", 409)
+        if str(getattr(dst_drive, "account_id", "")) != dst_id:
+            raise APIError("PHYSICAL_ACCOUNT_CHANGED", "目标物理存储客户端账号不匹配", 409)
         _, _, src_meta = drive_usage.resolve_physical_drive_account(repo, owner_id, src_id)
         _, _, dst_meta = drive_usage.resolve_physical_drive_account(repo, owner_id, dst_id)
 
@@ -2325,6 +2329,14 @@ def execute_migration_cutover(
                 raise APIError("CUTOVER_ALREADY_COMMITTED", "该迁移作业已完成切流提交，禁止重复切流", 409)
             if job.state != "awaiting_cutover":
                 raise APIError("INVALID_JOB_STATE", f"当前作业状态（{job.state}）不允许执行切流", 409)
+            if source_storage is not None and str(getattr(source_storage, "account_id", "")) != str(
+                job.source_account_id
+            ):
+                raise APIError("PHYSICAL_ACCOUNT_CHANGED", "源物理存储客户端账号不匹配", 409)
+            if target_storage is not None and str(getattr(target_storage, "account_id", "")) != str(
+                job.target_account_id
+            ):
+                raise APIError("PHYSICAL_ACCOUNT_CHANGED", "目标物理存储客户端账号不匹配", 409)
 
             cprev = session.scalar(
                 select(DriveAccountMigrationPreviewRow)

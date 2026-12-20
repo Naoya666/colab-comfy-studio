@@ -244,6 +244,12 @@ def _stream_download_to_path(
                 if resp.status_code in {401, 403}:
                     raise _PauseAccountJobSignal(
                         "DRIVE_ACCOUNT_REAUTH_REQUIRED",
+                        f"远端流式回读凭据已失效或权限不足（HTTP {resp.status_code}）",
+                        target_state="paused",
+                    )
+                if resp.status_code in {401, 403}:
+                    raise _PauseAccountJobSignal(
+                        "DRIVE_ACCOUNT_REAUTH_REQUIRED",
                         f"源账号凭据已失效或权限不足（HTTP {resp.status_code}）",
                         target_state="paused",
                     )
@@ -313,6 +319,12 @@ def _stream_readback_hash(
                     token = storage._access_token(failed_token=token)
                     headers["Authorization"] = f"Bearer {token}"
                     continue
+                if resp.status_code in {401, 403}:
+                    raise _PauseAccountJobSignal(
+                        "DRIVE_ACCOUNT_REAUTH_REQUIRED",
+                        f"远端流式回读凭据已失效或权限不足（HTTP {resp.status_code}）",
+                        target_state="paused",
+                    )
                 if resp.status_code in {429, 500, 502, 503, 504} and try_idx + 1 < max_tries:
                     storage.sleeper(min(2**try_idx, 4))
                     continue
@@ -785,6 +797,12 @@ def _resumable_upload_attempt(
                     att.upload_session_ref = None
                     att.confirmed_offset = 0
                     att.updated_at = utcnow()
+        elif probe.status_code in {401, 403}:
+            raise _PauseAccountJobSignal(
+                "DRIVE_ACCOUNT_REAUTH_REQUIRED",
+                f"目标账号探测上传会话授权失效（HTTP {probe.status_code}）",
+                target_state="paused",
+            )
         else:
             raise _ItemTransferFailure(
                 f"UPLOAD_PROBE_HTTP_{probe.status_code}",
@@ -884,6 +902,12 @@ def _resumable_upload_attempt(
 
         if put_zero.status_code in {200, 201}:
             return dst_drive._json(put_zero)
+        if put_zero.status_code in {401, 403}:
+            raise _PauseAccountJobSignal(
+                "DRIVE_ACCOUNT_REAUTH_REQUIRED",
+                f"目标账号上传授权失效（HTTP {put_zero.status_code}）",
+                target_state="paused",
+            )
         if put_zero.status_code == 409:
             rec = _reconcile_remote_target_by_id(
                 dst_drive,
@@ -946,6 +970,12 @@ def _resumable_upload_attempt(
 
             if put_resp.status_code in {200, 201}:
                 return dst_drive._json(put_resp)
+            if put_resp.status_code in {401, 403}:
+                raise _PauseAccountJobSignal(
+                    "DRIVE_ACCOUNT_REAUTH_REQUIRED",
+                    f"目标账号分块上传授权失效（HTTP {put_resp.status_code}）",
+                    target_state="paused",
+                )
             if put_resp.status_code == 308:
                 next_off = _parse_range_confirmed_offset(put_resp.headers.get("Range"))
                 offset = next_off if next_off > offset else (offset + len(chunk))

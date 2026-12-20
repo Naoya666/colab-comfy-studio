@@ -796,6 +796,10 @@ def resume_migration_job(
     reconciled_uploaded_by_item: dict[str, dict[str, Any]] = {}
 
     try:
+        if str(getattr(src_drive, "account_id", "")) != src_acct:
+            raise APIError("PHYSICAL_ACCOUNT_CHANGED", "源物理存储客户端账号不匹配", 409)
+        if str(getattr(dst_drive, "account_id", "")) != dst_acct:
+            raise APIError("PHYSICAL_ACCOUNT_CHANGED", "目标物理存储客户端账号不匹配", 409)
         verify_job_scope_and_verified_targets(
             store, owner_id, job_id, src_drive=src_drive, dst_drive=dst_drive
         )
