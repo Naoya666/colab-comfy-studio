@@ -13,8 +13,10 @@ import pytest
 from app.db import Store
 from app.gpu import (
     native,
+    native_drain,
     native_drive_client,
     native_drive_sync,
+    native_health,
     native_output_attribution,
     native_outputs,
     native_runtime,
@@ -266,14 +268,14 @@ def test_ensure_native_drained_fail_closed_quarantine_on_errored_timeout_and_unr
             "_drain_remote",
             lambda *a, **kw: ("unreachable", "sync_daemon_unreachable", None, []),
         )
-        monkeypatch.setattr(native, "_runtime_deleted", lambda *a, **kw: False)
+        monkeypatch.setattr(native_health, "runtime_deleted", lambda *a, **kw: False)
         assert native.ensure_native_drained(repo, lease_b, clock=lambda: 2000.0, check_remote=True) == "wait"
         assert repo.get("leases", "lease-unr", "owner")["state"] != "quarantined"
         assert (
             native.ensure_native_drained(
                 repo,
                 repo.get("leases", "lease-unr", "owner"),
-                clock=lambda: 2000.0 + native.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS + 1.0,
+                clock=lambda: 2000.0 + native_drain.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS + 1.0,
                 check_remote=True,
             )
             == "quarantined"
@@ -285,7 +287,7 @@ def test_ensure_native_drained_fail_closed_quarantine_on_errored_timeout_and_unr
         _, _, lease_c = _seed_native_lease_and_instance(
             repo, lease_id="lease-miss", instance_id="inst-miss", job_id="job-miss"
         )
-        monkeypatch.setattr(native, "_runtime_deleted", lambda *a, **kw: True)
+        monkeypatch.setattr(native_health, "runtime_deleted", lambda *a, **kw: True)
         assert native.ensure_native_drained(repo, lease_c, clock=lambda: 3000.0, check_remote=True) == "allow"
         assert repo.get("leases", "lease-miss", "owner")["native_remote_deleted_verified_at"] == 3000.0
 
@@ -294,13 +296,13 @@ def test_ensure_native_drained_fail_closed_quarantine_on_errored_timeout_and_unr
             repo, lease_id="lease-to", instance_id="inst-to", job_id="job-to"
         )
         monkeypatch.setattr(native, "_drain_remote", lambda *a, **kw: ("busy", "open_writes_timeout", None, []))
-        monkeypatch.setattr(native, "_runtime_deleted", lambda *a, **kw: False)
+        monkeypatch.setattr(native_health, "runtime_deleted", lambda *a, **kw: False)
         assert native.ensure_native_drained(repo, lease_d, clock=lambda: 4000.0, check_remote=True) == "wait"
         assert (
             native.ensure_native_drained(
                 repo,
                 repo.get("leases", "lease-to", "owner"),
-                clock=lambda: 4000.0 + native.NATIVE_DRAIN_TIMEOUT_SECONDS + 1.0,
+                clock=lambda: 4000.0 + native_drain.NATIVE_DRAIN_TIMEOUT_SECONDS + 1.0,
                 check_remote=True,
             )
             == "quarantined"
@@ -345,7 +347,7 @@ def test_ensure_native_drained_force_stop_and_hard_balance_floor(tmp_path, monke
 
         monkeypatch.setattr(native, "_drain_remote", fake_hard_drain)
         assert native.ensure_native_drained(repo, lease_h, clock=lambda: 2000.0) == "allow"
-        assert hard_calls == [{"timeout": native.NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS, "fast_mode": True}]
+        assert hard_calls == [{"timeout": native_drain.NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS, "fast_mode": True}]
         saved_h = repo.get("leases", "lease-hard", "owner")
         assert saved_h["native_hard_fuse_drain_done"] == 2000.0
         assert "hard_balance_floor_fast_drain_incomplete" in saved_h["native_drain_error"]

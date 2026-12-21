@@ -26,7 +26,7 @@ from app.gpu import (
     drive_crypto,
     drive_encryption_config,
     mcp,
-    native,
+    native_drain,
     native_drive_client,
     native_drive_sync,
     native_runtime,
@@ -647,7 +647,7 @@ def test_control_plane_rekey_success_and_fail_closed_quarantine(
 
     # 1. Happy path: control plane re-authenticates & re-delivers keys via stdin (zero key in code/logs)
     with caplog.at_level(logging.DEBUG):
-        outcome = native.recover_or_quarantine_lost_keys(repo, lease, executor_factory=lambda _j: executor)
+        outcome = native_drain.recover_or_quarantine_lost_keys(repo, lease, executor_factory=lambda _j: executor)
     assert outcome == "recovered"
     assert len(seen_replies) == 1
     assert json.loads(seen_replies[0]["content"]["value"])["keys"] == {active_kid: mk_b64}
@@ -657,7 +657,7 @@ def test_control_plane_rekey_success_and_fail_closed_quarantine(
 
     # 2. Failure path (stdin rejected): MUST preserve pending data & quarantine lease + instance!
     rekey_mode["fail"] = True
-    outcome_fail = native.recover_or_quarantine_lost_keys(repo, lease, executor_factory=lambda _j: executor)
+    outcome_fail = native_drain.recover_or_quarantine_lost_keys(repo, lease, executor_factory=lambda _j: executor)
     assert outcome_fail == "quarantined"
     q_lease = repo.get("leases", lease["id"], OWNER)
     q_inst = repo.get("instances", inst["id"], OWNER)

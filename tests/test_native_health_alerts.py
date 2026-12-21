@@ -2,7 +2,7 @@ import httpx
 import pytest
 from app import telegram_notify
 from app.db import Store
-from app.gpu import native
+from app.gpu import native, native_keepalive
 from app.gpu.repository import Repository
 
 
@@ -44,7 +44,7 @@ def native_health(monkeypatch):
     client = httpx.Client
     monkeypatch.setenv("GPU_REAL_ENABLED", "1")
     monkeypatch.setattr(native, "backend_for", lambda *_: ("https://native.example", {}))
-    monkeypatch.setattr(native, "keepalive_lease", lambda *args, **kwargs: None)
+    monkeypatch.setattr(native_keepalive, "keepalive_lease", lambda *args, **kwargs: None)
     monkeypatch.setattr(native.httpx, "Client", lambda **kwargs: client(
         transport=httpx.MockTransport(handler), **kwargs
     ))

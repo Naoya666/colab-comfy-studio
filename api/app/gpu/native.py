@@ -37,12 +37,6 @@ from .node_persistence import NATIVE_FLAG_NAMES, env_flag
 log = logging.getLogger("studio.native")
 
 TERMINAL = {"completed", "failed", "cancelled", "rejected"}
-NATIVE_TUNNEL_ALERT_SECONDS = native_health.NATIVE_TUNNEL_ALERT_SECONDS
-NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS = native_health.NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS
-NATIVE_DRAIN_TIMEOUT_SECONDS = native_drain.NATIVE_DRAIN_TIMEOUT_SECONDS
-NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS = native_drain.NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS
-NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS = native_drain.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS
-NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS = native_drain.NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS
 UNAUTHENTICATED_TUNNEL_PROBES = (
     "/system_stats",
     "/v2/manager/queue/status",
@@ -1127,16 +1121,6 @@ def ready_models(repo, owner, account):
             and (m.get("drive_account_id") or default) == (account or default)]
 
 
-_runtime_deleted = native_health.runtime_deleted
-
-
-_lease_identity = native_lease_rules.lease_identity
-_smart_keepalive_allowed = native_keepalive.smart_keepalive_allowed
-keepalive_lease = native_keepalive.keepalive_lease
-keepalive_active_lease = native_keepalive.keepalive_active_lease
-record_runtime_check_hint = native_keepalive.record_runtime_check_hint
-
-
 def native_proxy_healthy(repo, owner: str = "owner", client=None) -> bool:
     """Lightweight check whether the native ComfyUI tunnel responds healthy right now."""
     return native_health.native_proxy_healthy(repo, owner=owner, client=client, target_resolver=backend_target)
@@ -1194,21 +1178,12 @@ def sync_idle_deadline(
 
 
 PluginSyncError = native_health.PluginSyncError
-_log_native_health_failure = native_health.log_native_health_failure
 
 
 def _plugin_sync_health(repo, lease, client=None, state_payload=None):
     return native_health.plugin_sync_health(
         repo, lease, client=client, state_payload=state_payload, sync_plugins_fn=sync_plugins
     )
-
-
-_update_native_health = native_health.update_native_health
-
-
-_quarantine_native_lease = native_drain.quarantine_native_lease
-recover_or_quarantine_lost_keys = native_drain.recover_or_quarantine_lost_keys
-native_sync_potentially_dirty = native_drain.native_sync_potentially_dirty
 
 
 def sync_output_completions(repo, lease, *, client=None, completions: list[dict] | None = None) -> int:
@@ -1242,7 +1217,7 @@ def _drain_remote(
         fast_mode=fast_mode,
         client=client,
         backend_target_fn=backend_target,
-        read_runtime_state_fn=_read_runtime_state,
+        read_runtime_state_fn=native_health.read_runtime_state,
     )
 
 
@@ -1274,7 +1249,7 @@ def ensure_native_drained(
         is_default_drain_remote=(_drain_remote is _default_drain_remote),
         is_default_backend_target=(backend_target is _default_backend_target),
         busy_state_for_fn=busy_state_for,
-        runtime_deleted_fn=_runtime_deleted,
+        runtime_deleted_fn=native_health.runtime_deleted,
         sync_output_completions_fn=sync_output_completions,
     )
 
@@ -1292,12 +1267,12 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
         is_default_busy=(busy is _default_busy),
         sync_plugins_fn=sync_plugins,
         is_default_sync_plugins=(sync_plugins is _default_sync_plugins),
-        read_runtime_state_fn=_read_runtime_state,
+        read_runtime_state_fn=native_health.read_runtime_state,
         sync_output_completions_fn=sync_output_completions,
-        runtime_deleted_fn=_runtime_deleted,
-        update_health_fn=_update_native_health,
+        runtime_deleted_fn=native_health.runtime_deleted,
+        update_health_fn=native_health.update_native_health,
         ensure_native_drained_fn=ensure_native_drained,
-        keepalive_lease_fn=keepalive_lease,
+        keepalive_lease_fn=native_keepalive.keepalive_lease,
         idle_minutes_fn=native_lease_rules.idle_minutes,
         sync_idle_deadline_fn=sync_idle_deadline,
         active_writes_fn=native_lease_rules.active_writes,
@@ -1519,9 +1494,6 @@ def ready_for(repo=None, owner="owner", client=None, lease=None):
     return ready(client=client, repo=repo, owner=owner)
 
 
-_read_runtime_state = native_health.read_runtime_state
-
-
 def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=None):
     """Pull committed metadata over the existing authenticated tunnel; no GPU token on VPS."""
     target = backend_target(repo, lease["owner_id"], lease)
@@ -1543,7 +1515,7 @@ def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=
     fetched_inventory_digest = None
     with target.client(timeout=15) if client is None else nullcontext(client) as c:
         if state_payload is None:
-            state_payload = _read_runtime_state(c, url, headers, lease)
+            state_payload = native_health.read_runtime_state(c, url, headers, lease)
         status = state_payload.get("plugins") or {}
         if not isinstance(status, dict):
             raise ValueError("Invalid runtime plugin status")

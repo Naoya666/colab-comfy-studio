@@ -205,15 +205,15 @@ def test_keepalive_lease_gates_retry_backoff_exception_and_identity_fence(tmp_pa
 
         now = [1000.0]
         # Rejected gates: non-colab, non-idle, current_job_id, native_draining, expired deadline
-        assert native.keepalive_lease(repo, {**lease, "provider": "mock"}, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
-        assert native.keepalive_lease(repo, {**lease, "state": "active"}, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
-        assert native.keepalive_lease(repo, {**lease, "current_job_id": "j-run"}, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
-        assert native.keepalive_lease(repo, {**lease, "native_draining": True}, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
-        assert native.keepalive_lease(repo, lease, clock=lambda: lease["deadline_epoch"], provider_factory=lambda _j: FakeProvider()) is None
+        assert native_keepalive.keepalive_lease(repo, {**lease, "provider": "mock"}, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
+        assert native_keepalive.keepalive_lease(repo, {**lease, "state": "active"}, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
+        assert native_keepalive.keepalive_lease(repo, {**lease, "current_job_id": "j-run"}, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
+        assert native_keepalive.keepalive_lease(repo, {**lease, "native_draining": True}, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
+        assert native_keepalive.keepalive_lease(repo, lease, clock=lambda: lease["deadline_epoch"], provider_factory=lambda _j: FakeProvider()) is None
         assert calls == []
 
         # Failure persists ok=False with err:RuntimeError and uses 30s retry interval (not 60s)
-        res_err = native.keepalive_lease(repo, lease, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider())
+        res_err = native_keepalive.keepalive_lease(repo, lease, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider())
         assert res_err is not None and res_err["ok"] is False and res_err["tfe"] == "err:RuntimeError"
         saved_err = repo.get("leases", lease["id"], "owner")
         assert saved_err["native_last_keepalive_at"] == 1000.0
@@ -222,13 +222,13 @@ def test_keepalive_lease_gates_retry_backoff_exception_and_identity_fence(tmp_pa
 
         # At t=1025 (<30s retry interval): throttled
         now[0] = 1025.0
-        assert native.keepalive_lease(repo, saved_err, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
+        assert native_keepalive.keepalive_lease(repo, saved_err, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider()) is None
         assert len(calls) == 1
 
         # At t=1031 (>=30s retry interval): succeeds and commits kernel_id + kernel_exec timestamp
         mode["behavior"] = "ok"
         now[0] = 1031.0
-        res_ok = native.keepalive_lease(repo, saved_err, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider())
+        res_ok = native_keepalive.keepalive_lease(repo, saved_err, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider())
         assert res_ok is not None and res_ok["ok"] is True
         saved_ok = repo.get("leases", lease["id"], "owner")
         assert saved_ok["kernel_id"] == "k-new"
@@ -238,7 +238,7 @@ def test_keepalive_lease_gates_retry_backoff_exception_and_identity_fence(tmp_pa
         # Concurrent identity mutation during provider call prevents stale commit
         mode["behavior"] = "mutate_identity"
         now[0] = 1200.0
-        res_stale = native.keepalive_lease(repo, saved_ok, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider())
+        res_stale = native_keepalive.keepalive_lease(repo, saved_ok, clock=lambda: now[0], provider_factory=lambda _j: FakeProvider())
         assert res_stale is None
         final_lease = repo.get("leases", lease["id"], "owner")
         assert final_lease["owner_job_id"] == "handoff-job"
@@ -263,7 +263,7 @@ def test_smart_keepalive_pool_policies_and_concurrent_stop_fence(tmp_path):
             extra_lease={"native_comfy": False, "native_ready": False},
             extra_instance={"instance_pool": POOL_REVERSE, "native_comfy": False, "native_ready": False, "retention_mode": "smart"},
         )
-        assert native._smart_keepalive_allowed(repo, rev_lease, now[0]) is True
+        assert native_keepalive.smart_keepalive_allowed(repo, rev_lease, now[0]) is True
 
         # 2. POOL_NATIVE only allowed when native_bootstrap_failed=True, not native_ready, retention_mode='retain'
         _, nat_inst, nat_lease = _seed_native(
@@ -275,10 +275,10 @@ def test_smart_keepalive_pool_policies_and_concurrent_stop_fence(tmp_path):
             extra_lease={"native_ready": False, "native_bootstrap_failed": True},
             extra_instance={"instance_pool": POOL_NATIVE, "native_ready": False, "native_bootstrap_failed": True, "retention_mode": "retain"},
         )
-        assert native._smart_keepalive_allowed(repo, nat_lease, now[0]) is True
+        assert native_keepalive.smart_keepalive_allowed(repo, nat_lease, now[0]) is True
         # Flipping retention_mode away from retain rejects smart keepalive
         repo.update("instances", nat_inst["id"], {"retention_mode": "smart"}, "owner")
-        assert native._smart_keepalive_allowed(repo, nat_lease, now[0]) is False
+        assert native_keepalive.smart_keepalive_allowed(repo, nat_lease, now[0]) is False
 
         # 3. POOL_TRAINING with retention_mode='smart' allowed until hard_deadline
         _, trn_inst, trn_lease = _seed_native(
@@ -290,8 +290,8 @@ def test_smart_keepalive_pool_policies_and_concurrent_stop_fence(tmp_path):
             extra_lease={"native_comfy": False, "native_ready": False},
             extra_instance={"instance_pool": POOL_TRAINING, "native_comfy": False, "native_ready": False, "retention_mode": "smart"},
         )
-        assert native._smart_keepalive_allowed(repo, trn_lease, now[0]) is True
-        assert native._smart_keepalive_allowed(repo, trn_lease, trn_inst["hard_deadline_at"]) is False
+        assert native_keepalive.smart_keepalive_allowed(repo, trn_lease, now[0]) is True
+        assert native_keepalive.smart_keepalive_allowed(repo, trn_lease, trn_inst["hard_deadline_at"]) is False
 
         # 4. Concurrent manual_stop_requested during smart keepalive aborts post-call commit
         class StoppingProvider:
@@ -300,7 +300,7 @@ def test_smart_keepalive_pool_policies_and_concurrent_stop_fence(tmp_path):
                 repo.update("instances", rev_inst["id"], {"manual_stop_requested": True}, "owner")
                 return {"ok": True, "tfe": "ok:200", "proxy": "ok", "kernel_exec": "skipped", "lease_patch": {}}
 
-        res = native.keepalive_lease(
+        res = native_keepalive.keepalive_lease(
             repo,
             rev_lease,
             clock=lambda: now[0],
@@ -333,15 +333,15 @@ def test_keepalive_active_lease_tfe_only_legacy_fallback_flag_and_identity_fence
 
         # Feature flag off skips completely
         monkeypatch.setenv("GPU_ACTIVE_KEEPALIVE", "0")
-        assert native.keepalive_active_lease(repo, lease, clock=lambda: now[0], provider_factory=lambda _j: ModernProvider()) is None
+        assert native_keepalive.keepalive_active_lease(repo, lease, clock=lambda: now[0], provider_factory=lambda _j: ModernProvider()) is None
         assert calls == []
 
         # Feature flag on: modern provider gets tfe_only=True, run_kernel_exec=False
         monkeypatch.setenv("GPU_ACTIVE_KEEPALIVE", "1")
-        assert native.keepalive_active_lease(repo, {**lease, "force_stop": True}, clock=lambda: now[0], provider_factory=lambda _j: ModernProvider()) is None
-        assert native.keepalive_active_lease(repo, {**lease, "cleanup_claim_token": "tok"}, clock=lambda: now[0], provider_factory=lambda _j: ModernProvider()) is None
+        assert native_keepalive.keepalive_active_lease(repo, {**lease, "force_stop": True}, clock=lambda: now[0], provider_factory=lambda _j: ModernProvider()) is None
+        assert native_keepalive.keepalive_active_lease(repo, {**lease, "cleanup_claim_token": "tok"}, clock=lambda: now[0], provider_factory=lambda _j: ModernProvider()) is None
 
-        res1 = native.keepalive_active_lease(repo, lease, clock=lambda: now[0], provider_factory=lambda _j: ModernProvider())
+        res1 = native_keepalive.keepalive_active_lease(repo, lease, clock=lambda: now[0], provider_factory=lambda _j: ModernProvider())
         assert res1 and res1["ok"] is True
         assert calls == [{"mode": "modern", "run_kernel_exec": False, "tfe_only": True}]
         saved1 = repo.get("leases", lease["id"], "owner")
@@ -350,12 +350,12 @@ def test_keepalive_active_lease_tfe_only_legacy_fallback_flag_and_identity_fence
 
         # Throttled within 60s
         now[0] = 3059.0
-        assert native.keepalive_active_lease(repo, saved1, clock=lambda: now[0], provider_factory=lambda _j: LegacyProvider()) is None
+        assert native_keepalive.keepalive_active_lease(repo, saved1, clock=lambda: now[0], provider_factory=lambda _j: LegacyProvider()) is None
         assert len(calls) == 1
 
         # Legacy provider signature without tfe_only still works and records failure -> 30s retry interval
         now[0] = 3061.0
-        res2 = native.keepalive_active_lease(repo, saved1, clock=lambda: now[0], provider_factory=lambda _j: LegacyProvider())
+        res2 = native_keepalive.keepalive_active_lease(repo, saved1, clock=lambda: now[0], provider_factory=lambda _j: LegacyProvider())
         assert res2 and res2["ok"] is False
         assert calls[-1] == {"mode": "legacy", "run_kernel_exec": False}
         saved2 = repo.get("leases", lease["id"], "owner")
@@ -368,7 +368,7 @@ def test_keepalive_active_lease_tfe_only_legacy_fallback_flag_and_identity_fence
                 return {"ok": True, "tfe": "ok:200"}
 
         now[0] = 3095.0
-        assert native.keepalive_active_lease(repo, saved2, clock=lambda: now[0], provider_factory=lambda _j: MutatingProvider()) is None
+        assert native_keepalive.keepalive_active_lease(repo, saved2, clock=lambda: now[0], provider_factory=lambda _j: MutatingProvider()) is None
         assert repo.get("leases", lease["id"], "owner")["active_last_keepalive_at"] == 3061.0
     finally:
         store.engine.dispose()
@@ -378,16 +378,16 @@ def test_record_runtime_check_hint_throttles_and_isolates_owner(tmp_path):
     store, repo = _make_repo(tmp_path, "ka-hint.db")
     try:
         _, _, lease = _seed_native(repo, owner="owner-a", now=5000.0)
-        assert native.record_runtime_check_hint(repo, lease["id"], "owner-b", now=5000.0) is False
-        assert native.record_runtime_check_hint(repo, lease["id"], "owner-a", now=5000.0) is True
+        assert native_keepalive.record_runtime_check_hint(repo, lease["id"], "owner-b", now=5000.0) is False
+        assert native_keepalive.record_runtime_check_hint(repo, lease["id"], "owner-a", now=5000.0) is True
         assert repo.get("leases", lease["id"], "owner-a")["provider_runtime_check_hint_at"] == 5000.0
         # Throttled within 10s
-        assert native.record_runtime_check_hint(repo, lease["id"], "owner-a", now=5009.9) is False
-        assert native.record_runtime_check_hint(repo, lease["id"], "owner-a", now=5010.0) is True
+        assert native_keepalive.record_runtime_check_hint(repo, lease["id"], "owner-a", now=5009.9) is False
+        assert native_keepalive.record_runtime_check_hint(repo, lease["id"], "owner-a", now=5010.0) is True
         assert repo.get("leases", lease["id"], "owner-a")["provider_runtime_check_hint_at"] == 5010.0
         # Deleted lease ignored
         repo.update("leases", lease["id"], {"state": "deleted"}, "owner-a")
-        assert native.record_runtime_check_hint(repo, lease["id"], "owner-a", now=5050.0) is False
+        assert native_keepalive.record_runtime_check_hint(repo, lease["id"], "owner-a", now=5050.0) is False
     finally:
         store.engine.dispose()
 
@@ -495,29 +495,29 @@ def test_health_thresholds_alerts_proxy_probe_and_state_identity(tmp_path, monke
         )
 
         # Tunnel unknown timer starts at 1000, no alert at 1599, alert at 1600, cleared on recovery
-        native._update_native_health(repo, lease, 1000.0, True, {"durable": True}, None)
+        native_health.update_native_health(repo, lease, 1000.0, True, {"durable": True}, None)
         l1 = repo.get("leases", lease["id"], "owner")
         assert l1["native_unknown_since"] == 1000.0
         assert alerts == []
 
-        native._update_native_health(repo, l1, 1599.0, True, {"durable": True}, None)
+        native_health.update_native_health(repo, l1, 1599.0, True, {"durable": True}, None)
         assert alerts == []
 
-        native._update_native_health(repo, l1, 1600.0, True, {"durable": True}, None)
+        native_health.update_native_health(repo, l1, 1600.0, True, {"durable": True}, None)
         assert [a["kind"] for a in alerts] == ["tunnel_unknown"]
 
-        native._update_native_health(repo, l1, 1605.0, False, {"durable": True}, None)
+        native_health.update_native_health(repo, l1, 1605.0, False, {"durable": True}, None)
         l2 = repo.get("leases", lease["id"], "owner")
         assert l2["native_unknown_since"] is None
 
         # Plugin unsaved timer: no alert at +299s, alert at +300s, backup_failed alerts immediately
         alerts.clear()
-        native._update_native_health(repo, l2, 2000.0, False, {"durable": False}, None)
+        native_health.update_native_health(repo, l2, 2000.0, False, {"durable": False}, None)
         l3 = repo.get("leases", lease["id"], "owner")
         assert l3["native_plugin_unsaved_since"] == 2000.0
         assert alerts == []
 
-        native._update_native_health(repo, l3, 2300.0, False, {"durable": False}, None)
+        native_health.update_native_health(repo, l3, 2300.0, False, {"durable": False}, None)
         l4 = repo.get("leases", lease["id"], "owner")
         assert [a["kind"] for a in alerts] == ["plugin_sync"]
         assert "5 分钟" in (l4.get("native_plugin_sync_error") or "")
@@ -546,21 +546,21 @@ def test_health_thresholds_alerts_proxy_probe_and_state_identity(tmp_path, monke
         finally:
             mock_client.close()
 
-        # _read_runtime_state verifies lease_id (and SSH requires lease_id)
+        # read_runtime_state verifies lease_id (and SSH requires lease_id)
         def _state_client(payload: dict) -> httpx.Client:
             return httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=payload)))
 
         with _state_client({"busy": False, "lease_id": lease["id"]}) as c:
-            assert native._read_runtime_state(c, "https://native.example", {}, lease)["busy"] is False
+            assert native_health.read_runtime_state(c, "https://native.example", {}, lease)["busy"] is False
         with _state_client({"busy": False, "lease_id": "other-lease"}) as c:
             with pytest.raises(ValueError, match="lease_id mismatch"):
-                native._read_runtime_state(c, "https://native.example", {}, lease)
+                native_health.read_runtime_state(c, "https://native.example", {}, lease)
         with _state_client({"busy": False}) as c:
             with pytest.raises(ValueError, match="lease_id mismatch"):
-                native._read_runtime_state(c, "https://native.example", {}, lease)
+                native_health.read_runtime_state(c, "https://native.example", {}, lease)
         with _state_client({"busy": False}) as c:
             cf_lease = {**lease, "native_connection_mode": CLOUDFLARE}
-            assert native._read_runtime_state(c, "https://native.example", {}, cf_lease)["busy"] is False
+            assert native_health.read_runtime_state(c, "https://native.example", {}, cf_lease)["busy"] is False
     finally:
         store.engine.dispose()
 
@@ -616,10 +616,12 @@ def test_protect_lease_admission_renewal_soft_fuse_and_reverse_borrow(tmp_path, 
             now=1000.0,
             extra_lease={"cu_fuse": "soft_daily_limit", "native_http_heartbeat": 1000.0},
         )
-        monkeypatch.setattr(native, "keepalive_lease", lambda *a, **kw: None)
+        keepalive = Mock()
+        monkeypatch.setattr(native_keepalive, "keepalive_lease", keepalive)
         monkeypatch.setattr(native, "busy", lambda: False)
         # Recent HTTP heartbeat (<30s) still retains under soft_daily_limit
         assert native.protect_lease(repo, lease_soft, clock=lambda: 1020.0, check_remote=False) is True
+        keepalive.assert_called_once()
         # After heartbeat expires (>30s) and idle -> drains and allows release
         monkeypatch.setattr(native, "_drain_remote", lambda *a, **kw: ("drained", None, {"ok": True}, []))
         assert native.protect_lease(repo, repo.get("leases", "lease-soft", "owner"), clock=lambda: 1040.0, check_remote=False) is False
@@ -857,28 +859,7 @@ def test_r3c_standalone_evaluate_native_health_pure_decisions():
 
 
 def test_r3c_standalone_module_parity_and_direct_calls(tmp_path):
-    # Single-source-of-truth symbol identity
-    assert native._lease_identity is native_lease_rules.lease_identity
-    assert native._smart_keepalive_allowed is native_keepalive.smart_keepalive_allowed
-    assert native.keepalive_lease is native_keepalive.keepalive_lease
-    assert native.keepalive_active_lease is native_keepalive.keepalive_active_lease
-    assert native.record_runtime_check_hint is native_keepalive.record_runtime_check_hint
-
-    assert native.NATIVE_TUNNEL_ALERT_SECONDS == native_health.NATIVE_TUNNEL_ALERT_SECONDS
-    assert native.NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS == native_health.NATIVE_PLUGIN_UNSAVED_ALERT_SECONDS
     assert native.PluginSyncError is native_health.PluginSyncError
-    assert native._log_native_health_failure is native_health.log_native_health_failure
-    assert native._update_native_health is native_health.update_native_health
-    assert native._runtime_deleted is native_health.runtime_deleted
-    assert native._read_runtime_state is native_health.read_runtime_state
-
-    assert native.NATIVE_DRAIN_TIMEOUT_SECONDS == native_drain.NATIVE_DRAIN_TIMEOUT_SECONDS
-    assert native.NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS == native_drain.NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS
-    assert native.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS == native_drain.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS
-    assert native.NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS == native_drain.NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS
-    assert native._quarantine_native_lease is native_drain.quarantine_native_lease
-    assert native.recover_or_quarantine_lost_keys is native_drain.recover_or_quarantine_lost_keys
-    assert native.native_sync_potentially_dirty is native_drain.native_sync_potentially_dirty
 
     # Pure dirty-state classifier
     assert native_drain.native_sync_potentially_dirty(None) is False

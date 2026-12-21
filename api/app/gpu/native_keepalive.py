@@ -14,8 +14,6 @@ from .compute import GpuConfig
 from .native_lease_rules import lease_identity
 from .node_persistence import env_flag
 
-_lease_identity = lease_identity
-
 
 def smart_keepalive_allowed(repo, lease: dict, now: float) -> bool:
     """Return True only when a retained standby Colab lease is eligible for smart keep-alive."""
@@ -65,9 +63,6 @@ def smart_keepalive_allowed(repo, lease: dict, now: float) -> bool:
     if hard_deadline is not None:
         deadlines.append(float(hard_deadline))
     return now < min(deadlines)
-
-
-_smart_keepalive_allowed = smart_keepalive_allowed
 
 
 def keepalive_lease(repo, lease, clock=time.time, *, provider_factory=None, smart: bool = False):

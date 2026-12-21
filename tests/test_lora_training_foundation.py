@@ -31,8 +31,8 @@ from app.gpu import (
     allocation_retry,
     ccu,
     drive_storage_governance,
-    native,
     native_connection,
+    native_keepalive,
     specs,
 )
 from app.gpu.accounts import AccountService
@@ -1167,7 +1167,7 @@ def test_l0_tfe_keepalive_for_active_and_retained_idle_training_leases(tmp_path:
         },
         record_id="lease-trn-active",
     )
-    res_active = native.keepalive_active_lease(
+    res_active = native_keepalive.keepalive_active_lease(
         repo, active_lease, clock=lambda: now[0], provider_factory=lambda _job: _FakeProvider()
     )
     assert res_active and res_active["ok"] is True
@@ -1207,7 +1207,7 @@ def test_l0_tfe_keepalive_for_active_and_retained_idle_training_leases(tmp_path:
     repo.update("leases", idle_lease["id"], {"instance_id": idle_inst["id"]}, "owner")
     repo.create("jobs", "owner", {"state": "completed", "job_kind": "lora_train"}, record_id="job-done-trn")
 
-    assert native._smart_keepalive_allowed(repo, repo.get("leases", idle_lease["id"], "owner"), now[0]) is True
+    assert native_keepalive.smart_keepalive_allowed(repo, repo.get("leases", idle_lease["id"], "owner"), now[0]) is True
 
     scheduler = Scheduler(
         store,

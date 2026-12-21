@@ -34,7 +34,7 @@ from .api_access import (
 )
 from .common import APIError
 from .config import settings
-from .gpu import native, native_config, native_lease_rules
+from .gpu import native, native_config, native_keepalive, native_lease_rules
 from .security import read_session, sign_session
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
@@ -283,7 +283,7 @@ class NativeGateway:
         if len(recent) >= 3:
             self._upstream_failures[lid] = []
             try:
-                native.record_runtime_check_hint(repo, lid, lease["owner_id"], now=now)
+                native_keepalive.record_runtime_check_hint(repo, lid, lease["owner_id"], now=now)
             except Exception:
                 pass
 

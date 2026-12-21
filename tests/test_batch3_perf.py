@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import httpx
 from app.db import Store
 from app.gpu import drive as drive_mod
-from app.gpu import model_library, native, native_models, native_runtime, node_persistence
+from app.gpu import model_library, native, native_keepalive, native_models, native_runtime, node_persistence
 from app.gpu.repository import Repository
 
 
@@ -120,7 +120,7 @@ def test_protect_lease_fetches_studio_native_state_only_once(monkeypatch):
 
     monkeypatch.setenv("GPU_REAL_ENABLED", "1")
     monkeypatch.setattr(native, "backend_for", lambda *a, **kw: ("https://native.example", {"CF-Test": "1"}))
-    monkeypatch.setattr(native, "keepalive_lease", lambda *a, **kw: None)
+    monkeypatch.setattr(native_keepalive, "keepalive_lease", lambda *a, **kw: None)
     orig_client = httpx.Client
     monkeypatch.setattr(native.httpx, "Client", lambda **kw: orig_client(transport=httpx.MockTransport(handler), **kw))
 

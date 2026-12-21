@@ -7,7 +7,7 @@ import pytest
 from app.common import APIError
 from app.config import settings
 from app.db import Store
-from app.gpu import native_admission, native_config
+from app.gpu import native_admission, native_config, native_drain
 from app.gpu.native_connection import CLOUDFLARE, SSH, NativeSshSessionRef, resolve_lease_connection_mode
 from app.gpu.native_relay import InternalRelayAuth, create_relay
 from app.gpu.native_ssh import ColabSshTunnelManager, asyncssh, proxy_host
@@ -412,7 +412,7 @@ def test_protect_lease_drains_and_fails_closed_when_instance_already_releasing(r
     assert native.protect_lease(repo, lease, clock=lambda: now[0], check_remote=False) is True
     assert repo.get("leases", lease["id"], "owner")["native_draining"] is True
     # After unreachable grace window expires, Fail-Closed quarantine (still never blindly release).
-    now[0] += native.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS + 1.0
+    now[0] += native_drain.NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS + 1.0
     assert native.protect_lease(repo, repo.get("leases", lease["id"], "owner"), clock=lambda: now[0], check_remote=False) is True
     assert repo.get("leases", lease["id"], "owner")["state"] == "quarantined"
     assert repo.get("instances", instance["id"], "owner")["state"] == "quarantined"

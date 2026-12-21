@@ -7,7 +7,7 @@ import httpx
 import pytest
 from app import native_proxy
 from app.config import settings
-from app.gpu import native
+from app.gpu import native, native_health, native_keepalive
 from app.gpu.native_runtime import EXTENSION, model_paths, prepare_paths
 from app.native_proxy import NativeHostMiddleware
 from app.security import sign_session
@@ -849,7 +849,7 @@ def test_handoff_still_rejects_missing_opaque_and_foreign_origins(proxy, origin)
 def test_offline_native_tunnel_only_yields_to_confirmed_remote_deletion(proxy, monkeypatch, deleted):
     repo = proxy.state.repo
     monkeypatch.setattr(native, 'busy', lambda: True)
-    monkeypatch.setattr(native, '_runtime_deleted', lambda repo, lease: deleted)
+    monkeypatch.setattr(native_health, 'runtime_deleted', lambda repo, lease: deleted)
     assert native.protect_lease(repo, repo.lease, clock=lambda: 20000) is not deleted
     if deleted:
         assert repo.lease['native_ready'] is False
@@ -869,7 +869,7 @@ def test_remote_deletion_evidence_does_not_apply_after_lease_handoff(proxy, monk
         repo.lease = {**original, 'owner_job_id': 'new-job'}
         return True
 
-    monkeypatch.setattr(native, '_runtime_deleted', inspect)
+    monkeypatch.setattr(native_health, 'runtime_deleted', inspect)
     assert native.protect_lease(repo, lease, clock=lambda: 20000) is True
     assert repo.lease['native_ready'] is True
 
@@ -891,9 +891,9 @@ def test_remote_deletion_probe_uses_exact_account_and_requires_boolean_confirmat
     monkeypatch.setattr(colab, 'GoogleColabProvider', Provider)
     lease = {'provider': 'colab', 'account_id': 'colab-account', 'owner_id': 'owner',
              'owner_job_id': 'current-job', 'handle': {'owner_job_id': 'old-job'}}
-    assert native._runtime_deleted(object(), lease) is bool(status and status.get('deleted') is True)
+    assert native_health.runtime_deleted(object(), lease) is bool(status and status.get('deleted') is True)
     lease['account_id'] = None
-    assert native._runtime_deleted(object(), lease) is False
+    assert native_health.runtime_deleted(object(), lease) is False
 
 
 def test_http_pool_reuses_connections_closes_and_never_replays_cookies(proxy, monkeypatch):
@@ -1305,7 +1305,7 @@ def test_manual_stop_drains_before_releasing(proxy, monkeypatch):
     repo.instance['manual_stop_requested'] = True
     repo.lease['native_http_heartbeat'] = 10000
     monkeypatch.setattr(native, 'busy', lambda: True)
-    monkeypatch.setattr(native, '_runtime_deleted', lambda repo, lease: False)
+    monkeypatch.setattr(native_health, 'runtime_deleted', lambda repo, lease: False)
     assert native.protect_lease(repo, repo.lease, clock=lambda: 10005) is True
     assert repo.lease['native_draining'] is True
     assert repo.lease.get('native_sync_drained_at') is None
@@ -1552,7 +1552,7 @@ def test_protect_lease_gates_and_throttles_keepalive(monkeypatch):
 
     # Deadline reached even if upstream_busy=True: keep-alive stops immediately (no infinite CU burn)
     monkeypatch.setattr(native, "busy", lambda: True)
-    monkeypatch.setattr(native, "_runtime_deleted", lambda r, lease: False)
+    monkeypatch.setattr(native_health, "runtime_deleted", lambda r, lease: False)
     now[0] = 1000.0 + 720 * 60
     count_before = len(calls)
     assert native.protect_lease(repo, repo.get("leases", "lease-ka", "owner"), clock=lambda: now[0], provider_factory=lambda job: FakeProvider())
@@ -2783,7 +2783,7 @@ def test_native_idle_deadline_syncs_on_writes_busy_and_restart(tmp_path, monkeyp
     monkeypatch.setattr(native.time, "time", lambda: now_val[0])
     monkeypatch.setattr(native_restart.time, "time", lambda: now_val[0])
     monkeypatch.setattr(native.GpuConfig, "from_env", lambda: GpuConfig(real_enabled=False))
-    monkeypatch.setattr(native, "keepalive_lease", lambda *a, **kw: None)
+    monkeypatch.setattr(native_keepalive, "keepalive_lease", lambda *a, **kw: None)
 
     # 1. begin_write (e.g. POST /prompt) advances both lease and instance idle_deadline_at
     native.begin_write(repo, lease, write_id="w-1")
@@ -2921,7 +2921,7 @@ def test_native_idle_deadline_read_fallback_and_skip_clock_bump(tmp_path, monkey
         record_id="lease-rec",
     )
     monkeypatch.setattr(native.GpuConfig, "from_env", lambda: GpuConfig(real_enabled=False))
-    monkeypatch.setattr(native, "keepalive_lease", lambda *a, **kw: None)
+    monkeypatch.setattr(native_keepalive, "keepalive_lease", lambda *a, **kw: None)
     monkeypatch.setattr(native, "busy_state_for", lambda *a, **kw: ("busy", "model_preparation"))
     assert native.protect_lease(repo, lease_rec, clock=lambda: t0 + 600.0, check_remote=False)
     assert repo.get("leases", lease_rec["id"], "owner")["idle_deadline_at"] == pytest.approx(inherited_idle)
@@ -3086,7 +3086,7 @@ def test_sticky_plugin_error_does_not_refresh_idle_or_block_reclaim(tmp_path, mo
     real_client = httpx.Client
     monkeypatch.setenv("GPU_REAL_ENABLED", "1")
     monkeypatch.setattr(native, "backend_for", lambda *_: ("https://native.example", {}))
-    monkeypatch.setattr(native, "keepalive_lease", lambda *a, **kw: None)
+    monkeypatch.setattr(native_keepalive, "keepalive_lease", lambda *a, **kw: None)
     monkeypatch.setattr(
         native.httpx,
         "Client",
