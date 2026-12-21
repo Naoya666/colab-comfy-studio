@@ -499,6 +499,27 @@ test('reverse pure helpers format thumbnails, model labels, and style labels con
   assert.equal(api.formatReverseStyleLabel({ output_style: 'workflow_json' }), '工作流 JSON');
 });
 
+test('a reverse-api 401 uses the same ApiError and clears the gpu-api overview fallback', async () => {
+  const { gpu, client, reverse } = await loadBundledModule(join(process.cwd(), 'tests/gpu-api-compat.ts'));
+  assert.equal(gpu.ApiError, client.ApiError);
+  assert.equal(gpu.createReverseJob, reverse.createReverseJob);
+  globalThis.fetch = async (url) => {
+    if (url === '/api/gpu/overview') return Response.json({}, { status: 404 });
+    if (url === '/api/gpu/reverse/jobs/job-1/native-session') return Response.json({}, { status: 401 });
+    return Response.json({ data: [] });
+  };
+
+  await gpu.getGpuOverview();
+  assert.equal(gpu.getLegacyOverviewFallbackState().overview, true);
+  await assert.rejects(
+    reverse.getReverseNativeSession('job-1'),
+    (err) => err instanceof gpu.ApiError && err.status === 401,
+  );
+  assert.equal(gpu.getLegacyOverviewFallbackState().overview, false);
+  assert.equal(gpu.sessionToken(), '');
+  assert.equal(expiredEvents, 1);
+});
+
 test('api-client standalone logout cleanup hooks run safely on logout/401/confirmed logoutSession and can be unregistered', async () => {
   const client = await loadBundledModule(apiClientPath);
   const events = [];
