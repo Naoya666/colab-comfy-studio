@@ -58,7 +58,11 @@ from app.errors import APIError
 
 from . import drive_encryption_config, drive_usage, native
 from .drive import FOLDER_MIME, DriveError, DriveStorage
-from .drive_account_migration_rules import parse_nonnegative_int
+from .drive_account_migration_rules import (
+    DEFAULT_LEASE_TTL_SECONDS,
+    DEFAULT_PREVIEW_TTL_SECONDS,
+    parse_nonnegative_int,
+)
 from .drive_vault import (
     KEY_STATE_ACTIVE,
     KEY_STATE_DECRYPT_ONLY,
@@ -676,7 +680,6 @@ def preview_source_trash_cleanup(
 ) -> dict[str, Any]:
     """Generate a strictly-bound ``source_trash_cleanup`` preview after verified acceptance (§6.4, §7.2)."""
     from .drive_account_migration import (
-        DEFAULT_PREVIEW_TTL_SECONDS,
         _sha256_json,
         require_migration_capability,
         sweep_expired_migration_previews,
@@ -1116,7 +1119,6 @@ def execute_source_trash_cleanup(
 ) -> dict[str, Any]:
     """Consume a ``source_trash_cleanup`` preview and move confirmed Source A items to A's Trash (§6.4, §7.2, T12)."""
     from .drive_account_migration import (
-        DEFAULT_LEASE_TTL_SECONDS,
         _as_utc,
         _sha256_json,
         acquire_migration_guard_in_tx,

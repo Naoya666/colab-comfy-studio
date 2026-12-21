@@ -44,8 +44,6 @@ from . import (
 from .accounts import AccountService
 from .drive import FOLDER_MIME, DriveStorage
 from .drive_account_migration import (
-    DEFAULT_LEASE_TTL_SECONDS,
-    DEFAULT_PREVIEW_TTL_SECONDS,
     ENCRYPTABLE_CATEGORIES,
     STAGING_RESERVED_DIR,
     _as_utc,
@@ -72,7 +70,11 @@ from .drive_account_migration_controls import (
     _require_idempotency_key,
 )
 from .drive_account_migration_jobs_db import compute_account_migration_item_counts
-from .drive_account_migration_rules import parse_nonnegative_int
+from .drive_account_migration_rules import (
+    DEFAULT_LEASE_TTL_SECONDS,
+    DEFAULT_PREVIEW_TTL_SECONDS,
+    parse_nonnegative_int,
+)
 from .drive_account_migration_staging import (
     _PauseAccountJobSignal,
     _RuntimeMetrics,

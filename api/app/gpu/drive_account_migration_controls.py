@@ -34,6 +34,7 @@ from app.errors import APIError
 from . import drive_crypto
 from .drive import DriveStorage
 from .drive_account_migration_jobs_db import compute_account_migration_item_counts
+from .drive_account_migration_rules import DEFAULT_PREVIEW_TTL_SECONDS
 from .drive_account_migration_staging import (
     DEFAULT_VPS_STAGING_SAFETY_MARGIN_BYTES,
     _check_local_disk_budget,
@@ -50,8 +51,6 @@ from .drive_account_migration_upload import (
 )
 from .drive_vault import DriveVaultError, DriveVaultStore, VaultScope
 from .repository import Repository
-
-_DEFAULT_PREVIEW_TTL_SECONDS = 900
 
 # ---------------------------------------------------------------------------
 # Command Idempotency & Optimistic Concurrency Helpers (§7.2)
@@ -221,7 +220,7 @@ def preview_migration_transport(
     colab_account_id: str | None = None,
     small_file_local_threshold_mb: int | None = None,
     raw_payload: Mapping[str, Any] | None = None,
-    ttl_seconds: int = _DEFAULT_PREVIEW_TTL_SECONDS,
+    ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
     stage: str | None = None,
     disk_usage_fn: Callable[[Path], Any] | None = None,
     disk_safety_margin_bytes: int = DEFAULT_VPS_STAGING_SAFETY_MARGIN_BYTES,

@@ -46,7 +46,11 @@ from . import (
 from .accounts import AccountService
 from .credential_lifecycle import invalidate_drive_caches, patch_row
 from .drive import FOLDER_MIME, DriveError, DriveStorage
-from .drive_account_migration_rules import parse_nonnegative_int
+from .drive_account_migration_rules import (
+    DEFAULT_LEASE_TTL_SECONDS,
+    DEFAULT_PREVIEW_TTL_SECONDS,
+    parse_nonnegative_int,
+)
 from .drive_encrypted_reader import DriveEncryptedReader, RemoteObjectMeta
 from .drive_encryption_migration import (
     _is_excluded_plaintext_name,
@@ -80,10 +84,8 @@ STAGING_RESERVED_DIR = "_migration_staging"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
 
-DEFAULT_PREVIEW_TTL_SECONDS = 900  # 15 minutes (§6.1)
 MIN_QUOTA_HEADROOM_BYTES = 256 * 1024 * 1024  # 256 MiB (§6.1)
 DEFAULT_MAX_ENUM_PAGES = 500
-DEFAULT_LEASE_TTL_SECONDS = 120
 
 VALID_ENCRYPTION_MODES = frozenset({"preserve", "encrypt_plaintext_only", "reencrypt_all"})
 VALID_TRANSPORTS = frozenset({"local", "colab_cpu"})

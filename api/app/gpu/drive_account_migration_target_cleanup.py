@@ -45,13 +45,11 @@ from .drive_account_migration_controls import (
     _check_existing_command_in_tx,
     _require_idempotency_key,
 )
-from .drive_account_migration_rules import parse_nonnegative_int
+from .drive_account_migration_rules import DEFAULT_PREVIEW_TTL_SECONDS, parse_nonnegative_int
 from .drive_account_migration_upload import _fetch_file_meta
 from .drive_vault import DriveVaultStore
 from .repository import ModelLibraryRow, Repository
 from .train_repository import TrainDatasetItemRow
-
-_DEFAULT_PREVIEW_TTL_SECONDS = 900
 
 # ---------------------------------------------------------------------------
 # Target Staged Cleanup Preview & Confirmed Execution (§6.3, §7.2, §8, T07)
@@ -88,7 +86,7 @@ def preview_target_staged_cleanup(
     job_id: str,
     *,
     target_storage: DriveStorage | None = None,
-    ttl_seconds: int = _DEFAULT_PREVIEW_TTL_SECONDS,
+    ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Build an immutable pre-cutover ``target_staged_cleanup`` preview (§6.3, §7.2, T07).
@@ -731,7 +729,7 @@ def preview_migration_cleanup(
     source_storage: DriveStorage | None = None,
     target_storage: DriveStorage | None = None,
     vault: DriveVaultStore | None = None,
-    ttl_seconds: int = _DEFAULT_PREVIEW_TTL_SECONDS,
+    ttl_seconds: int = DEFAULT_PREVIEW_TTL_SECONDS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Dispatch cleanup preview without merging pre-cutover target cleanup and post-cutover source trash gates."""

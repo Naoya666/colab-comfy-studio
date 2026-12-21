@@ -42,7 +42,6 @@ from . import (
 )
 from .drive import FOLDER_MIME, DriveStorage, _DriveTransportError
 from .drive_account_migration import (
-    DEFAULT_LEASE_TTL_SECONDS,
     STAGING_RESERVED_DIR,
     _fetch_drive_about,
     _has_external_sharing,
@@ -59,7 +58,7 @@ from .drive_account_migration import (
 from .drive_account_migration_jobs_db import (
     compute_account_migration_item_counts,
 )
-from .drive_account_migration_rules import parse_nonnegative_int
+from .drive_account_migration_rules import DEFAULT_LEASE_TTL_SECONDS, parse_nonnegative_int
 from .drive_account_migration_staging import (
     DEFAULT_VPS_STAGING_SAFETY_MARGIN_BYTES,
     _check_local_disk_budget,

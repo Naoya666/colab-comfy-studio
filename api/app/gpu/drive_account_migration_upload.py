@@ -33,7 +33,7 @@ from app.errors import APIError
 from app.security import decrypt_secret, encrypt_secret
 
 from .drive import FOLDER_MIME, DriveStorage, _DriveTransportError
-from .drive_account_migration_rules import parse_nonnegative_int
+from .drive_account_migration_rules import DEFAULT_LEASE_TTL_SECONDS, parse_nonnegative_int
 from .drive_account_migration_staging import (
     STREAM_READ_BYTES,
     _ItemDriftConflict,
@@ -47,7 +47,6 @@ from .repository import Repository
 RESUMABLE_CHUNK_GRANULARITY = 256 * 1024
 DEFAULT_UPLOAD_CHUNK_BYTES = 4 * RESUMABLE_CHUNK_GRANULARITY  # 1 MiB (multiple of 256 KiB)
 DEFAULT_WORKSPACE_LOCK_TTL_SECONDS = 120.0
-_DEFAULT_LEASE_TTL_SECONDS = 120
 
 _DRIVE_ITEM_FIELDS = (
     "id,name,mimeType,size,quotaBytesUsed,md5Checksum,sha256Checksum,version,headRevisionId,"
@@ -74,7 +73,7 @@ class _AccountMigrationLeaseContext:
         lease_epoch: int,
         lease_token: str,
         workspace_lock_id: str,
-        lease_ttl_seconds: int = _DEFAULT_LEASE_TTL_SECONDS,
+        lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
         workspace_lock_ttl_seconds: float = DEFAULT_WORKSPACE_LOCK_TTL_SECONDS,
         allowed_states: tuple[str, ...] = ("preparing", "running"),
         clock: Callable[[], float] | None = None,
