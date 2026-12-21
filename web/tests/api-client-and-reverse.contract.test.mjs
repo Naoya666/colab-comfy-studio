@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import ts from 'typescript';
 
 const gpuApiPath = join(process.cwd(), 'src/lib/gpu-api.ts');
 const apiClientPath = join(process.cwd(), 'src/lib/api-client.ts');
 const reverseApiPath = join(process.cwd(), 'src/lib/reverse-api.ts');
+const compatPath = join(process.cwd(), 'tests/gpu-api-compat.ts');
 const bundleCache = new Map();
 
 async function loadBundledModule(entryPath, apiBase = '""') {
@@ -499,8 +501,16 @@ test('reverse pure helpers format thumbnails, model labels, and style labels con
   assert.equal(api.formatReverseStyleLabel({ output_style: 'workflow_json' }), '工作流 JSON');
 });
 
+test('gpu-api callers can read GpuJob fields from an inferred createReverseJob result', () => {
+  const config = ts.readConfigFile('tsconfig.json', ts.sys.readFile);
+  const { options } = ts.parseJsonConfigFileContent(config.config, ts.sys, process.cwd());
+  const program = ts.createProgram([compatPath], options);
+  const diagnostics = ts.getPreEmitDiagnostics(program);
+  assert.equal(diagnostics.length, 0, ts.formatDiagnostics(diagnostics, ts.createCompilerHost(options)));
+});
+
 test('a reverse-api 401 uses the same ApiError and clears the gpu-api overview fallback', async () => {
-  const { gpu, client, reverse } = await loadBundledModule(join(process.cwd(), 'tests/gpu-api-compat.ts'));
+  const { gpu, client, reverse } = await loadBundledModule(compatPath);
   assert.equal(gpu.ApiError, client.ApiError);
   assert.equal(gpu.createReverseJob, reverse.createReverseJob);
   globalThis.fetch = async (url) => {
