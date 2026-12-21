@@ -112,6 +112,75 @@ def _seed_native(
 # ---------------------------------------------------------------------------
 
 
+def test_lease_identity_digest_and_stale_inspection_after_handoff(tmp_path):
+    from app.gpu.hashing import digest
+    from app.gpu.instances import InstanceService
+
+    store, repo = _make_repo(tmp_path, "handoff.db")
+    try:
+        job, inst, lease = _seed_native(
+            repo,
+            extra_lease={
+                "tunnel_nbh": "nbh", "domain_generation": 2,
+                "current_job_id": "running", "native_bootstrap_job_id": "bootstrap",
+            },
+        )
+        expected = (
+            lease["id"], "colab", "owner", job["id"], "running", inst["id"], "acc-1",
+            "rt-r3c", "req-r3c", lease["handle"], "m-s-r3c", "nbh", SSH, 2, "bootstrap",
+        )
+        assert native_keepalive.lease_identity(lease) == expected
+        assert native_keepalive.lease_identity({}) == (None,) * 15
+        old_digest = digest(expected)
+        version = inst.get("version", 0)
+        cached = {"identity": old_digest, "instance_version": version, "status": "alive", "next_check_at": 1200}
+        scheduler = Scheduler(repo, clock=lambda: 1100.0, config=GpuConfig())
+        assert scheduler._inspect_runtime({**lease, "provider_runtime_check": cached}) == "alive"
+        repo.update("leases", lease["id"], {"instance_id": "replacement"}, "owner")
+        assert not InstanceService(repo).apply_runtime_inspection(
+            lease, version, job, old_digest, "missing", 1100.0, None,
+        )
+        assert repo.get("leases", lease["id"], "owner")["instance_id"] == "replacement"
+        assert repo.get("instances", inst["id"], "owner")["state"] == "retained_idle"
+    finally:
+        store.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "changes, instance_changes, deadline, retained",
+    [
+        ({"native_last_busy": None}, {}, None, False),
+        ({}, {"hard_deadline_at": 1010.0}, 1010.0, True),
+        ({"native_ready": False}, {}, None, True),
+    ],
+    ids=["missing-activity", "instance-hard-limit", "not-ready"],
+)
+def test_drain_and_display_deadline_have_distinct_guards(tmp_path, changes, instance_changes, deadline, retained):
+    store, repo = _make_repo(tmp_path, "drain-deadline.db")
+    try:
+        _, instance, lease = _seed_native(repo, extra_lease=changes, extra_instance=instance_changes)
+        assert native.effective_idle_deadline(lease, repo=repo, instance=instance) == deadline
+        drain = Mock(return_value="allow")
+        keepalive = Mock()
+        assert native_drain.protect_lease(
+            repo, lease, clock=lambda: 4000.0, check_remote=False,
+            busy_state_for_fn=lambda *_: ("idle", None),
+            ensure_native_drained_fn=drain, keepalive_lease_fn=keepalive,
+        ) is retained
+        assert drain.call_count == int(not retained)
+        assert keepalive.call_count == int(retained)
+    finally:
+        store.engine.dispose()
+
+
+def test_activity_boundaries_and_restart_phases():
+    lease = {"native_writes": {"old": 40.0, "live": 40.1}}
+    assert native.active_writes(lease, 100.0) == {"live": 40.1}
+    for phase in ("checking", "syncing", "rebooting", "recovering"):
+        assert native.restart_active({"native_restart": {"phase": phase}})
+    assert not native.restart_active({"native_restart": {"phase": "failed"}})
+
+
 def test_keepalive_lease_gates_retry_backoff_exception_and_identity_fence(tmp_path):
     store, repo = _make_repo(tmp_path, "ka-idle.db")
     try:
