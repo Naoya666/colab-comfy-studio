@@ -142,6 +142,15 @@ def test_mountless_run_skips_fuse_and_rclone_and_uses_canary_workspace(tmp_path,
     artifacts = native_runtime.run(job_root, payload, stages)
 
     assert len(artifacts) == 1
+    for script in (
+        root / "probe.py",
+        root / "watchdog.py",
+        comfy / "custom_nodes/studio_native_state.py",
+        comfy / "custom_nodes/studio_native_guard/prestartup_script.py",
+    ):
+        source = script.read_bytes()
+        assert source.strip()
+        compile(source, str(script), "exec")
     assert apt_calls and all("fuse3" not in cmd for cmd in apt_calls)
     assert any("mesa-vulkan-drivers" in cmd for cmd in apt_calls)
     assert not (root / "rclone").exists()

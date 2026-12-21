@@ -43,6 +43,7 @@ import io
 import json
 import subprocess
 import sys
+import sysconfig
 import time
 import uuid
 from collections import namedtuple
@@ -775,6 +776,8 @@ def test_t10_confidential_bootstrap_subprocess_and_mock_wss_echo_and_backend_gat
         worker_with_http = custom_worker_src.replace(
             "from __future__ import annotations\n",
             "from __future__ import annotations\n"
+            "import importlib.util\n"
+            "assert importlib.util.find_spec('app') is None\n"
             "import hashlib as _t_hl, io as _t_io, urllib.request as _t_ur\n"
             "_orig_uopen = _t_ur.urlopen\n"
             "def _mock_uopen(req, timeout=None):\n"
@@ -800,6 +803,13 @@ def test_t10_confidential_bootstrap_subprocess_and_mock_wss_echo_and_backend_gat
 
         harness = f"""
 import getpass
+import subprocess
+
+# Skip editable installs in the actual worker too, while keeping cryptography available.
+_popen = subprocess.Popen
+def _isolated_worker(argv, **kwargs):
+    return _popen([argv[0], "-S", *argv[1:]], **kwargs)
+subprocess.Popen = _isolated_worker
 _prompts = []
 def _gp(p=""):
     _prompts.append(p)
@@ -812,13 +822,18 @@ _glob_dump = repr({{k: v for k, v in globals().items() if k != "_gp"}})
 for _n in {list(bundle.secret_needles())!r}:
     assert _n not in _glob_dump, "secret leaked into kernel globals!"
 """
-        proc = subprocess.run([sys.executable, "-"], input=harness, capture_output=True, text=True, timeout=20, check=True)
+        proc = subprocess.run(
+            [sys.executable, "-S", "-"], input=harness, cwd=sandbox_root,
+            env={"HOME": str(sandbox_root), "PYTHONPATH": sysconfig.get_path("purelib")},
+            capture_output=True, text=True, timeout=20, check=True,
+        )
         launch_out = json.loads(proc.stdout.strip().splitlines()[-1])
         assert launch_out["started"] is True
         assert not bundle.contains_secret_material(proc.stdout)
         assert not bundle.contains_secret_material(proc.stderr)
 
         exec_dir = sandbox_root / exec_id
+        assert {p.name for p in exec_dir.glob("*.py")} == {"drive_account_migration_worker.py", "drive_crypto.py"}
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             if (exec_dir / "status.json").is_file():

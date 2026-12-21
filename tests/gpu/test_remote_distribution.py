@@ -204,6 +204,27 @@ for _ in range(2):
         assert "refusing plaintext fallback" in proc.stderr
 
 
+def test_native_distribution_without_optional_drive_modules(tmp_path, monkeypatch):
+    from app.gpu import native_runtime
+
+    # Simulate an older installation with just the two mandatory Drive files.
+    for name in ("node_persistence.py", "native_drive_client.py"):
+        (tmp_path / name).write_bytes(Path(native_runtime.__file__).with_name(name).read_bytes())
+    monkeypatch.setattr(native_runtime, "__file__", str(tmp_path / "native_runtime.py"))
+    execution = str(uuid.uuid4())
+    job = tmp_path / execution
+    payload = {"execution_dir": str(job), "snapshot": {"native_comfy": True}}
+    code = mcp.build_bootstrap_code(execution, payload)
+    files = _BASE | _MODELS | {"native_runtime.py", "node_persistence.py", "native_drive_client.py"}
+    status = _launch(code, tmp_path, job, files)
+    assert status["error_message"] == "missing workflow manifest"
+
+    prompt = build_stdin_secret_challenge(lease_id="fixture", execution_id=execution)
+    policy = {"protocol_version": 1, "requires_key_delivery": True}
+    with pytest.raises(mcp.MCPError, match=r"drive_crypto\.py"):
+        mcp.build_bootstrap_code(execution, {**payload, "drive_encryption": policy}, key_delivery_prompt=prompt)
+
+
 def test_encrypted_native_launch_rejects_invalid_pipe_bundle(tmp_path):
     execution = str(uuid.uuid4())
     job = tmp_path / execution
