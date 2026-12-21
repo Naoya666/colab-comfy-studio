@@ -409,27 +409,27 @@ def test_offline_verification_output_is_outside_source_manifest(monkeypatch):
     assert f"  {rel}/" not in manifest_text
 
 
-def test_release_version_and_compose_image_are_pinned_to_0_5_5():
+def test_release_version_and_compose_image_are_pinned_to_0_6_0():
     import json
     import tomllib
 
     from app import __version__
     from colab_studio_client import __version__ as client_version
 
-    assert __version__ == "0.5.5"
-    assert client_version == "0.5.5"
+    assert __version__ == "0.6.0"
+    assert client_version == "0.6.0"
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.5.5"
+    assert pyproject["project"]["version"] == "0.6.0"
     client_pyproject = tomllib.loads((ROOT / "packages/studio-client/pyproject.toml").read_text(encoding="utf-8"))
-    assert client_pyproject["project"]["version"] == "0.5.5"
+    assert client_pyproject["project"]["version"] == "0.6.0"
     web_pkg = json.loads((ROOT / "web/package.json").read_text(encoding="utf-8"))
-    assert web_pkg["version"] == "0.5.5"
+    assert web_pkg["version"] == "0.6.0"
     web_lock = json.loads((ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
-    assert web_lock["version"] == "0.5.5"
-    assert web_lock["packages"][""]["version"] == "0.5.5"
+    assert web_lock["version"] == "0.6.0"
+    assert web_lock["packages"][""]["version"] == "0.6.0"
     uv_lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     assert next(pkg["version"] for pkg in uv_lock["package"] if pkg["name"] == "colab-gpu-studio") == __version__
     assert next(pkg["version"] for pkg in uv_lock["package"] if pkg["name"] == "colab-studio-client") == client_version
     compose_text = (ROOT / "docker-compose.example.yml").read_text(encoding="utf-8")
-    assert "ghcr.io/naoya666/colab-comfy-studio:v0.5.5" in compose_text
+    assert "ghcr.io/naoya666/colab-comfy-studio:v0.6.0" in compose_text
     assert "ghcr.io/naoya666/colab-comfy-studio:latest" not in compose_text

@@ -16,7 +16,7 @@ Fresh deployments keep real GPUs disabled by default (`GPU_REAL_ENABLED=0`). Aft
 
 ## Key Capabilities
 
-[Read the v0.5.5 upgrade notes (Chinese)](docs/RELEASE_NOTES_0.5.5.md). This release adds Alembic migrations up to `0021_drive_account_migration`; back up your database and stop active Native instances before upgrading.
+[Read the v0.6.0 upgrade notes (Chinese)](docs/RELEASE_NOTES_0.6.0.md). This release completes the R1–R5 progressive architecture refactoring and stability fixes (Alembic schema remains at `0021_drive_account_migration`); confirm Drive sync and stop active Native instances before upgrading.
 
 ### 1. Native Quick-Create, Built-in Presets & Five Prompt Tools
 - **Auto-Parsed Native Quick-Create (`Create`)**: Reads ComfyUI workflows directly from Google Drive and automatically generates an editable form (positive/negative prompts, aspect ratios & resolution, multi-stage samplers, Shift / CLIP Skip, Seed, `LoadImage` & `LoadVideo` uploads, interactive inpainting mask editor, visual MOSS coordinate layout editor with reference comparison, MiniMax H3 1–9 keyframes/multi-ref & tail continuation with `17k+5`/32px alignment and H.264 CRF controls, SeedVR2 video tiled VAE controls, LoRA weights, pre-upscale toggle, JSON prompt detection, and custom pinned node fields) connected live to your active Native ComfyUI instance.
