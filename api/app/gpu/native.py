@@ -20,7 +20,7 @@ from app.config import settings
 from app.errors import APIError
 from app.security import decrypt_secret
 
-from . import native_config, native_drain, native_health, native_idle, native_keepalive
+from . import native_config, native_drain, native_health, native_idle, native_keepalive, native_lease_rules
 from .compute import GpuConfig
 from .hashing import digest
 from .native_connection import (
@@ -1134,7 +1134,7 @@ def ready_models(repo, owner, account):
 _runtime_deleted = native_health.runtime_deleted
 
 
-_lease_identity = native_keepalive.lease_identity
+_lease_identity = native_lease_rules.lease_identity
 _smart_keepalive_allowed = native_keepalive.smart_keepalive_allowed
 keepalive_lease = native_keepalive.keepalive_lease
 keepalive_active_lease = native_keepalive.keepalive_active_lease
@@ -1344,7 +1344,7 @@ def begin_write(repo, lease, *, allow_stopping=False, timeout=2.0, write_id=None
         with repo.store.dispatch_lock() as acquired:
             if acquired:
                 fresh = repo.get("leases", lease["id"], lease["owner_id"])
-                if not fresh or _lease_identity(fresh) != _lease_identity(lease):
+                if not fresh or native_lease_rules.lease_identity(fresh) != native_lease_rules.lease_identity(lease):
                     raise APIError("NATIVE_SESSION_CHANGED", "会话已结束或切换，请回到 Studio 重新打开", 409)
                 if (not fresh.get("native_ready") or fresh.get("native_draining")
                         or fresh.get("state") in {"deleted", "releasing", "deleting"}):
@@ -1623,7 +1623,7 @@ def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=
             except Exception:
                 pass
     remote_self_heal = state_payload.get("self_heal") if isinstance(state_payload.get("self_heal"), dict) else None
-    identity = _lease_identity(lease)
+    identity = native_lease_rules.lease_identity(lease)
     # Existing settings table: each update commits the entire manifest in one transaction.
     with repo.store.dispatch_lock() as acquired:
         if not acquired:
@@ -1640,7 +1640,7 @@ def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=
                     fresh_lease is None
                     or live is None
                     or live.get("id") != lease_id
-                    or _lease_identity(fresh_lease) != identity
+                    or native_lease_rules.lease_identity(fresh_lease) != identity
                 ):
                     return (status, state_payload) if return_state else status
                 verified_live_lease = True
@@ -1682,7 +1682,7 @@ def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=
         # Persist in-VM self-heal telemetry & audit events (verifying lease identity)
         if remote_self_heal is not None:
             fresh_lease = repo.get("leases", lease["id"], owner)
-            if fresh_lease and _lease_identity(fresh_lease) == identity:
+            if fresh_lease and native_lease_rules.lease_identity(fresh_lease) == identity:
                 prev_heal = fresh_lease.get("native_self_heal") or {}
                 if prev_heal != remote_self_heal:
                     repo.update("leases", fresh_lease["id"], {"native_self_heal": remote_self_heal}, owner)
@@ -1700,7 +1700,7 @@ def sync_plugins(repo, lease, client=None, *, return_state=False, state_payload=
         # NEVER overwrite a frozen recovery plan target list while restoring_env is running).
         if fetched_inventory is not None and fetched_inventory_digest:
             live = active_lease(repo, owner)
-            if live and live.get("id") == lease["id"] and _lease_identity(live) == identity:
+            if live and live.get("id") == lease["id"] and native_lease_rules.lease_identity(live) == identity:
                 now_ts = time.time()
                 saved_models = repo.store.get("settings", models_key, owner) or {}
                 by_inst = dict(saved_models.get("by_instance") or {})

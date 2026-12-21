@@ -15,7 +15,7 @@ import httpx
 import pytest
 from app import telegram_notify
 from app.db import Store
-from app.gpu import native, native_drain, native_health, native_keepalive
+from app.gpu import native, native_drain, native_health, native_keepalive, native_lease_rules
 from app.gpu.compute import GpuConfig
 from app.gpu.instances import POOL_NATIVE, POOL_REVERSE, POOL_TRAINING
 from app.gpu.native_connection import CLOUDFLARE, SSH
@@ -129,8 +129,8 @@ def test_lease_identity_digest_and_stale_inspection_after_handoff(tmp_path):
             lease["id"], "colab", "owner", job["id"], "running", inst["id"], "acc-1",
             "rt-r3c", "req-r3c", lease["handle"], "m-s-r3c", "nbh", SSH, 2, "bootstrap",
         )
-        assert native_keepalive.lease_identity(lease) == expected
-        assert native_keepalive.lease_identity({}) == (None,) * 15
+        assert native_lease_rules.lease_identity(lease) == expected
+        assert native_lease_rules.lease_identity({}) == (None,) * 15
         old_digest = digest(expected)
         version = inst.get("version", 0)
         cached = {"identity": old_digest, "instance_version": version, "status": "alive", "next_check_at": 1200}
@@ -858,7 +858,7 @@ def test_r3c_standalone_evaluate_native_health_pure_decisions():
 
 def test_r3c_standalone_module_parity_and_direct_calls(tmp_path):
     # Single-source-of-truth symbol identity
-    assert native._lease_identity is native_keepalive.lease_identity
+    assert native._lease_identity is native_lease_rules.lease_identity
     assert native._smart_keepalive_allowed is native_keepalive.smart_keepalive_allowed
     assert native.keepalive_lease is native_keepalive.keepalive_lease
     assert native.keepalive_active_lease is native_keepalive.keepalive_active_lease
@@ -982,6 +982,13 @@ def test_r3c_subprocess_acyclic_and_lazy_import_isolation(tmp_path):
     env = {**os.environ, "PYTHONPATH": str(api_dir)}
 
     checks = [
+        (
+            "app.gpu.native_lease_rules",
+            (
+                "app.gpu.native", "app.gpu.native_keepalive", "app.gpu.native_drain",
+                "app.gpu.native_health", "app.gpu.scheduler_core", "app.config", "sqlalchemy", "fastapi",
+            ),
+        ),
         (
             "app.gpu.native_keepalive",
             (

@@ -754,13 +754,13 @@ def test_pool_training_runtime_missing_transitions_to_resumable_or_failed_with_p
         fresh_inst = repo.get("instances", inst["id"], "owner")
         fresh_job = repo.get("jobs", job["id"], "owner")
         from app.gpu.hashing import digest
-        from app.gpu.native import _lease_identity
+        from app.gpu.native_lease_rules import lease_identity
 
         ok = svc.apply_runtime_inspection(
             fresh_lease,
             int(fresh_inst.get("version") or 0),
             fresh_job,
-            digest(_lease_identity(fresh_lease)),
+            digest(lease_identity(fresh_lease)),
             "missing",
             now,
             None,

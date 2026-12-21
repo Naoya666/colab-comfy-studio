@@ -17,6 +17,7 @@ from .colab import GoogleColabProvider, runtime_status, tunnel_reconcile_ready_a
 from .compute import ComputeError
 from .google import GoogleError
 from .hashing import digest
+from .native_lease_rules import lease_identity
 
 CAPTION_STAGE_TEXT = {
     "caption_prepare_runtime": "准备批量打标运行环境",
@@ -89,30 +90,6 @@ def is_fizgig_native(job: dict[str, Any] | None) -> bool:
 
 def is_training_job(job: dict[str, Any] | None) -> bool:
     return is_lora_train(job) or is_fizgig_native(job)
-
-
-def lease_identity(lease: dict) -> tuple:
-    """Stable identity tuple for a bound runtime lease (mirrors native._lease_identity)."""
-    return tuple(
-        lease.get(k)
-        for k in (
-            "id",
-            "provider",
-            "owner_id",
-            "owner_job_id",
-            "current_job_id",
-            "instance_id",
-            "account_id",
-            "runtime_id",
-            "request_id",
-            "handle",
-            "tunnel_endpoint",
-            "tunnel_nbh",
-            "native_connection_mode",
-            "domain_generation",
-            "native_bootstrap_job_id",
-        )
-    )
 
 
 class SchedulerCoreMixin:

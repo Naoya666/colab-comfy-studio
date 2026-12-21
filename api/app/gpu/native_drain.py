@@ -16,7 +16,7 @@ import httpx
 from app.config import settings
 from app.errors import APIError
 
-from . import native_health, native_idle, native_keepalive
+from . import native_health, native_idle, native_keepalive, native_lease_rules
 from .compute import GpuConfig
 
 log = logging.getLogger("studio.native")
@@ -656,7 +656,7 @@ def protect_lease(
         )
     if lease.get("native_sync_drained_at"):
         return False
-    identity = native_keepalive.lease_identity(lease)
+    identity = native_lease_rules.lease_identity(lease)
     # Reuse the same state response for health, plugin mirroring and the busy probe.
     plugin_status = plugin_error = None
     state_payload = None
@@ -742,7 +742,7 @@ def protect_lease(
         if not acquired:
             return True
         lease = repo.get("leases", lease["id"], lease["owner_id"])
-        if not lease or lease.get("state") == "deleted" or native_keepalive.lease_identity(lease) != identity:
+        if not lease or lease.get("state") == "deleted" or native_lease_rules.lease_identity(lease) != identity:
             return True
         if remote_deleted:
             repo.update(
@@ -850,7 +850,7 @@ def protect_lease(
                 if (
                     not fresh_lease
                     or fresh_lease.get("state") == "deleted"
-                    or native_keepalive.lease_identity(fresh_lease) != identity
+                    or native_lease_rules.lease_identity(fresh_lease) != identity
                 ):
                     return True
                 fresh_instance = (
