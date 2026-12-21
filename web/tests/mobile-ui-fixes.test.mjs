@@ -249,4 +249,8 @@ test('TSX components implement mobile lightbox fallback, scroll lock, touch dism
   assert.match(gpuCss, /\.wfGroupHead\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0/);
   assert.doesNotMatch(gpuCss, /\.wfGroupHead\s*\{[^}]*width:\s*100%/);
   assert.doesNotMatch(gpuCss, /\.wfGroupHead\s*>\s*span:first-child/);
+  assert.match(
+    gpuCss,
+    /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.adoptAccountRow\s*\{[^}]*flex-direction:\s*column[\s\S]*?\.adoptAccountRow\s*>\s*label\s*\{[^}]*flex:\s*none/,
+  );
 });

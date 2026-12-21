@@ -9376,6 +9376,10 @@
     align-items: stretch;
   }
 
+  .adoptAccountRow > label {
+    flex: none;
+  }
+
   .adoptDiscoverActions button {
     width: 100%;
   }
