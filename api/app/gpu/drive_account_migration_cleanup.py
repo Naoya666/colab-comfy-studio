@@ -58,6 +58,7 @@ from app.errors import APIError
 
 from . import drive_encryption_config, drive_usage, native
 from .drive import FOLDER_MIME, DriveError, DriveStorage
+from .drive_account_migration_rules import parse_nonnegative_int
 from .drive_vault import (
     KEY_STATE_ACTIVE,
     KEY_STATE_DECRYPT_ONLY,
@@ -375,7 +376,7 @@ def verify_target_copy_safe_for_source_cleanup(
     vault_store: DriveVaultStore | None = None,
 ) -> tuple[bool, str | None]:
     """Verify Target B's physical copy, permissions, Vault key, and DB mapping remain completely intact (§6.4.2, §6.4.4, T12)."""
-    from .drive_account_migration import _has_external_sharing, _parse_int_or_none
+    from .drive_account_migration import _has_external_sharing
     from .drive_encryption_migration import _drive_content_revision_drifted
 
     dst_acct = str(job.target_account_id)
@@ -424,7 +425,7 @@ def verify_target_copy_safe_for_source_cleanup(
         return False, "target_parent_changed_after_accept"
 
     expected_size = item.target_size if item.target_size is not None else item.source_size
-    if expected_size is not None and _parse_int_or_none(meta_b.get("size")) != int(expected_size):
+    if expected_size is not None and parse_nonnegative_int(meta_b.get("size")) != int(expected_size):
         return False, "target_modified_after_accept"
 
     imeta = dict(item.meta_json or {})
@@ -676,7 +677,6 @@ def preview_source_trash_cleanup(
     """Generate a strictly-bound ``source_trash_cleanup`` preview after verified acceptance (§6.4, §7.2)."""
     from .drive_account_migration import (
         DEFAULT_PREVIEW_TTL_SECONDS,
-        _parse_int_or_none,
         _sha256_json,
         require_migration_capability,
         sweep_expired_migration_previews,
@@ -954,7 +954,7 @@ def preview_source_trash_cleanup(
                     }
                 )
                 continue
-            if it.source_size is not None and _parse_int_or_none(meta_a.get("size")) != int(it.source_size):
+            if it.source_size is not None and parse_nonnegative_int(meta_a.get("size")) != int(it.source_size):
                 retained_items.append(
                     {
                         "item_id": it.id,
@@ -1002,8 +1002,8 @@ def preview_source_trash_cleanup(
                 )
                 continue
 
-            sz_a = _parse_int_or_none(meta_a.get("size")) or int(it.source_size or 0)
-            qsz_a = _parse_int_or_none(meta_a.get("quotaBytesUsed")) or sz_a
+            sz_a = parse_nonnegative_int(meta_a.get("size")) or int(it.source_size or 0)
+            qsz_a = parse_nonnegative_int(meta_a.get("quotaBytesUsed")) or sz_a
             eligible_items.append(
                 {
                     "item_id": it.id,
@@ -1118,7 +1118,6 @@ def execute_source_trash_cleanup(
     from .drive_account_migration import (
         DEFAULT_LEASE_TTL_SECONDS,
         _as_utc,
-        _parse_int_or_none,
         _sha256_json,
         acquire_migration_guard_in_tx,
         public_migration_job,
@@ -1453,7 +1452,7 @@ def execute_source_trash_cleanup(
                         evidence={"state": "retained", "reason": "source_parent_changed"},
                     )
                     continue
-                if _parse_int_or_none(meta_a.get("size")) != int(entry.get("size") or 0) or _drive_content_revision_drifted(
+                if parse_nonnegative_int(meta_a.get("size")) != int(entry.get("size") or 0) or _drive_content_revision_drifted(
                     entry.get("version"), entry.get("revision"), meta_a
                 ):
                     retained_skipped.append({"old_file_id": old_fid, "reason": "source_modified_after_preview"})
@@ -1604,10 +1603,10 @@ def execute_source_trash_cleanup(
                         "trashed_time": str(meta_post.get("trashedTime") or ""),
                         "explicitly_trashed": explicitly_tr,
                         "can_delete": can_del,
-                        "size": int(_parse_int_or_none(meta_post.get("size")) or intent_doc["size"]),
+                        "size": int(parse_nonnegative_int(meta_post.get("size")) or intent_doc["size"]),
                         "quota_bytes": int(
-                            _parse_int_or_none(meta_post.get("quotaBytesUsed"))
-                            or _parse_int_or_none(meta_post.get("size"))
+                            parse_nonnegative_int(meta_post.get("quotaBytesUsed"))
+                            or parse_nonnegative_int(meta_post.get("size"))
                             or intent_doc["quota_bytes"]
                         ),
                         "trashed_at": utc_isoformat(utcnow()),
@@ -1749,7 +1748,6 @@ def reconcile_source_trash_cleanup(
       (``eligible_for_permanent_delete=False``)!
     """
     from .drive_account_migration import (
-        _parse_int_or_none,
         public_migration_job,
         release_migration_guard_in_tx,
         verify_physical_identity_unchanged,
@@ -1856,8 +1854,8 @@ def reconcile_source_trash_cleanup(
                     and version_single_step_ok
                 )
                 if proven_by_this_job:
-                    sz = int(_parse_int_or_none(meta_a.get("size")) or tev.get("size") or it.source_size or 0)
-                    qsz = int(_parse_int_or_none(meta_a.get("quotaBytesUsed")) or sz)
+                    sz = int(parse_nonnegative_int(meta_a.get("size")) or tev.get("size") or it.source_size or 0)
+                    qsz = int(parse_nonnegative_int(meta_a.get("quotaBytesUsed")) or sz)
                     new_ckpt = "source_trashed"
                     new_ev = {
                         **tev,

@@ -46,6 +46,7 @@ from . import (
 from .accounts import AccountService
 from .credential_lifecycle import invalidate_drive_caches, patch_row
 from .drive import FOLDER_MIME, DriveError, DriveStorage
+from .drive_account_migration_rules import parse_nonnegative_int
 from .drive_encrypted_reader import DriveEncryptedReader, RemoteObjectMeta
 from .drive_encryption_migration import (
     _is_excluded_plaintext_name,
@@ -583,19 +584,9 @@ def _fetch_drive_about(storage: DriveStorage) -> dict[str, Any]:
     return payload
 
 
-def _parse_int_or_none(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        parsed = int(val)
-        return parsed if parsed >= 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _parse_quota_info(about_payload: dict[str, Any]) -> dict[str, Any]:
     quota = about_payload.get("storageQuota")
-    max_upload = _parse_int_or_none(about_payload.get("maxUploadSize"))
+    max_upload = parse_nonnegative_int(about_payload.get("maxUploadSize"))
     if not isinstance(quota, dict):
         return {
             "status": "unavailable",
@@ -607,10 +598,10 @@ def _parse_quota_info(about_payload: dict[str, Any]) -> dict[str, Any]:
             "max_upload_size": max_upload,
             "org_shared_pool": False,
         }
-    limit = _parse_int_or_none(quota.get("limit"))
-    usage = _parse_int_or_none(quota.get("usage"))
-    usage_in_drive = _parse_int_or_none(quota.get("usageInDrive"))
-    usage_in_trash = _parse_int_or_none(quota.get("usageInDriveTrash"))
+    limit = parse_nonnegative_int(quota.get("limit"))
+    usage = parse_nonnegative_int(quota.get("usage"))
+    usage_in_drive = parse_nonnegative_int(quota.get("usageInDrive"))
+    usage_in_trash = parse_nonnegative_int(quota.get("usageInDriveTrash"))
     org_pool = bool(quota.get("usageInDrive") is not None and quota.get("limit") is not None and quota.get("orgSharedPool"))
     if limit is None and usage is not None:
         return {
@@ -1310,7 +1301,7 @@ def _walk_subtree_files_readonly(
                     "source_version": str(child.get("version") or "") or None,
                     "source_revision": str(child.get("headRevisionId") or "") or None,
                     "source_digest": str(child.get("sha256Checksum") or child.get("md5Checksum") or "") or None,
-                    "source_size": _parse_int_or_none(child.get("size")) or 0,
+                    "source_size": parse_nonnegative_int(child.get("size")) or 0,
                     "source_encrypted": is_enc,
                     "source_key_id": str(app_props.get("cgs_kid") or "").strip() or None,
                     "target_path": child_rel,

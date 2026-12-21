@@ -45,6 +45,7 @@ from .drive_account_migration_controls import (
     _check_existing_command_in_tx,
     _require_idempotency_key,
 )
+from .drive_account_migration_rules import parse_nonnegative_int
 from .drive_account_migration_upload import _fetch_file_meta
 from .drive_vault import DriveVaultStore
 from .repository import ModelLibraryRow, Repository
@@ -100,7 +101,6 @@ def preview_target_staged_cleanup(
 
     from .drive_account_migration import (
         _has_external_sharing,
-        _parse_int_or_none,
         _sha256_json,
         require_migration_capability,
         sweep_expired_migration_previews,
@@ -283,7 +283,7 @@ def preview_target_staged_cleanup(
                     }
                 )
                 continue
-            if expected_size is not None and _parse_int_or_none(meta.get("size")) != int(expected_size):
+            if expected_size is not None and parse_nonnegative_int(meta.get("size")) != int(expected_size):
                 retained_items.append(
                     {
                         "item_id": it.id if it else None,
@@ -343,7 +343,7 @@ def preview_target_staged_cleanup(
                     "new_file_id": target_fid,
                     "staged_parent_id": expected_parent,
                     "staged_name": meta.get("name"),
-                    "size": _parse_int_or_none(meta.get("size")) or 0,
+                    "size": parse_nonnegative_int(meta.get("size")) or 0,
                     "version": str(meta.get("version") or "") or None,
                     "revision": str(meta.get("headRevisionId") or "") or None,
                     "sha256": act_sha or expected_digest,
@@ -456,7 +456,6 @@ def execute_target_staged_cleanup(
     from .drive_account_migration import (
         _as_utc,
         _has_external_sharing,
-        _parse_int_or_none,
         _sha256_json,
         list_folder_children_complete,
         require_migration_capability,
@@ -597,7 +596,7 @@ def execute_target_staged_cleanup(
             if entry.get("staged_name") and meta.get("name") != entry["staged_name"]:
                 skipped_files.append({"new_file_id": fid, "reason": "target_modified_after_preview"})
                 continue
-            if _parse_int_or_none(meta.get("size")) != int(entry.get("size") or 0):
+            if parse_nonnegative_int(meta.get("size")) != int(entry.get("size") or 0):
                 skipped_files.append({"new_file_id": fid, "reason": "target_modified_after_preview"})
                 continue
             if _drive_content_revision_drifted(entry.get("version"), entry.get("revision"), meta):

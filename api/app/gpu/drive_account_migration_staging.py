@@ -25,19 +25,10 @@ from .drive_account_migration_jobs_db import (
     remove_account_migration_staging_directory,
     validate_staging_component,
 )
+from .drive_account_migration_rules import parse_nonnegative_int
 
 STREAM_READ_BYTES = 64 * 1024
 DEFAULT_VPS_STAGING_SAFETY_MARGIN_BYTES = 64 * 1024 * 1024  # 64 MiB (§6.1)
-
-
-def _parse_nonneg_int_or_none(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        parsed = int(val)
-        return parsed if parsed >= 0 else None
-    except (TypeError, ValueError):
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -101,8 +92,8 @@ class _RuntimeMetrics:
             readback_bytes=int(p.get("readback_bytes") or 0),
             retry_count=int(p.get("retry_count") or 0),
             peak_rss_bytes=int(p.get("peak_rss_bytes") or 0),
-            container_memory_current_bytes=_parse_nonneg_int_or_none(p.get("container_memory_current_bytes")),
-            container_memory_peak_bytes=_parse_nonneg_int_or_none(p.get("container_memory_peak_bytes")),
+            container_memory_current_bytes=parse_nonnegative_int(p.get("container_memory_current_bytes")),
+            container_memory_peak_bytes=parse_nonnegative_int(p.get("container_memory_peak_bytes")),
             peak_staging_bytes=int(p.get("peak_staging_bytes") or 0),
             peak_colab_staging_bytes=int(p.get("peak_colab_staging_bytes") or 0),
             colab_download_bytes=int(p.get("colab_download_bytes") or 0),

@@ -1035,6 +1035,14 @@ def test_r4a_single_source_of_truth_symbol_identity():
     ("module_name", "forbidden_loaded"),
     [
         (
+            "app.gpu.drive_account_migration_rules",
+            (
+                "app.gpu.drive_account_migration", "app.gpu.drive_account_migration_copy",
+                "app.gpu.drive", "app.gpu.drive_crypto", "app.gpu.drive_encryption_config",
+                "app.db", "sqlalchemy", "httpx", "cryptography", "fastapi",
+            ),
+        ),
+        (
             "app.gpu.drive_account_migration_extended",
             ("app.gpu.drive_account_migration", "app.gpu.drive_account_migration_copy"),
         ),
@@ -1132,14 +1140,13 @@ def test_r4a_standalone_subprocess_import_isolation_and_zero_cycles(
 
 
 def test_migration_nonnegative_integer_inputs():
-    from app.gpu import drive_account_migration_extended as extended
+    from app.gpu.drive_account_migration_rules import parse_nonnegative_int
 
-    for parse in (dam._parse_int_or_none, extended._parse_int_or_none, dam_staging._parse_nonneg_int_or_none):
-        assert parse(0) == 0
-        assert parse("0") == 0
-        assert parse("42") == 42
-        for invalid in (None, False, True, -1, "-2", "abc", [], {}):
-            assert parse(invalid) is None
+    assert parse_nonnegative_int(0) == 0
+    assert parse_nonnegative_int("0") == 0
+    assert parse_nonnegative_int("42") == 42
+    for invalid in (None, False, True, -1, "-2", "abc", [], {}):
+        assert parse_nonnegative_int(invalid) is None
 
 
 def test_migration_preview_expiry_and_renewal_boundaries(tmp_path, monkeypatch):

@@ -33,11 +33,11 @@ from app.errors import APIError
 from app.security import decrypt_secret, encrypt_secret
 
 from .drive import FOLDER_MIME, DriveStorage, _DriveTransportError
+from .drive_account_migration_rules import parse_nonnegative_int
 from .drive_account_migration_staging import (
     STREAM_READ_BYTES,
     _ItemDriftConflict,
     _ItemTransferFailure,
-    _parse_nonneg_int_or_none,
     _PauseAccountJobSignal,
     _reject_symlink_strict,
     _RuntimeMetrics,
@@ -462,7 +462,7 @@ def _verify_source_item_unchanged(
         raise _ItemDriftConflict("SOURCE_DRIFTED", "源文件父目录已发生变化")
     if item.source_name and str(meta.get("name") or "") != str(item.source_name):
         raise _ItemDriftConflict("SOURCE_DRIFTED", "源文件名已发生变化")
-    if item.source_size is not None and _parse_nonneg_int_or_none(meta.get("size")) not in {
+    if item.source_size is not None and parse_nonnegative_int(meta.get("size")) not in {
         None,
         int(item.source_size),
     }:
@@ -635,7 +635,7 @@ def verify_job_scope_and_verified_targets(
         expected_name = imeta.get("staged_remote_name")
         if it.target_origin == "created" and expected_name and meta_b.get("name") != expected_name:
             raise APIError("TARGET_DRIFTED", f"目标端副本名称已被外部修改（{it.new_file_id}）", 409)
-        if it.target_size is not None and _parse_nonneg_int_or_none(meta_b.get("size")) != int(it.target_size):
+        if it.target_size is not None and parse_nonnegative_int(meta_b.get("size")) != int(it.target_size):
             raise APIError("TARGET_DRIFTED", f"目标端副本大小已被外部修改（{it.new_file_id}）", 409)
         if _drive_content_revision_drifted(it.target_version, imeta.get("target_revision"), meta_b):
             raise APIError("TARGET_DRIFTED", f"目标端副本内容修订已被外部修改（{it.new_file_id}）", 409)
@@ -673,7 +673,7 @@ def _reconcile_remote_target_by_id(
         raise _ItemTransferFailure("TARGET_ID_CONFLICT", "预生成目标文件名称与预期不符")
     if expected_size is None or not expected_sha256:
         return None
-    if _parse_nonneg_int_or_none(meta.get("size")) != int(expected_size):
+    if parse_nonnegative_int(meta.get("size")) != int(expected_size):
         return None
 
     rem_sha = str(meta.get("sha256Checksum") or "").strip().lower()

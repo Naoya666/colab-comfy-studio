@@ -50,7 +50,6 @@ from .drive_account_migration import (
     STAGING_RESERVED_DIR,
     _as_utc,
     _has_external_sharing,
-    _parse_int_or_none,
     _sha256_json,
     _store_of,
     _walk_subtree_files_readonly,
@@ -73,6 +72,7 @@ from .drive_account_migration_controls import (
     _require_idempotency_key,
 )
 from .drive_account_migration_jobs_db import compute_account_migration_item_counts
+from .drive_account_migration_rules import parse_nonnegative_int
 from .drive_account_migration_staging import (
     _PauseAccountJobSignal,
     _RuntimeMetrics,
@@ -837,7 +837,7 @@ def withdraw_uncommitted_published_items(
 
         parents = list(meta.get("parents") or [])
         rem_name = str(meta.get("name") or "")
-        rem_size = _parse_int_or_none(meta.get("size"))
+        rem_size = parse_nonnegative_int(meta.get("size"))
         rem_sha = str(meta.get("sha256Checksum") or "").strip().lower()
         rem_md5 = str(meta.get("md5Checksum") or "").strip().lower()
         rem_rev = str(meta.get("headRevisionId") or "").strip()
@@ -1352,7 +1352,7 @@ def preview_migration_cutover(
                     continue
 
             exp_sz = int(it.target_size if it.target_size is not None else (it.source_size or 0))
-            if _parse_int_or_none(meta_b.get("size")) != exp_sz:
+            if parse_nonnegative_int(meta_b.get("size")) != exp_sz:
                 blockers.append(
                     {
                         "code": "TARGET_DRIFTED",
@@ -2055,7 +2055,7 @@ def _run_automated_post_cutover_checks(
                     or _has_external_sharing(meta_b, dst_pid)
                     or (it.target_parent_id and it.target_parent_id not in (meta_b.get("parents") or []))
                     or (exp_name and str(meta_b.get("name") or "") != exp_name)
-                    or _parse_int_or_none(meta_b.get("size")) != exp_sz
+                    or parse_nonnegative_int(meta_b.get("size")) != exp_sz
                 ):
                     files_ok = False
                     failures.append(
@@ -2624,7 +2624,7 @@ def execute_migration_cutover(
                         or meta_b.get("trashed") is True
                         or meta_b.get("ownedByMe") is False
                         or _has_external_sharing(meta_b, dst_pid)
-                        or _parse_int_or_none(meta_b.get("size")) != exp_sz
+                        or parse_nonnegative_int(meta_b.get("size")) != exp_sz
                     ):
                         raise APIError("TARGET_DRIFTED", f"目标复用对象 {it.new_file_id} 状态异常，已中止切流", 409)
                     pub_ver = str(meta_b.get("version") or "") or it.target_version
@@ -2714,7 +2714,7 @@ def execute_migration_cutover(
                         or formal_parent_id not in moved_parents
                         or (staged_parent_id != formal_parent_id and staged_parent_id in moved_parents)
                         or str(moved.get("name") or "") != formal_name
-                        or _parse_int_or_none(moved.get("size")) != exp_sz
+                        or parse_nonnegative_int(moved.get("size")) != exp_sz
                     ):
                         raise APIError("TARGET_DRIFTED", f"发布后复查目标对象 {it.new_file_id} 位置或完整性不符", 409)
 

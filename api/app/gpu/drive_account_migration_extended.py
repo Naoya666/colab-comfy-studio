@@ -27,6 +27,7 @@ from app.errors import APIError
 
 from . import drive_storage_governance, native, native_drive_scope, native_workspace_rules
 from .drive import FOLDER_MIME, DriveStorage
+from .drive_account_migration_rules import parse_nonnegative_int
 from .hashing import digest as plugin_digest
 from .model_library import ACTIVE as MODEL_ACTIVE_STATES
 from .model_library import ModelLibrary
@@ -47,16 +48,6 @@ _KNOWN_PLUGIN_ROOT_FILES = frozenset({"head.json", "pending.json", "disabled.jso
 _KNOWN_PLUGIN_ROOT_DIRS = frozenset({"history", "objects"})
 _ACTIVE_CAPTION_STATES = frozenset({"queued", "running", "preparing", "uploading"})
 _ACTIVE_IMPORT_STATES = frozenset({"pending", "running", "importing", "processing"})
-
-
-def _parse_int_or_none(val: Any) -> int | None:
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        parsed = int(val)
-        return parsed if parsed >= 0 else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _download_json_strict(
@@ -636,7 +627,7 @@ def inspect_plugins_for_preview(
                 }
             )
         src_sha = str(meta.get("sha256Checksum") or expected_sha or "").strip().lower() or None
-        src_size = _parse_int_or_none(meta.get("size")) or 0
+        src_size = parse_nonnegative_int(meta.get("size")) or 0
         return {
             "old_file_id": cid,
             "bucket": "native_plugins",
@@ -1151,7 +1142,7 @@ def inspect_models_for_preview(
                 }
             )
 
-        src_size = _parse_int_or_none(meta_a.get("size")) or int(primary.get("size") or 0)
+        src_size = parse_nonnegative_int(meta_a.get("size")) or int(primary.get("size") or 0)
         parents_a = list(meta_a.get("parents") or [])
         src_parent = parents_a[0] if parents_a else None
         expected_sha = str(
@@ -1178,7 +1169,7 @@ def inspect_models_for_preview(
             blockers.extend(b_blks)
             if existing_b is not None:
                 b_sha = str(existing_b.get("sha256Checksum") or "").strip().lower()
-                b_sz = _parse_int_or_none(existing_b.get("size"))
+                b_sz = parse_nonnegative_int(existing_b.get("size"))
                 if expected_sha and b_sha and b_sha == expected_sha and b_sz == src_size:
                     target_origin = "reused"
                     reused_file_id = str(existing_b["id"])
@@ -1819,7 +1810,7 @@ def inspect_datasets_for_preview(
                 raw_name = f"{snap['item_id']}_{raw_name}"
             used_filenames.add(raw_name)
             target_path = f"datasets/{did}/images/{raw_name}"
-            src_size = _parse_int_or_none(meta_a.get("size")) or 0
+            src_size = parse_nonnegative_int(meta_a.get("size")) or 0
             parents_a = list(meta_a.get("parents") or [])
             src_parent = parents_a[0] if parents_a else None
             exp_sha = str(meta_a.get("sha256Checksum") or snap["sha256"] or "").strip().lower() or None
@@ -1840,7 +1831,7 @@ def inspect_datasets_for_preview(
                 blockers.extend(b_blks)
                 if existing_b is not None:
                     b_sha = str(existing_b.get("sha256Checksum") or "").strip().lower()
-                    b_sz = _parse_int_or_none(existing_b.get("size"))
+                    b_sz = parse_nonnegative_int(existing_b.get("size"))
                     if exp_sha and b_sha and b_sha == exp_sha and b_sz == src_size:
                         target_origin = "reused"
                         reused_file_id = str(existing_b["id"])

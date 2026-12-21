@@ -46,7 +46,6 @@ from .drive_account_migration import (
     STAGING_RESERVED_DIR,
     _fetch_drive_about,
     _has_external_sharing,
-    _parse_int_or_none,
     _parse_quota_info,
     _store_of,
     acquire_job_lease,
@@ -60,6 +59,7 @@ from .drive_account_migration import (
 from .drive_account_migration_jobs_db import (
     compute_account_migration_item_counts,
 )
+from .drive_account_migration_rules import parse_nonnegative_int
 from .drive_account_migration_staging import (
     DEFAULT_VPS_STAGING_SAFETY_MARGIN_BYTES,
     _check_local_disk_budget,
@@ -795,7 +795,7 @@ def _process_single_colab_cpu_item(
                     "mime_type": mime_type,
                     "source_key_id": src_kid_for_stage1 or item.source_key_id,
                     "target_key_id": dst_kid_for_stage1,
-                    "expected_source_size": _parse_int_or_none(meta_before.get("size")),
+                    "expected_source_size": parse_nonnegative_int(meta_before.get("size")),
                     "expected_source_md5": str(meta_before.get("md5Checksum") or "").strip().lower() or None,
                     "expected_source_sha256": str(meta_before.get("sha256Checksum") or "").strip().lower() or None,
                     "expected_plain_size": item.plain_size,
@@ -881,7 +881,7 @@ def _process_single_colab_cpu_item(
                 target_size = int(stage1_res["target_size"])
                 target_sha256 = str(stage1_res["target_sha256"]).strip().lower()
                 target_md5 = str(stage1_res.get("target_md5") or "").strip().lower()
-                plain_size = _parse_int_or_none(stage1_res.get("plain_size"))
+                plain_size = parse_nonnegative_int(stage1_res.get("plain_size"))
                 plain_sha256 = str(stage1_res.get("plain_sha256") or "").strip().lower() or None
                 final_target_kid = str(stage1_res.get("target_key_id") or "") or (item.target_key_id if is_target_encrypted else None)
                 if stage1_res.get("logical_relpath"):
@@ -1279,7 +1279,7 @@ def _process_single_colab_cpu_item(
                     raise _ItemTransferFailure("VERIFY_PARENT_MISMATCH", "远端目标文件不在预期隔离暂存目录内")
                 if staged_remote_name and str(meta_t.get("name") or "") != staged_remote_name:
                     raise _ItemTransferFailure("VERIFY_NAME_MISMATCH", "远端目标文件名称与登记暂存标识不符")
-                if _parse_int_or_none(meta_t.get("size")) != int(item.target_size):
+                if parse_nonnegative_int(meta_t.get("size")) != int(item.target_size):
                     raise _ItemTransferFailure("VERIFY_SIZE_MISMATCH", "远端目标文件字节长度校验失败")
 
                 exp_md5 = str(imeta.get("target_md5") or "").strip().lower()
@@ -1291,7 +1291,7 @@ def _process_single_colab_cpu_item(
                 verified_plain_sha256 = item.plain_sha256
 
                 if crypto_op == "plain_copy":
-                    src_sz_a = _parse_int_or_none(meta_a.get("size"))
+                    src_sz_a = parse_nonnegative_int(meta_a.get("size"))
                     if src_sz_a is not None and src_sz_a != int(item.target_size):
                         raise _ItemTransferFailure("VERIFY_SIZE_MISMATCH", "目标明文大小与源盘独立复核不一致")
                     src_sha_a = str(meta_a.get("sha256Checksum") or "").strip().lower()
@@ -1324,7 +1324,7 @@ def _process_single_colab_cpu_item(
                     if act_props != exp_props:
                         raise _ItemTransferFailure("VERIFY_APP_PROPERTIES_MISMATCH", "远端密文 appProperties 与预期不符")
 
-                    src_sz_a = _parse_int_or_none(meta_a.get("size"))
+                    src_sz_a = parse_nonnegative_int(meta_a.get("size"))
                     src_sha_a = str(meta_a.get("sha256Checksum") or "").strip().lower()
                     if len(src_sha_a) != 64:
                         _, src_sha_a, _ = _stream_readback_hash(
@@ -1363,7 +1363,7 @@ def _process_single_colab_cpu_item(
 
                     # Derive VPS-trusted plaintext digest from Source A without trusting worker report (§6.2 rule 5)!
                     if crypto_op == "seal_plaintext":
-                        trusted_plain_size = _parse_int_or_none(meta_a.get("size")) or 0
+                        trusted_plain_size = parse_nonnegative_int(meta_a.get("size")) or 0
                         src_sha_a = str(meta_a.get("sha256Checksum") or "").strip().lower()
                         if len(src_sha_a) == 64:
                             trusted_plain_sha = src_sha_a
@@ -1378,7 +1378,7 @@ def _process_single_colab_cpu_item(
                             src_drive,
                             item.old_file_id,
                             src_keyring,
-                            expected_container_size=_parse_int_or_none(meta_a.get("size")),
+                            expected_container_size=parse_nonnegative_int(meta_a.get("size")),
                             metrics=metrics,
                         )
                         trusted_plain_size = int(a_opened.metadata.plain_size)
@@ -1530,7 +1530,7 @@ def _process_single_migration_item(
         if meta_b.get("ownedByMe") is False or meta_b.get("driveId") or _has_external_sharing(meta_b, dst_permission_id):
             raise _ItemDriftConflict("SHARED_TARGET_BLOCKED", "目标复用对象存在外部共享或非目标账号所有")
         expected_sz = int(item.target_size if item.target_size is not None else (item.source_size or 0))
-        if _parse_int_or_none(meta_b.get("size")) != expected_sz:
+        if parse_nonnegative_int(meta_b.get("size")) != expected_sz:
             raise _ItemDriftConflict("TARGET_DRIFTED", "目标复用对象大小不匹配")
         if item.target_digest:
             rem_sha = str(meta_b.get("sha256Checksum") or "").strip().lower()
@@ -1803,7 +1803,7 @@ def _process_single_migration_item(
                 src_drive,
                 item.old_file_id,
                 src_snap,
-                expected_size=_parse_int_or_none(meta_before.get("size")),
+                expected_size=parse_nonnegative_int(meta_before.get("size")),
                 metrics=metrics,
             )
             metrics.sample_memory_and_staging(job_id)
@@ -2179,7 +2179,7 @@ def _process_single_migration_item(
             raise _ItemTransferFailure("VERIFY_PARENT_MISMATCH", "远端目标文件不在预期隔离暂存目录内")
         if staged_remote_name and str(meta_t.get("name") or "") != staged_remote_name:
             raise _ItemTransferFailure("VERIFY_NAME_MISMATCH", "远端目标文件名称与登记暂存标识不符")
-        if _parse_int_or_none(meta_t.get("size")) != int(item.target_size):
+        if parse_nonnegative_int(meta_t.get("size")) != int(item.target_size):
             raise _ItemTransferFailure("VERIFY_SIZE_MISMATCH", "远端目标文件字节长度校验失败")
 
         exp_md5 = str(imeta.get("target_md5") or "").strip().lower()
