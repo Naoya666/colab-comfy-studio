@@ -24,7 +24,7 @@ import type { FixedPromptConfig, PromptComposition } from './fixed-prompts';
 import type { RateSource } from './rate-format';
 import {
   REVERSE_STYLE_LABELS,
-  createReverseJob,
+  createReverseJob as submitReverseJob,
   deleteReverseStage,
   formatReverseModelLabel,
   formatReverseStyleLabel,
@@ -108,7 +108,6 @@ export type { GpuSpecKey } from './gpu-spec-order';
 export type { RateSource } from './rate-format';
 export {
   REVERSE_STYLE_LABELS,
-  createReverseJob,
   deleteReverseStage,
   formatReverseModelLabel,
   formatReverseStyleLabel,
@@ -168,6 +167,9 @@ export type {
   WorkbenchActionRequest,
   WorkbenchActionResult,
 } from './v020-types';
+
+// Keep the original GpuJob result for callers of this entry point.
+export const createReverseJob = submitReverseJob<GpuJob>;
 
 export type Provider = 'mock' | 'colab';
 export type ParamType = 'string' | 'text' | 'integer' | 'number' | 'boolean' | 'image' | 'video' | 'file' | 'json' | 'object' | 'array' | string;
