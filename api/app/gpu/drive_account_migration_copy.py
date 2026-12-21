@@ -1,6 +1,8 @@
 """Phase 1A local copy execution engine, controlled Vault key preparation, resumable upload
 with pre-generated ID reconciliation and checkpoint recovery.
 
+Import drive_account_migration helpers inside functions because that module re-exports our commands.
+
 Specification: ``docs/specs/GOOGLE_DRIVE_CROSS_ACCOUNT_MIGRATION.md`` (§1.2–§1.3, §2, §3.1–§3.2,
 §4.2, §6.2–§6.3, §7.2, §8; test cases T04, T05, T07, T11).
 """
@@ -41,20 +43,6 @@ from . import (
     native,
 )
 from .drive import FOLDER_MIME, DriveStorage, _DriveTransportError
-from .drive_account_migration import (
-    STAGING_RESERVED_DIR,
-    _fetch_drive_about,
-    _has_external_sharing,
-    _parse_quota_info,
-    _store_of,
-    acquire_job_lease,
-    list_folder_children_complete,
-    public_migration_job,
-    release_migration_guard_in_tx,
-    require_migration_capability,
-    update_migration_guard_phase_in_tx,
-    verify_physical_identity_unchanged,
-)
 from .drive_account_migration_jobs_db import (
     compute_account_migration_item_counts,
 )
@@ -124,6 +112,8 @@ def prepare_job_keys(
     - Preserves B's existing ``active_key_id`` and ``backup_confirmed`` flags untouched.
     - Never deletes imported ``decrypt_only`` keys on later cancel/rollback; records ``added_readonly_key_ids``.
     """
+    from .drive_account_migration import _store_of
+
     store = _store_of(store_or_repo)
     vstore = vault or DriveVaultStore()
     lease_ctx.assert_alive_and_renew()
@@ -292,6 +282,12 @@ def _ensure_target_isolated_staging_dir(
     Returns ``(subdir_folder_id, staging_job_folder_id)``.
     Blocks with ``TARGET_DRIFTED`` if any previously missing segment unexpectedly appeared from outside this job!
     """
+    from .drive_account_migration import (
+        STAGING_RESERVED_DIR,
+        _has_external_sharing,
+        list_folder_children_complete,
+    )
+
     lease_ctx.assert_alive_and_renew()
     with store.db_lock(), store.Session() as session:
         job = session.scalar(
@@ -538,6 +534,7 @@ def _process_single_colab_cpu_item(
     upload_hook: Callable[[str, int], None] | None = None,
 ) -> DriveAccountMigrationItemRow:
     """Execute one ``effective_transport == 'colab_cpu'`` item via exclusive CPU relay + VPS independent verification (§3.3, §6.2, §6.3, T05, T10, T11)."""
+    from .drive_account_migration import _fetch_drive_about, _has_external_sharing, _parse_quota_info
     from .drive_account_migration_colab import (
         DEFAULT_UPLOAD_SESSION_LIFETIME_SECONDS,
         RelaySecretBundle,
@@ -1489,6 +1486,12 @@ def _process_single_migration_item(
     upload_hook: Callable[[str, int], None] | None = None,
 ) -> DriveAccountMigrationItemRow:
     """Advance one ``DriveAccountMigrationItemRow`` safely to ``verified`` / ``verified_reuse`` / ``reference_ready``."""
+    from .drive_account_migration import (
+        STAGING_RESERVED_DIR,
+        _fetch_drive_about,
+        _has_external_sharing,
+        _parse_quota_info,
+    )
 
     def _fire(stage: str, row: DriveAccountMigrationItemRow) -> None:
         if checkpoint_hook is not None:
@@ -2302,6 +2305,15 @@ def run_account_migration_job(
       copies and verifies every item, and transitions ``running -> copy_verified``, releasing the owner guard.
     - NEVER publishes to B's business directories, NEVER rebinds delegations/default storage, and NEVER modifies A!
     """
+    from .drive_account_migration import (
+        acquire_job_lease,
+        public_migration_job,
+        release_migration_guard_in_tx,
+        require_migration_capability,
+        update_migration_guard_phase_in_tx,
+        verify_physical_identity_unchanged,
+    )
+
     require_migration_capability("copy_enabled")
     store = repo.store
     vstore = vault or DriveVaultStore()

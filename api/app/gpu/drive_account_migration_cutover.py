@@ -1,6 +1,8 @@
 """Phase 1B cross-account Google Drive migration cutover, target publish/withdrawal,
 uncovered dependency enforcement, restart reconciliation, and post-commit validation.
 
+Import drive_account_migration helpers inside functions because that module re-exports our commands.
+
 Specification: ``docs/specs/GOOGLE_DRIVE_CROSS_ACCOUNT_MIGRATION.md`` (§4.1–§4.5, §5.1–§5.3, §6.2–§6.3, §7.2, §8).
 """
 
@@ -43,27 +45,6 @@ from . import (
 )
 from .accounts import AccountService
 from .drive import FOLDER_MIME, DriveStorage
-from .drive_account_migration import (
-    ENCRYPTABLE_CATEGORIES,
-    STAGING_RESERVED_DIR,
-    _as_utc,
-    _has_external_sharing,
-    _sha256_json,
-    _store_of,
-    _walk_subtree_files_readonly,
-    detect_scope_drift_after_pause,
-    execute_cross_account_cutover,
-    get_migration_capabilities,
-    list_folder_children_complete,
-    probe_physical_drive_identity,
-    public_migration_job,
-    release_migration_guard_in_tx,
-    replay_post_cutover_cache_invalidation,
-    require_migration_capability,
-    sweep_expired_migration_previews,
-    update_migration_guard_phase_in_tx,
-    verify_physical_identity_unchanged,
-)
 from .drive_account_migration_controls import (
     _assert_expected_version,
     _check_existing_command_in_tx,
@@ -216,6 +197,13 @@ def inspect_phase1b_uncovered_dependencies(
     In Phase 1B (``extended_assets_enabled == False``), jobs with uncovered dependencies on Source A
     may only run isolated copy verification (``copy_only``) and MUST NOT execute business cutover.
     """
+    from .drive_account_migration import (
+        _store_of,
+        _walk_subtree_files_readonly,
+        get_migration_capabilities,
+        list_folder_children_complete,
+    )
+
     caps = get_migration_capabilities(stage)
     extended_enabled = bool(caps.get("extended_assets_enabled"))
     store = _store_of(repo)
@@ -496,6 +484,13 @@ def scan_target_formal_tree_readonly(
     ignore_file_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Enumerate existing formal files on Target B (excluding ``_migration_staging``) to detect conflicts or reuse (§6.1, §4.3)."""
+    from .drive_account_migration import (
+        ENCRYPTABLE_CATEGORIES,
+        STAGING_RESERVED_DIR,
+        _walk_subtree_files_readonly,
+        list_folder_children_complete,
+    )
+
     blockers: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     by_relpath: dict[str, dict[str, Any]] = {}
@@ -756,6 +751,8 @@ def withdraw_uncommitted_published_items(
     Strictly forbidden after ``cutover_committed_at`` is set. Never touches ``reused`` or ``metadata_only``
     objects, and never overwrites/moves objects that were externally modified after publish.
     """
+    from .drive_account_migration import _has_external_sharing
+
     with store.db_lock(), store.Session() as session:
         job = session.scalar(
             select(DriveAccountMigrationJobRow).where(
@@ -961,6 +958,8 @@ def _ensure_formal_target_folder_hierarchy(
 
     Returns ``(owner_folder_id, leaf_folder_id)``.
     """
+    from .drive_account_migration import _has_external_sharing, list_folder_children_complete
+
     base_chain = ("AI-Studio", owner_id, subdir)
     full_chain = (*base_chain, *folder_segments)
 
@@ -1042,6 +1041,8 @@ def _ensure_formal_owner_folder_hierarchy(
 
     Returns ``(owner_folder_id, leaf_folder_id)``.
     """
+    from .drive_account_migration import _has_external_sharing, list_folder_children_complete
+
     base_chain = ("AI-Studio", owner_id)
     full_chain = (*base_chain, *folder_segments)
 
@@ -1128,6 +1129,22 @@ def preview_migration_cutover(
     verify_external_source_fn: Callable[..., tuple[bool, str | None]] | None = None,
 ) -> dict[str, Any]:
     """Read-only final pre-cutover verification & short-lived cutover preview issuance (§4.3, §7.2)."""
+    from .drive_account_migration import (
+        ENCRYPTABLE_CATEGORIES,
+        STAGING_RESERVED_DIR,
+        _has_external_sharing,
+        _sha256_json,
+        _store_of,
+        _walk_subtree_files_readonly,
+        detect_scope_drift_after_pause,
+        get_migration_capabilities,
+        list_folder_children_complete,
+        probe_physical_drive_identity,
+        require_migration_capability,
+        sweep_expired_migration_previews,
+        verify_physical_identity_unchanged,
+    )
+
     require_migration_capability("cutover_enabled", stage=stage)
     caps = get_migration_capabilities(stage)
     store = _store_of(repo)
@@ -1902,6 +1919,14 @@ def _run_automated_post_cutover_checks(
     vault: DriveVaultStore | None = None,
 ) -> dict[str, Any]:
     """Automated non-GPU verification of Target B & retained Source A after DB commit (§4.5)."""
+    from .drive_account_migration import (
+        _has_external_sharing,
+        _store_of,
+        list_folder_children_complete,
+        probe_physical_drive_identity,
+        replay_post_cutover_cache_invalidation,
+    )
+
     store = _store_of(repo)
     replay_post_cutover_cache_invalidation(store, owner_id, job_id)
 
@@ -2249,6 +2274,20 @@ def execute_migration_cutover(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Publish verified staged files onto Target B, run final checks, and commit single-TX cutover (§4.2–§4.5, §7.2)."""
+    from .drive_account_migration import (
+        _as_utc,
+        _has_external_sharing,
+        _sha256_json,
+        _store_of,
+        execute_cross_account_cutover,
+        list_folder_children_complete,
+        probe_physical_drive_identity,
+        public_migration_job,
+        require_migration_capability,
+        update_migration_guard_phase_in_tx,
+        verify_physical_identity_unchanged,
+    )
+
     require_migration_capability("cutover_enabled")
     if confirmed is not True:
         raise APIError("CONFIRMATION_REQUIRED", "执行业务切流必须显式确认 confirmed=true", 422)
@@ -2967,6 +3006,14 @@ def validate_migration_job(
     vault: DriveVaultStore | None = None,
 ) -> dict[str, Any]:
     """Re-run automated post-commit validation on ``validating`` or post-commit ``repair_required`` jobs (§4.5, §7.2)."""
+    from .drive_account_migration import (
+        _sha256_json,
+        _store_of,
+        public_migration_job,
+        require_migration_capability,
+        update_migration_guard_phase_in_tx,
+    )
+
     require_migration_capability("cutover_enabled")
     store = _store_of(repo)
     idem = str(idempotency_key or "").strip() or None
@@ -3069,6 +3116,16 @@ def accept_migration_job(
     vault: DriveVaultStore | None = None,
 ) -> dict[str, Any]:
     """Confirm post-cutover validation, release persistent guard, and finalize job (§4.5, §7.2)."""
+    from .drive_account_migration import (
+        _sha256_json,
+        _store_of,
+        get_migration_capabilities,
+        public_migration_job,
+        release_migration_guard_in_tx,
+        require_migration_capability,
+        update_migration_guard_phase_in_tx,
+    )
+
     require_migration_capability("cutover_enabled")
     idem = _require_idempotency_key(idempotency_key, "确认迁移验收")
     store = _store_of(repo)
