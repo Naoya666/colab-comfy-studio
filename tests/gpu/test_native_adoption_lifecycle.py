@@ -13,7 +13,7 @@ from app.gpu import native_external_adoption as adoption
 from app.gpu.accounts import AccountService
 from app.gpu.colab import ColabError, GoogleColabProvider
 from app.gpu.drive import DriveStorage
-from app.gpu.mcp import MCPError, MCPGPUExecutor
+from app.gpu.mcp import MCPError, MCPGPUExecutor, MCPTransient
 from app.gpu.native_connection import CLOUDFLARE, SSH
 from app.gpu.scheduler import Scheduler
 from app.security import encrypt_secret
@@ -380,3 +380,236 @@ def test_stale_retry_does_not_allocate_another_vm(setup):
         )
     assert caught.value.code == "INSTANCE_CONFLICT"
     assert not setup.repo.list("jobs", OWNER)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_snippet"),
+    [
+        (httpx.ConnectError("connect failed"), "网络连接失败"),
+        (httpx.ReadTimeout("read timed out"), "响应超时"),
+        (httpx.Response(503, text="upstream unavailable"), "HTTP 503"),
+        (httpx.Response(429, text="rate limited"), "HTTP 429"),
+        (httpx.Response(200, text="<html>bad gateway</html>"), "无效 JSON"),
+    ],
+    ids=["connect_error", "read_timeout", "http_503", "http_429", "invalid_json"],
+)
+def test_adopted_proxy_refresh_transient_errors_raise_mcp_transient(adopted, monkeypatch, outcome, expected_snippet):
+    original = adopted.upstream.handler
+
+    def fail_assignments(request):
+        if request.url.path == "/tun/m/assignments":
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        return original(request)
+
+    monkeypatch.setattr(adopted.upstream, "handler", fail_assignments)
+    executor = MCPGPUExecutor(
+        adopted.repo, OWNER, account_id=adopted.account, client=adopted.upstream.make_client()
+    )
+    with pytest.raises(MCPTransient, match=expected_snippet):
+        executor._refresh_tunnel_proxy(adopted.lease)
+
+
+def test_non_adopted_expired_proxy_refresh_network_error_raises_mcp_transient(adopted, monkeypatch):
+    lease = adopted.repo.update(
+        "leases",
+        adopted.lease["id"],
+        {"runtime_origin": None, "proxy_token_expires_at": time.time() - 60},
+        OWNER,
+    )
+    original = adopted.upstream.handler
+
+    def fail_assignments(request):
+        if request.url.path == "/tun/m/assignments":
+            raise httpx.ConnectError("connect failed")
+        return original(request)
+
+    monkeypatch.setattr(adopted.upstream, "handler", fail_assignments)
+    executor = MCPGPUExecutor(
+        adopted.repo, OWNER, account_id=adopted.account, client=adopted.upstream.make_client()
+    )
+    with pytest.raises(MCPTransient, match="网络连接失败"):
+        executor._refresh_tunnel_proxy(lease)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["auth_rotated", "identity_changed", "missing_token", "http_401", "http_403", "http_400", "runtime_missing"],
+)
+def test_adopted_proxy_refresh_permanent_and_security_errors_stay_fail_closed(adopted, monkeypatch, case):
+    original = adopted.upstream.handler
+    if case == "auth_rotated":
+        rotate_auth(adopted)
+    elif case == "identity_changed":
+        adopted.row["startedAt"] = "2026-12-01"
+    elif case == "missing_token":
+        del adopted.row["runtimeProxyInfo"]["token"]
+    elif case == "runtime_missing":
+        adopted.upstream.assignments.clear()
+    elif case in {"http_401", "http_403", "http_400"}:
+        status = {"http_401": 401, "http_403": 403, "http_400": 400}[case]
+
+        def fail_status(request):
+            if request.url.path == "/tun/m/assignments":
+                return httpx.Response(status, text="rejected")
+            return original(request)
+
+        monkeypatch.setattr(adopted.upstream, "handler", fail_status)
+
+    executor = MCPGPUExecutor(
+        adopted.repo, OWNER, account_id=adopted.account, client=adopted.upstream.make_client()
+    )
+    if case == "http_401":
+        monkeypatch.setattr(executor.google, "access_token", lambda *a, **kw: "refreshed-access-token")
+    with pytest.raises(ColabError) as caught:
+        executor._refresh_tunnel_proxy(adopted.lease)
+    assert not isinstance(caught.value, MCPTransient)
+
+
+def test_adopted_poll_recovers_from_transient_connect_error_via_inner_and_scheduler_retries(adopted, monkeypatch):
+    from unittest.mock import MagicMock
+
+    import websockets.sync.client
+
+    lease = adopted.repo.update("leases", adopted.lease["id"], {"kernel_id": "kern-1"}, OWNER)
+    job = adopted.repo.update(
+        "jobs",
+        adopted.job["id"],
+        {"state": "running", "execution_id": "11111111-1111-4111-8111-111111111111"},
+        OWNER,
+    )
+    original = adopted.upstream.handler
+    failures_remaining = {"n": 4}
+
+    def flaky_assignments(request):
+        if request.url.path == "/tun/m/assignments" and failures_remaining["n"] > 0:
+            failures_remaining["n"] -= 1
+            raise httpx.ConnectError("transient connect error")
+        return original(request)
+
+    monkeypatch.setattr(adopted.upstream, "handler", flaky_assignments)
+    monkeypatch.setattr("app.gpu.mcp.time.sleep", lambda _: None)
+    monkeypatch.setattr("app.gpu.mcp._connect_ipv4_socket", lambda *_: None)
+
+    class FakeWS:
+        def __init__(self):
+            self._msg_id = None
+            self._replies = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def send(self, raw):
+            req = MCPGPUExecutor._ws_unpack_default(raw)
+            self._msg_id = req["header"]["msg_id"]
+            payload = '{"execution_id":"11111111-1111-4111-8111-111111111111","state":"running","stage":"native_plugins_deps"}\n'
+            self._replies = [
+                MCPGPUExecutor._ws_pack_default({
+                    "header": {"msg_type": "stream"},
+                    "parent_header": {"msg_id": self._msg_id},
+                    "content": {"name": "stdout", "text": payload},
+                }),
+                MCPGPUExecutor._ws_pack_default({
+                    "header": {"msg_type": "execute_reply"},
+                    "parent_header": {"msg_id": self._msg_id},
+                    "content": {"status": "ok"},
+                }),
+                MCPGPUExecutor._ws_pack_default({
+                    "header": {"msg_type": "status"},
+                    "parent_header": {"msg_id": self._msg_id},
+                    "content": {"execution_state": "idle"},
+                }),
+            ]
+
+        def recv(self, timeout=None):
+            return self._replies.pop(0)
+
+    monkeypatch.setattr(websockets.sync.client, "connect", MagicMock(side_effect=lambda *a, **kw: FakeWS()))
+
+    now = [1000.0]
+    executor = MCPGPUExecutor(
+        adopted.repo, OWNER, account_id=adopted.account, client=adopted.upstream.make_client()
+    )
+    scheduler = Scheduler(
+        adopted.repo,
+        config=fixtures.GpuConfig(real_enabled=True),
+        provider_factory=adopted.provider,
+        executor_factory=lambda _: executor,
+        clock=lambda: now[0],
+    )
+
+    # First scheduler poll exhausts all 3 inner attempts (failures 1..3) -> durable poll retry, NOT failure.
+    first = scheduler._run(job)
+    assert first["state"] == "running"
+    assert first["poll_retry_count"] == 1
+    assert first["poll_retry_at"] > now[0]
+    assert first.get("error_code") is None
+    assert failures_remaining["n"] == 1
+
+    # Advance past backoff: attempt 1 fails (failure 4), inner retry attempt 2 succeeds!
+    now[0] = first["poll_retry_at"] + 1.0
+    recovered = scheduler._run(first)
+    assert recovered["state"] == "running"
+    assert recovered["stage"] == "native_plugins_deps"
+    assert recovered["poll_retry_count"] == 0
+    assert recovered["poll_retry_at"] == 0
+    assert failures_remaining["n"] == 0
+    assert lease["id"] == recovered["lease_id"]
+
+
+def test_adopted_start_retries_on_transient_proxy_refresh_connect_error(adopted, monkeypatch):
+    loading = adopted.scheduler._prepare(adopted.job)
+    assert loading["state"] == "loading"
+    original = adopted.upstream.handler
+
+    def fail_assignments(request):
+        if request.url.path == "/tun/m/assignments":
+            raise httpx.ConnectError("transient connect error")
+        return original(request)
+
+    monkeypatch.setattr(adopted.upstream, "handler", fail_assignments)
+    monkeypatch.setattr("app.gpu.native.runtime_secrets", lambda *_: {})
+    now = [2000.0]
+    executor = MCPGPUExecutor(
+        adopted.repo, OWNER, account_id=adopted.account, client=adopted.upstream.make_client()
+    )
+    scheduler = Scheduler(
+        adopted.repo,
+        config=fixtures.GpuConfig(real_enabled=True),
+        provider_factory=adopted.provider,
+        executor_factory=lambda _: executor,
+        clock=lambda: now[0],
+    )
+    retried = scheduler._load(loading)
+    assert retried["state"] == "loading"
+    assert retried["start_retry_count"] == 1
+    assert retried["start_retry_at"] == now[0] + 2
+    assert retried.get("error_code") is None
+
+
+def test_adopted_poll_fails_closed_immediately_on_identity_mismatch(adopted):
+    job = adopted.repo.update(
+        "jobs",
+        adopted.job["id"],
+        {"state": "running", "execution_id": "22222222-2222-4222-8222-222222222222"},
+        OWNER,
+    )
+    adopted.repo.update("leases", adopted.lease["id"], {"kernel_id": "kern-1"}, OWNER)
+    adopted.row["startedAt"] = "2026-12-01"
+    executor = MCPGPUExecutor(
+        adopted.repo, OWNER, account_id=adopted.account, client=adopted.upstream.make_client()
+    )
+    scheduler = Scheduler(
+        adopted.repo,
+        config=fixtures.GpuConfig(real_enabled=True),
+        provider_factory=adopted.provider,
+        executor_factory=lambda _: executor,
+    )
+    failed = scheduler._run(job)
+    assert failed["state"] == "cleaning_up"
+    assert failed["error_code"] == "gpu_poll_failed"
+    assert not failed.get("poll_retry_count")

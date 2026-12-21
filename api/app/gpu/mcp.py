@@ -126,7 +126,33 @@ class MCPStartAborted(MCPError):
 
 
 _TRANSIENT = re.compile(r"unavailable|\b503\b|deadline|timed? ?out|temporar", re.I)
+_TRANSIENT_COLAB_REFRESH_CODES = frozenset({
+    "colab_network_error",
+    "colab_upstream_unavailable",
+    "colab_rate_limited",
+    "colab_invalid_response",
+})
 _SECRET = re.compile(r"(ya29\.[\w.-]+|Bearer\s+\S+|[A-Za-z0-9_-]{40,})")
+
+
+def _is_transient_colab_refresh_error(exc: Exception) -> bool:
+    """Return True only for retryable transport/upstream failures during proxy refresh.
+
+    Auth failures, adopted identity/subject mismatches, untrusted hosts, and explicit
+    4xx rejections must stay fail-closed and never be converted to MCPTransient.
+    """
+    code = getattr(exc, "error_code", None)
+    category = getattr(exc, "category", None)
+    if category == "auth" or (
+        isinstance(code, str) and (code.startswith("adopted_") or code.startswith("untrusted_"))
+    ):
+        return False
+    if code in _TRANSIENT_COLAB_REFRESH_CODES:
+        return True
+    if category in {"network", "timeout"}:
+        return True
+    status = getattr(exc, "http_status", None)
+    return status is not None and (status == 429 or 500 <= status < 600)
 
 
 def _error_detail(result: dict) -> str:
@@ -1264,7 +1290,7 @@ class MCPGPUExecutor:
         adopted = lease.get("runtime_origin") == "external_adopted"
         if not adopted and url and enc_tok and (exp == 0 or exp > time.time() + 120):
             return str(url).rstrip("/"), decrypt_secret(enc_tok)
-        from .colab import GoogleColabProvider
+        from .colab import ColabError, GoogleColabProvider
 
         provider = GoogleColabProvider(
             self.store,
@@ -1273,12 +1299,24 @@ class MCPGPUExecutor:
             client=self.client,
             google=self.google,
         )
-        if adopted:
-            url, token, patch = provider._resolve_proxy_credentials(lease)
-            if patch:
-                self.store.update("leases", lease["id"], patch, self.owner_id)
-            return url, token
-        matched = provider._sync_tunnel_lease(lease)
+        try:
+            if adopted:
+                url, token, patch = provider._resolve_proxy_credentials(lease)
+                if patch:
+                    self.store.update("leases", lease["id"], patch, self.owner_id)
+                return url, token
+            matched = provider._sync_tunnel_lease(lease)
+        except ColabError as exc:
+            if _is_transient_colab_refresh_error(exc):
+                log.warning(
+                    "tunnel_exec proxy_refresh_transient code=%s category=%s http_status=%s timeout_kind=%s",
+                    exc.error_code,
+                    exc.category,
+                    exc.http_status,
+                    exc.timeout_kind,
+                )
+                raise MCPTransient(str(exc)) from exc
+            raise
         if matched is None:
             raise MCPError("Colab 隧道运行时已释放或不存在")
         fresh = self.store.get("leases", lease["id"], self.owner_id) or lease
