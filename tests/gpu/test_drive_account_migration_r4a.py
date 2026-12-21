@@ -295,6 +295,8 @@ def test_r4a_resumable_upload_chunk_resume_zero_byte_uri_409_and_410(tmp_path: P
                 lease_token=lease["lease_token"],
                 workspace_lock_id=ws_lock,
             )
+            assert lease_ctx.lease_ttl_seconds == 120
+            assert lease_ctx.workspace_lock_ttl_seconds == 120.0
             stg_folder = drive_b.ensure_path(["stg-r4a"], root="root")
             with store.Session() as s:
                 first_item = s.scalar(
@@ -646,6 +648,7 @@ def test_r4a_lifecycle_controls_pause_transport_resume_retry_and_cancel(tmp_path
         assert any(b["code"] == "INSUFFICIENT_STAGING_DISK" for b in tprev_low["blockers"])
 
         # Valid local transport preview -> resume consumes preview and re-activates guard
+        preview_at = utcnow()
         tprev_ok = dam.preview_migration_transport(
             repo,
             OWNER,
@@ -653,7 +656,9 @@ def test_r4a_lifecycle_controls_pause_transport_resume_retry_and_cancel(tmp_path
             transport="local",
             small_file_local_threshold_mb=8,
             disk_usage_fn=lambda _p: DiskUsage(10**10, 0, 10**10),
+            now=preview_at,
         )
+        assert tprev_ok["expires_at"] == (preview_at + timedelta(seconds=900)).isoformat()
         assert tprev_ok["can_proceed"] is True
         assert tprev_ok["preview_id"]
 
@@ -834,13 +839,16 @@ def test_r4a_cleanup_authorization_boundaries_remain_strictly_independent(tmp_pa
         assert res["state"] == "copy_verified"
 
         # 4a. Under phase1a, target_staged preview works while source_trash is strictly 403 disabled!
+        preview_at = utcnow()
         tprev = dam.preview_migration_cleanup(
             repo,
             OWNER,
             job_id,
             action="target_staged",
             target_storage=drive_b.make_physical_drive_storage(repo, OWNER, account_id="acct-b"),
+            now=preview_at,
         )
+        assert tprev["expires_at"] == (preview_at + timedelta(seconds=900)).isoformat()
         assert tprev["action"] == "target_staged"
         assert tprev["eligible_count"] == 2
 
@@ -1027,6 +1035,10 @@ def test_r4a_single_source_of_truth_symbol_identity():
     ("module_name", "forbidden_loaded"),
     [
         (
+            "app.gpu.drive_account_migration_extended",
+            ("app.gpu.drive_account_migration", "app.gpu.drive_account_migration_copy"),
+        ),
+        (
             "app.gpu.drive_account_migration_staging",
             (
                 "app.gpu.drive_account_migration",
@@ -1119,16 +1131,66 @@ def test_r4a_standalone_subprocess_import_isolation_and_zero_cycles(
     assert leaked == [], f"{module_name} unexpectedly imported: {leaked}"
 
 
+def test_migration_nonnegative_integer_inputs():
+    from app.gpu import drive_account_migration_extended as extended
+
+    for parse in (dam._parse_int_or_none, extended._parse_int_or_none, dam_staging._parse_nonneg_int_or_none):
+        assert parse(0) == 0
+        assert parse("0") == 0
+        assert parse("42") == 42
+        for invalid in (None, False, True, -1, "-2", "abc", [], {}):
+            assert parse(invalid) is None
+
+
+def test_migration_preview_expiry_and_renewal_boundaries(tmp_path, monkeypatch):
+    store, repo, vault = _setup_env(tmp_path, monkeypatch)
+    try:
+        _create_account(repo, "acct-a", "Source A")
+        _create_account(repo, "acct-b", "Target B")
+        drive_a = MockDriveV3(permission_id="perm-A", user_email="a@example.com")
+        drive_b = MockDriveV3(permission_id="perm-B", user_email="b@example.com")
+        layout = drive_a.seed_native_layout(OWNER, subdir=SUBDIR)
+        drive_a.put_file("wf.json", layout["workflows"], b"{}", mime="application/json")
+        start = utcnow()
+        preview = dam.preview_account_migration(
+            repo, OWNER, source_account_id="acct-a", target_account_id="acct-b",
+            source_storage=drive_a.make_physical_drive_storage(repo, OWNER, account_id="acct-a"),
+            target_storage=drive_b.make_physical_drive_storage(repo, OWNER, account_id="acct-b"),
+            vault=vault, now=start,
+        )
+        expiry = start + timedelta(seconds=900)
+        assert preview["expires_at"] == expiry.isoformat()
+        with pytest.raises(APIError) as expired:
+            dam.consume_preview_and_create_job(
+                store, OWNER, preview_id=preview["preview_id"], idempotency_key="expired",
+                request_payload={"confirmed": True}, vault=vault, now=expiry,
+            )
+        assert expired.value.code == "PREVIEW_EXPIRED"
+
+        job, _ = _create_seeded_job(store, repo, vault, drive_a=drive_a, drive_b=drive_b)
+        job_id = job["id"]
+        start = utcnow()
+        first = dam.acquire_job_lease(store, OWNER, job_id, now=start)
+        assert first["lease_until"] == (start + timedelta(seconds=120)).isoformat()
+        credentials = {"lease_epoch": first["lease_epoch"], "lease_token": first["lease_token"]}
+        renewed = dam.renew_job_lease(store, OWNER, job_id, **credentials, now=start + timedelta(seconds=90))
+        takeover = start + timedelta(seconds=210)
+        assert renewed["lease_until"] == takeover.isoformat()
+        with pytest.raises(APIError) as held:
+            dam.acquire_job_lease(store, OWNER, job_id, now=takeover - timedelta(seconds=1))
+        assert held.value.code == "LEASE_HELD"
+        second = dam.acquire_job_lease(store, OWNER, job_id, now=takeover)
+        assert second["lease_epoch"] == first["lease_epoch"] + 1
+        with pytest.raises(APIError) as stale:
+            dam.renew_job_lease(store, OWNER, job_id, **credentials, now=takeover)
+        assert stale.value.code == "LEASE_LOST"
+    finally:
+        store.engine.dispose()
+
+
 def test_r4a_standalone_pure_helpers_and_direct_target_cleanup_guards(tmp_path: Path, monkeypatch):
     from app.gpu import drive_account_migration_controls as dam_controls
     from app.gpu import drive_account_migration_target_cleanup as dam_tclean
-
-    # Standalone staging helper checks
-    assert dam_staging._parse_nonneg_int_or_none(0) == 0
-    assert dam_staging._parse_nonneg_int_or_none("42") == 42
-    assert dam_staging._parse_nonneg_int_or_none(-1) is None
-    assert dam_staging._parse_nonneg_int_or_none(True) is None
-    assert dam_staging._parse_nonneg_int_or_none("abc") is None
 
     # Standalone upload helper checks
     assert dam_upload._parse_range_confirmed_offset("bytes=0-0") == 1
