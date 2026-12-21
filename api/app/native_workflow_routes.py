@@ -16,6 +16,7 @@ from .common import APIError, admin, current_user, ok
 from .gpu import (
     native,
     native_form,
+    native_lease_rules,
     native_presets,
     native_workflow_prefs,
     native_workspace,
@@ -188,7 +189,7 @@ async def get_native_workflow_content(
             lease
             and lease.get("native_ready")
             and not lease.get("native_draining")
-            and not native.restart_active(lease)
+            and not native_lease_rules.restart_active(lease)
         ):
             try:
                 base, auth = await native.backend_async(repo, user["id"], lease, request.app)
@@ -343,7 +344,7 @@ async def _write_warmup_api_doc(
     relpath = _normalize_native_workflow_path(api_path)
     lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
     if lease:
-        if not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+        if not lease.get("native_ready") or lease.get("native_draining") or native_lease_rules.restart_active(lease):
             raise APIError(
                 "NATIVE_INSTANCE_TRANSITIONING",
                 "原生 ComfyUI 正在启动、重启或停止中，请等待就绪后再写入 API 工作流",
@@ -459,7 +460,7 @@ async def import_native_workflow(body: dict, request: Request, user=Depends(curr
 
     saved_canvas_doc: dict[str, Any] = wf
     if lease:
-        if not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+        if not lease.get("native_ready") or lease.get("native_draining") or native_lease_rules.restart_active(lease):
             raise APIError(
                 "NATIVE_INSTANCE_TRANSITIONING",
                 "原生 ComfyUI 正在启动、重启或停止中，请等待就绪后再在线导入，或等待停止后离线导入",

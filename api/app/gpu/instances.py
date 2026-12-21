@@ -2561,7 +2561,7 @@ class InstanceService:
         *,
         process_started_at: float | None = None,
     ):
-        from . import ccu, native, recovery
+        from . import ccu, native, native_lease_rules, recovery
         from .colab import RUNTIME_MISSING, RUNTIME_MISSING_MESSAGE
 
         owner = instance.owner_id
@@ -2603,7 +2603,7 @@ class InstanceService:
         if pool == POOL_NATIVE:
             was_busy = (
                 bool(inst_data_before.get("current_job_id"))
-                or bool(native.active_writes(lease_data_before, checked_at))
+                or bool(native_lease_rules.active_writes(lease_data_before, checked_at))
                 or (lease_data_before.get("native_last_upstream_busy") is True)
             )
             retain_idle_minutes = (

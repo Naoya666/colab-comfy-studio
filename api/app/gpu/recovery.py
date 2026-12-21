@@ -1387,13 +1387,13 @@ def _trigger_native_model_restore(repo, owner_id: str, plan: dict[str, Any], lea
     """Send POST /studio_native/models/restore to the ready successor native VM."""
     from app import native_model_api
 
-    from . import native
+    from . import native, native_lease_rules
 
     ns = plan.get("native_snapshot") or {}
     models = list(ns.get("recoverable_models") or [])
     if not models:
         return None, {"state": "ready", "total": 0, "completed": 0, "failed": 0, "skipped": 0, "partial_disk_limit": False, "updated_at": now}
-    if native.restart_active(lease):
+    if native_lease_rules.restart_active(lease):
         raise APIError("NATIVE_RESTARTING", "原生 ComfyUI 正在重启，等待重启完成后再回拉模型", 409, True)
     target = native.backend_target(repo, owner_id, lease)
     url, auth = target.base_url, target.headers

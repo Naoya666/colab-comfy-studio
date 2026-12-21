@@ -521,7 +521,7 @@ def test_create_view_strips_content_length_when_encoded_and_closes_upstream(monk
 
 
 def test_create_routes_map_upstream_errors_to_502_and_isolate_malformed_history(monkeypatch):
-    from app.gpu import native
+    from app.gpu import native, native_lease_rules
 
     monkeypatch.setattr(settings, "studio_api_token", "audit-token")
 
@@ -569,7 +569,7 @@ def test_create_routes_map_upstream_errors_to_502_and_isolate_malformed_history(
             "active_lease",
             lambda _repo, _uid: {"id": "lease-1", "owner_id": "owner", "native_ready": True},
         )
-        monkeypatch.setattr(native, "restart_active", lambda _lease: False)
+        monkeypatch.setattr(native_lease_rules, "restart_active", lambda _lease: False)
         monkeypatch.setattr(native, "begin_write", lambda *a, **kw: None)
         monkeypatch.setattr(native, "update_write", lambda *a, **kw: None)
 

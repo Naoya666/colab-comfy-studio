@@ -281,7 +281,7 @@ def _load_inspector_snapshot(
     instance_id: str,
     owner: str,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
-    from .gpu import ccu, native, recovery
+    from .gpu import ccu, native, native_lease_rules, recovery
 
     service = _service(request)
     repo = _repo(request)
@@ -312,7 +312,7 @@ def _load_inspector_snapshot(
             native_lease = active_lease
             is_native_live = True
             native_ready = bool(active_lease.get("native_ready"))
-            native_restarting = bool(native.restart_active(active_lease))
+            native_restarting = bool(native_lease_rules.restart_active(active_lease))
             native_draining = bool(
                 row.get("native_draining")
                 or active_lease.get("native_draining")

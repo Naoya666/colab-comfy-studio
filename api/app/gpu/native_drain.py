@@ -1,7 +1,7 @@
 """Isolated native ComfyUI shutdown drain gate, quarantine, key-loss recovery, and lease protection.
 
 This module depends strictly downward on ``native_health``, ``native_keepalive``, and
-``native_idle`` and never imports ``native``, ``native_routes``, ``scheduler``, or web/SSH stacks.
+``native_lease_rules`` and never imports ``native``, ``native_routes``, ``scheduler``, or web/SSH stacks.
 """
 from __future__ import annotations
 
@@ -13,10 +13,9 @@ from typing import Callable
 
 import httpx
 
-from app.config import settings
 from app.errors import APIError
 
-from . import native_health, native_idle, native_keepalive, native_lease_rules
+from . import native_health, native_keepalive, native_lease_rules
 from .compute import GpuConfig
 
 log = logging.getLogger("studio.native")
@@ -25,38 +24,6 @@ NATIVE_DRAIN_TIMEOUT_SECONDS = 180.0
 NATIVE_DRAIN_SLICE_TIMEOUT_SECONDS = 30.0
 NATIVE_DRAIN_UNREACHABLE_GRACE_SECONDS = 30.0
 NATIVE_HARD_FUSE_DRAIN_TIMEOUT_SECONDS = 10.0
-
-
-def _default_active_writes(lease: dict, now: float) -> dict:
-    return {key: stamp for key, stamp in (lease.get("native_writes") or {}).items() if now - stamp < 60}
-
-
-def _default_restart_active(lease: dict) -> bool:
-    return (lease.get("native_restart") or {}).get("phase") in {"checking", "syncing", "rebooting", "recovering"}
-
-
-def _default_idle_minutes(lease: dict, *, repo=None, instance: dict | None = None) -> float:
-    direct = native_idle.first_positive_number(
-        lease.get("native_idle_minutes"),
-        (instance or {}).get("retain_idle_minutes"),
-    )
-    if direct is not None:
-        return direct
-    if repo is not None and hasattr(repo, "get"):
-        owner_id = lease.get("owner_id")
-        for job_field in ("native_bootstrap_job_id", "owner_job_id"):
-            job_id = lease.get(job_field)
-            if not job_id or not owner_id:
-                continue
-            try:
-                job = repo.get("jobs", job_id, owner_id)
-            except Exception:
-                job = None
-            val = ((job or {}).get("execution_policy") or {}).get("retain_idle_minutes")
-            parsed = native_idle.valid_positive_number(val)
-            if parsed is not None:
-                return parsed
-    return float(settings.native_comfy_idle_minutes)
 
 
 def native_sync_potentially_dirty(sync_state) -> bool:
@@ -628,10 +595,10 @@ def protect_lease(
     update_health_fn: Callable = native_health.update_native_health,
     ensure_native_drained_fn: Callable | None = None,
     keepalive_lease_fn: Callable = native_keepalive.keepalive_lease,
-    idle_minutes_fn: Callable = _default_idle_minutes,
+    idle_minutes_fn: Callable = native_lease_rules.idle_minutes,
     sync_idle_deadline_fn: Callable | None = None,
-    active_writes_fn: Callable = _default_active_writes,
-    restart_active_fn: Callable = _default_restart_active,
+    active_writes_fn: Callable = native_lease_rules.active_writes,
+    restart_active_fn: Callable = native_lease_rules.restart_active,
 ) -> bool:
     """Fence idle shutdown against new uploads/prompts under the existing dispatch lock."""
     if not lease.get("native_comfy"):

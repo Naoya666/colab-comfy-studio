@@ -17,7 +17,7 @@ import httpx
 from fastapi import Request
 
 from .common import APIError
-from .gpu import native, native_workflow_prefs, native_workspace, native_workspace_rules
+from .gpu import native, native_lease_rules, native_workflow_prefs, native_workspace, native_workspace_rules
 from .native_proxy import get_native_gateway
 
 _ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -106,7 +106,7 @@ def _require_ready_native_lease(repo, owner_id: str) -> dict[str, Any]:
             409,
             True,
         )
-    if not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+    if not lease.get("native_ready") or lease.get("native_draining") or native_lease_rules.restart_active(lease):
         raise APIError(
             "NATIVE_INSTANCE_TRANSITIONING",
             "原生 ComfyUI 正在启动、重启或停止中，请等待就绪后再提交生成",
@@ -197,7 +197,7 @@ async def fetch_live_native_object_info(
 ) -> dict[str, Any] | None:
     """Fetch /object_info (scoped per class when node_classes is given) from the active ready native ComfyUI session."""
     lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
-    if not lease or not lease.get("native_ready") or native.restart_active(lease):
+    if not lease or not lease.get("native_ready") or native_lease_rules.restart_active(lease):
         if required:
             raise APIError("NATIVE_NOT_READY", "原生 ComfyUI 尚未就绪，无法自动拉取 /object_info", 409)
         return None
@@ -271,7 +271,7 @@ async def _load_workflow_doc_for_create(
             lease
             and lease.get("native_ready")
             and not lease.get("native_draining")
-            and not native.restart_active(lease)
+            and not native_lease_rules.restart_active(lease)
         ):
             try:
                 base, auth = await native.backend_async(repo, owner_id, lease, request.app)

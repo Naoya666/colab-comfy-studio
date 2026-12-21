@@ -20,6 +20,7 @@ from .gpu import (
     native,
     native_config,
     native_external_adoption,
+    native_lease_rules,
     native_presets,
     native_restart,
     native_workflow_prefs,
@@ -490,7 +491,7 @@ async def telemetry(request: Request, refresh: bool = False, user=Depends(curren
     lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
     if not lease:
         return ok({"active": False, "ready": False, "restarting": False, "instance_id": None, "telemetry": None}, request)
-    restarting = native.restart_active(lease)
+    restarting = native_lease_rules.restart_active(lease)
     if not lease.get("native_ready") or restarting:
         return ok(
             {
@@ -544,7 +545,7 @@ async def free_memory(
     lease = await asyncio.to_thread(native.active_lease, repo, owner_id)
     if not lease or not lease.get("native_ready"):
         raise APIError("NATIVE_NOT_READY", "原生 ComfyUI 尚未就绪，无法清理缓存", 409)
-    if native.restart_active(lease):
+    if native_lease_rules.restart_active(lease):
         raise APIError("NATIVE_RESTARTING", "原生 ComfyUI 正在重启，请稍后再试", 409)
 
     url, headers = await native.backend_async(repo, owner_id, lease, request.app)
@@ -663,7 +664,7 @@ def _load_status_snapshot(repo, owner_id: str):
         else (native.model_storage(job.get("execution_policy")) if job and job["state"] not in native.TERMINAL else None)
     )
     can_restart_base = bool(lease and standby_instance is None) and native_restart.can_restart(repo, lease)
-    probe_backend = bool(lease and standby_instance is None and lease.get("native_ready") and not native.restart_active(lease))
+    probe_backend = bool(lease and standby_instance is None and lease.get("native_ready") and not native_lease_rules.restart_active(lease))
     rec_plan = recovery.public_plan(recovery.latest_plan_for_pool(repo, owner_id, "native"))
     return (
         lease,

@@ -469,7 +469,7 @@ class ColabSshTunnelManager:
         entry = self.entries.get(ref)
         if not entry or not entry.healthy or not entry.token_expires_at or entry.token_expires_at > time.time() + 480:
             return
-        from .native import active_writes
+        from .native_lease_rules import active_writes
 
         async with self._lock(ref):
             lease, _ = await self._snapshot(ref)

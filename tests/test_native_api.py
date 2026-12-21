@@ -9,7 +9,7 @@ from app import native_api, native_proxy
 from app.common import APIError
 from app.config import settings
 from app.db import Store
-from app.gpu import native
+from app.gpu import native, native_lease_rules
 from app.gpu.repository import Repository
 from app.native_proxy import NativeHostMiddleware
 from app.native_routes import router
@@ -261,7 +261,7 @@ def test_local_proxy_prepares_before_real_prompt_and_keeps_client_contract(serve
         if path == "/studio_native/models/prepare":
             assert req.headers["X-Studio-Model-Channel"] == "trusted-runtime-channel"
             assert json.loads(await req.aread())["workflow"] == expected
-            assert native.active_writes(repo.get("leases", lease["id"], "owner"), native.time.time())
+            assert native_lease_rules.active_writes(repo.get("leases", lease["id"], "owner"), native.time.time())
             return httpx.Response(202, json={"id": "preparation"})
         if path == "/studio_native/models/prepare/preparation":
             return httpx.Response(200, json={"state": "ready" if download_ok else "failed", "models": [model_result]})

@@ -15,7 +15,7 @@ from app import native_model_api
 from app.common import APIError
 from app.compute_routes import router as compute_router
 from app.db import Store
-from app.gpu import mcp, native, native_models, reverse_worker, runtime_worker
+from app.gpu import mcp, native, native_lease_rules, native_models, reverse_worker, runtime_worker
 from app.gpu.model_download_priority import (
     DEFAULT_PRIORITY,
     DRIVE_FIRST,
@@ -87,7 +87,7 @@ def test_download_priority_api_and_live_hot_sync(tmp_path: Path, monkeypatch):
         return {"id": "lease-1", "owner_id": "owner", "native_ready": True, "native_draining": False}
 
     monkeypatch.setattr(native, "active_lease", fake_active_lease)
-    monkeypatch.setattr(native, "restart_active", lambda _lease: False)
+    monkeypatch.setattr(native_lease_rules, "restart_active", lambda _lease: False)
     monkeypatch.setattr(native, "lease_storage", lambda _repo, _lease: {"model_storage_mode": "local"})
     monkeypatch.setattr(native, "backend_for", lambda _repo, _owner: ("https://backend.example.com", {"CF-Access-Client-Id": "id"}))
     monkeypatch.setattr(native_model_api, "headers", lambda base, auth, lease, repo=None: {**auth, "X-Studio-Model-Channel": "chan"})

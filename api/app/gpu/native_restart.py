@@ -9,7 +9,7 @@ import httpx
 
 from app.common import APIError
 
-from . import native
+from . import native, native_lease_rules
 from .hashing import digest
 
 RECOVERY_SECONDS = 2100
@@ -221,7 +221,7 @@ def submit(repo, owner, instance_id, key):
         if operation.get("phase") == "checking":
             raise _busy("正在确认会话是否空闲")
         keys = dict(lease.get("native_restart_keys") or {})
-        if native.restart_active(lease):
+        if native_lease_rules.restart_active(lease):
             keys[key] = operation["id"]
             repo.update("leases", lease["id"], {"native_restart_keys": keys}, owner)
             return operation["id"]
@@ -235,7 +235,7 @@ def submit(repo, owner, instance_id, key):
 
     try:
         deadline = time.monotonic() + 8
-        while native.active_writes(_fresh(repo, lease) or {}, time.time()):
+        while native_lease_rules.active_writes(_fresh(repo, lease) or {}, time.time()):
             if time.monotonic() >= deadline:
                 raise _busy("已有生成、安装或 Drive 写入请求仍在处理")
             time.sleep(0.2)
@@ -329,7 +329,7 @@ def _iter_restart_candidates(repo):
     candidates = []
     for lease in repo.list("leases"):
         operation = lease.get("native_restart") or {}
-        if native.restart_active(lease) or operation.get("retry_blocked"):
+        if native_lease_rules.restart_active(lease) or operation.get("retry_blocked"):
             candidates.append({"id": lease["id"], "owner_id": lease.get("owner_id")})
     return candidates
 
@@ -349,7 +349,7 @@ def tick(repo):
                 if time.time() - operation["created_at"] > 60:
                     _fail(repo, lease, operation, "检查会话空闲状态超时")
                 continue
-            if not native.restart_active(lease) and not operation.get("retry_blocked"):
+            if not native_lease_rules.restart_active(lease) and not operation.get("retry_blocked"):
                 continue
             try:
                 _validate(repo, lease, operation["instance_id"], operation,
@@ -419,7 +419,7 @@ def public_restart(lease, *, now: float | None = None):
 
 
 def can_restart(repo, lease):
-    if not lease or native.restart_active(lease) or (lease.get("native_restart") or {}).get("retry_blocked"):
+    if not lease or native_lease_rules.restart_active(lease) or (lease.get("native_restart") or {}).get("retry_blocked"):
         return False
     try:
         _validate(repo, lease, lease.get("instance_id"), check_jobs=False)

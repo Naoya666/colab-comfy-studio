@@ -111,7 +111,7 @@ def test_inspector_fetches_live_native_telemetry_and_degrades_gracefully(monkeyp
         },
     }
     monkeypatch.setattr("app.gpu.native.active_lease", lambda repo, owner: lease)
-    monkeypatch.setattr("app.gpu.native.restart_active", lambda _lease: False)
+    monkeypatch.setattr("app.gpu.native_lease_rules.restart_active", lambda _lease: False)
     monkeypatch.setattr("app.gpu.native.lease_storage", lambda repo, _lease: {"model_storage_mode": "local", "cache_gb": 20})
 
     async def fake_fetch(repo, owner_id, target_lease, *, force_refresh=False, app=None):

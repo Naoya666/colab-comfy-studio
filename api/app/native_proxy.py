@@ -34,7 +34,7 @@ from .api_access import (
 )
 from .common import APIError
 from .config import settings
-from .gpu import native, native_config
+from .gpu import native, native_config, native_lease_rules
 from .security import read_session, sign_session
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
@@ -459,7 +459,7 @@ class NativeGateway:
                 if scope["path"] == "/_studio/api/status":
                     lease = await asyncio.to_thread(native.active_lease, repo, owner)
                     return await JSONResponse(
-                        {"ready": bool(lease and lease.get("native_ready") and not native.restart_active(lease))},
+                        {"ready": bool(lease and lease.get("native_ready") and not native_lease_rules.restart_active(lease))},
                         headers={"Cache-Control": "no-store", **cors_headers},
                     )(scope, receive, send)
                 if not is_native_weak_allowed(scope["path"], scope.get("raw_path"), method=request.method):
@@ -481,7 +481,7 @@ class NativeGateway:
             lease = await asyncio.to_thread(native.active_lease, repo, owner)
             if (path or scope["path"]) == "/_studio/api/status":
                 return await JSONResponse(
-                    {"ready": bool(lease and lease.get("native_ready") and not native.restart_active(lease))},
+                    {"ready": bool(lease and lease.get("native_ready") and not native_lease_rules.restart_active(lease))},
                     headers={"Cache-Control": "no-store", **cors_headers},
                 )(scope, receive, send)
 
@@ -861,7 +861,7 @@ class NativeGateway:
                         return
                     fresh = await asyncio.to_thread(native.active_lease, repo, lease["owner_id"])
                     if (not fresh or fresh["id"] != lease["id"] or not fresh.get("native_ready")
-                            or native.restart_active(fresh)):
+                            or native_lease_rules.restart_active(fresh)):
                         raise APIError("NATIVE_SESSION_CHANGED", "模型准备期间原生会话已改变，请重新提交", 409)
                     await self.check_stopping(repo, fresh, lease["owner_id"])
                     if key:

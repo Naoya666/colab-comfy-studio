@@ -15,6 +15,7 @@ from .common import APIError, current_user, ok
 from .gpu import (
     native,
     native_form,
+    native_lease_rules,
     native_output_attribution,
     native_presets,
     native_workflow_prefs,
@@ -185,7 +186,7 @@ async def get_native_create_schema(
         and lease
         and lease.get("native_ready")
         and not lease.get("native_draining")
-        and not native.restart_active(lease)
+        and not native_lease_rules.restart_active(lease)
     ):
         try:
             base, auth = await native.backend_async(repo, user["id"], lease, request.app)
@@ -1039,7 +1040,7 @@ async def get_native_create_status(
 
     repo = request.app.state.repo
     lease = await asyncio.to_thread(native.active_lease, repo, user["id"])
-    if not lease or not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+    if not lease or not lease.get("native_ready") or lease.get("native_draining") or native_lease_rules.restart_active(lease):
         return ok(
             {
                 "online": False,

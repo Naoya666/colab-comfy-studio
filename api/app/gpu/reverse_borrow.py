@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from ..common import APIError
 from ..db import utcnow
-from . import native
+from . import native, native_lease_rules
 from .instances import POOL_NATIVE, instance_pool_of
 from .repository import GpuInstanceRow, GpuLeaseRow
 
@@ -51,13 +51,13 @@ def availability(lease, instance, now):
     if (instance_pool_of(instance) != POOL_NATIVE or
             instance.get("state") not in {"ready", "retained_idle"} or instance.get("current_job_id") or
             instance.get("manual_stop_requested") or instance.get("cleanup_claim_token") or
-            not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease) or
+            not lease.get("native_ready") or lease.get("native_draining") or native_lease_rules.restart_active(lease) or
             lease.get("force_stop") or instance.get("force_stop") or
             lease.get("state") not in {"idle", "active", "busy"} or lease.get("current_job_id") or
             lease.get("cleanup_claim_token") or float(lease.get("deadline_epoch") or float("inf")) <= now or
             not lease.get("handle") or lease.get("instance_id") != instance.get("id")):
         raise APIError("NATIVE_INSTANCE_BUSY", "原生实例当前不可借用", 409)
-    if native.active_writes(lease, now):
+    if native_lease_rules.active_writes(lease, now):
         raise APIError("NATIVE_WRITE_IN_FLIGHT", "原生代理有进行中的写操作", 409)
 
 

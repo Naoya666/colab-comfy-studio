@@ -175,10 +175,10 @@ def test_drain_and_display_deadline_have_distinct_guards(tmp_path, changes, inst
 
 def test_activity_boundaries_and_restart_phases():
     lease = {"native_writes": {"old": 40.0, "live": 40.1}}
-    assert native.active_writes(lease, 100.0) == {"live": 40.1}
+    assert native_lease_rules.active_writes(lease, 100.0) == {"live": 40.1}
     for phase in ("checking", "syncing", "rebooting", "recovering"):
-        assert native.restart_active({"native_restart": {"phase": phase}})
-    assert not native.restart_active({"native_restart": {"phase": "failed"}})
+        assert native_lease_rules.restart_active({"native_restart": {"phase": phase}})
+    assert not native_lease_rules.restart_active({"native_restart": {"phase": "failed"}})
 
 
 def test_keepalive_lease_gates_retry_backoff_exception_and_identity_fence(tmp_path):

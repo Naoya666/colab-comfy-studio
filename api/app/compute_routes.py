@@ -249,11 +249,11 @@ def _sync_live_native_download_priority(store, owner_id: str) -> bool | None:
     or None if no ready local-mode native instance is currently running.
     """
     from . import native_model_api
-    from .gpu import native
+    from .gpu import native, native_lease_rules
 
     repo = Repository(store)
     lease = native.active_lease(repo, owner_id)
-    if not lease or not lease.get("native_ready") or lease.get("native_draining") or native.restart_active(lease):
+    if not lease or not lease.get("native_ready") or lease.get("native_draining") or native_lease_rules.restart_active(lease):
         return None
     storage = native.lease_storage(repo, lease)
     if storage.get("model_storage_mode") != "local":

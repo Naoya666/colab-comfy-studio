@@ -375,7 +375,7 @@ def workspace_offline_status(
     if lease:
         if lease.get("native_draining"):
             return False, "当前原生 ComfyUI 正在排空停止，请等待实例完全释放后再执行修改"
-        if restart_active(lease):
+        if native_lease_rules.restart_active(lease):
             return False, "当前原生 ComfyUI 正在重启，请等待实例完全停止后再执行修改"
         return False, "当前原生 ComfyUI 实例正在运行，仅支持只读查看；停止实例后可进行停用、删除与缓存清理"
     all_leases = (
@@ -597,10 +597,6 @@ def active_lease(repo, owner="owner"):
     else:
         rows = repo.list("leases", owner)
     return next((x for x in rows if x.get("native_comfy") and x.get("state") not in _INACTIVE_LEASE_STATES), None)
-
-
-def restart_active(lease):
-    return (lease.get("native_restart") or {}).get("phase") in {"checking", "syncing", "rebooting", "recovering"}
 
 
 def guard_generation(repo, owner, policy):
@@ -1146,30 +1142,6 @@ def native_proxy_healthy(repo, owner: str = "owner", client=None) -> bool:
     return native_health.native_proxy_healthy(repo, owner=owner, client=client, target_resolver=backend_target)
 
 
-def _native_idle_minutes(lease: dict, *, repo=None, instance: dict | None = None) -> float:
-    direct = native_idle.first_positive_number(
-        lease.get("native_idle_minutes"),
-        (instance or {}).get("retain_idle_minutes"),
-    )
-    if direct is not None:
-        return direct
-    if repo is not None and hasattr(repo, "get"):
-        owner_id = lease.get("owner_id")
-        for job_field in ("native_bootstrap_job_id", "owner_job_id"):
-            job_id = lease.get(job_field)
-            if not job_id or not owner_id:
-                continue
-            try:
-                job = repo.get("jobs", job_id, owner_id)
-            except Exception:
-                job = None
-            val = ((job or {}).get("execution_policy") or {}).get("retain_idle_minutes")
-            parsed = native_idle.valid_positive_number(val)
-            if parsed is not None:
-                return parsed
-    return float(settings.native_comfy_idle_minutes)
-
-
 def effective_idle_deadline(
     lease: dict | None,
     *,
@@ -1182,7 +1154,7 @@ def effective_idle_deadline(
     return native_idle.compute_idle_deadline(
         lease,
         instance=instance,
-        resolve_idle_minutes=lambda: _native_idle_minutes(lease, repo=repo, instance=instance),
+        resolve_idle_minutes=lambda: native_lease_rules.idle_minutes(lease, repo=repo, instance=instance),
     )
 
 
@@ -1326,10 +1298,10 @@ def protect_lease(repo, lease, clock=time.time, *, check_remote=True, provider_f
         update_health_fn=_update_native_health,
         ensure_native_drained_fn=ensure_native_drained,
         keepalive_lease_fn=keepalive_lease,
-        idle_minutes_fn=_native_idle_minutes,
+        idle_minutes_fn=native_lease_rules.idle_minutes,
         sync_idle_deadline_fn=sync_idle_deadline,
-        active_writes_fn=active_writes,
-        restart_active_fn=restart_active,
+        active_writes_fn=native_lease_rules.active_writes,
+        restart_active_fn=native_lease_rules.restart_active,
     )
 
 
@@ -1349,7 +1321,7 @@ def begin_write(repo, lease, *, allow_stopping=False, timeout=2.0, write_id=None
                 if (not fresh.get("native_ready") or fresh.get("native_draining")
                         or fresh.get("state") in {"deleted", "releasing", "deleting"}):
                     raise APIError("NATIVE_DRAINING", "实例正在释放，请回到 Studio 重启", 409)
-                if restart_active(fresh):
+                if native_lease_rules.restart_active(fresh):
                     raise APIError("NATIVE_RESTARTING", "原生 ComfyUI 正在重启，请等当前操作完成后重试", 409)
                 instance = repo.get("instances", fresh.get("instance_id"), fresh["owner_id"]) or {}
                 from .reverse_borrow import guard
@@ -1366,7 +1338,7 @@ def begin_write(repo, lease, *, allow_stopping=False, timeout=2.0, write_id=None
                     "native_last_write": now, "native_http_heartbeat": now,
                 }
                 if write_id:
-                    patch["native_writes"] = {**active_writes(fresh, now), write_id: now}
+                    patch["native_writes"] = {**native_lease_rules.active_writes(fresh, now), write_id: now}
                 sync_idle_deadline(repo, fresh, instance=instance, lease_patch=patch)
                 repo.update("leases", fresh["id"], patch, fresh["owner_id"])
                 return
@@ -1374,10 +1346,6 @@ def begin_write(repo, lease, *, allow_stopping=False, timeout=2.0, write_id=None
         if remaining <= 0:
             raise APIError("SCHEDULER_BUSY", "会话状态繁忙，请稍后重试", 503)
         time.sleep(min(0.02, remaining))
-
-
-def active_writes(lease, now):
-    return {key: stamp for key, stamp in (lease.get("native_writes") or {}).items() if now - stamp < 60}
 
 
 def update_write(repo, lease, write_id, *, finished=False):
@@ -1389,7 +1357,7 @@ def update_write(repo, lease, write_id, *, finished=False):
                 if not fresh or write_id not in (fresh.get("native_writes") or {}):
                     return
                 now = time.time()
-                writes = active_writes(fresh, now)
+                writes = native_lease_rules.active_writes(fresh, now)
                 if finished:
                     writes.pop(write_id, None)
                 else:
