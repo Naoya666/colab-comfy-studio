@@ -171,6 +171,22 @@ async def test_mcp_profile_toolset_gating_and_annotations():
 
 
 @pytest.mark.asyncio
+async def test_readonly_relay_status_redacts_code_and_urls_in_both_response_formats(monkeypatch):
+    code = "fixture-relay-path"
+    settings = {"path_code": code, "links": [{"url": f"https://studio.invalid/{code}/api"}]}
+    monkeypatch.setattr(StudioClient, "native_api_settings", lambda self: settings)
+    server = create_mcp_server(
+        profile="readonly", toolsets="onboarding", base_url="https://studio.invalid", token="fixture"
+    )
+    result = await server.call_tool("relay_api_check", {"action": "status"})
+    data, _, error = _parse_result(result)
+    assert not error
+    assert data["secrets_redacted"] is True
+    assert data["links"][0]["url"] == "https://studio.invalid/<redacted>/api"
+    assert code not in result.model_dump_json()
+
+
+@pytest.mark.asyncio
 async def test_mcp_status_gallery_asset_and_reverse_catalog(monkeypatch, tmp_path):
     store, _repo = _setup_app(monkeypatch, tmp_path)
     saved = save_asset(store, "owner", None, _make_png_bytes(800, 600), "demo.png", source_job_id="job-1")

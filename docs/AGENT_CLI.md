@@ -24,7 +24,7 @@ uv run ccs config set --set-base-url "https://your-studio.example.com" --set-tok
 uv run ccs status
 ```
 
-> CLI 标准输出始终为结构化 JSON，轮询进度打印到 `stderr`，方便 Agent 直接解析且不污染输出。
+> 业务命令将 JSON 结果写入 `stdout`，轮询进度写入 `stderr`，可用全局选项 `--quiet` 关闭进度。成功时退出码为 0，客户端异常为 1，参数解析失败为 2 且用法提示写入 `stderr`。等待任务时还要检查返回的状态和退出码。
 
 ## 2. 配套 Skills
 
@@ -38,17 +38,22 @@ uv run ccs status
 
 ## 3. 常用命令速查
 
+下表省略命令前缀 `ccs`（源码环境用 `uv run ccs`）。运行前将尖括号占位符换成实际值，文件路径按本地情况调整。
+
 | 阶段 / 场景 | 常用命令 |
 |---|---|
-| 全局预检 | `uv run ccs status`、`accounts list --idle-only` |
-| 原生快捷创作（推荐日常生图） | `uv run ccs create schema demo.json`、`create run demo.json --set positive="..." --image image=./ref.png --prep --out ./out`、`create status <pid> --wait`、`create fixed-prompts` / `create presets` |
-| 15 套内置原生预设 | `uv run ccs native presets list`、`native presets import <preset_id>` |
-| M1 模型盘点与去重 | `uv run ccs models list --field filename --field trigger_words`、`models inspect wf.json`（内置含中文/UTF-8 十六进制编码同款模糊去重）、`models search <词>`、`models resolve <url>`、`models drive-usage` |
-| M2 模型入库与维护 | `uv run ccs models add --url <url> --type loras --wait`、`models check <id>`、`models update <id> ...`、`models delete <id>` |
-| M3 原生跑通 | `uv run ccs native start --gpu L4 --storage local --wait`、`native status --wait`（等待进行中的开机任务就绪）、`native prep wf.json --wait`（或 `--ref comfy:demo.json`）、`native run wf.json --prep --out ./out` |
-| M3 离线/在线工作流管理与绑定 | `native workflows list [--offline]`、`pull`、`push <canvas.json> --api-file <api.json> --category <分类> --cover-asset-id native:<id> --overwrite --sync-local`（一步推送 + 绑定 API + 写分类/封面）、`import <file-or-url>`、`bind-api <canvas.json> --from-output native:<id>`、`unbind-api`、`export-tavern <path>`、`prefs get/patch`、`action archive/restore/trash` |
-| 原生排障与存储/工作区运维 | `native wait <prompt_id> --out ./out`、`native queue`、`native interrupt`、`native plugins`、`native logs --tail 200`、`native storage status/cleanup`、`native workspace overview/plugins/clean-env-cache/clean-orphans` |
-| M3 原生中继酒馆 API | `uv run ccs native-api template wf.json -o st-native.json`、`native-api check st-native.json`、`native-api test st-native.json --out ./out`、`native-api keys create/update/revoke` |
-| 画廊筛选、提取与管理 | `uv run ccs gallery --q <词> --start-date 2026-12-01 --origin create --limit 20 --offset 0`、`gen download native:<id> -o ./out.png`、`gen workflow native:<id> -o ./wf.json`、`gen favorite native:<id> --on`、`gen delete native:<id>`、`gen backfill` |
-| 图片反推 | `uv run ccs reverse catalog --provider hf_space\|llm_api\|colab`、`reverse run --file ./a.png --provider llm_api --wait`（亦支持 `--asset-id native:<id>`） |
-| 实例管理 | `uv run ccs instances list`、`instances stop <id>` |
+| 全局预检 | `status`、`accounts list --idle-only` |
+| 原生快捷创作（推荐日常生图） | `create schema demo.json`、`create run demo.json --set positive="..." --image image=./ref.png --prep --out ./out`、`create status <pid> --wait`、`create fixed-prompts demo.json --json fixed.json`、`create presets create demo.json --json preset.json` |
+| 15 套内置原生预设 | `native presets list`、`native presets import <preset_id>` |
+| M1 模型盘点与去重 | `models list --field filename --field trigger_words`、`models inspect wf.json`（内置含中文/UTF-8 十六进制编码同款模糊去重）、`models search <词>`、`models resolve <url>`、`models drive-usage` |
+| M2 模型入库与维护 | `models add --url <url> --type loras --wait`、`models check <id>`、`models update <id> --display-name demo`、`models delete <id>` |
+| M3 原生跑通 | `native start --gpu L4 --storage local --wait`、`native status --wait`（等待进行中的开机任务就绪）、`native prep wf.json --wait`（或 `native prep --ref comfy:demo.json --wait`）、`native run wf.json --prep --out ./out` |
+| M3 离线/在线工作流管理与绑定 | `native workflows list --offline`、`native workflows pull demo.json`、`native workflows push <canvas.json> --api-file <api.json> --category <分类> --cover-asset-id native:<id> --overwrite --sync-local`（一步推送 + 绑定 API + 写分类/封面）、`native workflows import <file-or-url>` |
+| 工作流绑定与导出 | `native workflows bind-api <canvas.json> --from-output native:<id>`、`native workflows unbind-api <canvas.json>`、`native workflows export-tavern <path>` |
+| 工作流偏好与回收站 | `native workflows prefs get`、`native workflows prefs patch --path demo.json --favorite`、`native workflows action archive --item demo.json`、`native workflows action restore --item demo.json`、`native workflows action trash --item demo.json` |
+| 原生排障与存储/工作区运维 | `native wait <prompt_id> --out ./out`、`native queue`、`native interrupt`、`native plugins`、`native logs --tail 200`、`native storage status`、`native storage cleanup --clean-temp` |
+| 离线工作区 | `native workspace overview`、`native workspace plugins disable <path>`、`native workspace clean-env-cache --key <key>`、`native workspace clean-orphans`（预览） |
+| M3 原生中继酒馆 API | `native-api template wf.json -o st-native.json`、`native-api check st-native.json`、`native-api test st-native.json --out ./out`、`native-api keys create --name demo`、`native-api keys update <id> --no-auto-start`、`native-api keys revoke <id>` |
+| 画廊筛选、提取与管理 | `gallery --q <词> --start-date 2026-12-01 --origin create --limit 20 --offset 0`、`gen download native:<id> -o ./out.png`、`gen workflow native:<id> -o ./wf.json`、`gen favorite native:<id> --on`、`gen delete native:<id>`、`gen backfill` |
+| 图片反推 | `reverse catalog --provider hf_space`（也支持 llm_api 和 colab）、`reverse run --file ./a.png --provider llm_api --wait`、`reverse run --asset-id native:<id> --provider llm_api --wait` |
+| 实例管理 | `instances list`、`instances stop <id>` |

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +42,7 @@ def _parse_mcp_result(res: Any) -> tuple[dict[str, Any], bool]:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def test_p1_8_cli_workflow_actions_and_docs(monkeypatch, tmp_path, capsys):
+def test_p1_8_cli_workflow_actions(monkeypatch, tmp_path, capsys):
     parser = cli.build_parser()
     for action in ("archive", "restore", "trash"):
         ns = parser.parse_args(["native", "workflows", "action", action, "--item", "demo.json"])
@@ -77,9 +79,20 @@ def test_p1_8_cli_workflow_actions_and_docs(monkeypatch, tmp_path, capsys):
         capsys.readouterr()
         assert calls[-1]["items"] == [{"source": "comfy", "path": "demo.json"}]
 
-    doc_text = Path("docs/AGENT_CLI.md").read_text(encoding="utf-8")
-    assert "action archive/restore/trash" in doc_text
-    assert "action trash/restore/delete" not in doc_text
+
+def test_cli_quick_reference_examples_parse():
+    parser = cli.build_parser()
+    doc = Path("docs/AGENT_CLI.md").read_text(encoding="utf-8")
+    actions = set()
+    table = doc.split("## 3. 常用命令速查", 1)[1].split("\n## ", 1)[0]
+    for row in table.splitlines():
+        if not row.startswith("|"):
+            continue
+        for example in re.findall(r"`([^`]+)`", row):
+            args = parser.parse_args(shlex.split(example))
+            if getattr(args, "native_workflows_cmd", None) == "action":
+                actions.add(args.action)
+    assert actions == {"archive", "restore", "trash"}
 
 
 @pytest.mark.asyncio
