@@ -1043,6 +1043,14 @@ def test_r4a_single_source_of_truth_symbol_identity():
             ),
         ),
         (
+            "app.gpu.drive_account_migration_copy",
+            ("app.gpu.drive_account_migration", "app.gpu.drive_account_migration_cutover"),
+        ),
+        (
+            "app.gpu.drive_account_migration_cutover",
+            ("app.gpu.drive_account_migration", "app.gpu.drive_account_migration_copy"),
+        ),
+        (
             "app.gpu.drive_account_migration_extended",
             ("app.gpu.drive_account_migration", "app.gpu.drive_account_migration_copy"),
         ),
