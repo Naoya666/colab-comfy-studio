@@ -2,7 +2,7 @@
 
 > 更新于 2026-12-21 · 分支 `refactor/progressive` · 重构基线 `c1a5b90` · R5 前置审计快照 `b10a8f3`
 >
-> **R5a 至 R5h 已完成，下一步按 R5i 进行收尾验收。** 各批次提交与离线验证结果见[验收记录](#6-验收记录)。总目标与统计口径见[渐进式重构路线图](./REFACTORING_ROADMAP.md)。
+> **R5a 至 R5i 已完成离线验收与回退演练。** 各批次提交与离线验证结果见[验收记录](#6-验收记录)。总目标与统计口径见[渐进式重构路线图](./REFACTORING_ROADMAP.md)。
 
 R5 要让内部调用直接找到规则的唯一实现，同时保留 HTTP、客户端和独立进程依赖的入口。优先处理无调用方的转发与确定的重复实现。涉及策略、错误文案、公开导出范围的变化单独评审。
 
@@ -20,7 +20,7 @@ R5 要让内部调用直接找到规则的唯一实现，同时保留 HTTP、客
 | [R5f](#r5f) | 租约身份 → 时长与活动规则 → 保活及健康别名 | 不提前释放，锁内复核与回调注入有效 | 已完成 · `c8652f1` → `f40c070` → `651dc8b` → `52cbf97` |
 | [R5g](#r5g) | 整数解析 → 预演与租约默认值 | 独立模块可加载，无新增循环依赖 | 已完成 · `19f77f4` → `a97c5d2` → `ade7d7d` → `c90eeec` → `0a03445` |
 | [R5h](#r5h) | 核对 Web 导出，按需缩减新增导出 | 基线导出与退出清理行为完整 | 已完成 · `f053bc7` → `ce96760` → `f555272` → `a5df88d` |
-| [R5i](#r5i) | 复核公开契约与远端分发 → 全量回归 → 记录对照和回退顺序 | 每项结论可追溯到提交和验证结果 | 待实施 |
+| [R5i](#r5i) | 复核公开契约与远端分发 → 全量回归 → 记录对照和回退顺序 | 每项结论可追溯到提交和验证结果 | 已完成 · `03a8802` → `ac1dbdd` |
 
 ### 开始前
 
@@ -214,6 +214,16 @@ npm --prefix web run test:contract
   tests/test_mcp_cli_ux_optimizations.py tests/test_client_audit_fixes.py tests/test_standalone_release.py \
   tests/test_native_bootstrap_artifacts.py tests/gpu/test_native_mountless_boot.py \
   tests/gpu/test_native_drive_sync.py tests/gpu/test_remote_distribution.py tests/gpu/test_mcp_*.py
+
+# R5i 扩展回归，首四个文件为远端分发专项
+.venv/bin/python -m pytest -q tests/test_native_bootstrap_artifacts.py tests/gpu/test_native_mountless_boot.py \
+  tests/gpu/test_native_drive_sync.py tests/gpu/test_remote_distribution.py tests/gpu/test_mcp_*.py \
+  tests/gpu/test_drive_account_migration_phase3.py tests/gpu/test_drive_encryption_colab_bootstrap.py \
+  tests/gpu/test_drive_encryption_worker_isolation.py tests/gpu/test_native_stop_drain.py \
+  tests/gpu/test_watchdog_orphan_instances.py tests/gpu/test_auto_recovery.py tests/test_worker_roles.py \
+  tests/test_native_comfy.py tests/test_native_restart.py tests/gpu/test_image_reverse.py \
+  tests/test_lora_dataset_caption.py tests/gpu/test_executor_plugins.py tests/gpu/test_plugin_scheduler_lifecycle.py \
+  tests/gpu/test_native_routes_and_admission_r3b.py tests/gpu/test_scheduler_r3d.py
 ```
 
 ### 每批完整离线验证
@@ -238,17 +248,17 @@ npm --prefix web run build
 
 ## 6. 验收记录
 
-以下为历史对照。R4c 完整离线结果来自路线图记录的 `101767e`，规模来自审计快照 `b10a8f3`。R5 实测列留待 R5i 汇总。
+以下为历史对照。R4c 完整离线结果来自路线图记录的 `101767e`，规模来自审计快照 `b10a8f3`。R5 实测对应 `ac1dbdd`。扩展回归在 R5i 增加了路由、调度、迁移和插件等覆盖，具体文件见第 4 节，两次扩展回归的范围不同。
 
 | 指标 | 重构基线 `c1a5b90` | R5 前 | R5 实测 |
 |---|---:|---:|---:|
-| 产品代码行数 | 335,333 | 337,771 | 待测 |
-| 测试代码行数 | 107,196 | 115,801 | 待测 |
-| ≥ 2,000 行产品文件数 / 合计行数 | 46 / 149,264 | 43 / 133,901 | 待测 |
-| ≥ 5,000 行产品文件数 | 5 | 4 | 待测 |
-| Ruff / pytest | 见 R0 | 0 错误 / 2,126 通过、0 失败、0 跳过 | 待测 |
-| Web 契约 / Node / 构建 | 见 R0 | 6/6、356/356、通过 | 待测 |
-| 远端分发专项 / 扩展回归 | 见 R0 | 37/37、248/248 | 待测 |
+| 产品代码行数 | 335,333 | 337,771 | 337,552 |
+| 测试代码行数 | 107,196 | 115,801 | 116,277 |
+| ≥ 2,000 行产品文件数 / 合计行数 | 46 / 149,264 | 43 / 133,901 | 43 / 133,882 |
+| ≥ 5,000 行产品文件数 | 5 | 4 | 4 |
+| Ruff / pytest | 见 R0 | 0 错误 / 2,126 通过、0 失败、0 跳过 | 0 错误 / 2,175 通过、0 失败、0 跳过 |
+| Web 契约 / Node / 构建 | 见 R0 | 6/6、356/356、通过 | 6/6、358/358、通过 |
+| 远端分发专项 / 扩展回归 | 见 R0 | 37/37、248/248 | 38/38、404/404 |
 
 每批按以下格式追加记录，收尾时同步总路线图的状态和证据索引。
 
@@ -415,3 +425,62 @@ npm --prefix web run build
 **回退演练**　在临时目录从 `a5df88d` 分别反向应用补丁。只撤销 `ce96760` 即可恢复 6 个转发，专项 48/48 通过。整批回退依次撤销 `a5df88d`、`f555272`、`ce96760`，保留 `f053bc7` 的行为测试，专项 47/47 通过。两次契约均为 6/6。整批回退后 `gpu-api.ts` 与起点逐字节一致，也会恢复上述编译问题。本批未改变在途作业、请求协议或远端状态。下一步为 [R5i](#r5i)。
 
 **完整离线验证**　按第 4 节命令，复用 Python 3.12.16 与 Node 22.23.2，未安装依赖。差异检查和 Ruff 通过，pytest 2,172 通过、0 失败、0 跳过，另有 3 个子测试通过、19 条既有弃用警告，280.76 秒。Web 契约 6/6，Node 358 通过、0 失败、0 跳过，较起点新增上述两项。构建成功，保留既有 CJS 和分块提示。未改页面交互、查询或轮询逻辑，未运行 `verify_offline.py` 或真机验证。
+
+### R5i 实施记录（2026-12-21）
+
+从 `40a784e` 开始。R5i 只修改文档与测试，最后一个影响规模统计的提交为 `ac1dbdd`。使用隔离数据库、本机模拟服务及既有依赖，未安装软件或连接真实 Drive、Colab、GPU。
+
+| 提交 | 变更及验证 |
+|---|---|
+| `03a8802` | 补全 [CLI 速查表](../AGENT_CLI.md#3-常用命令速查) 中固定提示词、预设、工作流、存储和 Key 管理等示例。原有工作流动作测试保留，将文档字符串断言改成独立的 [63 条命令解析检查](../../tests/test_client_audit_fixes.py)，另增 [MCP 中继脱敏测试](../../tests/test_mcp_server.py)。四个客户端测试文件 56/56。 |
+| `ac1dbdd` | [远端分发](../../tests/gpu/test_remote_distribution.py) 新增缺少可选模块用例。[Native 冷启动](../../tests/gpu/test_native_mountless_boot.py) 追加四个生成脚本编译检查。[迁移中继](../../tests/gpu/test_drive_account_migration_phase3.py) 加强独立运行验证。分发 38 项及迁移 Phase3 8 项全部通过。 |
+
+#### 公开入口与进程
+
+- **HTTP / Web**　对照 `b10a8f3`，分别挂载 Native router 和主应用，按键排序比较实际操作、依赖、处理函数中的管理员检查及完整 OpenAPI，结果相同。独立挂载 56 项均需登录，其中 21 项检查管理员。主应用另有 18 项 outputs 操作，无重复。重跑 R5h 的基线对照，317 个导出名一致，640 项双向类型检查无诊断，Web 专项 48/48。旧入口反推结果、跨模块异常身份及退出重置均通过。
+- **CLI**　根项目和客户端的四项脚本声明一致。解析器有 90 个叶命令（别名去重），除单独处理的 `config` 和 `mcp` 外，15 个顶层名称含别名均与分发表匹配。用本机模拟作业接口分别运行 `ccs`、`studio-cli`，完成返回 0，失败、取消与等待超时返回 1，缺参数返回 2。业务结果可直接解析为 JSON，进度写入 stderr，静默模式不输出进度，超时给出原任务的续等命令。速查表仅解析参数，未执行真实写入或付费任务。
+- **Agent MCP**　按 [MCP 清单](../AGENT_MCP.md#4-mcp-tools--resources--prompts-速查) 核对名称。对照 `c1a5b90`，逐组逐档比较注册结果、参数 schema、权限标注、资源与 Prompt 定义，12 组一致。33 个处理函数均返回 `CallToolResult`，未单独声明输出 schema。实际启动 `ccs-mcp`、`ccs mcp`、`studio-mcp`，以 admin / all 连接 stdio，三者均返回相同的 33 个工具、7 个资源与 4 个 Prompt，逐个读取 Prompt 并调用模拟中继状态。行为回归覆盖超时续等、缩略图、文本与结构化结果内的访问码和 URL 脱敏，以及超过 53 位的种子。未对全部写操作逐个执行真机验证。
+
+| 工具组 | readonly | generate | admin |
+|---|---:|---:|---:|
+| generate | 11 | 16 | 17 |
+| native | 6 | 8 | 14 |
+| onboarding | 5 | 5 | 7 |
+| all（共享工具去重） | 19 | 24 | 33 |
+
+- **Python**　`app.cli`、`app.agent_client`、`app.mcp_server` 分别有 3、8、15 个非私有名称，均直接引用独立客户端的同一对象。按迁移模块定义、顶层服务可见的非私有函数统计，基线 54 个签名全部保留，R4 增加目标暂存清理预演与执行，R5g 增加共享解析函数 `parse_nonnegative_int`，共 57 个。仓外对已删内部别名的直接依赖无法排除。
+- **进程与插件**　复用 [角色探针](../../tests/test_worker_roles.py)，空队列单轮 worker、watchdog、model-worker 分别加载 67、24、18 个 GPU 模块，均未加载 Drive 加密迁移与账号迁移执行服务。只有 worker 加载完整调度器。独立调用 watchdog 的推进与取消路径，首次创建、再次复用同一调度器。插件配置和加载代码与基线一致，未命中 allowlist 时未调用导入。命中后按 `selected.module`、`selected.entrypoint` 读取无参工厂，拒绝不可调用、版本不符及缺少生命周期方法的实现。
+
+#### 远端分发与规模
+
+精简、非精简、显式 local 和 Native 默认模式按第 2 节清单核对。旧目录缺少同步与加密模块时可生成普通启动包，要求交钥时缺少 `drive_crypto.py` 会在打包时拒绝。验证了二次复制、probe、watchdog、状态扩展、启动保护脚本、持久目录恢复、重新取钥和拒绝明文回退。反推、打标和模型传输按各自文件集独立启动。迁移中继引导和 worker 均在临时目录使用 `python -S`，仅显式加入第三方依赖目录，确认找不到 `app`，下发的 Python 文件只有中继 worker 和加密模块。模拟源端读取后完成暂存，检查一次性凭据未落盘。
+
+按[规模复测脚本](./REFACTORING_ROADMAP.md#规模复测)分别读取三次提交。R5 改动 34 个产品文件，净减 219 行，测试净增 476 行。相对重构基线，产品净增 2,219 行，≥ 2,000 行产品文件减少 3 个，合计减少 15,382 行。脚本与构建配置 10,158 行、数据库迁移 1,672 行均不变。
+
+仍有四个文件超过 5,000 行。`runtime_worker.py`（5,310）和 `native_drive_sync.py`（5,578）保留独立分发与旧目录恢复能力。`native_workspace.py`（5,635）的工作区 I/O、`gpu.module.css`（9,386）的全局样式另行规划。迁移复制与切流编排、Web API 的剩余拆分也留待后续评估。
+
+#### 变更场景与回退演练
+
+从上至下为本次在临时目录演练的顺序。按各行从左到右反向应用提交，保留仍适用的行为测试。只回退单项时按对应批次记录选择，避免连带撤销独立修复。
+
+| 批次 | 同一场景在修改前后涉及的入口 | 演练撤销顺序 |
+|---|---|---|
+| R5i | 校验 CLI 示例从查找动作字符串改为解析整张速查表，远端中继从继承安装环境改为隔离验证。无产品变更 | `ac1dbdd` → `03a8802` |
+| R5h | 读取反推进度原需手动指定结果类型，现由旧入口提供 `GpuJob`。去除 6 个额外转发，新模块保留原导出 | `a5df88d` → `f555272` → `ce96760` |
+| R5g | 预演 TTL 从三处默认值收敛至 rules，整数解析和作业租约也由此共享。保留独立工作区锁与切流前物理账号复核 | `0a03445` → `c90eeec` → `ade7d7d` → `a97c5d2` |
+| R5f | 变更身份字段原要同步 scheduler core 和 keepalive，现只改租约规则。移除健康、保活和排空别名，保留锁内复核和回调注入 | `52cbf97` → `651dc8b` → `f40c070` |
+| R5e | 反推识别从重复判定和间接导入收敛至 core，调度器 9 项导出不变 | `a6d73c8` → `c9ecca3` |
+| R5d | 路径校验和缓存失效从工作区的 39 个绑定迁往 rules 与 cache，工作区继续注入刷新函数 | `de17143` → `699724e` → `0df6822` |
+| R5c | 取消后核对暂存用量从 copy 转发改为直接测试 staging，删除 21 个闲置导入，保留复制编排及两侧清理授权 | `ca5eee1` |
+| R5b | 清理存储的 HTTP 替身从父路由迁到 helper，删除 58 个绑定，保留 router 与遥测入口 | `eed6e4d` → `bda7650` |
+| R5a | 源端授权提示从重复分支收敛到下载暂停处，回读独立处理。借用客户端从三份上下文类改用标准库，保留自建客户端关闭逻辑 | `06f6fa5` → `72fc541` → `21527b9` → `43a56f3` |
+
+24 个补丁均能反向应用，`api/` 与 `web/src/` 的产品源码逐文件对照 `b10a8f3` 一致。回退副本运行 R3a–R3d、R4a、R4b 与进程角色测试 181/181，Web 专项 47/47。只在副本执行，未回退当前分支。完整撤销会恢复末次 401 误分类、copy 与 cutover 独立导入失败、反推结果类型缺失。演练配套撤销对应复现测试，实际排障应保留失败证据。
+
+涉及在途操作先停新派发，按第 5 节核对 owner、物理账号、作业、租约代次、执行 ID、目标对象、确认偏移、检查点、切流状态及 CU 归属。代码回退不会更新已有远端目录或撤销已提交的云端操作，禁止盲目重放和提前释放。
+
+#### 最终离线结果
+
+按第 4 节复用 Python 3.12.16、Node 22.23.2。R5i 指定专项由起点 108 项增至 111 项，远端分发专项 38 项，扩展回归 404 项，全部通过。各组有交集，未相加。Ruff 0 错误，pytest 2,175 通过、0 失败、0 跳过，另有 3 个子测试通过、19 条既有弃用警告，278.14 秒。Web 契约 6/6，Node 358 通过、0 失败、0 跳过，构建成功，仍有 CJS 与大分块提示。未改页面、轮询或生产进程导入，未运行页面交互与真机验收。
+
+工作区与 R5 增量（`git diff --check b10a8f3..HEAD`）检查通过。额外从 `c1a5b90` 比较有 4 处文件末尾空行提示，均已存在于 `b10a8f3`，涉及 Native 父路由、create 路由、R3a 与 R3b 测试。本批未混入格式清理。R5 至此收尾。
