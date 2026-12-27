@@ -134,14 +134,18 @@ def test_web_oauth_complete_enforces_owner_account_purpose_and_channel_isolation
         s_other_owner.complete_web_oauth("drive", code="4/0ACode", state=started_drive["state"])
 
     with pytest.raises(GoogleOAuthError, match="不匹配"):
+        s_a.complete_web_oauth("colab_rest", code="4/0ACode", state=started_drive["state"])
+
+    with pytest.raises(GoogleOAuthError) as moved_err:
         s_a.complete_web_oauth("colab", code="4/0ACode", state=started_drive["state"])
+    assert moved_err.value.error_code == "COLAB_WEB_OAUTH_PURPOSE_MOVED"
 
     # CLI state cannot be consumed by web OAuth callback or manual complete.
     started_cli = s_a.start_colab_cli()
     with pytest.raises(GoogleOAuthError, match="state"):
         GoogleService(repo, None, client=client).callback("4/0ACode", started_cli["state"])
     with pytest.raises(GoogleOAuthError, match="无效"):
-        s_a.complete_web_oauth("colab", code="4/0ACode", state=started_cli["state"])
+        s_a.complete_web_oauth("colab_rest", code="4/0ACode", state=started_cli["state"])
 
     # Original drive state is still valid for the intended owner/account/purpose.
     completed = s_a.complete_web_oauth("drive", code="4/0ACode", state=started_drive["state"])

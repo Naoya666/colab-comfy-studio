@@ -81,7 +81,7 @@ def test_callback_uses_state_owner_database_client(monkeypatch, tmp_path):
     assert seen["client_secret"] == "db-secret"
 
 
-@pytest.mark.parametrize("purpose", ["colab", "drive"])
+@pytest.mark.parametrize("purpose", ["colab_rest", "drive"])
 def test_new_account_auth_uses_owner_web_config(monkeypatch, tmp_path, purpose):
     for name in ("GPU_GOOGLE_CLIENT_ID", "GPU_GOOGLE_CLIENT_SECRET", "GPU_GOOGLE_SECRET"):
         monkeypatch.delenv(name, raising=False)
@@ -95,6 +95,16 @@ def test_new_account_auth_uses_owner_web_config(monkeypatch, tmp_path, purpose):
     assert c.get("/api/gpu/auth/google/config").json()["data"]["configured"] is True
     repo = Repository(store)
     account = AccountService(repo, "admin").create({"alias": "New account"}, "new-account")
+    if purpose == "colab_rest":
+        repo.create("credentials", "admin", {
+            "provider": "google", "purpose": "colab", "account_id": account["account_id"],
+            "auth_channel": "colab_cli", "client_id": "764086051850-cli.apps.googleusercontent.com",
+            "encrypted_client_secret": encrypt_secret("cli-secret"),
+            "encrypted_access_token": encrypt_secret("cli-access"),
+            "encrypted_refresh_token": encrypt_secret("cli-refresh"),
+            "google_sub": "sub-new-account",
+            "expires_at": 9999999999,
+        })
     path = f"/api/gpu/accounts/{account['account_id']}/auth/{purpose}/start"
     headers = {"Idempotency-Key": f"auth-{purpose}"}
     response = c.post(path, json={"purpose": purpose}, headers=headers)
@@ -105,6 +115,8 @@ def test_new_account_auth_uses_owner_web_config(monkeypatch, tmp_path, purpose):
     seen = {}
 
     def handler(request):
+        if request.url.path == "/v1/userinfo":
+            return httpx.Response(200, json={"sub": "sub-new-account", "email": "new@example.com"})
         seen.update(dict(httpx.QueryParams(request.content.decode())))
         return httpx.Response(200, json={"access_token": "access", "refresh_token": "refresh", "expires_in": 3600})
 

@@ -135,7 +135,7 @@ def _connected(repo: Repository, owner_id: str) -> list[dict]:
         row
         for row in repo.list("credentials", owner_id)
         if row.get("provider", "google") == "google"
-        and row.get("purpose") in {"colab", "drive"}
+        and row.get("purpose") in {"colab", "colab_rest", "drive"}
         and not row.get("revoked")
         and row.get("encrypted_refresh_token")
         and not (str(row.get("client_id", "")).strip() and row.get("encrypted_client_secret"))
@@ -222,7 +222,7 @@ def save_google_config(body: dict, request: Request, user=Depends(current_user),
             affected = [row for row in connected if _affected_by_scoped(row, owner, account_id)]
             shared = False
         if affected and not _same_config(current, client_id, client_secret):
-            raise APIError("GOOGLE_CONFIG_CONNECTED", "请先断开受影响的Colab或Drive连接后再更换Google客户端", 409)
+            raise APIError("GOOGLE_CONFIG_CONNECTED", "请先断开受影响的Colab、官方REST API或Drive连接后再更换Google客户端", 409)
         data = {
             "provider": "google",
             "purpose": "oauth_client_config",

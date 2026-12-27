@@ -48,7 +48,9 @@ class AccountService:
             "last_error_code",
             "last_checked_at",
             "archived", "archived_at", "archived_reason", "replaced_by_account_id",
-            "colab_auth_state", "colab_connected", "drive_auth_state", "drive_connected",
+            "colab_auth_state", "colab_connected",
+            "colab_rest_auth_state", "colab_rest_connected",
+            "drive_auth_state", "drive_connected",
         }
     )
     MUTABLE_FIELDS = frozenset(
@@ -261,11 +263,13 @@ class AccountService:
                 }
         if not enabled:
             return "disabled", authorization, drive_alias
-        if any(value.get("auth_state") == "client_misconfigured" for value in (authorization["colab"], own_drive)):
+        primary_entries = (authorization["colab"], own_drive)
+        primary_with_delegated = (authorization["colab"], authorization["drive"], own_drive)
+        if any(value.get("auth_state") == "client_misconfigured" for value in primary_entries):
             return "client_misconfigured", authorization, drive_alias
-        if any(value.get("message") for value in (*authorization.values(), own_drive)):
+        if any(value.get("message") for value in primary_with_delegated):
             return "needs_reauth", authorization, drive_alias
-        if any(value.get("connected") for value in authorization.values()):
+        if any(value.get("connected") for value in primary_with_delegated):
             return "connected", authorization, drive_alias
         return "not_connected", authorization, drive_alias
 
@@ -328,6 +332,8 @@ class AccountService:
             "archived": bool(row.get("archived")),
             "colab_auth_state": authorization["colab"].get("auth_state"),
             "colab_connected": authorization["colab"].get("connected"),
+            "colab_rest_auth_state": authorization.get("colab_rest", {}).get("auth_state"),
+            "colab_rest_connected": authorization.get("colab_rest", {}).get("connected"),
             "drive_auth_state": own_drive.get("auth_state"),
             "drive_connected": own_drive.get("connected"),
             "alias": self._clean_text(row.get("alias"), 80, "未命名账号"),
@@ -472,6 +478,128 @@ class AccountService:
             invalidate_drive_usage_cache(self.owner_id)
         return self._save_operation(idempotency_key, {"account_id": account_id, **body}, self._public(updated), operation="update")
 
+    def disconnect_purpose(
+        self,
+        account_id: str,
+        body: dict | None = None,
+        idempotency_key: str | None = None,
+        *,
+        google_factory=None,
+    ) -> dict:
+        self.require(account_id)
+        raw_body = body or {}
+        if not isinstance(raw_body, dict):
+            raise APIError("VALIDATION_ERROR", "解除授权参数必须是对象", 422)
+        purpose = raw_body.get("purpose")
+        if purpose not in {"colab", "colab_rest", "drive"}:
+            raise APIError("GOOGLE_PURPOSE_INVALID", "解绑用途只能是 colab、colab_rest 或 drive", 422)
+        revoke_remote = raw_body.get("revoke_remote", None)
+        if revoke_remote is not None and not isinstance(revoke_remote, bool):
+            raise APIError("VALIDATION_ERROR", "revoke_remote必须为布尔值", 422)
+        confirm_project_scope_revoke = raw_body.get("confirm_project_scope_revoke", False)
+        if not isinstance(confirm_project_scope_revoke, bool):
+            raise APIError("VALIDATION_ERROR", "confirm_project_scope_revoke必须为布尔值", 422)
+        op_body = {"account_id": account_id, "action": "auth_disconnect", **raw_body}
+        existing = self._operation(idempotency_key, op_body)
+        if existing is not None:
+            return existing
+
+        from .account_health import lease_credential_purpose
+
+        unreleased_leases = [
+            item
+            for item in self._rows("leases")
+            if item.get("account_id") == account_id and item.get("state") not in {None, "deleted", "released"}
+        ]
+        if purpose == "colab_rest":
+            rest_leases = [item for item in unreleased_leases if lease_credential_purpose(item) == "colab_rest"]
+            if rest_leases:
+                raise APIError(
+                    "ACCOUNT_ACTIVE_LEASE_EXISTS",
+                    "该账号仍有未释放的官方 REST API 租约，请先停止并确认释放后再解绑",
+                    409,
+                )
+        elif purpose == "colab":
+            cli_leases = [item for item in unreleased_leases if lease_credential_purpose(item) == "colab"]
+            if cli_leases:
+                raise APIError(
+                    "ACCOUNT_ACTIVE_LEASE_EXISTS",
+                    "该账号仍有未释放的 Colab 租约，请先停止并确认释放后再解绑",
+                    409,
+                )
+        elif purpose == "drive":
+            from .account_lifecycle import protect_library_storage
+
+            protect_library_storage(self, account_id)
+
+        from .google import GoogleService
+
+        service = google_factory() if callable(google_factory) else GoogleService(self.repo, self.owner_id, account_id=account_id)
+        try:
+            all_creds = self._rows("credentials")
+            target_cred = service._credential(purpose, account_id=account_id, credentials=all_creds)
+            if not target_cred:
+                result = {
+                    "account_id": account_id,
+                    "purpose": purpose,
+                    "disconnected": False,
+                    "remote_confirmed": False,
+                    "revoke_remote": False,
+                    "status": "not_connected",
+                }
+                return self._save_operation(idempotency_key, op_body, result, operation="auth_disconnect")
+            siblings = service.shared_web_oauth_siblings(
+                purpose, account_id=account_id, credential=target_cred, credentials=all_creds,
+            )
+            shared_project_notice: str | None = None
+            if revoke_remote is None:
+                if purpose == "colab_rest":
+                    effective_revoke = False
+                    if any(item.get("purpose") == "drive" for item in siblings):
+                        shared_project_notice = "官方 REST API 与 Google Drive 共用同一 GCP OAuth 项目，已默认仅清除本地凭据以保护 Drive 授权"
+                elif purpose == "drive" and any(item.get("purpose") == "colab_rest" for item in siblings):
+                    effective_revoke = False
+                    shared_project_notice = "检测到同 GCP OAuth 项目下存在活跃的官方 REST API 授权，已默认仅清除本地 Drive 凭据以免连带失效"
+                else:
+                    effective_revoke = True
+            else:
+                effective_revoke = revoke_remote
+            if os.getenv("STUDIO_OFFLINE_TEST") == "1" and not hasattr(self.repo, "commit_credential_refresh_result") and google_factory is None:
+                effective_revoke = False
+
+            outcome = service.disconnect(
+                purpose,
+                revoke_remote=effective_revoke,
+                confirm_project_scope_revoke=confirm_project_scope_revoke,
+            )
+            updated_cred = self.repo.get("credentials", target_cred["id"], self.owner_id) or {}
+            remote_confirmed = bool(updated_cred.get("disconnect_remote_confirmed"))
+            status = str(updated_cred.get("disconnect_status") or ("local_only" if not effective_revoke else "remote_unconfirmed"))
+            result = {
+                "account_id": account_id,
+                "purpose": purpose,
+                "disconnected": bool(outcome),
+                "remote_confirmed": remote_confirmed,
+                "revoke_remote": bool(effective_revoke),
+                "status": status,
+                **({"shared_project_notice": shared_project_notice} if shared_project_notice else {}),
+                **(
+                    {
+                        "affected_siblings": [
+                            {"account_id": item.get("account_id"), "purpose": item.get("purpose")}
+                            for item in siblings
+                        ]
+                    }
+                    if remote_confirmed and siblings
+                    else {}
+                ),
+            }
+            return self._save_operation(idempotency_key, op_body, result, operation="auth_disconnect")
+        finally:
+            close = getattr(service, "close", None)
+            if callable(close) and google_factory is None:
+                close()
+
     def disconnect(self, account_id: str, idempotency_key: str | None = None, body: dict | None = None) -> dict:
         self.require(account_id)
         raw_body = body or {}
@@ -480,6 +608,9 @@ class AccountService:
         revoke_remote = raw_body.get("revoke_remote", True)
         if not isinstance(revoke_remote, bool):
             raise APIError("VALIDATION_ERROR", "revoke_remote必须为布尔值", 422)
+        confirm_project_scope_revoke = raw_body.get("confirm_project_scope_revoke", False)
+        if not isinstance(confirm_project_scope_revoke, bool):
+            raise APIError("VALIDATION_ERROR", "confirm_project_scope_revoke必须为布尔值", 422)
         op_body = {"account_id": account_id, **raw_body}
         existing = self._operation(idempotency_key, op_body)
         if existing is not None:
@@ -506,9 +637,14 @@ class AccountService:
 
         service = GoogleService(self.repo, self.owner_id, account_id=account_id)
         remote_confirmed = revoke_remote
-        for purpose in ("colab", "drive"):
+        for purpose in ("colab_rest", "colab", "drive"):
             had_credential = any(item.get("purpose") == purpose and not item.get("revoked") for item in credential_rows)
-            outcome = service.disconnect(purpose, revoke_remote=revoke_remote)
+            effective_revoke = False if purpose == "colab_rest" and not confirm_project_scope_revoke else revoke_remote
+            outcome = service.disconnect(
+                purpose,
+                revoke_remote=effective_revoke,
+                confirm_project_scope_revoke=confirm_project_scope_revoke,
+            )
             if had_credential and not outcome:
                 remote_confirmed = False
         if not revoke_remote:
@@ -580,7 +716,7 @@ class AccountService:
         remote_confirmed = revoke_remote
         if os.getenv("STUDIO_OFFLINE_TEST") == "1":
             for cred in credential_rows:
-                if cred.get("purpose") in {"colab", "drive"}:
+                if cred.get("purpose") in {"colab", "colab_rest", "drive"}:
                     self.repo.update(
                         "credentials",
                         cred["id"],
@@ -597,15 +733,16 @@ class AccountService:
             from .google import GoogleService
 
             service = GoogleService(self.repo, self.owner_id, account_id=account_id)
-            for purpose in ("colab", "drive"):
+            for purpose in ("colab_rest", "colab", "drive"):
                 had_credential = any(item.get("purpose") == purpose and not item.get("revoked") for item in credential_rows)
-                outcome = service.disconnect(purpose, revoke_remote=revoke_remote)
+                effective_revoke = False if purpose == "colab_rest" else revoke_remote
+                outcome = service.disconnect(purpose, revoke_remote=effective_revoke)
                 if had_credential and not outcome:
                     remote_confirmed = False
 
         # Remove token/state credentials tied strictly to this account (never touch detached shared oauth_client_config).
         for cred in credential_rows:
-            if cred.get("purpose") in {"colab", "drive", "oauth_state", "_oauth_state"}:
+            if cred.get("purpose") in {"colab", "colab_rest", "drive", "oauth_state", "_oauth_state"}:
                 try:
                     self.repo.delete("credentials", cred["id"], self.owner_id)
                 except KeyError:

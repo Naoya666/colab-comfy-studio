@@ -66,7 +66,15 @@ def _invoke(request: Request, action: Callable):
     except APIError as exc:
         return _error_response(request, exc)
     except GoogleOAuthError as exc:
-        return _error_response(request, APIError("GOOGLE_OAUTH_ERROR", str(exc), 422))
+        return _error_response(
+            request,
+            APIError(
+                getattr(exc, "error_code", None) or "GOOGLE_OAUTH_ERROR",
+                str(exc),
+                getattr(exc, "status_code", None) or 422,
+                detail=getattr(exc, "detail", None),
+            ),
+        )
     except GoogleError as exc:
         return _error_response(request, APIError("GOOGLE_ACCOUNT_ERROR", str(exc), 503, True))
 
@@ -232,8 +240,14 @@ def start_account_auth(
     user=Depends(get_current_user_for_tests),
 ):
     def action():
-        if purpose not in {"colab", "drive"}:
-            raise APIError("GOOGLE_PURPOSE_INVALID", "授权用途只能是 colab 或 drive", 422)
+        if purpose == "colab":
+            raise APIError(
+                "COLAB_WEB_OAUTH_PURPOSE_MOVED",
+                "Colab CLI 基础底座授权请走 /auth/colab-cli/start；官方 REST API 通道请走 /auth/colab_rest/start",
+                422,
+            )
+        if purpose not in {"colab_rest", "drive"}:
+            raise APIError("GOOGLE_PURPOSE_INVALID", "授权用途只能是 colab_rest 或 drive", 422)
         key = _idempotency(request)
         body_value = body or {}
         if not isinstance(body_value, dict):
@@ -270,8 +284,14 @@ def complete_account_auth(
     user=Depends(get_current_user_for_tests),
 ):
     def action():
-        if purpose not in {"colab", "drive"}:
-            raise APIError("GOOGLE_PURPOSE_INVALID", "授权用途只能是 colab 或 drive", 422)
+        if purpose == "colab":
+            raise APIError(
+                "COLAB_WEB_OAUTH_PURPOSE_MOVED",
+                "Colab CLI 基础底座授权请走 /auth/colab-cli/complete；官方 REST API 通道请走 /auth/colab_rest/complete",
+                422,
+            )
+        if purpose not in {"colab_rest", "drive"}:
+            raise APIError("GOOGLE_PURPOSE_INVALID", "授权用途只能是 colab_rest 或 drive", 422)
         key = _idempotency(request)
         if not isinstance(body, dict):
             raise APIError("VALIDATION_ERROR", "授权参数必须是对象", 422)
@@ -314,6 +334,9 @@ def complete_account_auth(
                 code=cleaned_code or None,
                 state=cleaned_state or None,
             )
+            probe: dict = {}
+            if purpose == "colab_rest" and result.get("connected"):
+                probe = probe_colab_rest_account(request, user["id"], account_id, google=google)
         finally:
             close = getattr(google, "close", None)
             if callable(close):
@@ -324,6 +347,7 @@ def complete_account_auth(
             "auth_channel": result.get("auth_channel") or "web_oauth",
             "connected": result["connected"],
             **({"message": result["message"]} if result.get("message") else {}),
+            **probe,
         }
         return ok(service._save_operation(key, operation_body, payload, operation="oauth_complete"), request)
 
@@ -390,11 +414,69 @@ def probe_colab_cli_account(request: Request, owner_id: str, account_id: str) ->
                 pass
 
 
+def probe_colab_rest_account(request: Request, owner_id: str, account_id: str, *, google=None) -> dict:
+    """Read-only probe for official Colab REST API (GET subscription + GET runtimespecs, zero quota cost)."""
+    own_google = google is None
+    svc = google if google is not None else service_google(request, owner_id, account_id)
+    try:
+        result = svc.probe_colab_rest()
+        return {
+            "probe_ok": bool(result.get("ok")),
+            "subscription_tier": result.get("subscription_tier"),
+            "eligible_gpus": list(result.get("eligible_gpus") or []),
+            "probe_error": result.get("probe_error"),
+            **({"error_code": result["error_code"]} if result.get("error_code") else {}),
+            **({"activation_url": result["activation_url"]} if result.get("activation_url") else {}),
+        }
+    except GoogleError as exc:
+        return {
+            "probe_ok": False,
+            "subscription_tier": None,
+            "eligible_gpus": [],
+            "probe_error": str(exc),
+            "error_code": getattr(exc, "error_code", None) or getattr(exc, "oauth_error", None) or "COLAB_REST_PROBE_FAILED",
+        }
+    except Exception:
+        return {
+            "probe_ok": False,
+            "subscription_tier": None,
+            "eligible_gpus": [],
+            "probe_error": "凭据已保存，但官方 REST API 只读探测暂未响应（可稍后点击检测连接）",
+        }
+    finally:
+        if own_google:
+            close = getattr(svc, "close", None)
+            if callable(close):
+                close()
+
+
 def service_google(request: Request, owner_id: str, account_id: str):
     # Imported lazily to keep importing the route free of network/client setup.
     from .gpu.google import GoogleService
 
     return GoogleService(_repo(request), owner_id, account_id=account_id)
+
+
+@router.post("/{account_id}/auth/disconnect")
+def disconnect_account_auth(
+    account_id: str,
+    body: dict | None = None,
+    request: Request = None,
+    user=Depends(get_current_user_for_tests),
+):
+    def action():
+        key = request.headers.get("Idempotency-Key")
+        service = _service(request, user)
+        google = service_google(request, user["id"], account_id)
+        try:
+            result = service.disconnect_purpose(account_id, body or {}, key, google_factory=lambda: google)
+        finally:
+            close = getattr(google, "close", None)
+            if callable(close):
+                close()
+        return ok(result, request)
+
+    return _invoke(request, action)
 
 
 @router.post("/{account_id}/disconnect", status_code=202)
@@ -479,8 +561,8 @@ def check_account_auth(account_id: str, request: Request, body: dict | None = No
         if account.get("archived"):
             raise APIError("ACCOUNT_ARCHIVED", "请先取消归档再检测授权", 409)
         purpose = (body or {}).get("purpose", "all")
-        if purpose not in ("all", "colab", "drive"):
-            raise APIError("GOOGLE_PURPOSE_INVALID", "检测用途只能是 all、colab 或 drive", 422)
+        if purpose not in ("all", "colab", "colab_rest", "drive"):
+            raise APIError("GOOGLE_PURPOSE_INVALID", "检测用途只能是 all、colab、colab_rest 或 drive", 422)
         owner = user["id"]
         google = service_google(request, owner, account_id)
         setting_key = f"google-auth-check:{owner}:{account_id}"
@@ -491,12 +573,14 @@ def check_account_auth(account_id: str, request: Request, body: dict | None = No
                 raise APIError("ACCOUNT_AUTH_CHECK_COOLDOWN", "请等待 10 秒后再检测连接", 429, True)
             ccu.setting(session, setting_key, {"next_check_at": now + 10}, owner)
         summary = {}
-        for item in ("colab", "drive") if purpose == "all" else (purpose,):
+        items = ("colab", "colab_rest", "drive") if purpose == "all" else (purpose,)
+        for item in items:
             if not google._credential(item):
                 summary[item] = {"ok": False, "auth_state": "not_connected"}
                 continue
             balance = None
             error_code = None
+            rest_probe: dict = {}
             try:
                 google.access_token(item, refresh_mode="manual_probe")
                 if item == "colab":
@@ -505,6 +589,10 @@ def check_account_auth(account_id: str, request: Request, body: dict | None = No
                     balance = sample.get("balance") if sample else None
                     if not sample:
                         error_code = "COLAB_PROBE_FAILED"
+                elif item == "colab_rest":
+                    rest_probe = probe_colab_rest_account(request, owner, account_id, google=google)
+                    if not rest_probe.get("probe_ok"):
+                        error_code = rest_probe.get("error_code") or "COLAB_REST_PROBE_FAILED"
                 else:
                     # This endpoint probes the account's own credential even when it delegates Drive.
                     drive = DriveStorage({"id": "auth-check", "owner_id": owner}, service.repo,
@@ -512,16 +600,30 @@ def check_account_auth(account_id: str, request: Request, body: dict | None = No
                     response = drive._request("GET", drive.base_url + "/about", params={"fields": "user"})
                     drive._ensure_ok(response, "连接检测")
             except GoogleError as exc:
-                error_code = getattr(exc, "oauth_error", None) or "GOOGLE_PROBE_FAILED"
+                error_code = getattr(exc, "error_code", None) or getattr(exc, "oauth_error", None) or "GOOGLE_PROBE_FAILED"
             state = google.status()[item]
-            summary[item] = {
+            entry = {
                 "ok": state["connected"] and error_code is None,
                 "auth_state": state["auth_state"], "auth_subreason": state["auth_subreason"],
                 "error_code": state["auth_error_code"] or error_code,
                 **({"balance": balance} if item == "colab" else {}),
             }
+            if item == "colab_rest" and rest_probe:
+                entry.update({
+                    "subscription_tier": rest_probe.get("subscription_tier"),
+                    "eligible_gpus": rest_probe.get("eligible_gpus", []),
+                    **({"activation_url": rest_probe["activation_url"]} if rest_probe.get("activation_url") else {}),
+                    **({"probe_error": rest_probe["probe_error"]} if rest_probe.get("probe_error") else {}),
+                })
+            summary[item] = entry
         latest = service._public(service.require(account_id))
-        return ok({"account": latest, "checks": summary, "colab_ok": summary.get("colab", {}).get("ok"),
-                   "drive_ok": summary.get("drive", {}).get("ok"), "balance": summary.get("colab", {}).get("balance")}, request)
+        return ok({
+            "account": latest,
+            "checks": summary,
+            "colab_ok": summary.get("colab", {}).get("ok"),
+            "colab_rest_ok": summary.get("colab_rest", {}).get("ok"),
+            "drive_ok": summary.get("drive", {}).get("ok"),
+            "balance": summary.get("colab", {}).get("balance"),
+        }, request)
 
     return _invoke(request, run)

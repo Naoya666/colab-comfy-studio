@@ -812,7 +812,14 @@ def emergency_stop(request: Request, user=Depends(current_user), st=Depends(get_
 def google_start(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
     from .gpu.google import GoogleService
 
-    result = GoogleService(Repository(st), user["id"]).start(body.get("purpose"))
+    purpose = (body or {}).get("purpose") if isinstance(body, dict) else None
+    if purpose == "colab":
+        raise APIError(
+            "COLAB_WEB_OAUTH_PURPOSE_MOVED",
+            "历史 Web OAuth 不再支持写入 colab 主槽位；请使用 Colab CLI 授权或 purpose='colab_rest'",
+            422,
+        )
+    result = GoogleService(Repository(st), user["id"]).start(purpose)
     return ok({"authorization_url": result["authorization_url"]}, request)
 
 
@@ -828,7 +835,15 @@ def google_callback(code: str, state: str, st=Depends(get_store)):
 def google_disconnect(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
     from .gpu.google import GoogleService
 
-    return ok(GoogleService(Repository(st), user["id"]).disconnect(body.get("purpose")), request)
+    payload = body if isinstance(body, dict) else {}
+    return ok(
+        GoogleService(Repository(st), user["id"]).disconnect(
+            payload.get("purpose"),
+            revoke_remote=payload.get("revoke_remote", None),
+            confirm_project_scope_revoke=bool(payload.get("confirm_project_scope_revoke", False)),
+        ),
+        request,
+    )
 
 
 app.include_router(account_router)
@@ -863,14 +878,21 @@ async def google_auth_state_error(request, exc):
     from .gpu.account_health import account_error
 
     code = "OAUTH_CLIENT_MISCONFIGURED" if exc.auth_state == "client_misconfigured" else (
-        "DRIVE_ACCOUNT_REAUTH_REQUIRED" if exc.purpose == "drive" else "ACCOUNT_COLAB_REAUTH_REQUIRED"
+        "DRIVE_ACCOUNT_REAUTH_REQUIRED"
+        if exc.purpose == "drive"
+        else "ACCOUNT_COLAB_REST_REAUTH_REQUIRED"
+        if exc.purpose == "colab_rest"
+        else "ACCOUNT_COLAB_REAUTH_REQUIRED"
     )
     return error_response(request, account_error(code))
 
 
 @app.exception_handler(GoogleError)
 async def google_error(request, exc):
-    return error_response(request, APIError("GOOGLE_REQUEST_FAILED", str(exc)[:250], 422))
+    code = getattr(exc, "error_code", None) or "GOOGLE_REQUEST_FAILED"
+    status = getattr(exc, "status_code", None) or 422
+    detail = getattr(exc, "detail", None)
+    return error_response(request, APIError(code, str(exc)[:250], status, detail=detail))
 
 
 router.include_router(gallery_router)

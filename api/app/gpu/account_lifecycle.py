@@ -438,20 +438,22 @@ def _archive_in_tx(session, owner, row, credentials, *, target=None, replacement
             continue
         if purpose == "_oauth_state":
             patch_row(credential, {"used_at": time.time(), "encrypted_code_verifier": None})
-        if purpose in {"colab", "drive"} and data.get("provider", "google") == "google" and not data.get("revoked"):
+        if purpose in {"colab", "colab_rest", "drive"} and data.get("provider", "google") == "google" and not data.get("revoked"):
             patch_row(credential, {
                 "revoked": True, "encrypted_access_token": None, "encrypted_refresh_token": None,
                 "encrypted_client_secret": None, "expires_at": 0, "auth_state": "not_connected",
                 "disconnect_remote_confirmed": False, "disconnect_status": "archived_local_only",
             })
             kept.append((credential.id, credential.version, data))
-    for purpose in ("colab", "drive"):
+    for purpose in ("colab", "colab_rest", "drive"):
         reset_alerts(session, owner, row.id, purpose)
     reason = "replaced_by_new_account" if replacement else "manual"
     if not replacement and any(data.get("auth_subreason") == "token_expired_or_revoked" for _, _, data in kept):
         reason = "credential_revoked"
     patch_row(row, {
-        **account_projection("colab", "not_connected"), **account_projection("drive", "not_connected"),
+        **account_projection("colab", "not_connected"),
+        **account_projection("colab_rest", "not_connected"),
+        **account_projection("drive", "not_connected"),
         "archived": True, "archived_at": utc_isoformat(utcnow()), "enabled": False, "allow_allocation": False,
         "last_error_code": None, "drive_account_id": None, "replaced_by_account_id": target,
         "archived_reason": reason,
@@ -602,6 +604,9 @@ def change(service, account_id, action, body, key=None):
     if body.get("revoke_remote") and kept:
         google = GoogleService(repo, owner, account_id=account_id)
         for ident, version, data in kept:
+            if data.get("purpose") == "colab_rest":
+                # Never project-wide revoke colab_rest during archive (protects shared GCP project Drive tokens).
+                continue
             if google.revoke_credential(data):
                 confirm_remote_revoke(repo, owner, ident, version, "archived_remote_confirmed")
     return result

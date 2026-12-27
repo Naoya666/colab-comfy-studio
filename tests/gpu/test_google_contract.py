@@ -88,10 +88,13 @@ def test_callback_derives_owner_from_single_use_state_and_encrypts_tokens(monkey
         )
 
     service = GoogleService(repo, "owner-1", client=httpx.Client(transport=httpx.MockTransport(handler)))
-    started = service.start("colab")
+    with pytest.raises(GoogleOAuthError) as moved:
+        service.start("colab")
+    assert moved.value.error_code == "COLAB_WEB_OAUTH_PURPOSE_MOVED"
+    started = service.start("drive")
     result = service.callback("code-1", started["state"])
-    assert result == {"purpose": "colab", "connected": True, "owner_id": "owner-1"}
-    credential = next(row for row in repo.rows["credentials"] if row.get("purpose") == "colab")
+    assert result == {"purpose": "drive", "connected": True, "owner_id": "owner-1"}
+    credential = next(row for row in repo.rows["credentials"] if row.get("purpose") == "drive")
     assert decrypt_secret(credential["encrypted_access_token"]) == "access-secret"
     assert decrypt_secret(credential["encrypted_refresh_token"]) == "refresh-secret"
     assert "access-secret" not in str(result)

@@ -27,13 +27,21 @@ from app.config import settings
 from app.security import decrypt_secret, encrypt_secret
 
 from .account_health import SCOPES, UNHEALTHY, credential_state, scope_sufficient
-from .credential_lifecycle import health_patch, invalidate_drive_caches, save_authorization
+from .credential_lifecycle import (
+    backfill_credential_identity,
+    health_patch,
+    invalidate_drive_caches,
+    mark_credentials_reauth_required,
+    save_authorization,
+)
 
 log = logging.getLogger(__name__)
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+COLAB_REST_BASE_URL = "https://colaboratory.googleapis.com"
 COLAB_CLI_CLIENT_ID_PREFIX = "764086051850-"
 COLAB_CLI_REDIRECT_URI = "https://sdk.cloud.google.com/applicationdefaultauthcode.html"
 COLAB_CLI_SCOPES = (
@@ -42,7 +50,17 @@ COLAB_CLI_SCOPES = (
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/colaboratory",
 )
+COLAB_REST_SCOPES = (
+    "openid",
+    "email",
+    "https://www.googleapis.com/auth/colaboratory",
+)
 COLAB_CLI_STATE_TTL_SECONDS = 1800
+_GCP_PROJECT_NUMBER_RE = re.compile(r"^([0-9]{3,32})-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$")
+_SAFE_ACTIVATION_URL_PREFIXES = (
+    "https://console.developers.google.com/",
+    "https://console.cloud.google.com/",
+)
 
 
 class GoogleError(RuntimeError):
@@ -54,7 +72,18 @@ class GoogleConfigurationError(GoogleError):
 
 
 class GoogleOAuthError(GoogleError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        status_code: int = 422,
+        detail: dict[str, Any] | None = None,
+    ):
+        super().__init__(message)
+        self.error_code = error_code
+        self.status_code = status_code
+        self.detail = detail
 
 
 class GoogleAuthStateError(GoogleOAuthError):
@@ -90,7 +119,99 @@ _AUTH_MESSAGES = {
     "reauth_policy_expired": "Google 会话策略到期，请重新登录授权",
     "scope_insufficient": "Google 权限不足，请重新授权",
     "oauth_client_misconfigured": "OAuth 客户端配置异常，请检查配置后检测连接",
+    "identity_mismatch": "Colab CLI 底座已更换 Google 账号，请重新绑定同一 Google 账号的官方 REST API 授权",
+    "project_scope_revoked": "同 GCP OAuth 项目下的其他授权已执行远端撤销，请重新授权",
 }
+
+
+def extract_gcp_project_number(client_id: str | None) -> str | None:
+    if not isinstance(client_id, str):
+        return None
+    cleaned = client_id.strip()
+    if not cleaned:
+        return None
+    match = _GCP_PROJECT_NUMBER_RE.fullmatch(cleaned)
+    return match.group(1) if match else None
+
+
+def extract_gcp_project_key(client_id: str | None) -> str | None:
+    if not isinstance(client_id, str):
+        return None
+    cleaned = client_id.strip()
+    if not cleaned:
+        return None
+    number = extract_gcp_project_number(cleaned)
+    if number:
+        return number
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+def mask_google_email(email: str | None) -> str | None:
+    if not isinstance(email, str):
+        return None
+    cleaned = email.strip()
+    if "@" not in cleaned or len(cleaned) > 320:
+        return None
+    local, domain = cleaned.split("@", 1)
+    if not local or not domain:
+        return None
+    if len(local) == 1:
+        masked_local = "*"
+    elif len(local) == 2:
+        masked_local = f"{local[0]}*"
+    elif len(local) <= 4:
+        masked_local = f"{local[0]}***{local[-1]}"
+    else:
+        masked_local = f"{local[:2]}***{local[-1]}"
+    return f"{masked_local}@{domain}"
+
+
+def parse_service_disabled_error(response: httpx.Response) -> dict[str, Any] | None:
+    if getattr(response, "status_code", None) != 403:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    err = body.get("error")
+    if not isinstance(err, dict):
+        return None
+    details = err.get("details")
+    if not isinstance(details, list):
+        return None
+    disabled_found = False
+    activation_url: str | None = None
+    service_name: str | None = None
+    help_url: str | None = None
+    for item in details:
+        if not isinstance(item, dict):
+            continue
+        if item.get("reason") == "SERVICE_DISABLED":
+            disabled_found = True
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            raw_url = meta.get("activationUrl")
+            if isinstance(raw_url, str) and raw_url.strip().startswith(_SAFE_ACTIVATION_URL_PREFIXES):
+                activation_url = raw_url.strip()
+            raw_service = meta.get("service")
+            if isinstance(raw_service, str) and raw_service.strip():
+                service_name = raw_service.strip()[:128]
+        links = item.get("links")
+        if isinstance(links, list) and not help_url:
+            for link in links:
+                if isinstance(link, dict):
+                    candidate = link.get("url")
+                    if isinstance(candidate, str) and candidate.strip().startswith(_SAFE_ACTIVATION_URL_PREFIXES):
+                        help_url = candidate.strip()
+                        break
+    if not disabled_found:
+        return None
+    return {
+        "error_code": "COLAB_REST_API_DISABLED",
+        "activation_url": activation_url or help_url,
+        "service": service_name or "colaboratory.googleapis.com",
+    }
 
 
 def _parse_oauth_error(response):
@@ -529,6 +650,18 @@ class GoogleService:
             }
             if purpose == "colab":
                 entry["cli_available"] = cli_available
+                entry["legacy_web_oauth"] = bool(credential and not _is_cli_credential(credential))
+                entry["identity_bound"] = bool(credential and str(credential.get("google_sub") or "").strip())
+                if credential and credential.get("google_email"):
+                    entry["google_email"] = credential.get("google_email")
+            elif purpose == "colab_rest":
+                entry["identity_bound"] = bool(credential and str(credential.get("google_sub") or "").strip())
+                if credential and credential.get("google_email"):
+                    entry["google_email"] = credential.get("google_email")
+                if credential and credential.get("gcp_project_number"):
+                    entry["gcp_project_number"] = credential.get("gcp_project_number")
+                if credential and credential.get("gcp_project_key"):
+                    entry["gcp_project_key"] = credential.get("gcp_project_key")
             if state in UNHEALTHY:
                 entry["message"] = _AUTH_MESSAGES.get(subreason, "Google 授权不可用，请重新授权")
             result[purpose] = entry
@@ -554,11 +687,109 @@ class GoogleService:
             if row.get("purpose") == "_oauth_state" and not row.get("used_at"):
                 self._update("credentials", row["id"], {"used_at": self.clock()}, owner)
 
+    def _fetch_google_identity(self, access_token: str) -> tuple[str, str | None]:
+        """Fetch authoritative immutable google_sub (and masked display email) via Google OIDC userinfo."""
+        try:
+            response = self._token_get(
+                USERINFO_URL,
+                headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+            )
+        except httpx.HTTPError as exc:
+            raise GoogleOAuthError(
+                "无法联系 Google 验证账号主体身份（userinfo），请检查网络后重试",
+                error_code="GOOGLE_IDENTITY_UNAVAILABLE",
+                status_code=422,
+            ) from exc
+        if response.status_code < 200 or response.status_code >= 300:
+            raise GoogleOAuthError(
+                "无法获取 Google 账号主体标识（google_sub），请确认已授予 openid 权限后重新授权",
+                error_code="GOOGLE_IDENTITY_UNAVAILABLE",
+                status_code=422,
+            )
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise GoogleOAuthError(
+                "Google 账号身份响应无效（缺少 google_sub）",
+                error_code="GOOGLE_IDENTITY_UNAVAILABLE",
+                status_code=422,
+            ) from exc
+        sub = str(body.get("sub") or "").strip() if isinstance(body, dict) else ""
+        if not sub or len(sub) > 255:
+            raise GoogleOAuthError(
+                "Google 账号身份缺少有效的 google_sub，已拒绝绑定",
+                error_code="GOOGLE_IDENTITY_UNAVAILABLE",
+                status_code=422,
+            )
+        masked_email = mask_google_email(body.get("email") if isinstance(body, dict) else None)
+        return sub, masked_email
+
+    def _ensure_cli_base_identity(
+        self,
+        owner_id: str | None = None,
+        account_id: str | None = None,
+    ) -> tuple[dict, str]:
+        owner = self.owner_id if owner_id is None else owner_id
+        account = self.account_id if account_id is None else account_id
+        cli_cred = self._credential("colab", owner, account)
+        if (
+            cli_cred is None
+            or not _is_cli_credential(cli_cred)
+            or credential_state("colab", cli_cred)[0] != "healthy"
+        ):
+            raise GoogleOAuthError(
+                "请先为该账号完成健康的 Colab CLI 授权作为基础底座，再绑定官方 REST API 抢卡通道",
+                error_code="COLAB_CLI_BASE_REQUIRED",
+                status_code=409,
+            )
+        cli_sub = str(cli_cred.get("google_sub") or "").strip()
+        if cli_sub:
+            return cli_cred, cli_sub
+        # Backfill google_sub for legacy CLI credentials created before identity binding.
+        try:
+            helper = (
+                self
+                if owner == self.owner_id and account == self.account_id
+                else GoogleService(self.store, owner, account_id=account, client=self._client, clock=self.clock)
+            )
+            cli_access = helper.access_token("colab")
+            cli_sub, cli_email = helper._fetch_google_identity(cli_access)
+        except GoogleError as exc:
+            raise GoogleOAuthError(
+                "现有 Colab CLI 凭据尚未记录 Google 账号主体且自动回填失败，请先重新完成 Colab CLI 授权",
+                error_code="GOOGLE_IDENTITY_UNAVAILABLE",
+                status_code=422,
+            ) from exc
+        if hasattr(self.store, "commit_credential_refresh_result"):
+            updated = backfill_credential_identity(
+                self.store, owner, cli_cred["id"], google_sub=cli_sub, google_email=cli_email,
+            )
+            if updated is not None:
+                cli_cred = updated
+        else:
+            patch = {"google_sub": cli_sub, **({"google_email": cli_email} if cli_email else {})}
+            cli_cred = self._update("credentials", cli_cred["id"], patch, owner)
+        return cli_cred, cli_sub
+
     def start(self, purpose: str) -> dict:
-        if purpose not in _PURPOSES:
+        if purpose == "colab":
+            raise GoogleOAuthError(
+                "Colab CLI 基础底座授权请走 /auth/colab-cli/start；官方 REST API 通道请走 /auth/colab_rest/start",
+                error_code="COLAB_WEB_OAUTH_PURPOSE_MOVED",
+                status_code=422,
+            )
+        if purpose not in {"colab_rest", "drive"}:
             raise ValueError("Google OAuth purpose无效")
         if not self.owner_id:
             raise GoogleOAuthError("当前登录用户无效")
+        extra_state: dict[str, Any] = {}
+        if purpose == "colab_rest":
+            cli_cred, cli_sub = self._ensure_cli_base_identity()
+            extra_state["expected_cli_sub"] = cli_sub
+            extra_state["expected_cli_cred_id"] = cli_cred["id"]
+            requested_scope = " ".join(COLAB_REST_SCOPES)
+        else:
+            requested_scope = _PURPOSES["drive"]
         client_id, _secret, redirect = self._config()
         state = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
@@ -573,6 +804,7 @@ class GoogleService:
                 "oauth_purpose": purpose,
                 "auth_channel": "web_oauth",
                 **({"account_id": self.account_id} if self.account_id is not None else {}),
+                **extra_state,
                 "state_hash": _safe_id(state),
                 "encrypted_code_verifier": encrypt_secret(verifier),
                 "expires_at": expires_at,
@@ -585,7 +817,7 @@ class GoogleService:
                 "client_id": client_id,
                 "redirect_uri": redirect,
                 "response_type": "code",
-                "scope": _PURPOSES[purpose],
+                "scope": requested_scope,
                 "access_type": "offline",
                 "prompt": "consent",
                 "state": state,
@@ -679,7 +911,16 @@ class GoogleService:
                 return
             yield
 
-    def _persist_web_oauth_tokens(self, row: dict, payload: dict) -> dict:
+    def _persist_web_oauth_tokens(self, row: dict, payload: dict, *, client_id: str | None = None) -> dict:
+        oauth_purpose = row.get("oauth_purpose")
+        if oauth_purpose == "colab":
+            raise GoogleOAuthError(
+                "历史 Web OAuth 不再支持写入 colab 主槽位，请改用 Colab CLI 或 colab_rest 通道",
+                error_code="COLAB_WEB_OAUTH_PURPOSE_MOVED",
+                status_code=422,
+            )
+        if oauth_purpose not in {"colab_rest", "drive"}:
+            raise GoogleOAuthError("Google OAuth purpose无效")
         try:
             access = payload.get("access_token")
             refresh = payload.get("refresh_token")
@@ -688,37 +929,75 @@ class GoogleService:
                 raise ValueError
         except (ValueError, TypeError, AttributeError):
             raise GoogleOAuthError("Google OAuth响应无效")
-        old = self._credential(row.get("oauth_purpose"), row.get("owner_id"), row.get("account_id"))
-        if not refresh and old:
-            try:
-                refresh = decrypt_secret(old["encrypted_refresh_token"])
-            except (KeyError, TypeError, ValueError):
-                refresh = None
+        new_sub: str | None = None
+        new_email: str | None = None
+        if oauth_purpose == "colab_rest":
+            new_sub, new_email = self._fetch_google_identity(access)
+            expected_cli_sub = str(row.get("expected_cli_sub") or "").strip()
+            if expected_cli_sub and new_sub != expected_cli_sub:
+                raise GoogleOAuthError(
+                    "官方 REST API 授权的 Google 账号与当前 Colab CLI 底座不一致，请使用同一 Google 账号重新授权",
+                    error_code="ACCOUNT_IDENTITY_MISMATCH",
+                    status_code=409,
+                )
+            # Ensure CLI base still has google_sub (backfill if a legacy CLI cred somehow lacks it).
+            cli_cred, cli_sub = self._ensure_cli_base_identity(row.get("owner_id"), row.get("account_id"))
+            if cli_sub != new_sub:
+                raise GoogleOAuthError(
+                    "官方 REST API 授权的 Google 账号与当前 Colab CLI 底座不一致，请使用同一 Google 账号重新授权",
+                    error_code="ACCOUNT_IDENTITY_MISMATCH",
+                    status_code=409,
+                )
+        old = self._credential(oauth_purpose, row.get("owner_id"), row.get("account_id"))
         if not refresh:
-            raise GoogleOAuthError("Google OAuth未返回可持久化刷新凭证")
-        data = {
+            old_sub = str(old.get("google_sub") or "").strip() if old else ""
+            if old and new_sub and old_sub and new_sub == old_sub:
+                try:
+                    refresh = decrypt_secret(old["encrypted_refresh_token"])
+                except (KeyError, TypeError, ValueError):
+                    refresh = None
+            if not refresh:
+                raise GoogleOAuthError(
+                    "Google 未返回新的可持久化刷新凭证，且无法确认与原凭据为同一 Google 主体，请重新授权并确认同意",
+                    error_code="GOOGLE_REFRESH_TOKEN_REQUIRED",
+                    status_code=409,
+                )
+        default_scope = " ".join(COLAB_REST_SCOPES) if oauth_purpose == "colab_rest" else _PURPOSES[oauth_purpose]
+        project_number = extract_gcp_project_number(client_id)
+        project_key = extract_gcp_project_key(client_id)
+        data: dict[str, Any] = {
             "provider": "google",
-            "purpose": row["oauth_purpose"],
+            "purpose": oauth_purpose,
             "auth_channel": "web_oauth",
-            "client_id": None,
+            "client_id": client_id if oauth_purpose == "colab_rest" else None,
             "encrypted_client_secret": None,
             "encrypted_access_token": encrypt_secret(access),
             "encrypted_refresh_token": encrypt_secret(refresh),
             "expires_at": self.clock() + max(0, expires_in - 60),
-            "scope": payload.get("scope", _PURPOSES[row["oauth_purpose"]]),
+            "scope": payload.get("scope", default_scope),
             "token_type": payload.get("token_type", "Bearer"),
             "revoked": False,
             **({"account_id": row.get("account_id")} if row.get("account_id") is not None else {}),
+            **({"gcp_project_number": project_number} if project_number else {}),
+            **({"gcp_project_key": project_key} if project_key else {}),
         }
+        if oauth_purpose == "colab_rest":
+            data["google_sub"] = new_sub
+            if new_email:
+                data["google_email"] = new_email
+            if row.get("expected_cli_sub"):
+                data["_expected_cli_sub"] = row["expected_cli_sub"]
+            if row.get("expected_cli_cred_id"):
+                data["_expected_cli_cred_id"] = row["expected_cli_cred_id"]
         self._save_authorization(row["owner_id"], row.get("account_id"), data)
-        if row["oauth_purpose"] == "drive" and row.get("owner_id"):
+        if oauth_purpose == "drive" and row.get("owner_id"):
             from .drive_usage import invalidate_drive_usage_cache
             from .native_outputs import invalidate_native_outputs_cache
 
             invalidate_native_outputs_cache(row["owner_id"], store=self.store, account_id=row.get("account_id"))
             invalidate_drive_usage_cache(row["owner_id"])
-        connected = self._scope_sufficient(row["oauth_purpose"], data["scope"])
-        result = {"purpose": row["oauth_purpose"], "connected": connected, "owner_id": row["owner_id"]}
+        connected = self._scope_sufficient(oauth_purpose, data["scope"])
+        result = {"purpose": oauth_purpose, "connected": connected, "owner_id": row["owner_id"]}
         if row.get("account_id") is not None:
             result["account_id"] = row["account_id"]
         if not connected:
@@ -753,7 +1032,7 @@ class GoogleService:
             payload = response.json()
         except (ValueError, TypeError, AttributeError):
             raise GoogleOAuthError("Google OAuth响应无效")
-        return self._persist_web_oauth_tokens(row, payload)
+        return self._persist_web_oauth_tokens(row, payload, client_id=client_id)
 
     def complete_web_oauth(
         self,
@@ -763,7 +1042,13 @@ class GoogleService:
         code: str | None = None,
         state: str | None = None,
     ) -> dict:
-        if purpose not in _PURPOSES:
+        if purpose == "colab":
+            raise GoogleOAuthError(
+                "Colab CLI 基础底座授权请走 /auth/colab-cli/complete；官方 REST API 通道请走 /auth/colab_rest/complete",
+                error_code="COLAB_WEB_OAUTH_PURPOSE_MOVED",
+                status_code=422,
+            )
+        if purpose not in {"colab_rest", "drive"}:
             raise ValueError("Google OAuth purpose无效")
         if not self.owner_id:
             raise GoogleOAuthError("当前登录用户无效")
@@ -808,7 +1093,7 @@ class GoogleService:
                 payload = response.json()
             except (ValueError, TypeError, AttributeError) as exc:
                 raise GoogleOAuthError("Google OAuth响应无效") from exc
-            result = self._persist_web_oauth_tokens(row, payload)
+            result = self._persist_web_oauth_tokens(row, payload, client_id=client_id)
             return {**result, "auth_channel": "web_oauth"}
         finally:
             self._finish_web_oauth_state(row, consumed=consumed)
@@ -901,9 +1186,11 @@ class GoogleService:
         refresh: str,
         expires_in: int,
         scope: str,
+        google_sub: str,
+        google_email: str | None = None,
         token_type: str = "Bearer",
     ) -> dict:
-        data = {
+        data: dict[str, Any] = {
             "provider": "google",
             "purpose": "colab",
             "auth_channel": "colab_cli",
@@ -914,7 +1201,9 @@ class GoogleService:
             "expires_at": self.clock() + max(0, expires_in - 60),
             "scope": scope,
             "token_type": token_type,
+            "google_sub": google_sub,
             "revoked": False,
+            **({"google_email": google_email} if google_email else {}),
             **({"account_id": self.account_id} if self.account_id is not None else {}),
         }
         self._save_authorization(self.owner_id, self.account_id, data)
@@ -979,14 +1268,21 @@ class GoogleService:
             granted_scope = str(payload.get("scope") or " ".join(COLAB_CLI_SCOPES)).strip()
             if not self._scope_sufficient("colab", granted_scope):
                 raise GoogleOAuthError("授权缺少 Google Colab 权限，请重新生成链接并在授权页保留 Colab 权限")
+            google_sub, google_email = self._fetch_google_identity(access)
             old = self._credential("colab", self.owner_id, self.account_id)
-            if not refresh and old and _is_cli_credential(old):
-                try:
-                    refresh = decrypt_secret(old["encrypted_refresh_token"])
-                except (KeyError, TypeError, ValueError):
-                    refresh = None
             if not refresh:
-                raise GoogleOAuthError("Google OAuth 未返回可持久化刷新凭证，请重新生成链接并确认授权")
+                old_sub = str(old.get("google_sub") or "").strip() if old else ""
+                if old and _is_cli_credential(old) and old_sub and old_sub == google_sub:
+                    try:
+                        refresh = decrypt_secret(old["encrypted_refresh_token"])
+                    except (KeyError, TypeError, ValueError):
+                        refresh = None
+                if not refresh:
+                    raise GoogleOAuthError(
+                        "Google OAuth 未返回可持久化刷新凭证，且无法确认与原凭据为同一 Google 主体，请重新生成链接并确认授权",
+                        error_code="GOOGLE_REFRESH_TOKEN_REQUIRED",
+                        status_code=409,
+                    )
             return self._save_cli_credential(
                 client_id=client_id,
                 client_secret=client_secret,
@@ -994,6 +1290,8 @@ class GoogleService:
                 refresh=refresh,
                 expires_in=expires_in,
                 scope=granted_scope,
+                google_sub=google_sub,
+                google_email=google_email,
                 token_type=str(payload.get("token_type") or "Bearer"),
             )
         finally:
@@ -1072,6 +1370,7 @@ class GoogleService:
             fallback_scope = " ".join(COLAB_CLI_SCOPES)
         effective_scope = str(returned_scope).strip() if isinstance(returned_scope, str) and returned_scope.strip() else fallback_scope
         effective_refresh = str(body.get("refresh_token") or refresh).strip()
+        google_sub, google_email = self._fetch_google_identity(access)
         return self._save_cli_credential(
             client_id=client_id,
             client_secret=client_secret,
@@ -1079,32 +1378,69 @@ class GoogleService:
             refresh=effective_refresh,
             expires_in=expires_in,
             scope=effective_scope,
+            google_sub=google_sub,
+            google_email=google_email,
             token_type=str(body.get("token_type") or "Bearer"),
         )
 
-    def _token_post(self, url, **kwargs):
+    def _offline_guard(self, url):
         client = self.client
         if os.getenv("PYTEST_CURRENT_TEST") or os.getenv("STUDIO_OFFLINE_TEST") == "1":
             if isinstance(client, _ORIGINAL_HTTPX_CLIENT) and isinstance(
                 client._transport_for_url(httpx.URL(url)), httpx.HTTPTransport
             ):
                 raise GoogleOAuthError("离线模式禁止访问 Google OAuth")
-        return client.post(url, **kwargs)
+        return client
+
+    def _token_post(self, url, **kwargs):
+        return self._offline_guard(url).post(url, **kwargs)
+
+    def _token_get(self, url, **kwargs):
+        return self._offline_guard(url).get(url, **kwargs)
 
     def _save_authorization(self, owner, account, data):
+        invalidated_rest = False
         if hasattr(self.store, "commit_credential_refresh_result"):
-            save_authorization(
+            outcome = save_authorization(
                 self.store, owner, account, data, self.clock(),
                 matches=lambda row: self._account_matches(row, account),
             )
+            invalidated_rest = bool((outcome or {}).get("invalidated_rest"))
         else:
-            old = self._credential(data["purpose"], owner, account)
-            data = {**data, **health_patch("healthy", None, None, None, None, self.clock())}
+            payload = dict(data)
+            purpose = payload["purpose"]
+            payload.pop("_expected_cli_sub", None)
+            payload.pop("_expected_cli_cred_id", None)
+            if purpose == "colab_rest":
+                new_sub = str(payload.get("google_sub") or "").strip()
+                cli = self._credential("colab", owner, account)
+                if not new_sub:
+                    raise GoogleOAuthError("无法获取 Google 账号主体标识（google_sub）", error_code="GOOGLE_IDENTITY_UNAVAILABLE", status_code=422)
+                if not cli or not _is_cli_credential(cli) or str(cli.get("google_sub") or "").strip() != new_sub:
+                    raise GoogleOAuthError("官方 REST API 授权的 Google 账号与当前 Colab CLI 底座不一致", error_code="ACCOUNT_IDENTITY_MISMATCH", status_code=409)
+                payload["bound_cli_cred_id"] = cli.get("id")
+                payload["bound_cli_credential_version"] = int(cli.get("credential_version") or 1)
+            elif purpose == "colab":
+                old_cli = self._credential("colab", owner, account)
+                payload["credential_version"] = int((old_cli or {}).get("credential_version") or 0) + 1
+                old_rest = self._credential("colab_rest", owner, account)
+                if old_rest and str(old_rest.get("google_sub") or "").strip() != str(payload.get("google_sub") or "").strip():
+                    rest_patch = health_patch(
+                        "reauth_required", "identity_mismatch", "identity_mismatch", None,
+                        _AUTH_MESSAGES["identity_mismatch"], self.clock(), old_rest,
+                    )
+                    rest_patch["expires_at"] = 0
+                    self._update("credentials", old_rest["id"], rest_patch, owner)
+                    invalidated_rest = True
+            old = self._credential(purpose, owner, account)
+            saved_data = {**payload, **health_patch("healthy", None, None, None, None, self.clock())}
             if old:
-                self._update("credentials", old["id"], data, owner)
+                self._update("credentials", old["id"], saved_data, owner)
             else:
-                self._create("credentials", owner, data)
+                self._create("credentials", owner, saved_data)
         invalidate_token_cache(self.store, owner, account, data["purpose"])
+        if invalidated_rest:
+            invalidate_token_cache(self.store, owner, account, "colab_rest")
 
     @staticmethod
     def _auth_state_error(credential, purpose, account_id, status=None):
@@ -1261,22 +1597,236 @@ class GoogleService:
         except (httpx.HTTPError, GoogleOAuthError, KeyError, TypeError, ValueError):
             return False
 
-    def disconnect(self, purpose: str, *, revoke_remote: bool = True) -> bool:
+    def _effective_project_key_for_cred(
+        self,
+        credential: dict | None,
+        *,
+        owner_id: str | None = None,
+        credentials: list[dict] | None = None,
+    ) -> str | None:
+        if not isinstance(credential, dict):
+            return None
+        explicit = str(credential.get("gcp_project_key") or "").strip()
+        if explicit:
+            return explicit
+        cid = str(credential.get("client_id") or "").strip()
+        if cid:
+            return extract_gcp_project_key(cid)
+        owner = self.owner_id if owner_id is None else owner_id
+        acct = credential.get("account_id")
+        try:
+            cfg_cid, _, _ = self._config(owner, acct, credentials=credentials)
+            return extract_gcp_project_key(cfg_cid)
+        except GoogleConfigurationError:
+            return None
+
+    def _resolved_google_sub_for_account(
+        self,
+        account_id: str | None,
+        *,
+        credentials: list[dict],
+        credential: dict | None = None,
+    ) -> str | None:
+        if isinstance(credential, dict):
+            direct = str(credential.get("google_sub") or "").strip()
+            if direct:
+                return direct
+        for purpose in ("colab_rest", "colab"):
+            found = next(
+                (
+                    row
+                    for row in credentials
+                    if row.get("provider", "google") == "google"
+                    and row.get("purpose") == purpose
+                    and not row.get("revoked")
+                    and self._account_matches(row, account_id)
+                    and str(row.get("google_sub") or "").strip()
+                ),
+                None,
+            )
+            if found:
+                return str(found["google_sub"]).strip()
+        return None
+
+    def shared_web_oauth_siblings(
+        self,
+        purpose: str,
+        *,
+        account_id: str | None = None,
+        credential: dict | None = None,
+        credentials: list[dict] | None = None,
+    ) -> list[dict]:
+        """Return active Web OAuth sibling credentials sharing the same GCP project & Google identity."""
+        if purpose not in {"colab_rest", "drive"} or not self.owner_id:
+            return []
+        target_account = self.account_id if account_id is None else account_id
+        all_creds = credentials if credentials is not None else self._list("credentials", self.owner_id)
+        target = credential or self._credential(purpose, self.owner_id, target_account, credentials=all_creds)
+        if not target:
+            return []
+        target_project = self._effective_project_key_for_cred(target, credentials=all_creds)
+        target_sub = self._resolved_google_sub_for_account(target_account, credentials=all_creds, credential=target)
+        siblings: list[dict] = []
+        for row in all_creds:
+            if row.get("id") == target.get("id"):
+                continue
+            if row.get("provider", "google") != "google" or row.get("revoked"):
+                continue
+            other_purpose = row.get("purpose")
+            if other_purpose not in {"colab_rest", "drive"}:
+                continue
+            if not row.get("encrypted_refresh_token"):
+                continue
+            if str(row.get("client_id") or "").strip() and row.get("encrypted_client_secret"):
+                continue
+            state, _ = credential_state(other_purpose, row)
+            if state != "healthy":
+                continue
+            other_project = self._effective_project_key_for_cred(row, credentials=all_creds)
+            if target_project != other_project:
+                continue
+            same_account = self._account_matches(row, target_account)
+            if same_account:
+                siblings.append(row)
+                continue
+            other_sub = self._resolved_google_sub_for_account(row.get("account_id"), credentials=all_creds, credential=row)
+            if target_sub and other_sub and target_sub == other_sub:
+                siblings.append(row)
+        return siblings
+
+    def probe_colab_rest(self) -> dict[str, Any]:
+        """Read-only probe of official Colab REST API (GET subscription + GET runtimespecs; zero creation quota)."""
+        base = COLAB_REST_BASE_URL
+        token = self.access_token("colab_rest")
+
+        def get_json_or_disabled(path: str) -> tuple[dict | None, dict | None]:
+            nonlocal token
+            url = base + path
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            resp = self._token_get(url, headers=headers)
+            if resp.status_code == 401:
+                token = self.access_token("colab_rest", refresh_mode="recover_401", failed_token=token)
+                headers["Authorization"] = f"Bearer {token}"
+                resp = self._token_get(url, headers=headers)
+            if resp.status_code == 403:
+                disabled = parse_service_disabled_error(resp)
+                if disabled is not None:
+                    return None, {
+                        "ok": False,
+                        "subscription_tier": None,
+                        "eligible_gpus": [],
+                        "error_code": disabled["error_code"],
+                        "activation_url": disabled["activation_url"],
+                        "probe_error": "当前 GCP 项目尚未启用 Colaboratory API，请先前往控制台启用后重新检测",
+                    }
+            if resp.status_code < 200 or resp.status_code >= 300:
+                return None, {
+                    "ok": False,
+                    "subscription_tier": None,
+                    "eligible_gpus": [],
+                    "error_code": f"COLAB_REST_HTTP_{resp.status_code}",
+                    "activation_url": None,
+                    "probe_error": f"官方 REST API 探测失败（HTTP {resp.status_code}）",
+                }
+            try:
+                parsed = resp.json()
+                if not isinstance(parsed, dict):
+                    raise ValueError
+                return parsed, None
+            except ValueError:
+                return None, {
+                    "ok": False,
+                    "subscription_tier": None,
+                    "eligible_gpus": [],
+                    "error_code": "COLAB_REST_INVALID_RESPONSE",
+                    "activation_url": None,
+                    "probe_error": "官方 REST API 返回无效 JSON",
+                }
+
+        try:
+            sub_body, sub_err = get_json_or_disabled("/v1beta/subscription")
+            if sub_err is not None:
+                return sub_err
+            specs_body, specs_err = get_json_or_disabled("/v1beta/runtimespecs")
+            if specs_err is not None:
+                return specs_err
+        except httpx.HTTPError:
+            return {
+                "ok": False,
+                "subscription_tier": None,
+                "eligible_gpus": [],
+                "error_code": "COLAB_REST_PROBE_NETWORK_ERROR",
+                "activation_url": None,
+                "probe_error": "官方 REST API 探测网络异常，请稍后重试",
+            }
+        eligible_gpus: list[str] = []
+        for item in (specs_body or {}).get("runtimeSpecs") or []:
+            if not isinstance(item, dict) or item.get("eligible") is not True:
+                continue
+            key = item.get("key") if isinstance(item.get("key"), dict) else {}
+            if str(key.get("variant") or "").upper() == "VARIANT_GPU":
+                accel = str(key.get("accelerator") or "").strip().upper()
+                if accel and accel != "NONE" and accel not in eligible_gpus:
+                    eligible_gpus.append(accel)
+        tier = str((sub_body or {}).get("tier") or "").strip() or None
+        return {
+            "ok": True,
+            "subscription_tier": tier,
+            "eligible_gpus": eligible_gpus,
+            "error_code": None,
+            "activation_url": None,
+            "probe_error": None,
+        }
+
+    def disconnect(
+        self,
+        purpose: str,
+        *,
+        revoke_remote: bool | None = None,
+        confirm_project_scope_revoke: bool = False,
+    ) -> bool:
         if purpose not in _PURPOSES:
             raise ValueError("Google OAuth purpose无效")
-        credential = self._credential(purpose, account_id=self.account_id)
+        all_creds = self._list("credentials", self.owner_id) if self.owner_id else []
+        credential = self._credential(purpose, account_id=self.account_id, credentials=all_creds)
         if not credential:
             return False
+        siblings = self.shared_web_oauth_siblings(
+            purpose, account_id=self.account_id, credential=credential, credentials=all_creds,
+        )
+        if revoke_remote is None:
+            if purpose == "colab_rest":
+                effective_revoke = False
+            elif purpose == "drive" and any(item.get("purpose") == "colab_rest" for item in siblings):
+                effective_revoke = False
+            else:
+                effective_revoke = True
+        else:
+            effective_revoke = bool(revoke_remote)
+        if effective_revoke and purpose in {"colab_rest", "drive"} and siblings and not confirm_project_scope_revoke:
+            raise GoogleOAuthError(
+                "远端撤销将同时失效同一 GCP 项目下同 Google 账号的 Drive 与官方 REST API 授权；如确需远端撤销，请传入 confirm_project_scope_revoke=true 确认",
+                error_code="PROJECT_SCOPE_REVOKE_CONFIRMATION_REQUIRED",
+                status_code=409,
+                detail={
+                    "affected_credentials": [
+                        {"account_id": item.get("account_id"), "purpose": item.get("purpose")}
+                        for item in siblings
+                    ]
+                },
+            )
         patch = {
             "revoked": True, "encrypted_access_token": None, "encrypted_refresh_token": None,
             "encrypted_client_secret": None, "expires_at": 0, "disconnect_remote_confirmed": False,
-            "disconnect_status": "remote_unconfirmed" if revoke_remote else "local_only",
+            "disconnect_status": "remote_unconfirmed" if effective_revoke else "local_only",
             **health_patch("not_connected", None, None, None, None, self.clock()),
         }
         tombstone, applied = self._commit_refresh(credential, purpose, patch)
         if not applied:
             return False
-        if revoke_remote and self.revoke_credential(credential):
+        remote_revoked = False
+        if effective_revoke and self.revoke_credential(credential):
+            remote_revoked = True
             if hasattr(self.store, "commit_credential_refresh_result"):
                 from .credential_lifecycle import confirm_remote_revoke
 
@@ -1285,6 +1835,37 @@ class GoogleService:
                 self._update("credentials", credential["id"], {
                     "disconnect_remote_confirmed": True, "disconnect_status": "confirmed",
                 }, self.owner_id)
+        if remote_revoked and siblings and self.owner_id:
+            sibling_ids = [item["id"] for item in siblings if item.get("id")]
+            if hasattr(self.store, "commit_credential_refresh_result"):
+                affected = mark_credentials_reauth_required(
+                    self.store,
+                    self.owner_id,
+                    sibling_ids,
+                    subreason="project_scope_revoked",
+                    code="project_scope_revoked",
+                    message=_AUTH_MESSAGES["project_scope_revoked"],
+                    now=self.clock(),
+                )
+            else:
+                affected = []
+                for item in siblings:
+                    spatch = health_patch(
+                        "reauth_required",
+                        "project_scope_revoked",
+                        "project_scope_revoked",
+                        None,
+                        _AUTH_MESSAGES["project_scope_revoked"],
+                        self.clock(),
+                        item,
+                    )
+                    spatch["expires_at"] = 0
+                    self._update("credentials", item["id"], spatch, self.owner_id)
+                    affected.append((item.get("account_id"), item.get("purpose")))
+            for aff_account, aff_purpose in affected:
+                invalidate_token_cache(self.store, self.owner_id, aff_account, aff_purpose)
+                if aff_purpose == "drive":
+                    invalidate_drive_caches(self.owner_id, store=self.store, account_id=aff_account)
         invalidate_token_cache(self.store, self.owner_id, self.account_id, purpose)
         if purpose in {"drive", "colab"} and self.owner_id:
             from .drive_account_migration import stop_migration_on_credential_revoke
@@ -1311,10 +1892,17 @@ __all__ = [
     "COLAB_CLI_CLIENT_ID_PREFIX",
     "COLAB_CLI_REDIRECT_URI",
     "COLAB_CLI_SCOPES",
+    "COLAB_REST_BASE_URL",
+    "COLAB_REST_SCOPES",
+    "USERINFO_URL",
     "GoogleConfigurationError",
     "GoogleError",
     "GoogleOAuthError",
     "GoogleService",
     "colab_cli_oauth_available",
+    "extract_gcp_project_key",
+    "extract_gcp_project_number",
     "load_colab_cli_oauth_client",
+    "mask_google_email",
+    "parse_service_disabled_error",
 ]

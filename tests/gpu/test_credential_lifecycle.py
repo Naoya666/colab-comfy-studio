@@ -191,7 +191,13 @@ def test_version_guard_adopts_new_import_even_if_old_refresh_finishes_late(repo,
         return httpx.Response(200, json={"access_token": "late"}) if late_success else httpx.Response(400, json={"error": "invalid_grant"})
 
     old = oauth(repo, "primary", old_exchange)
-    new = oauth(repo, "primary", lambda _: httpx.Response(200, json={"access_token": "imported"}))
+    new = oauth(
+        repo,
+        "primary",
+        lambda req: httpx.Response(200, json={"sub": "sub-primary", "email": "primary@example.com"})
+        if req.url.path == "/v1/userinfo"
+        else httpx.Response(200, json={"access_token": "imported"}),
+    )
     with ThreadPoolExecutor(max_workers=1) as pool:
         attempt = pool.submit(old.access_token, "colab", refresh_mode="manual_probe")
         assert entered.wait(5)

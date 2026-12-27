@@ -94,6 +94,9 @@ def test_colab_cli_complete_retries_invalid_grant_extracts_url_code_and_stores_e
     attempts: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/userinfo":
+            assert request.headers["Authorization"] == "Bearer cli-access-secret"
+            return httpx.Response(200, json={"sub": "sub-cli-1", "email": "alice@example.com"})
         form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
         attempts.append(form)
         if form["code"] == "wrong-code":
@@ -197,6 +200,8 @@ def test_colab_cli_import_validates_refresh_token_and_rejects_web_json(tmp_path,
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/userinfo":
+            return httpx.Response(200, json={"sub": "sub-import-1", "email": "import@example.com"})
         form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
         seen.append(form)
         return httpx.Response(
@@ -244,7 +249,7 @@ def test_colab_cli_import_validates_refresh_token_and_rejects_web_json(tmp_path,
     assert service.status()["colab"]["auth_channel"] == "colab_cli"
 
 
-def test_cli_credential_does_not_block_web_oauth_config_and_switching_clears_cli_fields(tmp_path, monkeypatch):
+def test_cli_credential_does_not_block_web_oauth_config_and_colab_web_oauth_is_closed(tmp_path, monkeypatch):
     monkeypatch.setenv("GPU_COLAB_CLI_CLIENT_ID", "764086051850-testcli.apps.googleusercontent.com")
     monkeypatch.setenv("GPU_COLAB_CLI_CLIENT_SECRET", "test-cli-secret-value")
     st = Store("sqlite:///" + str(tmp_path / "cli_switch.db"))
@@ -253,13 +258,15 @@ def test_cli_credential_does_not_block_web_oauth_config_and_switching_clears_cli
     acc = accounts.create({"alias": "混合号"}, "create-mix")
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/userinfo":
+            return httpx.Response(200, json={"sub": "sub-mix-1", "email": "mix@example.com"})
         return httpx.Response(
             200,
             json={
                 "access_token": "tok-1",
                 "refresh_token": "ref-1",
                 "expires_in": 3600,
-                "scope": "https://www.googleapis.com/auth/colaboratory",
+                "scope": "openid https://www.googleapis.com/auth/colaboratory",
             },
         )
 
@@ -273,7 +280,7 @@ def test_cli_credential_does_not_block_web_oauth_config_and_switching_clears_cli
     google.complete_colab_cli("4/0ACode", started["state"])
     assert google.status()["colab"]["auth_channel"] == "colab_cli"
 
-    # Saving/changing the shared Web OAuth app (needed for Drive) must NOT be blocked by a CLI colab credential.
+    # Saving/changing the shared Web OAuth app (needed for Drive & REST) must NOT be blocked by a CLI colab credential.
     app, _ = _make_app(st)
     client = TestClient(app)
     saved = client.post(
@@ -286,16 +293,23 @@ def test_cli_credential_does_not_block_web_oauth_config_and_switching_clears_cli
     )
     assert saved.status_code == 200, saved.text
 
-    # Re-authorizing the same account via Web OAuth clears old CLI client_id/secret fields.
-    web_started = google.start("colab")
-    google.callback("web-code", web_started["state"])
-    cred = google._credential("colab", account_id=acc["account_id"])
-    assert cred is not None
-    assert cred.get("client_id") is None
-    assert cred.get("encrypted_client_secret") is None
-    assert cred.get("auth_channel") == "web_oauth"
-    assert google.status()["colab"]["auth_channel"] == "web_oauth"
-    assert GoogleColabProvider(repo, "owner-1", account_id=acc["account_id"], google=google)._is_cli_tunnel() is False
+    # Web OAuth purpose='colab' is closed so it can never overwrite the CLI base slot.
+    with pytest.raises(GoogleOAuthError) as moved:
+        google.start("colab")
+    assert moved.value.error_code == "COLAB_WEB_OAUTH_PURPOSE_MOVED"
+
+    # Official REST API uses the independent colab_rest slot without overwriting colab CLI.
+    rest_started = google.start("colab_rest")
+    google.callback("web-code", rest_started["state"])
+    cli_cred = google._credential("colab", account_id=acc["account_id"])
+    rest_cred = google._credential("colab_rest", account_id=acc["account_id"])
+    assert cli_cred is not None and cli_cred.get("auth_channel") == "colab_cli"
+    assert rest_cred is not None and rest_cred.get("auth_channel") == "web_oauth"
+    assert rest_cred.get("encrypted_client_secret") is None
+    assert rest_cred.get("gcp_project_number") == "123456"
+    assert google.status()["colab"]["auth_channel"] == "colab_cli"
+    assert google.status()["colab_rest"]["connected"] is True
+    assert GoogleColabProvider(repo, "owner-1", account_id=acc["account_id"], google=google)._is_cli_tunnel() is True
 
 
 def test_account_cli_routes_idempotency_probe_and_local_only_disconnect_delete(tmp_path, monkeypatch):
@@ -308,6 +322,8 @@ def test_account_cli_routes_idempotency_probe_and_local_only_disconnect_delete(t
     revoked_calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/userinfo":
+            return httpx.Response(200, json={"sub": "sub-route-1", "email": "route@example.com"})
         if "revoke" in str(request.url):
             revoked_calls.append(request.content.decode())
             return httpx.Response(200)

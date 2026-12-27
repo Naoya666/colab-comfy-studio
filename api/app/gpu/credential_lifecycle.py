@@ -8,7 +8,13 @@ from sqlalchemy import select
 
 from app.db import utc_isoformat, utcnow
 
-from .account_health import UNHEALTHY, account_credential, auth_lost_quarantine, is_colab_account_schedulable
+from .account_health import (
+    UNHEALTHY,
+    account_credential,
+    auth_lost_quarantine,
+    is_colab_account_schedulable,
+    lease_credential_purpose,
+)
 from .accounts import AccountService
 from .repository import GpuAccountRow, GpuCredentialRow, GpuInstanceRow, GpuLeaseRow
 
@@ -88,13 +94,26 @@ def _notify(session, repo, owner, account, purpose, data, now):
                      link_url=tg._site_link("/#/settings"), now=now)
 
 
-def _resume_cleanup(session, owner, account_id, now):
+def _row_credential_purpose(session, row) -> str:
+    data = row.data or {}
+    if data.get("allocation_channel") == "colab_rest":
+        return "colab_rest"
+    if isinstance(row, GpuInstanceRow) and data.get("lease_id"):
+        lease = session.get(GpuLeaseRow, data["lease_id"])
+        if lease is not None and (lease.data or {}).get("allocation_channel") == "colab_rest":
+            return "colab_rest"
+    return "colab"
+
+
+def _resume_cleanup(session, owner, account_id, now, *, purpose: str = "colab"):
     for model in (GpuInstanceRow, GpuLeaseRow):
         rows = session.scalars(select(model).where(
             model.owner_id == owner, model.account_id == account_id,
             model.state.in_(("quarantined", "cleanup_pending")),
         ).with_for_update())
         for row in rows:
+            if _row_credential_purpose(session, row) != purpose:
+                continue
             data = {**(row.data or {}), "state": row.state}
             if auth_lost_quarantine(data) or (row.state == "cleanup_pending" and data.get("cleanup_auth_paused")):
                 patch_row(row, {
@@ -135,42 +154,238 @@ def project_health(session, repo, owner, account_id, purpose, data, previous, no
                     saved.pop(name, None)
                 setting(session, key, saved, owner)
             if old_state in UNHEALTHY:
-                _resume_cleanup(session, owner, account_id, now)
+                _resume_cleanup(session, owner, account_id, now, purpose="colab")
+    elif purpose == "colab_rest":
+        if state == "healthy" and old_state in UNHEALTHY:
+            _resume_cleanup(session, owner, account_id, now, purpose="colab_rest")
     if state in UNHEALTHY and (old_state, previous.get("auth_subreason")) != (state, data["auth_subreason"]):
         _notify(session, repo, owner, account, purpose, data, now)
     elif state == "healthy" and old_state in UNHEALTHY:
         reset_alerts(session, owner, account_id, purpose)
 
 
+def _has_unreleased_colab_leases(session, owner, resolved_account_id) -> bool:
+    default_id = AccountService.default_account_id(owner)
+    rows = session.scalars(
+        select(GpuLeaseRow)
+        .where(
+            GpuLeaseRow.owner_id == owner,
+            GpuLeaseRow.state.not_in(("deleted", "released")),
+        )
+        .with_for_update()
+    ).all()
+    for lease in rows:
+        lease_account = lease.account_id or (lease.data or {}).get("account_id")
+        if lease_account == resolved_account_id or (
+            resolved_account_id == default_id and lease_account in (None, "")
+        ):
+            provider = (lease.data or {}).get("provider", "colab")
+            if provider == "colab":
+                return True
+    return False
+
+
 def save_authorization(repo, owner, account_id, data, now, *, matches):
-    """Serialize authorization with archive and use the current row after exchange."""
+    """Serialize authorization with archive and enforce atomic Google identity invariants."""
     from .account_health import credential_state
     from .ccu import transaction
-    from .google import GoogleOAuthError
+    from .google import GoogleOAuthError, _is_cli_credential
 
     resolved = account_id or AccountService.default_account_id(owner)
     purpose = data["purpose"]
+    invalidated_rest = False
     with transaction(repo, owner) as session:
         account = session.get(GpuAccountRow, resolved, with_for_update=True)
         if account and (account.data or {}).get("archived"):
             raise GoogleOAuthError("账号已归档，请先取消归档")
-        row = next((
-            item for item in session.scalars(select(GpuCredentialRow).where(
-                GpuCredentialRow.owner_id == owner,
-            ).order_by(GpuCredentialRow.updated_at.desc(), GpuCredentialRow.id).with_for_update())
-            if (item.data or {}).get("purpose") == purpose and matches(repo._row(item))
-        ), None)
+        locked_creds = list(
+            session.scalars(
+                select(GpuCredentialRow)
+                .where(GpuCredentialRow.owner_id == owner)
+                .order_by(GpuCredentialRow.updated_at.desc(), GpuCredentialRow.id)
+                .with_for_update()
+            )
+        )
+        row = next(
+            (
+                item
+                for item in locked_creds
+                if (item.data or {}).get("purpose") == purpose and matches(repo._row(item))
+            ),
+            None,
+        )
+        cli_row = next(
+            (
+                item
+                for item in locked_creds
+                if (item.data or {}).get("purpose") == "colab"
+                and not (item.data or {}).get("revoked")
+                and matches(repo._row(item))
+            ),
+            None,
+        )
+        rest_row = next(
+            (
+                item
+                for item in locked_creds
+                if (item.data or {}).get("purpose") == "colab_rest"
+                and not (item.data or {}).get("revoked")
+                and matches(repo._row(item))
+            ),
+            None,
+        )
+
+        payload = dict(data)
         previous = dict(row.data or {}) if row else {}
+
+        if purpose == "colab_rest":
+            new_sub = str(payload.get("google_sub") or "").strip()
+            if not new_sub:
+                raise GoogleOAuthError(
+                    "无法获取 Google 账号主体标识（google_sub），已拒绝绑定",
+                    error_code="GOOGLE_IDENTITY_UNAVAILABLE",
+                    status_code=422,
+                )
+            if (
+                cli_row is None
+                or not _is_cli_credential(cli_row.data)
+                or credential_state("colab", cli_row.data)[0] != "healthy"
+            ):
+                raise GoogleOAuthError(
+                    "当前账号的 Colab CLI 底座已失效或不存在，无法完成官方 REST API 绑定",
+                    error_code="ACCOUNT_IDENTITY_MISMATCH",
+                    status_code=409,
+                )
+            cli_sub = str((cli_row.data or {}).get("google_sub") or "").strip()
+            if not cli_sub or cli_sub != new_sub:
+                raise GoogleOAuthError(
+                    "官方 REST API 授权的 Google 账号与当前 Colab CLI 底座不一致，请使用同一 Google 账号重新授权",
+                    error_code="ACCOUNT_IDENTITY_MISMATCH",
+                    status_code=409,
+                )
+            expected_sub = str(payload.pop("_expected_cli_sub", "") or "").strip()
+            if expected_sub and expected_sub != new_sub:
+                raise GoogleOAuthError(
+                    "官方 REST API 授权的 Google 账号与发起授权时的 Colab CLI 主体不一致",
+                    error_code="ACCOUNT_IDENTITY_MISMATCH",
+                    status_code=409,
+                )
+            payload.pop("_expected_cli_cred_id", None)
+            prev_rest_sub = str(previous.get("google_sub") or "").strip() if not previous.get("revoked") else ""
+            if prev_rest_sub and prev_rest_sub != new_sub and _has_unreleased_colab_leases(session, owner, resolved):
+                raise GoogleOAuthError(
+                    "该账号存在未释放的算力租约，禁止更换为其他 Google 账号主体",
+                    error_code="ACCOUNT_ACTIVE_LEASE_IDENTITY_LOCKED",
+                    status_code=409,
+                )
+            payload["bound_cli_cred_id"] = cli_row.id
+            payload["bound_cli_credential_version"] = int((cli_row.data or {}).get("credential_version") or cli_row.version or 1)
+        elif purpose == "colab":
+            new_sub = str(payload.get("google_sub") or "").strip()
+            if not new_sub:
+                raise GoogleOAuthError(
+                    "无法获取 Google 账号主体标识（google_sub），已拒绝绑定",
+                    error_code="GOOGLE_IDENTITY_UNAVAILABLE",
+                    status_code=422,
+                )
+            current_sub = ""
+            if cli_row is not None:
+                current_sub = str((cli_row.data or {}).get("google_sub") or "").strip()
+            if not current_sub and rest_row is not None:
+                current_sub = str((rest_row.data or {}).get("google_sub") or "").strip()
+            legacy_web_cli = cli_row is not None and not _is_cli_credential(cli_row.data)
+            if _has_unreleased_colab_leases(session, owner, resolved):
+                if (current_sub and new_sub != current_sub) or legacy_web_cli:
+                    raise GoogleOAuthError(
+                        "该账号存在未释放的算力租约，禁止跨 Google 账号重授权或覆盖旧凭据；请先释放或核销所有租约",
+                        error_code="ACCOUNT_ACTIVE_LEASE_IDENTITY_LOCKED",
+                        status_code=409,
+                    )
+            payload["credential_version"] = int(previous.get("credential_version") or 0) + 1
+            if rest_row is not None:
+                rest_prev = dict(rest_row.data or {})
+                rest_sub = str(rest_prev.get("google_sub") or "").strip()
+                if not rest_sub or rest_sub != new_sub:
+                    rest_patch = health_patch(
+                        "reauth_required",
+                        "identity_mismatch",
+                        "identity_mismatch",
+                        None,
+                        "Colab CLI 底座已更换 Google 账号，请重新绑定同一 Google 账号的官方 REST API 授权",
+                        now,
+                        rest_prev,
+                    )
+                    rest_patch["expires_at"] = 0
+                    patch_row(rest_row, rest_patch)
+                    project_health(session, repo, owner, account_id, "colab_rest", rest_row.data, rest_prev, now)
+                    invalidated_rest = True
+
         if row is None:
             row = GpuCredentialRow(id=str(uuid.uuid4()), owner_id=owner, account_id=account_id, version=0, data={})
             session.add(row)
         elif previous.get("revoked"):
             row.account_id = account_id
-        state, reason = credential_state(purpose, data)
+        state, reason = credential_state(purpose, payload)
         updates = health_patch(state, reason, "invalid_scope" if reason else None, None,
                                "Google权限不足，请重新授权" if reason else None, now, previous)
-        patch_row(row, {**data, **updates, "disconnect_status": None, "disconnect_remote_confirmed": None})
+        patch_row(row, {**payload, **updates, "disconnect_status": None, "disconnect_remote_confirmed": None})
         project_health(session, repo, owner, account_id, purpose, row.data, previous, now)
+    return {"invalidated_rest": invalidated_rest}
+
+
+def backfill_credential_identity(
+    repo,
+    owner: str,
+    credential_id: str,
+    *,
+    google_sub: str,
+    google_email: str | None = None,
+) -> dict | None:
+    """Persist backfilled google_sub / masked google_email on an existing non-revoked credential."""
+    from .ccu import transaction
+
+    with transaction(repo, owner) as session:
+        row = session.get(GpuCredentialRow, credential_id, with_for_update=True)
+        if row is None or row.owner_id != owner or (row.data or {}).get("revoked"):
+            return None
+        patch = {"google_sub": google_sub}
+        if google_email:
+            patch["google_email"] = google_email
+        patch_row(row, patch)
+        return repo._row(row)
+
+
+def mark_credentials_reauth_required(
+    repo,
+    owner: str,
+    credential_ids: list[str],
+    *,
+    subreason: str,
+    code: str,
+    message: str,
+    now: float,
+) -> list[tuple[str | None, str]]:
+    """Atomically mark affected sibling credentials as reauth_required (e.g. after project-wide remote revoke)."""
+    from .ccu import transaction
+
+    affected: list[tuple[str | None, str]] = []
+    if not credential_ids:
+        return affected
+    with transaction(repo, owner) as session:
+        for cred_id in credential_ids:
+            row = session.get(GpuCredentialRow, cred_id, with_for_update=True)
+            if row is None or row.owner_id != owner or (row.data or {}).get("revoked"):
+                continue
+            previous = dict(row.data or {})
+            purpose = previous.get("purpose")
+            if purpose not in {"colab", "colab_rest", "drive"}:
+                continue
+            patch = health_patch("reauth_required", subreason, code, None, message, now, previous)
+            patch["expires_at"] = 0
+            patch_row(row, patch)
+            project_health(session, repo, owner, row.account_id, purpose, row.data, previous, now)
+            affected.append((row.account_id, purpose))
+    return affected
 
 
 def commit_refresh(repo, owner, account_id, purpose, credential, patch, now, *, transient=False):
@@ -265,13 +480,14 @@ def handle_lease_auth_failure(repo, lease, now, *, claim_token=None, cleanup=Fal
     if auth_lost_quarantine(lease):
         return "quarantined"
     owner, account_id = lease["owner_id"], lease["account_id"]
+    cred_purpose = lease_credential_purpose(lease)
     account = {"id": account_id, "owner_id": owner}
-    state, reason = credential_state("colab", account_credential(account, "colab", repo.list("credentials", owner)))
+    state, reason = credential_state(cred_purpose, account_credential(account, cred_purpose, repo.list("credentials", owner)))
     if state not in UNHEALTHY:
         return None
     with transaction(repo, owner) as session:
         creds = [repo._row(row) for row in session.scalars(select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner))]
-        state, reason = credential_state("colab", account_credential(account, "colab", creds))
+        state, reason = credential_state(cred_purpose, account_credential(account, cred_purpose, creds))
         if state not in UNHEALTHY:
             return None
         row = session.get(GpuLeaseRow, lease["id"], with_for_update=True)
@@ -318,7 +534,11 @@ def handle_lease_auth_failure(repo, lease, now, *, claim_token=None, cleanup=Fal
             instance.current_job_id = None
             patch_row(instance, resource_patch)
             close_instance_session(repo, owner, instance.id, now, "credential_revoked", session=session)
-        message = "所属 Colab 账号授权已失效，任务已中止"
+        message = (
+            "所属官方 REST API 授权已失效，任务已中止"
+            if cred_purpose == "colab_rest"
+            else "所属 Colab 账号授权已失效，任务已中止"
+        )
         known_job_ids = {data.get("owner_job_id"), data.get("current_job_id"), data.get("reverse_borrow_job_id")}
         for job_id in sorted(key for key in known_job_ids if key):
             current = job if job and job.id == job_id else session.get(GpuJobRow, job_id, with_for_update=True)

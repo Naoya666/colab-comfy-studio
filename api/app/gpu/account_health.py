@@ -76,6 +76,7 @@ def account_allows_allocation_spec(account_row: Mapping, spec: Any) -> bool:
 
 SCOPES = {
     "colab": "https://www.googleapis.com/auth/colaboratory",
+    "colab_rest": "https://www.googleapis.com/auth/colaboratory",
     "drive": "https://www.googleapis.com/auth/drive.file",
 }
 UNHEALTHY = {"reauth_required", "client_misconfigured"}
@@ -84,6 +85,27 @@ COLAB_AUTH_ERRORS = {
     "colab_reauth_required": "reauth_required",
     "colab_client_misconfigured": "client_misconfigured",
 }
+UNRELEASED_LEASE_STATES = frozenset({
+    "creating",
+    "active",
+    "busy",
+    "idle",
+    "releasing",
+    "deleting",
+    "cleanup_pending",
+    "quarantined",
+})
+
+
+def lease_credential_purpose(lease: Mapping[str, Any] | None) -> str:
+    """Return the credential purpose ('colab_rest' or 'colab') owning a Colab lease.
+
+    Historical leases without ``allocation_channel`` (including legacy web_oauth REST leases)
+    always bound the original ``purpose='colab'`` credential slot.
+    """
+    if isinstance(lease, Mapping) and lease.get("allocation_channel") == "colab_rest":
+        return "colab_rest"
+    return "colab"
 
 
 def scope_sufficient(purpose, scope):
@@ -165,6 +187,8 @@ def account_error(code, *, account_alias: str | None = None, spec: Any = None):
     messages = {
         "ACCOUNT_ARCHIVED": "账号已归档，请切换账号",
         "ACCOUNT_COLAB_REAUTH_REQUIRED": "Colab 授权已失效，请重新授权或在账号目录换号",
+        "ACCOUNT_COLAB_REST_REAUTH_REQUIRED": "官方 REST API 授权已失效，请重新授权",
+        "ACCOUNT_COLAB_REST_NOT_CONNECTED": "账号尚未绑定官方 REST API 抢卡通道",
         "ALL_ACCOUNTS_REAUTH_REQUIRED": "算力池内没有授权可用的账号，请重新授权或添加备用账号",
         "OAUTH_CLIENT_MISCONFIGURED": "OAuth 客户端配置异常，请修复配置后检测连接",
         "DRIVE_ACCOUNT_REAUTH_REQUIRED": "Google Drive 授权已失效，请重新授权或更换存储账号",
