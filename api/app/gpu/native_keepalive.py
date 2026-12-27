@@ -103,10 +103,13 @@ def keepalive_lease(repo, lease, clock=time.time, *, provider_factory=None, smar
     if deadline is not None and now >= float(deadline):
         return None
     from .colab import (
+        ALLOCATION_CHANNEL_CLI,
+        ALLOCATION_CHANNEL_REST,
         KEEPALIVE_INTERVAL_SECONDS,
         KEEPALIVE_RETRY_SECONDS,
         KERNEL_EXEC_INTERVAL_SECONDS,
         GoogleColabProvider,
+        resolve_lease_allocation_channel,
     )
 
     prev_status = lease.get("native_keepalive_status")
@@ -120,11 +123,14 @@ def keepalive_lease(repo, lease, clock=time.time, *, provider_factory=None, smar
         return None
     last_kernel_exec = float(lease.get("native_last_kernel_exec_at") or 0)
     run_kernel_exec = last_kernel_exec <= 0 or (now - last_kernel_exec) >= KERNEL_EXEC_INTERVAL_SECONDS
+    lease_channel = resolve_lease_allocation_channel(lease)
+    explicit_channel = lease_channel if lease_channel in {ALLOCATION_CHANNEL_CLI, ALLOCATION_CHANNEL_REST} else None
     job_stub = {
         "id": lease.get("owner_job_id"),
         "owner_id": lease["owner_id"],
         "provider": "colab",
         "account_id": lease["account_id"],
+        **({"allocation_channel": explicit_channel} if explicit_channel else {}),
     }
     provider = None
     owns_provider = False
@@ -134,7 +140,12 @@ def keepalive_lease(repo, lease, clock=time.time, *, provider_factory=None, smar
             if not hasattr(provider, "keep_alive"):
                 return None
         else:
-            provider = GoogleColabProvider(repo, lease["owner_id"], account_id=lease["account_id"])
+            provider = GoogleColabProvider(
+                repo,
+                lease["owner_id"],
+                account_id=lease["account_id"],
+                allocation_channel=explicit_channel,
+            )
             owns_provider = True
         result = provider.keep_alive(lease, run_kernel_exec=run_kernel_exec)
     except Exception as exc:
@@ -186,7 +197,7 @@ def keepalive_lease(repo, lease, clock=time.time, *, provider_factory=None, smar
 
 
 def keepalive_active_lease(repo, lease, clock=time.time, *, provider_factory=None):
-    """L0: send lightweight TFE-only keep-alive on active running Colab leases without touching Jupyter kernel."""
+    """L0: send lightweight keep-alive on active running Colab leases (CLI TFE or REST proxy)."""
     if not env_flag("GPU_ACTIVE_KEEPALIVE", settings.gpu_active_keepalive):
         return None
     if (
@@ -196,8 +207,24 @@ def keepalive_active_lease(repo, lease, clock=time.time, *, provider_factory=Non
         or lease.get("force_stop")
         or lease.get("cleanup_claim_token")
         or not lease.get("account_id")
-        or not lease.get("tunnel_endpoint")
     ):
+        return None
+    from .colab import (
+        ALLOCATION_CHANNEL_CLI,
+        ALLOCATION_CHANNEL_REST,
+        ALLOCATION_CHANNEL_REST_LEGACY,
+        KEEPALIVE_INTERVAL_SECONDS,
+        KEEPALIVE_RETRY_SECONDS,
+        GoogleColabProvider,
+        resolve_lease_allocation_channel,
+    )
+
+    lease_channel = resolve_lease_allocation_channel(lease)
+    is_rest_active = (
+        lease_channel in {ALLOCATION_CHANNEL_REST, ALLOCATION_CHANNEL_REST_LEGACY}
+        and lease.get("allocation_confirmed") is True
+    )
+    if not lease.get("tunnel_endpoint") and not is_rest_active:
         return None
     if provider_factory is None and not GpuConfig.from_env().real_enabled:
         return None
@@ -205,7 +232,6 @@ def keepalive_active_lease(repo, lease, clock=time.time, *, provider_factory=Non
     deadline = lease.get("deadline_epoch")
     if deadline is not None and now >= float(deadline):
         return None
-    from .colab import KEEPALIVE_INTERVAL_SECONDS, KEEPALIVE_RETRY_SECONDS, GoogleColabProvider
 
     prev_status = lease.get("active_keepalive_status")
     interval = (
@@ -218,11 +244,13 @@ def keepalive_active_lease(repo, lease, clock=time.time, *, provider_factory=Non
         return None
 
     identity = lease_identity(lease)
+    explicit_channel = lease_channel if lease_channel in {ALLOCATION_CHANNEL_CLI, ALLOCATION_CHANNEL_REST} else None
     job_stub = {
         "id": lease.get("owner_job_id"),
         "owner_id": lease["owner_id"],
         "provider": "colab",
         "account_id": lease["account_id"],
+        **({"allocation_channel": explicit_channel} if explicit_channel else {}),
     }
     provider = None
     owns_provider = False
@@ -232,11 +260,16 @@ def keepalive_active_lease(repo, lease, clock=time.time, *, provider_factory=Non
             if not hasattr(provider, "keep_alive"):
                 return None
         else:
-            provider = GoogleColabProvider(repo, lease["owner_id"], account_id=lease["account_id"])
+            provider = GoogleColabProvider(
+                repo,
+                lease["owner_id"],
+                account_id=lease["account_id"],
+                allocation_channel=explicit_channel,
+            )
             owns_provider = True
         params = inspect.signature(provider.keep_alive).parameters
         if "tfe_only" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            result = provider.keep_alive(lease, run_kernel_exec=False, tfe_only=True)
+            result = provider.keep_alive(lease, run_kernel_exec=False, tfe_only=not is_rest_active)
         else:
             result = provider.keep_alive(lease, run_kernel_exec=False)
     except Exception as exc:
@@ -263,16 +296,25 @@ def keepalive_active_lease(repo, lease, clock=time.time, *, provider_factory=Non
         fresh_deadline = fresh.get("deadline_epoch")
         if fresh_deadline is not None and commit_now >= float(fresh_deadline):
             return None
+        status_payload = {
+            "at": commit_now,
+            "ok": bool(result.get("ok")),
+            "tfe": result.get("tfe"),
+        }
+        if is_rest_active:
+            status_payload["proxy"] = result.get("proxy")
+        lease_patch = {
+            k: v
+            for k, v in (result.get("lease_patch") or {}).items()
+            if k in {"proxy_url", "encrypted_proxy_token", "proxy_token_expires_at", "proxy_host_hash"}
+        }
         repo.update(
             "leases",
             fresh["id"],
             {
+                **lease_patch,
                 "active_last_keepalive_at": commit_now,
-                "active_keepalive_status": {
-                    "at": commit_now,
-                    "ok": bool(result.get("ok")),
-                    "tfe": result.get("tfe"),
-                },
+                "active_keepalive_status": status_payload,
             },
             fresh["owner_id"],
         )

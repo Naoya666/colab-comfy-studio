@@ -29,8 +29,9 @@
 | `/mcp` 端点对照 | `serverInfo={"name":"StatelessServer","version":"ESF"}`，10 个工具与 `/v1beta` 1:1 映射 | `/mcp` 与 `/v1beta/runtimes` 同网关、同配额、同显卡池；抢卡走 REST 异步 LRO 更可控 |
 | 纯 `colaboratory` Token 调 `/tun/m/*` | 返回 HTTP 401 | CLI 隧道与 REST API 鉴权彻底隔离，必须在同一账号下拆分两个独立凭据槽位 |
 | 连续 6 次 L4 压测（4h 累计第 4~9 次） | 1.5h 内单号共发 9 次 POST（5 次 `NO_RUNTIMES` + 4 次 `SUCCESS`，其中后 3 次连续抢到 L4，耗时稳在 `31~33s`），**全程零 `429`** | **`NO_RUNTIMES` 不可作为本地 8 次/4h 硬拦截依据（会制造假限流）**；默认采用“1 分钟发包间隔节流 + 账本分口径观测（成功 vs 尝试）+ 上游真实 429 动态冷却 + 单次任务预算上限”，严格本地 4h/24h 硬上限改为可选开关；间隔按“两次 POST 发起最小间隔”计算而非结束后干等 |
+| 同号跨通道可见性（REST 开卡 → CLI `/tun/m/assignments` 与 `ccu-info`） | `POST /v1beta/runtimes` 开出 T4（`4.62s` 就绪，`runtimes/poc-...`）后，同账号 CLI `GET /tun/m/assignments` **立即出现 1 条记录**，其 `endpoint`（`gpu-t4-s-...`）**≠ REST `runtimeId`**，但 `runtimeProxyInfo.url` 与 REST `connectionInfo.url` 的 `proxy_host_hash` **100% 精确一致**；同时 `ccu-info` 实时变为 `assignmentsCount=1, rate=1.32`；`DELETE /v1beta/runtimes/{id}` 后双端同时清零 | **§4.5 的 `proxy_host_hash` 跨通道去重为必选项**：否则孤儿巡检与「外部接管」必定把运行中的 REST 实例误判为孤儿/外部实例；同时印证决策 A，CLI `ccu-info` 可实时观测 REST 实例的 CU 消耗速率 |
 
-> **待补齐的前置实测项（阶段 2 开始前完成）**：在同一 Google 账号同时绑定 CLI 与 REST 凭据后，实测通过 `POST /v1beta/runtimes` 开出的实例是否会出现在同账号的 `GET /tun/m/assignments` 中，以验证 §4.5 的跨通道孤儿去重路径。
+> **已完成的前置实测结论（2026-12-27 `bero` 验证通过）**：同一 Google 账号下 REST API 开出的实例会实时出现在 `GET /tun/m/assignments` 中且 `endpoint != runtimeId`，必须通过 §4.5 的 `proxy_host_hash`（16 位 SHA-256 主机摘要）完成跨通道去重与外部接管过滤。
 
 ### 1.3 已拍板的范围与核心决策
 

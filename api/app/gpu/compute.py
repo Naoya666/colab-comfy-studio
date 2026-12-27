@@ -958,6 +958,13 @@ def _job_account_id(job: dict) -> str | None:
     )
 
 
+def _job_allocation_channel(job: dict) -> str | None:
+    raw = job.get("allocation_channel") or (job.get("execution_policy") or {}).get("allocation_channel")
+    if raw in {"colab_cli", "colab_rest"}:
+        return raw
+    return None
+
+
 def default_provider_factory(
     job: dict, config: GpuConfig | None = None, *, store=None, owner_id: str | None = None
 ):
@@ -977,8 +984,12 @@ def default_provider_factory(
             params = inspect.signature(GoogleColabProvider.__init__).parameters
         except (TypeError, ValueError):
             params = {}
-        if "create_timeout" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "create_timeout" in params or has_var_kw:
             kwargs["create_timeout"] = config.create_timeout_seconds
+        channel = _job_allocation_channel(job)
+        if channel is not None and ("allocation_channel" in params or has_var_kw):
+            kwargs["allocation_channel"] = channel
         return GoogleColabProvider(store, owner_id or job.get("owner_id"), **kwargs)
     return DisabledProvider(f"unknown GPU provider: {name}")
 

@@ -1227,7 +1227,7 @@ class MCPGPUExecutor:
                     raise
                 time.sleep(3 * (attempt + 1))
 
-    def _tunnel_lease(self, handle: dict) -> dict | None:
+    def _direct_proxy_lease(self, handle: dict) -> dict | None:
         if not isinstance(handle, dict) or handle.get("owner_id") != self.owner_id:
             return None
         runtime_id = handle.get("runtime_id")
@@ -1237,6 +1237,7 @@ class MCPGPUExecutor:
             return None
         req_id = handle.get("request_id")
         job_id = handle.get("owner_job_id") or handle.get("job_id")
+        handle_runtime_name = handle.get("runtime_name")
         for lease in self.store.list("leases", self.owner_id):
             if lease.get("runtime_id") != runtime_id:
                 continue
@@ -1248,9 +1249,19 @@ class MCPGPUExecutor:
                 return lease
             if lease.get("runtime_origin") == "external_adopted":
                 raise MCPError("接管实例缺少隧道绑定")
+            if lease.get("allocation_channel") == "colab_rest" and (
+                lease.get("allocation_confirmed") is True
+                or bool(lease.get("proxy_url"))
+                or bool((lease.get("handle") or {}).get("runtime_name"))
+                or (isinstance(handle_runtime_name, str) and handle_runtime_name.startswith("runtimes/"))
+            ):
+                return lease
         if handle.get("runtime_origin") == "external_adopted":
             raise MCPError("接管实例的租约已变更或丢失")
         return None
+
+    def _tunnel_lease(self, handle: dict) -> dict | None:
+        return self._direct_proxy_lease(handle)
 
     @staticmethod
     def _ws_pack_default(msg: dict) -> bytes:
@@ -1290,22 +1301,28 @@ class MCPGPUExecutor:
         adopted = lease.get("runtime_origin") == "external_adopted"
         if not adopted and url and enc_tok and (exp == 0 or exp > time.time() + 120):
             return str(url).rstrip("/"), decrypt_secret(enc_tok)
-        from .colab import ColabError, GoogleColabProvider
+        from .colab import (
+            ALLOCATION_CHANNEL_CLI,
+            ALLOCATION_CHANNEL_REST,
+            ColabError,
+            GoogleColabProvider,
+            resolve_lease_allocation_channel,
+        )
 
+        lease_channel = resolve_lease_allocation_channel(lease)
+        explicit_channel = (
+            lease_channel if lease_channel in {ALLOCATION_CHANNEL_CLI, ALLOCATION_CHANNEL_REST} else None
+        )
         provider = GoogleColabProvider(
             self.store,
             self.owner_id,
             account_id=self.account_id or lease.get("account_id"),
+            allocation_channel=explicit_channel,
             client=self.client,
             google=self.google,
         )
         try:
-            if adopted:
-                url, token, patch = provider._resolve_proxy_credentials(lease)
-                if patch:
-                    self.store.update("leases", lease["id"], patch, self.owner_id)
-                return url, token
-            matched = provider._sync_tunnel_lease(lease)
+            url, token, patch = provider._resolve_proxy_credentials(lease, force_refresh=True)
         except ColabError as exc:
             if _is_transient_colab_refresh_error(exc):
                 log.warning(
@@ -1317,14 +1334,11 @@ class MCPGPUExecutor:
                 )
                 raise MCPTransient(str(exc)) from exc
             raise
-        if matched is None:
-            raise MCPError("Colab 隧道运行时已释放或不存在")
-        fresh = self.store.get("leases", lease["id"], self.owner_id) or lease
-        url = fresh.get("proxy_url")
-        enc_tok = fresh.get("encrypted_proxy_token")
-        if not url or not enc_tok:
-            raise MCPError("Colab 隧道代理凭据缺失")
-        return str(url).rstrip("/"), decrypt_secret(enc_tok)
+        if patch and lease.get("id") and hasattr(self.store, "update"):
+            self.store.update("leases", lease["id"], patch, self.owner_id)
+        if not url or not token:
+            raise MCPError("Colab 代理凭据缺失")
+        return str(url).rstrip("/"), str(token)
 
     def _execute_tunnel_code(
         self, lease: dict, code: str, *, exec_timeout: float | None = None,
@@ -1651,7 +1665,7 @@ class MCPGPUExecutor:
         if not isinstance(job_id, str) or not _SAFE_ID.fullmatch(job_id):
             raise MCPError("job id不适合作为稳定MCP sessionId")
         session_id = "studio-" + hashlib.sha256(job_id.encode()).hexdigest()[:32]
-        if self._tunnel_lease(handle) is not None:
+        if self._direct_proxy_lease(handle) is not None:
             return f"{parent}/sessions/{session_id}"
         result = self._tool("create_session", {"parent": parent, "sessionId": session_id})
         session = next(
@@ -1754,7 +1768,7 @@ class MCPGPUExecutor:
         bootstrap_deadline: float | None = None,
         stdin_delivery: Any | None = None,
     ) -> Any:
-        tunnel_lease = self._tunnel_lease(handle)
+        tunnel_lease = self._direct_proxy_lease(handle)
         if stdin_delivery is not None and tunnel_lease is None:
             raise MCPError(
                 "客户端加密会话需要受控 Jupyter stdin 保密取钥通道；当前仅支持 execute_code 的后端不兼容，已阻止启动"
@@ -1949,7 +1963,7 @@ class MCPGPUExecutor:
             payload["native_plugin_generation"] = job["snapshot"].get("native_plugin_generation")
             payload["native_flags"] = native_optimization_flags()
 
-            tunnel_lease = self._tunnel_lease(handle)
+            tunnel_lease = self._direct_proxy_lease(handle)
             lease_for_scope = tunnel_lease
             if lease_for_scope is None and job.get("lease_id") and hasattr(self.store, "get"):
                 lease_for_scope = self.store.get("leases", job["lease_id"], job["owner_id"])
@@ -2065,7 +2079,7 @@ class MCPGPUExecutor:
             raise MCPError("重新取钥缺少有效的租约记录")
         if lease.get("state") in {"deleted", "quarantined"}:
             raise MCPError("租约已终止或处于隔离状态，禁止重新取钥")
-        tunnel_lease = self._tunnel_lease(handle)
+        tunnel_lease = self._direct_proxy_lease(handle)
         if tunnel_lease is None:
             raise MCPError("当前后端不支持受控 Jupyter stdin 保密取钥通道，无法重新取钥")
         if tunnel_lease.get("id") != lease.get("id"):
@@ -2371,7 +2385,7 @@ class MCPGPUExecutor:
 
         if is_external_adopted(handle):
             return False
-        tunnel_lease = self._tunnel_lease(handle)
+        tunnel_lease = self._direct_proxy_lease(handle)
         if tunnel_lease is None or is_external_adopted(tunnel_lease):
             return False
         return True
@@ -2393,7 +2407,7 @@ class MCPGPUExecutor:
         execution_id = _uuid4(execution_id)
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):
             raise MCPError("job无效")
-        tunnel_lease = self._tunnel_lease(handle)
+        tunnel_lease = self._direct_proxy_lease(handle)
         if tunnel_lease is None:
             raise MCPError("跨账号搬家云端中转需要受控 Jupyter WSS stdin 保密通道，拒绝 execute_code 后端")
         if is_external_adopted(handle) or is_external_adopted(tunnel_lease):
@@ -2463,7 +2477,7 @@ class MCPGPUExecutor:
             raise MCPError("job无效")
         if not source_access_token or not isinstance(source_access_token, str):
             raise MCPError("补发源盘访问令牌不能为空")
-        tunnel_lease = self._tunnel_lease(handle)
+        tunnel_lease = self._direct_proxy_lease(handle)
         if tunnel_lease is None or is_external_adopted(handle) or is_external_adopted(tunnel_lease):
             raise MCPError("当前实例不具备受控保密通道资格，拒绝补发令牌")
         if str(tunnel_lease.get("id") or "") != str(lease_id or ""):

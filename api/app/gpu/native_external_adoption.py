@@ -511,6 +511,25 @@ def duplicate_assignment_ids(assignments: list[dict]) -> tuple[set[str], set[str
     return duplicates("endpoint"), duplicates("nbh")
 
 
+def _lease_proxy_host_hash(lease: Mapping[str, Any]) -> str | None:
+    from .colab import proxy_host_hash
+
+    raw_ph = lease.get("proxy_host_hash")
+    if isinstance(raw_ph, str) and raw_ph.strip():
+        return raw_ph.strip().lower()
+    return proxy_host_hash(lease.get("proxy_url"))
+
+
+def _assignment_proxy_host_hash(row: Mapping[str, Any]) -> str | None:
+    from .colab import proxy_host_hash
+
+    raw_ph = row.get("proxy_host_hash")
+    if isinstance(raw_ph, str) and raw_ph.strip():
+        return raw_ph.strip().lower()
+    proxy_info = row.get("runtimeProxyInfo") if isinstance(row.get("runtimeProxyInfo"), Mapping) else {}
+    return proxy_host_hash(proxy_info.get("url"))
+
+
 def _classify_assignment_row(
     row: Mapping[str, Any],
     *,
@@ -527,6 +546,7 @@ def _classify_assignment_row(
     endpoint = row.get("endpoint")
     nbh = row.get("nbh") if isinstance(row.get("nbh"), str) and row.get("nbh") else None
     occ_key = endpoint_occupancy_key(endpoint)
+    row_ph = _assignment_proxy_host_hash(row)
 
     # Check local account inventory & global leases first
     matching_local_leases = [
@@ -535,6 +555,7 @@ def _classify_assignment_row(
         if lease.get("provider") != "mock"
         and (
             lease.get("adopted_endpoint_key") == occ_key
+            or (row_ph is not None and _lease_proxy_host_hash(lease) == row_ph)
             or (
                 lease.get("account_id") == acct_row.get("id")
                 and (
@@ -557,12 +578,22 @@ def _classify_assignment_row(
         elif state != "deleted":
             return "show", provider._assignment_spec(row), "RUNTIME_ALREADY_ADOPTED"
 
-    # Also check ccu local inventory active & historical sets
-    if endpoint in local_inv["active_tunnel_endpoints"] or (nbh is not None and nbh in local_inv["active_tunnel_nbhs"]):
+    # Also check ccu local inventory active & historical sets (including REST proxy_host_hash)
+    active_phs = local_inv.get("active_proxy_host_hashes") or ()
+    hist_phs = local_inv.get("hist_proxy_host_hashes") or {}
+    if (
+        endpoint in local_inv["active_tunnel_endpoints"]
+        or (nbh is not None and nbh in local_inv["active_tunnel_nbhs"])
+        or (row_ph is not None and row_ph in active_phs)
+    ):
         return "hide", None, None
 
     raw_spec = provider._assignment_spec(row)
-    if endpoint in local_inv["hist_tunnel_endpoints"] or (nbh is not None and nbh in local_inv["hist_tunnel_nbhs"]):
+    if (
+        endpoint in local_inv["hist_tunnel_endpoints"]
+        or (nbh is not None and nbh in local_inv["hist_tunnel_nbhs"])
+        or (row_ph is not None and row_ph in hist_phs)
+    ):
         return "show", raw_spec, "RUNTIME_HISTORICAL_ORPHAN"
 
     if endpoint in duplicate_endpoints or (nbh is not None and nbh in duplicate_nbhs):
@@ -1183,10 +1214,18 @@ def adopt_external_runtime(
                         409,
                     )
                 inv_tx = ccu._build_local_inventory(owner_leases_tx, owner_jobs_tx, account_id)
+                matched_ph = _assignment_proxy_host_hash(matched_row)
                 if (
                     endpoint in inv_tx["active_tunnel_endpoints"]
                     or endpoint in inv_tx["hist_tunnel_endpoints"]
                     or (matched_nbh is not None and (matched_nbh in inv_tx["active_tunnel_nbhs"] or matched_nbh in inv_tx["hist_tunnel_nbhs"]))
+                    or (
+                        matched_ph is not None
+                        and (
+                            matched_ph in (inv_tx.get("active_proxy_host_hashes") or ())
+                            or matched_ph in (inv_tx.get("hist_proxy_host_hashes") or {})
+                        )
+                    )
                 ):
                     raise APIError(
                         "EXTERNAL_RUNTIME_ALREADY_MANAGED",
@@ -1194,13 +1233,17 @@ def adopt_external_runtime(
                         409,
                     )
 
-                # Also guard against non-deleted leases across all owners holding same tunnel_endpoint
+                # Also guard against non-deleted leases across all owners holding same tunnel_endpoint or proxy_host_hash
                 all_active_leases = session.scalars(
                     select(GpuLeaseRow).where(GpuLeaseRow.state != "deleted")
                 ).all()
                 for other_lease in all_active_leases:
                     odata = other_lease.data or {}
-                    if odata.get("tunnel_endpoint") == endpoint or (matched_nbh and odata.get("tunnel_nbh") == matched_nbh):
+                    if (
+                        odata.get("tunnel_endpoint") == endpoint
+                        or (matched_nbh and odata.get("tunnel_nbh") == matched_nbh)
+                        or (matched_ph and _lease_proxy_host_hash(odata) == matched_ph)
+                    ):
                         raise APIError(
                             "EXTERNAL_RUNTIME_ALREADY_ADOPTED",
                             f"该远端实例已被占用，无法重复接管；{_NOT_ADOPTED_REMINDER}",
@@ -1365,6 +1408,8 @@ def adopt_external_runtime(
                     "tunnel_nbh": matched_nbh,
                     "tunnel_auth_subject": auth_subject,
                     "proxy_url": proxy_url,
+                    **({"proxy_host_hash": matched_ph} if matched_ph else {}),
+                    "allocation_channel": "colab_cli",
                     "encrypted_proxy_token": encrypt_secret(raw_proxy_token),
                     "proxy_token_expires_at": proxy_expires_at,
                     "dedicated_kernel_required": True,

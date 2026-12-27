@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import logging
@@ -9,9 +10,11 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
-from urllib.parse import urlencode
+from datetime import datetime, timezone
+from typing import Literal
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -408,13 +411,145 @@ _SHAPES = {"SHAPE_STANDARD", "SHAPE_HIGHMEM"}
 _SHAPE_ALIASES = {"STANDARD": "SHAPE_STANDARD", "HIGHMEM": "SHAPE_HIGHMEM"}
 
 
-def is_cli_tunnel_credential(credential: dict | None) -> bool:
+ALLOCATION_CHANNEL_CLI = "colab_cli"
+ALLOCATION_CHANNEL_REST = "colab_rest"
+ALLOCATION_CHANNEL_REST_LEGACY = "colab_rest_legacy"
+ALLOCATION_CHANNEL_UNKNOWN = "unknown"
+_VALID_EXPLICIT_ALLOCATION_CHANNELS = frozenset({ALLOCATION_CHANNEL_CLI, ALLOCATION_CHANNEL_REST})
+_RFC3339_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def proxy_host_hash(url: str | None) -> str | None:
+    """Return an irreversible 16-hex-char SHA-256 digest of a Colab proxy hostname."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        host = (urlparse(url.strip()).hostname or "").strip().lower()
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
+
+
+_proxy_host_hash = proxy_host_hash
+
+
+def _parse_rfc3339_epoch(value: object) -> float | None:
+    """Parse an RFC3339 timestamp (including nanosecond precision) into a UTC epoch float."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    match = _RFC3339_RE.fullmatch(raw)
+    if match:
+        base, frac, tz = match.groups()
+        base = base.replace(" ", "T")
+        if frac:
+            frac_us = (frac[:6]).ljust(6, "0")
+            normalized = f"{base}.{frac_us}{'+00:00' if tz == 'Z' else tz}"
+        else:
+            normalized = f"{base}{'+00:00' if tz == 'Z' else tz}"
+    else:
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _rest_connection_patch(
+    info: Mapping[str, object] | None,
+    *,
+    now: float | None = None,
+) -> dict[str, object]:
+    """Extract persisted proxy URL, encrypted token, expiry epoch, and proxy_host_hash from REST connectionInfo."""
+    if not isinstance(info, Mapping):
+        return {}
+    patch: dict[str, object] = {}
+    raw_url = info.get("url")
+    if isinstance(raw_url, str) and raw_url.strip():
+        clean_url = raw_url.strip().rstrip("/")
+        patch["proxy_url"] = clean_url
+        ph = proxy_host_hash(clean_url)
+        if ph:
+            patch["proxy_host_hash"] = ph
+    raw_tok = info.get("token")
+    if isinstance(raw_tok, str) and raw_tok:
+        current = time.time() if now is None else float(now)
+        parsed_exp = _parse_rfc3339_epoch(info.get("expireTime"))
+        exp_ts = max(current + 60.0, parsed_exp - 60.0) if parsed_exp is not None else current + 3540.0
+        patch["encrypted_proxy_token"] = encrypt_secret(raw_tok)
+        patch["proxy_token_expires_at"] = exp_ts
+    return patch
+
+
+def is_cli_tunnel_credential(credential: Mapping[str, object] | None) -> bool:
     client_id = str((credential or {}).get("client_id") or "").strip()
     return client_id == _CLI_PUBLIC_CLIENT_ID or client_id.startswith("764086051850-")
 
 
+def _has_cli_tunnel_lease_evidence(lease: Mapping[str, object]) -> bool:
+    op_name = lease.get("operation_name")
+    return bool(
+        (isinstance(lease.get("tunnel_endpoint"), str) and lease["tunnel_endpoint"])
+        or (isinstance(lease.get("tunnel_nbh"), str) and lease["tunnel_nbh"])
+        or (isinstance(lease.get("tunnel_assign_params"), Mapping) and bool(lease["tunnel_assign_params"]))
+        or lease.get("runtime_origin") == "external_adopted"
+        or (isinstance(op_name, str) and op_name.startswith("operations/tunnel-"))
+    )
+
+
+def resolve_lease_allocation_channel(
+    lease: Mapping[str, object] | None,
+    *,
+    colab_credential: Mapping[str, object] | None = None,
+) -> Literal["colab_cli", "colab_rest", "colab_rest_legacy", "unknown"]:
+    """Determine the authoritative allocation channel for a lease without misclassifying legacy REST leases.
+
+    Rules (NATIVE_COMFYUI_COLAB_REST_CHANNEL.md §4.1.1):
+    1. Explicit ``allocation_channel`` ('colab_cli' or 'colab_rest') has highest authority.
+    2. Deterministic CLI tunnel fields/markers -> 'colab_cli'.
+    3. Legacy REST evidence (non-tunnel ``operation_name``, ``allocation_confirmed=True`` without
+       tunnel fields, or account's ``purpose='colab'`` credential is non-CLI/web_oauth) -> 'colab_rest_legacy'.
+    4. No evidence above, yet ``create_attempts > 0`` or a non-empty ``handle`` exists -> 'unknown'
+       (inspect reports ``allocation_unknown=True``, delete returns ``False`` to prevent silent billing).
+    5. Confirmed untouched shell record (``create_attempts == 0`` and no ``handle``) -> 'colab_cli'.
+    """
+    if not isinstance(lease, Mapping):
+        return ALLOCATION_CHANNEL_CLI
+    explicit = lease.get("allocation_channel")
+    if explicit in _VALID_EXPLICIT_ALLOCATION_CHANNELS:
+        return explicit
+    if _has_cli_tunnel_lease_evidence(lease):
+        return ALLOCATION_CHANNEL_CLI
+    op_name = lease.get("operation_name")
+    has_non_tunnel_op = isinstance(op_name, str) and bool(op_name.strip()) and not op_name.startswith("operations/tunnel-")
+    has_non_cli_cred = isinstance(colab_credential, Mapping) and not is_cli_tunnel_credential(colab_credential)
+    if has_non_tunnel_op or lease.get("allocation_confirmed") is True or has_non_cli_cred:
+        return ALLOCATION_CHANNEL_REST_LEGACY
+    try:
+        attempts = int(lease.get("create_attempts") or 0)
+    except (TypeError, ValueError):
+        attempts = 1
+    has_handle = isinstance(lease.get("handle"), Mapping) and bool(lease["handle"])
+    if attempts > 0 or has_handle:
+        return ALLOCATION_CHANNEL_UNKNOWN
+    return ALLOCATION_CHANNEL_CLI
+
+
 class GoogleColabProvider:
     is_mock = False
+    allocation_channel: Literal["colab_cli", "colab_rest"] | None = None
+    _active_credential_purpose: str = "colab"
 
     def __init__(
         self,
@@ -422,13 +557,20 @@ class GoogleColabProvider:
         owner_id,
         *,
         account_id=None,
+        allocation_channel: Literal["colab_cli", "colab_rest"] | None = None,
         client=None,
         google=None,
         base_url="https://colaboratory.googleapis.com",
         timeout=10.0,
         create_timeout=60.0,
     ):
+        if allocation_channel is not None and allocation_channel not in _VALID_EXPLICIT_ALLOCATION_CHANNELS:
+            raise ValueError(f"不支持的 allocation_channel: {allocation_channel!r}")
         self.store, self.owner_id, self.account_id = store, owner_id, account_id
+        self.allocation_channel: Literal["colab_cli", "colab_rest"] | None = allocation_channel
+        self._active_credential_purpose: str = (
+            "colab_rest" if allocation_channel == ALLOCATION_CHANNEL_REST else "colab"
+        )
         self.create_timeout = max(float(timeout), float(create_timeout))
         if client is not None:
             self.client = client
@@ -444,6 +586,15 @@ class GoogleColabProvider:
         return httpx.Timeout(connect=10.0, read=self.create_timeout, write=15.0, pool=10.0)
 
     @contextmanager
+    def _channel_scope(self, channel: str):
+        prev = getattr(self, "_active_credential_purpose", "colab")
+        self._active_credential_purpose = "colab_rest" if channel == ALLOCATION_CHANNEL_REST else "colab"
+        try:
+            yield
+        finally:
+            self._active_credential_purpose = prev
+
+    @contextmanager
     def _request_phase(self, phase: str, *, mutating: bool = False):
         prev = getattr(self, "_active_request_meta", (None, False))
         self._active_request_meta = (phase, bool(mutating))
@@ -454,10 +605,11 @@ class GoogleColabProvider:
 
     def _access_token(self, phase: str | None, *, failed_token=None) -> str:
         t0 = time.monotonic()
+        purpose = getattr(self, "_active_credential_purpose", "colab")
         try:
             if failed_token is None:
-                return self.google.access_token("colab")
-            return self.google.access_token("colab", refresh_mode="recover_401", failed_token=failed_token)
+                return self.google.access_token(purpose)
+            return self.google.access_token(purpose, refresh_mode="recover_401", failed_token=failed_token)
         except GoogleAuthStateError as exc:
             if exc.auth_state == "client_misconfigured":
                 code = "colab_client_misconfigured"
@@ -535,14 +687,108 @@ class GoogleColabProvider:
         except ValueError as exc:
             raise ColabError("Colab API 返回无效 JSON", error_code="colab_invalid_response", category="upstream") from exc
 
-    def _is_cli_tunnel(self, lease: dict | None = None) -> bool:
-        if isinstance(lease, dict) and (lease.get("tunnel_endpoint") or lease.get("runtime_origin") == "external_adopted"):
-            return True
+    def _colab_credential(self) -> dict | None:
         try:
-            cred = self.google._credential("colab", account_id=self.account_id)
+            cred_fn = getattr(self.google, "_credential", None)
+            if callable(cred_fn):
+                return cred_fn("colab", account_id=self.account_id)
         except Exception:
-            cred = None
-        return is_cli_tunnel_credential(cred)
+            return None
+        return None
+
+    def _is_cli_tunnel_overridden(self) -> bool:
+        if "_is_cli_tunnel" in self.__dict__:
+            return True
+        return getattr(type(self), "_is_cli_tunnel", None) is not _BASE_IS_CLI_TUNNEL
+
+    def _resolve_channel(
+        self,
+        lease: dict | None = None,
+        *,
+        for_create: bool = False,
+        handle: dict | None = None,
+    ) -> str:
+        explicit_self = getattr(self, "allocation_channel", None)
+        if (
+            self._is_cli_tunnel_overridden()
+            and explicit_self is None
+            and (not isinstance(lease, Mapping) or not lease.get("allocation_channel"))
+        ):
+            try:
+                is_cli = self._is_cli_tunnel() if lease is None else self._is_cli_tunnel(lease)
+            except TypeError:
+                is_cli = self._is_cli_tunnel()
+            return ALLOCATION_CHANNEL_CLI if is_cli else ALLOCATION_CHANNEL_REST_LEGACY
+
+        if lease is None:
+            if explicit_self is not None:
+                return explicit_self
+            return (
+                ALLOCATION_CHANNEL_CLI
+                if is_cli_tunnel_credential(self._colab_credential())
+                else ALLOCATION_CHANNEL_REST_LEGACY
+            )
+
+        if (
+            for_create
+            and explicit_self is not None
+            and isinstance(lease, Mapping)
+            and not lease.get("allocation_channel")
+            and not _has_cli_tunnel_lease_evidence(lease)
+            and not lease.get("operation_name")
+            and lease.get("allocation_confirmed") is not True
+            and int(lease.get("create_attempts") or 0) == 0
+            and not (isinstance(lease.get("handle"), Mapping) and bool(lease["handle"]))
+        ):
+            return explicit_self
+
+        effective_lease: Mapping[str, object] = lease
+        if (
+            isinstance(handle, Mapping)
+            and isinstance(handle.get("operation_name"), str)
+            and handle["operation_name"]
+            and not lease.get("operation_name")
+        ):
+            effective_lease = {**lease, "operation_name": handle["operation_name"]}
+
+        if (
+            explicit_self is None
+            and not callable(getattr(self.google, "_credential", None))
+            and not effective_lease.get("allocation_channel")
+            and not _has_cli_tunnel_lease_evidence(effective_lease)
+        ):
+            return ALLOCATION_CHANNEL_REST_LEGACY
+
+        lease_channel = resolve_lease_allocation_channel(effective_lease, colab_credential=self._colab_credential())
+        if explicit_self is not None:
+            if lease_channel == ALLOCATION_CHANNEL_CLI and explicit_self != ALLOCATION_CHANNEL_CLI:
+                raise ColabError(
+                    "租约通道与 Provider 通道不一致",
+                    error_code="colab_channel_mismatch",
+                    category="protocol",
+                    remote_state_unknown=False,
+                )
+            if lease_channel == ALLOCATION_CHANNEL_REST and explicit_self != ALLOCATION_CHANNEL_REST:
+                raise ColabError(
+                    "租约通道与 Provider 通道不一致",
+                    error_code="colab_channel_mismatch",
+                    category="protocol",
+                    remote_state_unknown=False,
+                )
+            if (
+                lease_channel == ALLOCATION_CHANNEL_REST_LEGACY
+                and explicit_self == ALLOCATION_CHANNEL_CLI
+            ):
+                raise ColabError(
+                    "租约通道与 Provider 通道不一致",
+                    error_code="colab_channel_mismatch",
+                    category="protocol",
+                    remote_state_unknown=False,
+                )
+        return lease_channel
+
+    def _is_cli_tunnel(self, lease: dict | None = None) -> bool:
+        return self._resolve_channel(lease) == ALLOCATION_CHANNEL_CLI
 
 
     def _tunnel_request(self, method: str, path: str, *, params: dict | None = None, headers: dict | None = None, timeout=None):
@@ -582,43 +828,46 @@ class GoogleColabProvider:
         return rows
 
     def list_specs(self):
-        if self._is_cli_tunnel():
-            info = self._tunnel_json(self._tunnel_request("GET", "/tun/m/ccu-info"))
-            specs = [
-                {
-                    "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
-                    "eligible": True,
-                }
-            ]
-            for gpu in info.get("eligibleGpus") or []:
-                if isinstance(gpu, str) and gpu:
-                    specs.append(
-                        {
-                            "key": {"variant": "VARIANT_GPU", "accelerator": gpu.upper(), "shape": "SHAPE_STANDARD"},
-                            "eligible": True,
-                        }
-                    )
-                    if gpu.upper() not in _HIGH_MEM_ONLY_ACCELERATORS:
+        channel = self._resolve_channel()
+        with self._channel_scope(channel):
+            if channel == ALLOCATION_CHANNEL_CLI:
+                info = self._tunnel_json(self._tunnel_request("GET", "/tun/m/ccu-info"))
+                specs = [
+                    {
+                        "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
+                        "eligible": True,
+                    }
+                ]
+                for gpu in info.get("eligibleGpus") or []:
+                    if isinstance(gpu, str) and gpu:
                         specs.append(
                             {
-                                "key": {"variant": "VARIANT_GPU", "accelerator": gpu.upper(), "shape": "SHAPE_HIGHMEM"},
+                                "key": {"variant": "VARIANT_GPU", "accelerator": gpu.upper(), "shape": "SHAPE_STANDARD"},
                                 "eligible": True,
                             }
                         )
-            for tpu in info.get("eligibleTpus") or []:
-                if isinstance(tpu, str) and tpu:
-                    specs.append(
-                        {
-                            "key": {"variant": "VARIANT_TPU", "accelerator": tpu.upper(), "shape": "SHAPE_STANDARD"},
-                            "eligible": True,
-                        }
-                    )
-            return specs
-        return self._json(self._request("GET", "/v1beta/runtimespecs")).get("runtimeSpecs", [])
+                        if gpu.upper() not in _HIGH_MEM_ONLY_ACCELERATORS:
+                            specs.append(
+                                {
+                                    "key": {"variant": "VARIANT_GPU", "accelerator": gpu.upper(), "shape": "SHAPE_HIGHMEM"},
+                                    "eligible": True,
+                                }
+                            )
+                for tpu in info.get("eligibleTpus") or []:
+                    if isinstance(tpu, str) and tpu:
+                        specs.append(
+                            {
+                                "key": {"variant": "VARIANT_TPU", "accelerator": tpu.upper(), "shape": "SHAPE_STANDARD"},
+                                "eligible": True,
+                            }
+                        )
+                return specs
+            return self._json(self._request("GET", "/v1beta/runtimespecs")).get("runtimeSpecs", [])
 
     def subscription(self):
-        with self._request_phase("subscription"):
-            if self._is_cli_tunnel():
+        channel = self._resolve_channel()
+        with self._channel_scope(channel), self._request_phase("subscription"):
+            if channel == ALLOCATION_CHANNEL_CLI:
                 response = self._tunnel_request("GET", "/tun/m/ccu-info")
                 if response.status_code != 200:
                     raise ColabError("Colab 隧道余额查询不可用")
@@ -634,92 +883,102 @@ class GoogleColabProvider:
             return self._json(self._request("GET", "/v1beta/subscription"))
 
     def list_runtimes(self):
-        if self._is_cli_tunnel():
-            out = []
-            for a in self._tunnel_assignments():
-                endpoint = a.get("endpoint")
-                if not endpoint:
-                    continue
-                variant_num = a.get("variant")
-                variant = "VARIANT_GPU" if variant_num in (1, "GPU", "VARIANT_GPU") else ("VARIANT_TPU" if variant_num in (2, "TPU", "VARIANT_TPU") else "VARIANT_CPU")
-                accelerator = str(a.get("accelerator") or "NONE").upper()
-                shape_num = a.get("machineShape")
-                shape = "SHAPE_HIGHMEM" if shape_num in (1, "HIGH_RAM", "SHAPE_HIGHMEM") else "SHAPE_STANDARD"
-                if accelerator in _HIGH_MEM_ONLY_ACCELERATORS:
-                    shape = "SHAPE_STANDARD"
-                out.append(
-                    {
-                        "name": f"runtimes/{endpoint}",
-                        "runtimeSpec": {
-                            "variant": variant,
-                            "accelerator": accelerator,
-                            "shape": shape,
-                        },
-                        "version": "colab-cli-tunnel",
-                    }
-                )
-            return out
-        # Never return Google's raw connectionInfo to routes.
-        rows = self._json(self._request("GET", "/v1beta/runtimes")).get("runtimes", [])
-        return [
-            {"name": r.get("name"), "runtimeSpec": r.get("runtimeSpec"), "version": r.get("version")}
-            for r in rows
-        ]
+        channel = self._resolve_channel()
+        with self._channel_scope(channel):
+            if channel == ALLOCATION_CHANNEL_CLI:
+                out = []
+                for a in self._tunnel_assignments():
+                    endpoint = a.get("endpoint")
+                    if not endpoint:
+                        continue
+                    variant_num = a.get("variant")
+                    variant = "VARIANT_GPU" if variant_num in (1, "GPU", "VARIANT_GPU") else ("VARIANT_TPU" if variant_num in (2, "TPU", "VARIANT_TPU") else "VARIANT_CPU")
+                    accelerator = str(a.get("accelerator") or "NONE").upper()
+                    shape_num = a.get("machineShape")
+                    shape = "SHAPE_HIGHMEM" if shape_num in (1, "HIGH_RAM", "SHAPE_HIGHMEM") else "SHAPE_STANDARD"
+                    if accelerator in _HIGH_MEM_ONLY_ACCELERATORS:
+                        shape = "SHAPE_STANDARD"
+                    out.append(
+                        {
+                            "name": f"runtimes/{endpoint}",
+                            "runtimeSpec": {
+                                "variant": variant,
+                                "accelerator": accelerator,
+                                "shape": shape,
+                            },
+                            "version": "colab-cli-tunnel",
+                        }
+                    )
+                return out
+            # Never return Google's raw connectionInfo to routes.
+            rows = self._json(self._request("GET", "/v1beta/runtimes")).get("runtimes", [])
+            return [
+                {"name": r.get("name"), "runtimeSpec": r.get("runtimeSpec"), "version": r.get("version")}
+                for r in rows
+            ]
 
     def list_runtime_inventory(self) -> list[dict]:
         """Return safe per-runtime metadata (never proxy/connection secrets) for orphan reconciliation."""
-        if self._is_cli_tunnel():
-            out: list[dict] = []
-            for a in self._tunnel_assignments():
-                endpoint = a.get("endpoint")
-                if not isinstance(endpoint, str) or not endpoint:
-                    continue
-                spec = self._assignment_spec(a)
-                if spec is None:
-                    variant_num = a.get("variant")
-                    variant = (
-                        "VARIANT_GPU"
-                        if variant_num in (1, "GPU", "VARIANT_GPU")
-                        else ("VARIANT_TPU" if variant_num in (2, "TPU", "VARIANT_TPU") else "VARIANT_CPU")
+        channel = self._resolve_channel()
+        with self._channel_scope(channel):
+            if channel == ALLOCATION_CHANNEL_CLI:
+                out: list[dict] = []
+                for a in self._tunnel_assignments():
+                    endpoint = a.get("endpoint")
+                    if not isinstance(endpoint, str) or not endpoint:
+                        continue
+                    spec = self._assignment_spec(a)
+                    if spec is None:
+                        variant_num = a.get("variant")
+                        variant = (
+                            "VARIANT_GPU"
+                            if variant_num in (1, "GPU", "VARIANT_GPU")
+                            else ("VARIANT_TPU" if variant_num in (2, "TPU", "VARIANT_TPU") else "VARIANT_CPU")
+                        )
+                        accelerator = str(a.get("accelerator") or "NONE").upper()
+                        shape_num = a.get("machineShape")
+                        shape = "SHAPE_HIGHMEM" if shape_num in (1, "HIGH_RAM", "HIGHMEM", "SHAPE_HIGHMEM") else "SHAPE_STANDARD"
+                        if accelerator in _HIGH_MEM_ONLY_ACCELERATORS:
+                            shape = "SHAPE_STANDARD"
+                        if any(k in a for k in ("variant", "accelerator", "machineShape")):
+                            spec = {"variant": variant, "accelerator": accelerator, "shape": shape}
+                    nbh = a.get("nbh")
+                    rpi = a.get("runtimeProxyInfo") if isinstance(a.get("runtimeProxyInfo"), Mapping) else {}
+                    ph = proxy_host_hash(rpi.get("url"))
+                    out.append(
+                        {
+                            "endpoint": endpoint,
+                            "runtime_name": f"runtimes/{endpoint}",
+                            "nbh": nbh if isinstance(nbh, str) and nbh else None,
+                            "runtime_spec": spec,
+                            "proxy_host_hash": ph,
+                            "source": "colab_tunnel",
+                        }
                     )
-                    accelerator = str(a.get("accelerator") or "NONE").upper()
-                    shape_num = a.get("machineShape")
-                    shape = "SHAPE_HIGHMEM" if shape_num in (1, "HIGH_RAM", "HIGHMEM", "SHAPE_HIGHMEM") else "SHAPE_STANDARD"
-                    if accelerator in _HIGH_MEM_ONLY_ACCELERATORS:
-                        shape = "SHAPE_STANDARD"
-                    if any(k in a for k in ("variant", "accelerator", "machineShape")):
-                        spec = {"variant": variant, "accelerator": accelerator, "shape": shape}
-                nbh = a.get("nbh")
+                return out
+            rows = self._json(self._request("GET", "/v1beta/runtimes")).get("runtimes", [])
+            out = []
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                name = r.get("name")
+                if not isinstance(name, str) or not name:
+                    continue
+                runtime_id = name.split("/", 1)[1] if name.startswith("runtimes/") else name
+                spec = r.get("runtimeSpec") if isinstance(r.get("runtimeSpec"), dict) else None
+                conn = r.get("connectionInfo") if isinstance(r.get("connectionInfo"), Mapping) else {}
+                ph = proxy_host_hash(conn.get("url"))
                 out.append(
                     {
-                        "endpoint": endpoint,
-                        "runtime_name": f"runtimes/{endpoint}",
-                        "nbh": nbh if isinstance(nbh, str) and nbh else None,
+                        "endpoint": runtime_id,
+                        "runtime_name": name,
+                        "nbh": None,
                         "runtime_spec": spec,
-                        "source": "colab_tunnel",
+                        "proxy_host_hash": ph,
+                        "source": "colab_rest",
                     }
                 )
             return out
-        rows = self._json(self._request("GET", "/v1beta/runtimes")).get("runtimes", [])
-        out = []
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            name = r.get("name")
-            if not isinstance(name, str) or not name:
-                continue
-            runtime_id = name.split("/", 1)[1] if name.startswith("runtimes/") else name
-            spec = r.get("runtimeSpec") if isinstance(r.get("runtimeSpec"), dict) else None
-            out.append(
-                {
-                    "endpoint": runtime_id,
-                    "runtime_name": name,
-                    "nbh": None,
-                    "runtime_spec": spec,
-                    "source": "colab_rest",
-                }
-            )
-        return out
 
     def _lease(self, runtime_id, request_id=None, job_id=None):
         for lease in self.store.list("leases", self.owner_id):
@@ -926,20 +1185,27 @@ class GoogleColabProvider:
             canonical_key["shape"] = "SHAPE_STANDARD"
         ttl = int(proxy.get("tokenExpiresInSeconds") or 3600)
         op_name = f"operations/tunnel-{runtime_id}"
+        clean_proxy_url = proxy_url.rstrip("/")
+        tunnel_patch: dict[str, object] = {
+            "operation_name": op_name,
+            "operation_done": True,
+            "last_create_error": None,
+            "requested_spec": canonical_key,
+            "tunnel_endpoint": endpoint,
+            "tunnel_nbh": nbh,
+            "proxy_url": clean_proxy_url,
+            "encrypted_proxy_token": encrypt_secret(proxy_token),
+            "proxy_token_expires_at": time.time() + max(60, ttl - 60),
+        }
+        ph = proxy_host_hash(clean_proxy_url)
+        if ph:
+            tunnel_patch["proxy_host_hash"] = ph
+        if not lease.get("allocation_channel"):
+            tunnel_patch["allocation_channel"] = ALLOCATION_CHANNEL_CLI
         self.store.update(
             "leases",
             lease["id"],
-            {
-                "operation_name": op_name,
-                "operation_done": True,
-                "last_create_error": None,
-                "requested_spec": canonical_key,
-                "tunnel_endpoint": endpoint,
-                "tunnel_nbh": nbh,
-                "proxy_url": proxy_url.rstrip("/"),
-                "encrypted_proxy_token": encrypt_secret(proxy_token),
-                "proxy_token_expires_at": time.time() + max(60, ttl - 60),
-            },
+            tunnel_patch,
             self.owner_id,
         )
         return {
@@ -962,67 +1228,83 @@ class GoogleColabProvider:
             raise ColabError("Colab requestId 必须是 UUID4")
         lease = self._lease(runtime_id, request_id, job_id)
         key = self._spec(spec)
+        channel = self._resolve_channel(lease, for_create=True)
+        if channel == ALLOCATION_CHANNEL_UNKNOWN:
+            raise ColabError(
+                "无法确定历史租约的分配通道，已拒绝操作",
+                error_code="colab_channel_unknown",
+                category="protocol",
+                remote_state_unknown=True,
+            )
         try:
-            if self._is_cli_tunnel(lease):
-                return self._create_tunnel(lease, key, request_uuid, request_id, runtime_id)
-            t_post = time.monotonic()
-            with self._request_phase("v1beta_create", mutating=True):
-                response = self._request(
-                    "POST",
-                    "/v1beta/runtimes",
-                    params={"requestId": request_id, "runtimeId": runtime_id},
-                    json={"runtimeSpec": key},
-                    timeout=self._create_http_timeout(),
-                )
-                elapsed_post = time.monotonic() - t_post
-                try:
-                    operation = self._json(response)
-                except ColabError as exc:
+            with self._channel_scope(channel):
+                if channel == ALLOCATION_CHANNEL_CLI:
+                    return self._create_tunnel(lease, key, request_uuid, request_id, runtime_id)
+                t_post = time.monotonic()
+                with self._request_phase("v1beta_create", mutating=True):
+                    response = self._request(
+                        "POST",
+                        "/v1beta/runtimes",
+                        params={"requestId": request_id, "runtimeId": runtime_id},
+                        json={"runtimeSpec": key},
+                        timeout=self._create_http_timeout(),
+                    )
+                    elapsed_post = time.monotonic() - t_post
+                    try:
+                        operation = self._json(response)
+                    except ColabError as exc:
+                        raise ColabError(
+                            f"{exc}（耗时 {elapsed_post:.1f}s）；远端结果待确认，正在安全释放租约，完成后可重试",
+                            error_code="colab_invalid_response",
+                            category="protocol",
+                            phase="v1beta_create",
+                            http_status=getattr(response, "status_code", 200),
+                            elapsed_seconds=elapsed_post,
+                            remote_state_unknown=True,
+                        ) from exc
+                name = operation.get("name")
+                if not isinstance(name, str) or not _OPERATION.fullmatch(name):
                     raise ColabError(
-                        f"{exc}（耗时 {elapsed_post:.1f}s）；远端结果待确认，正在安全释放租约，完成后可重试",
+                        "创建响应缺少合法 Operation，保留既定 runtimeId 待协调",
                         error_code="colab_invalid_response",
                         category="protocol",
                         phase="v1beta_create",
                         http_status=getattr(response, "status_code", 200),
                         elapsed_seconds=elapsed_post,
                         remote_state_unknown=True,
-                    ) from exc
-            name = operation.get("name")
-            if not isinstance(name, str) or not _OPERATION.fullmatch(name):
-                raise ColabError(
-                    "创建响应缺少合法 Operation，保留既定 runtimeId 待协调",
-                    error_code="colab_invalid_response",
-                    category="protocol",
-                    phase="v1beta_create",
-                    http_status=getattr(response, "status_code", 200),
-                    elapsed_seconds=elapsed_post,
-                    remote_state_unknown=True,
-                )
-            self.store.update(
-                "leases",
-                lease["id"],
-                {
+                    )
+                create_patch: dict[str, object] = {
                     "operation_name": name,
                     "operation_done": operation.get("done") is True,
                     "last_create_error": None,
                     "requested_spec": key,
-                },
-                self.owner_id,
-            )
-            self._raise_operation_error(
-                operation,
-                phase="v1beta_create",
-                http_status=getattr(response, "status_code", 200),
-                elapsed_seconds=elapsed_post,
-            )
-            return {
-                "runtime_name": "runtimes/" + runtime_id,
-                "operation_name": name,
-                "ready": operation.get("done") is True,
-                "runtime_id": runtime_id,
-                "request_id": request_id,
-                "owner_id": self.owner_id,
-            }
+                }
+                if channel == ALLOCATION_CHANNEL_REST and not lease.get("allocation_channel"):
+                    create_patch["allocation_channel"] = ALLOCATION_CHANNEL_REST
+                op_response = operation.get("response") if isinstance(operation.get("response"), Mapping) else None
+                if operation.get("done") is True and op_response and isinstance(op_response.get("connectionInfo"), Mapping):
+                    create_patch["allocation_confirmed"] = True
+                    create_patch.update(_rest_connection_patch(op_response.get("connectionInfo")))
+                self.store.update(
+                    "leases",
+                    lease["id"],
+                    create_patch,
+                    self.owner_id,
+                )
+                self._raise_operation_error(
+                    operation,
+                    phase="v1beta_create",
+                    http_status=getattr(response, "status_code", 200),
+                    elapsed_seconds=elapsed_post,
+                )
+                return {
+                    "runtime_name": "runtimes/" + runtime_id,
+                    "operation_name": name,
+                    "ready": operation.get("done") is True,
+                    "runtime_id": runtime_id,
+                    "request_id": request_id,
+                    "owner_id": self.owner_id,
+                }
         except ColabError as exc:
             if (
                 exc.remote_state_unknown
@@ -1151,7 +1433,11 @@ class GoogleColabProvider:
         proxy = matched.get("runtimeProxyInfo") or {}
         patch: dict = {}
         if isinstance(proxy.get("url"), str) and proxy["url"]:
-            patch["proxy_url"] = proxy["url"].rstrip("/")
+            clean_url = proxy["url"].rstrip("/")
+            patch["proxy_url"] = clean_url
+            ph = proxy_host_hash(clean_url)
+            if ph:
+                patch["proxy_host_hash"] = ph
         if isinstance(proxy.get("token"), str) and proxy["token"]:
             patch["encrypted_proxy_token"] = encrypt_secret(proxy["token"])
             ttl = int(proxy.get("tokenExpiresInSeconds") or 3600)
@@ -1236,87 +1522,119 @@ class GoogleColabProvider:
 
     def inspect(self, handle):
         lease = self._owned(handle)
-        if self._is_cli_tunnel(lease):
-            reclaim_check = bool(handle.get("inspection_lease_id"))
-            if not reclaim_check:
-                lease = self._reconcile_tunnel_intent(lease)
-            endpoint = lease.get("tunnel_endpoint")
-            if not endpoint:
-                unknown = reclaim_check or (
-                    int(lease.get("create_attempts", 0)) > 0 and not lease.get("operation_done")
+        channel = self._resolve_channel(lease, handle=handle)
+        if channel == ALLOCATION_CHANNEL_UNKNOWN:
+            return {"ready": False, "deleted": False, "allocation_unknown": True}
+        with self._channel_scope(channel):
+            if channel == ALLOCATION_CHANNEL_CLI:
+                reclaim_check = bool(handle.get("inspection_lease_id"))
+                if not reclaim_check:
+                    lease = self._reconcile_tunnel_intent(lease)
+                endpoint = lease.get("tunnel_endpoint")
+                if not endpoint:
+                    unknown = reclaim_check or (
+                        int(lease.get("create_attempts", 0)) > 0 and not lease.get("operation_done")
+                    )
+                    return {"ready": False, "deleted": not unknown, "allocation_unknown": unknown}
+                matched = self._matched_tunnel_assignment(lease) if reclaim_check else self._sync_tunnel_lease(lease)
+                if matched is None:
+                    return {"ready": False, "deleted": True}
+                return {
+                    "ready": True,
+                    "deleted": False,
+                    "runtime_name": handle["runtime_name"],
+                    "runtime_spec": self._assignment_spec(matched),
+                    "version": "colab-cli-tunnel",
+                }
+            operation = self._operation(handle, lease)
+            if operation is not None and operation.get("done") is not True:
+                return {"ready": False, "deleted": False, "operation_pending": True}
+            if operation is not None and operation.get("done") is True and not lease.get("operation_done"):
+                lease = self._persist_lease_patch(lease, {"operation_done": True})
+            # A failed Operation still needs the runtime GET: a runtime that exists must be cleaned up.
+            failure = self._operation_failure(operation) if operation is not None else {}
+            response = self._request("GET", "/v1beta/" + handle["runtime_name"])
+            if response.status_code == 404:
+                # No Operation + a previously attempted create whose response was lost is ambiguous.
+                unknown = (
+                    operation is None
+                    and int(lease.get("create_attempts", 0)) > 0
+                    and not lease.get("operation_done")
+                    and lease.get("allocation_confirmed") is not True
                 )
-                return {"ready": False, "deleted": not unknown, "allocation_unknown": unknown}
-            matched = self._matched_tunnel_assignment(lease) if reclaim_check else self._sync_tunnel_lease(lease)
-            if matched is None:
-                return {"ready": False, "deleted": True}
+                return {"ready": False, "deleted": not unknown, "allocation_unknown": unknown, **failure}
+            if failure:
+                return {"ready": False, "deleted": False, **failure}
+            runtime = self._json(response)
+            conn_info = runtime.get("connectionInfo")
+            ready = bool(conn_info)
+            if ready:
+                ready_patch: dict[str, object] = {}
+                if (
+                    not lease.get("operation_done")
+                    or lease.get("allocation_confirmed") is not True
+                    or lease.get("last_create_error")
+                ):
+                    ready_patch.update(
+                        {"operation_done": True, "allocation_confirmed": True, "last_create_error": None}
+                    )
+                conn_patch = _rest_connection_patch(conn_info if isinstance(conn_info, Mapping) else None)
+                for key, value in conn_patch.items():
+                    if key in {"encrypted_proxy_token", "proxy_token_expires_at"} or lease.get(key) != value:
+                        ready_patch[key] = value
+                if ready_patch:
+                    lease = self._persist_lease_patch(lease, ready_patch)
             return {
-                "ready": True,
+                "ready": ready,
                 "deleted": False,
                 "runtime_name": handle["runtime_name"],
-                "runtime_spec": self._assignment_spec(matched),
-                "version": "colab-cli-tunnel",
+                "runtime_spec": runtime.get("runtimeSpec"),
+                "version": runtime.get("version"),
             }
-        operation = self._operation(handle, lease)
-        if operation is not None and operation.get("done") is not True:
-            return {"ready": False, "deleted": False, "operation_pending": True}
-        if operation is not None and operation.get("done") is True and not lease.get("operation_done"):
-            lease = self._persist_lease_patch(lease, {"operation_done": True})
-        # A failed Operation still needs the runtime GET: a runtime that exists must be cleaned up.
-        failure = self._operation_failure(operation) if operation is not None else {}
-        response = self._request("GET", "/v1beta/" + handle["runtime_name"])
-        if response.status_code == 404:
-            # No Operation + a previously attempted create whose response was lost is ambiguous.
-            unknown = (
-                operation is None
-                and int(lease.get("create_attempts", 0)) > 0
-                and not lease.get("operation_done")
-                and lease.get("allocation_confirmed") is not True
-            )
-            return {"ready": False, "deleted": not unknown, "allocation_unknown": unknown, **failure}
-        if failure:
-            return {"ready": False, "deleted": False, **failure}
-        runtime = self._json(response)
-        ready = bool(runtime.get("connectionInfo"))
-        if ready and (
-            not lease.get("operation_done")
-            or lease.get("allocation_confirmed") is not True
-            or lease.get("last_create_error")
-        ):
-            lease = self._persist_lease_patch(
-                lease,
-                {"operation_done": True, "allocation_confirmed": True, "last_create_error": None},
-            )
-        return {
-            "ready": ready,
-            "deleted": False,
-            "runtime_name": handle["runtime_name"],
-            "runtime_spec": runtime.get("runtimeSpec"),
-            "version": runtime.get("version"),
-        }
 
     def connection_info(self, handle):
         lease = self._owned(handle)
-        if self._is_cli_tunnel(lease):
-            matched = self._sync_tunnel_lease(lease)
-            if matched is None and lease.get("runtime_origin") == "external_adopted":
-                raise ColabError("接管实例已不存在", error_code="adopted_runtime_missing")
-            fresh = self.store.get("leases", lease["id"], self.owner_id) or lease
-            url = fresh.get("proxy_url")
-            enc_tok = fresh.get("encrypted_proxy_token")
-            if not url or not enc_tok:
+        channel = self._resolve_channel(lease)
+        if channel == ALLOCATION_CHANNEL_UNKNOWN:
+            raise ColabError(
+                "无法确定历史租约的分配通道，已拒绝读取连接信息",
+                error_code="colab_channel_unknown",
+                category="protocol",
+                remote_state_unknown=True,
+            )
+        with self._channel_scope(channel):
+            if channel == ALLOCATION_CHANNEL_CLI:
+                matched = self._sync_tunnel_lease(lease)
+                if matched is None and lease.get("runtime_origin") == "external_adopted":
+                    raise ColabError("接管实例已不存在", error_code="adopted_runtime_missing")
+                fresh = self.store.get("leases", lease["id"], self.owner_id) or lease
+                url = fresh.get("proxy_url")
+                enc_tok = fresh.get("encrypted_proxy_token")
+                if not url or not enc_tok:
+                    raise ColabError("Colab connectionInfo 未就绪")
+                return {
+                    "url": url,
+                    "token": decrypt_secret(enc_tok),
+                    "expire_time": fresh.get("proxy_token_expires_at"),
+                }
+            response = self._request("GET", "/v1beta/" + handle["runtime_name"])
+            info = self._json(response).get("connectionInfo", {})
+            if not info.get("url") or not info.get("token"):
                 raise ColabError("Colab connectionInfo 未就绪")
-            return {
-                "url": url,
-                "token": decrypt_secret(enc_tok),
-                "expire_time": fresh.get("proxy_token_expires_at"),
-            }
-        response = self._request("GET", "/v1beta/" + handle["runtime_name"])
-        info = self._json(response).get("connectionInfo", {})
-        if not info.get("url") or not info.get("token"):
-            raise ColabError("Colab connectionInfo 未就绪")
-        return {"url": info["url"], "token": info["token"], "expire_time": info.get("expireTime")}
+            conn_patch = _rest_connection_patch(info)
+            if conn_patch:
+                self._persist_lease_patch(lease, conn_patch)
+            return {"url": info["url"], "token": info["token"], "expire_time": info.get("expireTime")}
 
     def _resolve_proxy_credentials(self, lease: dict, *, force_refresh: bool = False) -> tuple[str, str, dict]:
+        channel = self._resolve_channel(lease)
+        if channel == ALLOCATION_CHANNEL_UNKNOWN:
+            raise ColabError(
+                "无法确定历史租约的分配通道，已拒绝刷新代理凭据",
+                error_code="colab_channel_unknown",
+                category="protocol",
+                remote_state_unknown=True,
+            )
         is_adopted = lease.get("runtime_origin") == "external_adopted"
         url = lease.get("proxy_url")
         enc_tok = lease.get("encrypted_proxy_token")
@@ -1329,41 +1647,56 @@ class GoogleColabProvider:
             and enc_tok
             and (exp == 0 or exp > time.time() + 180)
         ):
-            return url.rstrip("/"), decrypt_secret(enc_tok), {}
-        if self._is_cli_tunnel(lease):
-            endpoint = lease.get("tunnel_endpoint")
-            if not isinstance(endpoint, str) or not endpoint:
-                raise ColabError("Colab 隧道缺少 endpoint")
-            matched = self._matched_tunnel_assignment(lease)
-            if matched is None:
-                raise ColabError("Colab 隧道运行时不存在")
-            proxy = matched.get("runtimeProxyInfo") or {}
-            new_url = proxy.get("url")
-            raw_tok = proxy.get("token")
-            patch: dict = {}
-            if isinstance(new_url, str) and new_url:
-                url = new_url.rstrip("/")
-                patch["proxy_url"] = url
-            if isinstance(raw_tok, str) and raw_tok:
-                ttl = int(proxy.get("tokenExpiresInSeconds") or 3600)
-                patch["encrypted_proxy_token"] = encrypt_secret(raw_tok)
-                patch["proxy_token_expires_at"] = time.time() + max(0 if is_adopted else 60, ttl - 60)
-                if not isinstance(url, str) or not url:
-                    raise ColabError("Colab 隧道缺少代理地址")
-                return url.rstrip("/"), raw_tok, patch
-            if is_adopted:
-                raise ColabError("接管实例刷新代理凭据失败，禁止沿用旧 Token", error_code="adopted_proxy_refresh_failed")
-            if isinstance(url, str) and url and isinstance(enc_tok, str) and enc_tok:
-                return url.rstrip("/"), decrypt_secret(enc_tok), patch
-            raise ColabError("Colab 隧道缺少代理凭据")
-        handle = lease.get("handle")
-        runtime_name = handle.get("runtime_name") if isinstance(handle, dict) else None
-        if not isinstance(runtime_name, str) or not runtime_name:
-            raise ColabError("Colab 运行时缺少 runtime_name")
-        info = self._json(self._request("GET", "/v1beta/" + runtime_name)).get("connectionInfo") or {}
-        if not info.get("url") or not info.get("token"):
-            raise ColabError("Colab connectionInfo 未就绪")
-        return str(info["url"]).rstrip("/"), str(info["token"]), {}
+            clean_url = url.rstrip("/")
+            cache_patch: dict[str, object] = {}
+            if not lease.get("proxy_host_hash"):
+                ph = proxy_host_hash(clean_url)
+                if ph:
+                    cache_patch["proxy_host_hash"] = ph
+            return clean_url, decrypt_secret(enc_tok), cache_patch
+        with self._channel_scope(channel):
+            if channel == ALLOCATION_CHANNEL_CLI:
+                endpoint = lease.get("tunnel_endpoint")
+                if not isinstance(endpoint, str) or not endpoint:
+                    raise ColabError("Colab 隧道缺少 endpoint")
+                matched = self._matched_tunnel_assignment(lease)
+                if matched is None:
+                    raise ColabError("Colab 隧道运行时不存在")
+                proxy = matched.get("runtimeProxyInfo") or {}
+                new_url = proxy.get("url")
+                raw_tok = proxy.get("token")
+                patch: dict = {}
+                if isinstance(new_url, str) and new_url:
+                    url = new_url.rstrip("/")
+                    patch["proxy_url"] = url
+                    ph = proxy_host_hash(url)
+                    if ph:
+                        patch["proxy_host_hash"] = ph
+                if isinstance(raw_tok, str) and raw_tok:
+                    ttl = int(proxy.get("tokenExpiresInSeconds") or 3600)
+                    patch["encrypted_proxy_token"] = encrypt_secret(raw_tok)
+                    patch["proxy_token_expires_at"] = time.time() + max(0 if is_adopted else 60, ttl - 60)
+                    if not isinstance(url, str) or not url:
+                        raise ColabError("Colab 隧道缺少代理地址")
+                    return url.rstrip("/"), raw_tok, patch
+                if is_adopted:
+                    raise ColabError("接管实例刷新代理凭据失败，禁止沿用旧 Token", error_code="adopted_proxy_refresh_failed")
+                if isinstance(url, str) and url and isinstance(enc_tok, str) and enc_tok:
+                    return url.rstrip("/"), decrypt_secret(enc_tok), patch
+                raise ColabError("Colab 隧道缺少代理凭据")
+            handle = lease.get("handle")
+            runtime_name = handle.get("runtime_name") if isinstance(handle, dict) else None
+            if (not isinstance(runtime_name, str) or not runtime_name) and isinstance(lease.get("runtime_id"), str) and lease["runtime_id"]:
+                runtime_name = f"runtimes/{lease['runtime_id']}"
+            if not isinstance(runtime_name, str) or not runtime_name:
+                raise ColabError("Colab 运行时缺少 runtime_name")
+            info = self._json(self._request("GET", "/v1beta/" + runtime_name)).get("connectionInfo") or {}
+            if not info.get("url") or not info.get("token"):
+                raise ColabError("Colab connectionInfo 未就绪")
+            clean_url = str(info["url"]).rstrip("/")
+            raw_tok = str(info["token"])
+            patch = _rest_connection_patch(info)
+            return clean_url, raw_tok, patch
 
     def keep_alive(
         self,
@@ -1374,7 +1707,33 @@ class GoogleColabProvider:
         ws_connect_fn=None,
     ) -> dict:
         """Send dual-layer Colab keep-alive without mutating DB state directly."""
-        is_cli = self._is_cli_tunnel(lease)
+        channel = self._resolve_channel(lease)
+        if channel == ALLOCATION_CHANNEL_UNKNOWN:
+            raise ColabError(
+                "无法确定历史租约的分配通道，已拒绝保活",
+                error_code="colab_channel_unknown",
+                category="protocol",
+                remote_state_unknown=True,
+            )
+        is_cli = channel == ALLOCATION_CHANNEL_CLI
+        with self._channel_scope(channel):
+            return self._keep_alive_scoped(
+                lease,
+                is_cli=is_cli,
+                run_kernel_exec=run_kernel_exec,
+                tfe_only=tfe_only,
+                ws_connect_fn=ws_connect_fn,
+            )
+
+    def _keep_alive_scoped(
+        self,
+        lease: dict,
+        *,
+        is_cli: bool,
+        run_kernel_exec: bool = False,
+        tfe_only: bool = False,
+        ws_connect_fn=None,
+    ) -> dict:
         # Validate before even the lightweight TFE heartbeat. Reuse this same snapshot
         # for the Jupyter probe so a single heartbeat only requests one token.
         adopted_proxy = (
@@ -1471,6 +1830,11 @@ class GoogleColabProvider:
                     if not kernel_id:
                         if requires_dedicated:
                             proxy_status = "waiting_dedicated_kernel"
+                            break
+                        if not is_cli and not run_kernel_exec and lease.get("state") == "active":
+                            # Lightweight L0 active REST probe: HTTP 200 on /api/kernels confirms
+                            # proxy liveness and token validity without spawning an extra kernel.
+                            proxy_status = "ok"
                             break
                         existing = r.json()
                         if isinstance(existing, list) and existing and isinstance(existing[0].get("id"), str) and existing[0]["id"]:
@@ -1587,63 +1951,70 @@ class GoogleColabProvider:
 
     def delete(self, handle):
         lease = self._owned(handle)
-        if self._is_cli_tunnel(lease):
-            lease = self._reconcile_tunnel_intent(lease)
-            endpoint = lease.get("tunnel_endpoint")
-            if not endpoint:
-                unknown = int(lease.get("create_attempts", 0)) > 0 and not lease.get("operation_done")
-                return not unknown
-            matched = self._sync_tunnel_lease(lease)
-            if matched is None:
-                return True
-            unassign_get = self._tunnel_request("GET", f"/tun/m/unassign/{endpoint}")
-            if unassign_get.status_code == 404:
-                if lease.get("runtime_origin") == "external_adopted":
-                    return self._matched_tunnel_assignment(lease) is None
-                return True
-            xsrf = self._tunnel_json(unassign_get).get("token")
-            if not isinstance(xsrf, str) or not xsrf:
-                raise ColabError("Colab 隧道释放缺少 XSRF 令牌")
-            if lease.get("runtime_origin") == "external_adopted" and self._matched_tunnel_assignment(lease) is None:
-                return True
-            self._tunnel_request(
-                "POST",
-                f"/tun/m/unassign/{endpoint}",
-                headers={"X-Goog-Colab-Token": xsrf},
-            )
-            return self._sync_tunnel_lease(lease) is None
-        operation = self._operation(handle, lease)
-        if operation is not None and operation.get("done") is not True:
-            # Deleting a missing runtime during a still-pending create is not release confirmation.
+        channel = self._resolve_channel(lease, handle=handle)
+        if channel == ALLOCATION_CHANNEL_UNKNOWN:
             return False
-        if operation is not None and operation.get("done") is True and not lease.get("operation_done"):
-            lease = self._persist_lease_patch(lease, {"operation_done": True})
-        # A failed completed Operation may still have allocated transient state; GET/DELETE regardless.
-        current = self._request("GET", "/v1beta/" + handle["runtime_name"])
-        if current.status_code == 404:
-            if (
-                operation is None
-                and int(lease.get("create_attempts", 0)) > 0
-                and not lease.get("operation_done")
-                and lease.get("allocation_confirmed") is not True
-            ):
-                # Reconcile lost create response by looking for only our deterministic runtime metadata.
-                response = self._request("GET", "/v1/operations")
-                operations = self._json(response).get("operations", []) if response.status_code != 404 else []
-                matches = [
-                    o
-                    for o in operations
-                    if (o.get("metadata") or {}).get("runtime") == handle["runtime_name"]
-                ]
-                if not matches or any(o.get("done") is not True for o in matches):
-                    return False
-            return True
-        self._request("DELETE", "/v1beta/" + handle["runtime_name"], params={"allowMissing": "true"})
-        return self._request("GET", "/v1beta/" + handle["runtime_name"]).status_code == 404
+        with self._channel_scope(channel):
+            if channel == ALLOCATION_CHANNEL_CLI:
+                lease = self._reconcile_tunnel_intent(lease)
+                endpoint = lease.get("tunnel_endpoint")
+                if not endpoint:
+                    unknown = int(lease.get("create_attempts", 0)) > 0 and not lease.get("operation_done")
+                    return not unknown
+                matched = self._sync_tunnel_lease(lease)
+                if matched is None:
+                    return True
+                unassign_get = self._tunnel_request("GET", f"/tun/m/unassign/{endpoint}")
+                if unassign_get.status_code == 404:
+                    if lease.get("runtime_origin") == "external_adopted":
+                        return self._matched_tunnel_assignment(lease) is None
+                    return True
+                xsrf = self._tunnel_json(unassign_get).get("token")
+                if not isinstance(xsrf, str) or not xsrf:
+                    raise ColabError("Colab 隧道释放缺少 XSRF 令牌")
+                if lease.get("runtime_origin") == "external_adopted" and self._matched_tunnel_assignment(lease) is None:
+                    return True
+                self._tunnel_request(
+                    "POST",
+                    f"/tun/m/unassign/{endpoint}",
+                    headers={"X-Goog-Colab-Token": xsrf},
+                )
+                return self._sync_tunnel_lease(lease) is None
+            operation = self._operation(handle, lease)
+            if operation is not None and operation.get("done") is not True:
+                # Deleting a missing runtime during a still-pending create is not release confirmation.
+                return False
+            if operation is not None and operation.get("done") is True and not lease.get("operation_done"):
+                lease = self._persist_lease_patch(lease, {"operation_done": True})
+            # A failed completed Operation may still have allocated transient state; GET/DELETE regardless.
+            current = self._request("GET", "/v1beta/" + handle["runtime_name"])
+            if current.status_code == 404:
+                if (
+                    operation is None
+                    and int(lease.get("create_attempts", 0)) > 0
+                    and not lease.get("operation_done")
+                    and lease.get("allocation_confirmed") is not True
+                ):
+                    # Reconcile lost create response by looking for only our deterministic runtime metadata.
+                    response = self._request("GET", "/v1/operations")
+                    operations = self._json(response).get("operations", []) if response.status_code != 404 else []
+                    matches = [
+                        o
+                        for o in operations
+                        if (o.get("metadata") or {}).get("runtime") == handle["runtime_name"]
+                    ]
+                    if not matches or any(o.get("done") is not True for o in matches):
+                        return False
+                return True
+            self._request("DELETE", "/v1beta/" + handle["runtime_name"], params={"allowMissing": "true"})
+            return self._request("GET", "/v1beta/" + handle["runtime_name"]).status_code == 404
 
     def close(self):
         if self._owns_client:
             self.client.close()
+
+
+_BASE_IS_CLI_TUNNEL = GoogleColabProvider._is_cli_tunnel
 
 
 STDIN_SECRET_PROMPT_PREFIX = "CGS-DRIVE-KEY-V1"

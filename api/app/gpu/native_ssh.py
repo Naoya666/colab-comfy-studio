@@ -144,13 +144,31 @@ def session_snapshot(repo, ref):
 
 
 def _credentials(repo, lease, force_refresh):
-    from .colab import GoogleColabProvider
+    from .colab import (
+        ALLOCATION_CHANNEL_CLI,
+        ALLOCATION_CHANNEL_REST,
+        GoogleColabProvider,
+        resolve_lease_allocation_channel,
+    )
     from .mcp import _make_colab_http_client
 
+    channel = resolve_lease_allocation_channel(lease)
+    explicit_channel = channel if channel in {ALLOCATION_CHANNEL_CLI, ALLOCATION_CHANNEL_REST} else None
     with _make_colab_http_client(8) as client:
-        provider = GoogleColabProvider(repo, lease["owner_id"], account_id=lease["account_id"], client=client)
+        provider = GoogleColabProvider(
+            repo,
+            lease["owner_id"],
+            account_id=lease["account_id"],
+            allocation_channel=explicit_channel,
+            client=client,
+        )
         near_expiry = 0 < float(lease.get("proxy_token_expires_at") or 0) <= time.time() + 480
         url, token, patch = provider._resolve_proxy_credentials(lease, force_refresh=force_refresh or near_expiry)
+    if patch and lease.get("id") and hasattr(repo, "update"):
+        try:
+            repo.update("leases", lease["id"], patch, lease["owner_id"])
+        except Exception:
+            pass
     return url, token, float(patch.get("proxy_token_expires_at") or lease.get("proxy_token_expires_at") or 0)
 
 

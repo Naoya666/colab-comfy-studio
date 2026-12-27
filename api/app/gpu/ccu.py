@@ -336,16 +336,20 @@ def _format_runtime_spec_label(spec: dict | None) -> str:
 
 
 def inspect_account_runtimes(repo, owner_id: str, account_id: str | None, *, timeout: float = 8.0) -> list[dict] | None:
-    """Best-effort read of live Colab runtime inventory for exact orphan/external reconciliation."""
+    """Best-effort read of live Colab runtime inventory (CLI + optional healthy REST) for orphan reconciliation."""
     if not account_id or not owner_id:
         return None
-    from .colab import GoogleColabProvider
+    from .account_health import account_credential, credential_state
+    from .colab import ALLOCATION_CHANNEL_REST, GoogleColabProvider
 
     provider = None
+    rest_provider = None
+    primary_rows: list[dict] | None = None
+    rest_rows: list[dict] | None = None
     try:
         provider = GoogleColabProvider(repo, owner_id, account_id=account_id, timeout=timeout)
         rows = provider.list_runtime_inventory()
-        return rows if isinstance(rows, list) else None
+        primary_rows = rows if isinstance(rows, list) else None
     except Exception as exc:  # noqa: BLE001 - best-effort secondary inventory probe
         log.warning(
             "ccu runtime inventory probe failed for account %s: exc=%s code=%s",
@@ -353,13 +357,55 @@ def inspect_account_runtimes(repo, owner_id: str, account_id: str | None, *, tim
             type(exc).__name__,
             getattr(exc, "error_code", None),
         )
-        return None
     finally:
         if provider is not None:
             try:
                 provider.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    has_healthy_rest = False
+    try:
+        if hasattr(repo, "list"):
+            creds = repo.list("credentials", owner_id)
+            rest_cred = account_credential({"id": account_id, "owner_id": owner_id}, "colab_rest", creds)
+            has_healthy_rest = credential_state("colab_rest", rest_cred)[0] == "healthy"
+    except Exception:  # noqa: BLE001
+        has_healthy_rest = False
+
+    if has_healthy_rest:
+        try:
+            rest_provider = GoogleColabProvider(
+                repo,
+                owner_id,
+                account_id=account_id,
+                allocation_channel=ALLOCATION_CHANNEL_REST,
+                timeout=timeout,
+            )
+            r_rows = rest_provider.list_runtime_inventory()
+            rest_rows = r_rows if isinstance(r_rows, list) else None
+        except Exception as exc:  # noqa: BLE001 - best-effort read-only REST probe
+            log.warning(
+                "ccu rest runtime inventory probe failed for account %s: exc=%s code=%s",
+                str(account_id)[:8],
+                type(exc).__name__,
+                getattr(exc, "error_code", None),
+            )
+        finally:
+            if rest_provider is not None:
+                try:
+                    rest_provider.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    if primary_rows is None and rest_rows is None:
+        return None
+    merged: list[dict] = []
+    if rest_rows:
+        merged.extend(rest_rows)
+    if primary_rows:
+        merged.extend(primary_rows)
+    return merged
 
 
 _DEFAULT_INSPECT_ACCOUNT_RUNTIMES = inspect_account_runtimes
@@ -1236,6 +1282,8 @@ def sample_and_record(repo, owner, account, source, *, sampler=None, now=None):
 
 
 def _extract_lease_identifiers(lease: dict) -> dict[str, Any]:
+    from .colab import proxy_host_hash as _proxy_host_hash
+
     tunnel_endpoint = lease.get("tunnel_endpoint")
     if not isinstance(tunnel_endpoint, str) or not tunnel_endpoint:
         tunnel_endpoint = None
@@ -1249,11 +1297,16 @@ def _extract_lease_identifiers(lease: dict) -> dict[str, Any]:
     if not runtime_id and isinstance(handle.get("runtime_id"), str) and handle.get("runtime_id"):
         runtime_id = handle.get("runtime_id")
     is_tunnel = bool(tunnel_endpoint or tunnel_nbh or lease.get("tunnel_assign_params"))
+    if lease.get("allocation_channel") == "colab_rest":
+        is_tunnel = False
+    raw_ph = lease.get("proxy_host_hash")
+    ph = raw_ph.strip().lower() if isinstance(raw_ph, str) and raw_ph.strip() else _proxy_host_hash(lease.get("proxy_url"))
     return {
         "tunnel_endpoint": tunnel_endpoint,
         "tunnel_nbh": tunnel_nbh,
         "rest_runtime_name": None if is_tunnel else runtime_name,
         "rest_runtime_id": None if is_tunnel else runtime_id,
+        "proxy_host_hash": ph,
         "meta": {
             "lease_id": lease.get("id"),
             "instance_id": lease.get("instance_id"),
@@ -1277,6 +1330,7 @@ def _build_local_inventory(all_leases: list[dict], all_jobs: list[dict], account
     active_tunnel_nbhs: set[str] = set()
     active_rest_names: set[str] = set()
     active_rest_ids: set[str] = set()
+    active_proxy_host_hashes: set[str] = set()
     lease_job_ids: set[str] = set()
     lease_ids: set[str] = set()
     lease_instance_ids: set[str] = set()
@@ -1300,11 +1354,14 @@ def _build_local_inventory(all_leases: list[dict], all_jobs: list[dict], account
             active_rest_names.add(ids["rest_runtime_name"])
         if ids["rest_runtime_id"]:
             active_rest_ids.add(ids["rest_runtime_id"])
+        if ids["proxy_host_hash"]:
+            active_proxy_host_hashes.add(ids["proxy_host_hash"])
 
     hist_tunnel_endpoints: dict[str, dict] = {}
     hist_tunnel_nbhs: dict[str, dict] = {}
     hist_rest_names: dict[str, dict] = {}
     hist_rest_ids: dict[str, dict] = {}
+    hist_proxy_host_hashes: dict[str, dict] = {}
     for lease in historical_leases:
         ids = _extract_lease_identifiers(lease)
         meta = ids["meta"]
@@ -1316,6 +1373,8 @@ def _build_local_inventory(all_leases: list[dict], all_jobs: list[dict], account
             hist_rest_names[ids["rest_runtime_name"]] = meta
         if ids["rest_runtime_id"]:
             hist_rest_ids[ids["rest_runtime_id"]] = meta
+        if ids["proxy_host_hash"]:
+            hist_proxy_host_hashes[ids["proxy_host_hash"]] = meta
 
     active_jobs_all = 0
     unleased_runtime_jobs = 0
@@ -1345,10 +1404,12 @@ def _build_local_inventory(all_leases: list[dict], all_jobs: list[dict], account
         "active_tunnel_nbhs": active_tunnel_nbhs,
         "active_rest_names": active_rest_names,
         "active_rest_ids": active_rest_ids,
+        "active_proxy_host_hashes": active_proxy_host_hashes,
         "hist_tunnel_endpoints": hist_tunnel_endpoints,
         "hist_tunnel_nbhs": hist_tunnel_nbhs,
         "hist_rest_names": hist_rest_names,
         "hist_rest_ids": hist_rest_ids,
+        "hist_proxy_host_hashes": hist_proxy_host_hashes,
     }
 
 
@@ -1377,13 +1438,21 @@ def _reconcile_account_runtimes(
             "untracked_runtimes": [],
         }
 
+    # Prefer colab_rest entries ahead of colab_tunnel so cross-channel duplicates
+    # sharing the same proxy_host_hash keep the authoritative REST runtime identity.
+    ordered_items = sorted(
+        (r for r in remote_items if isinstance(r, dict)),
+        key=lambda r: 0 if str(r.get("source") or "").strip().lower() == "colab_rest" else 1,
+    )
+    active_proxy_host_hashes = local_inv.get("active_proxy_host_hashes") or ()
+    hist_proxy_host_hashes = local_inv.get("hist_proxy_host_hashes") or {}
+
     seen_keys: set[str] = set()
+    seen_proxy_host_hashes: set[str] = set()
     matched_active_count = 0
     untracked_runtimes: list[dict[str, Any]] = []
 
-    for row in remote_items:
-        if not isinstance(row, dict):
-            continue
+    for row in ordered_items:
         endpoint = row.get("endpoint")
         runtime_name = row.get("runtime_name") or row.get("name")
         if (not isinstance(endpoint, str) or not endpoint) and isinstance(runtime_name, str) and runtime_name:
@@ -1392,10 +1461,16 @@ def _reconcile_account_runtimes(
             continue
         if not isinstance(runtime_name, str) or not runtime_name:
             runtime_name = f"runtimes/{endpoint}"
+        raw_ph = row.get("proxy_host_hash")
+        row_ph = raw_ph.strip().lower() if isinstance(raw_ph, str) and raw_ph.strip() else None
+        if row_ph and row_ph in seen_proxy_host_hashes:
+            continue
         dedupe_id = f"{runtime_name}:{endpoint}"
         if dedupe_id in seen_keys:
             continue
         seen_keys.add(dedupe_id)
+        if row_ph:
+            seen_proxy_host_hashes.add(row_ph)
 
         nbh = row.get("nbh") if isinstance(row.get("nbh"), str) and row.get("nbh") else None
         source = str(row.get("source") or "").strip().lower()
@@ -1407,19 +1482,23 @@ def _reconcile_account_runtimes(
             is_active = (
                 endpoint in local_inv["active_tunnel_endpoints"]
                 or (nbh is not None and nbh in local_inv["active_tunnel_nbhs"])
+                or (row_ph is not None and row_ph in active_proxy_host_hashes)
             )
             hist_match = (
                 local_inv["hist_tunnel_endpoints"].get(endpoint)
                 or (local_inv["hist_tunnel_nbhs"].get(nbh) if nbh else None)
+                or (hist_proxy_host_hashes.get(row_ph) if row_ph else None)
             )
         elif source == "colab_rest":
             is_active = (
                 runtime_name in local_inv["active_rest_names"]
                 or endpoint in local_inv["active_rest_ids"]
+                or (row_ph is not None and row_ph in active_proxy_host_hashes)
             )
             hist_match = (
                 local_inv["hist_rest_names"].get(runtime_name)
                 or local_inv["hist_rest_ids"].get(endpoint)
+                or (hist_proxy_host_hashes.get(row_ph) if row_ph else None)
             )
         else:
             is_active = (
@@ -1427,12 +1506,14 @@ def _reconcile_account_runtimes(
                 or endpoint in local_inv["active_rest_ids"]
                 or runtime_name in local_inv["active_rest_names"]
                 or (nbh is not None and nbh in local_inv["active_tunnel_nbhs"])
+                or (row_ph is not None and row_ph in active_proxy_host_hashes)
             )
             hist_match = (
                 local_inv["hist_tunnel_endpoints"].get(endpoint)
                 or local_inv["hist_rest_ids"].get(endpoint)
                 or local_inv["hist_rest_names"].get(runtime_name)
                 or (local_inv["hist_tunnel_nbhs"].get(nbh) if nbh else None)
+                or (hist_proxy_host_hashes.get(row_ph) if row_ph else None)
             )
 
         if is_active:
