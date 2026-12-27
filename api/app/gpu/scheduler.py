@@ -368,6 +368,8 @@ class Scheduler(
                             retry_abort_code,
                             retry_abort_msg or "没有可用候选账号，已停止自动排队抢卡",
                         )
+                    if float(job.get("retry_not_before_epoch") or 0) > self.clock():
+                        return job
                 allocated = self._allocate_instance(job)
                 if allocated.get("state") in TERMINAL_STATES | {"cleaning_up", "cleanup_pending"}:
                     return allocated

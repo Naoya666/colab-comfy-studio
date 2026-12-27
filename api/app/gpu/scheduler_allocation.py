@@ -99,7 +99,23 @@ def build_error_diagnostics(
 ) -> dict[str, Any]:
     raw = exc.to_diagnostics() if isinstance(exc, ColabError) else {}
     diag: dict[str, Any] = {}
-    for key in ("error_code", "category", "phase", "http_status", "timeout_kind", "elapsed_seconds", "outcome"):
+    for key in (
+        "error_code",
+        "category",
+        "phase",
+        "http_status",
+        "timeout_kind",
+        "elapsed_seconds",
+        "outcome",
+        "rate_limit_scope",
+        "cooldown_until",
+        "cooldown_seconds",
+        "consecutive_429",
+        "retry_after_epoch",
+        "block_reason",
+        "is_long_block",
+        "activation_url",
+    ):
         if raw.get(key) is not None:
             diag[key] = raw[key]
     diag.setdefault("error_code", fallback_code)
@@ -135,7 +151,7 @@ def classify_colab_create_error(
             return "retry_pre_post", None
         recon_tag = (
             "pre_post_unallocated"
-            if (exc.phase in {"auth", "assign_get"} and not tunnel_post_sent)
+            if (exc.phase in {"auth", "assign_get", "rest_quota_guard"} and not tunnel_post_sent)
             else "explicit_provider_refusal"
         )
         return "fail_unallocated", recon_tag
@@ -204,6 +220,9 @@ class SchedulerAllocationMixin:
             )
         if job.get("generation_timeouts"):
             payload["generation_timeouts"] = True
+        job_channel = job.get("allocation_channel") or (job.get("execution_policy") or {}).get("allocation_channel")
+        if job_channel in {"colab_cli", "colab_rest"}:
+            payload["allocation_channel"] = job_channel
         for key in ("instance_id", "account_id", "drive_account_id", "attempt_id", "hard_deadline_at"):
             if job.get(key) is not None:
                 payload[key] = job[key]
@@ -248,6 +267,17 @@ class SchedulerAllocationMixin:
             return False
         observation = runtime_status(status) if self._provider_name(job) == "colab" else None
         if observation == "missing" or (observation is None and status.get("deleted") is True):
+            if lease.get("allocation_channel") == "colab_rest" and lease.get("request_id"):
+                from . import colab_rest_quota
+
+                colab_rest_quota.mark_rest_create_outcome(
+                    self.store,
+                    job.get("owner_id"),
+                    lease["request_id"],
+                    state=colab_rest_quota.STATE_FAILED_UNKNOWN,
+                    now=self.clock(),
+                    only_if_inflight=True,
+                )
             self._update(
                 "leases",
                 lease["id"],
@@ -297,6 +327,17 @@ class SchedulerAllocationMixin:
         else:
             error = None
         if confirmed:
+            if lease.get("allocation_channel") == "colab_rest" and lease.get("request_id"):
+                from . import colab_rest_quota
+
+                colab_rest_quota.mark_rest_create_outcome(
+                    self.store,
+                    job.get("owner_id"),
+                    lease["request_id"],
+                    state=colab_rest_quota.STATE_FAILED_UNKNOWN,
+                    now=self.clock(),
+                    only_if_inflight=True,
+                )
             self._update(
                 "leases", lease["id"], {"state": "deleted", "last_seen": self.clock()}, job.get("owner_id")
             )
@@ -513,8 +554,13 @@ class SchedulerAllocationMixin:
             return self._begin_failure(job, code, saved_err, error_details=details)
         from .native_connection import SSH, resolve_lease_connection_mode
 
+        job_channel = job.get("allocation_channel") or (job.get("execution_policy") or {}).get("allocation_channel") or "colab_cli"
+        expected_mode = resolve_lease_connection_mode(job)
+        needs_live_gate = self._provider_name(job) == "colab" and (
+            expected_mode == SSH or job_channel == "colab_rest"
+        )
         ssh_version = None
-        if self._provider_name(job) == "colab" and resolve_lease_connection_mode(job) == SSH:
+        if needs_live_gate:
             from . import native_admission
 
             verified_acct = job.get("native_ssh_verified_account")
@@ -526,13 +572,39 @@ class SchedulerAllocationMixin:
                 and 0 <= (time.time() - float(verified_at)) <= 30.0
             ):
                 try:
-                    native_admission.recheck_live(self.store, job["owner_id"], job["account_id"], float(verified_at))
+                    if job_channel == "colab_rest":
+                        native_admission.recheck_live(
+                            self.store,
+                            job["owner_id"],
+                            job["account_id"],
+                            float(verified_at),
+                            allocation_channel=job_channel,
+                        )
+                    else:
+                        native_admission.recheck_live(
+                            self.store,
+                            job["owner_id"],
+                            job["account_id"],
+                            float(verified_at),
+                        )
                     ssh_version = float(verified_at)
                 except APIError:
                     ssh_version = None
             if ssh_version is None:
                 try:
-                    ssh_version = native_admission.verify_live(self.store, job["owner_id"], job.get("account_id"))
+                    if job_channel == "colab_rest":
+                        ssh_version = native_admission.verify_live(
+                            self.store,
+                            job["owner_id"],
+                            job.get("account_id"),
+                            allocation_channel=job_channel,
+                        )
+                    else:
+                        ssh_version = native_admission.verify_live(
+                            self.store,
+                            job["owner_id"],
+                            job.get("account_id"),
+                        )
                 except APIError as exc:
                     return self._begin_failure(job, exc.code, exc.message)
         else:
@@ -576,15 +648,29 @@ class SchedulerAllocationMixin:
                     or current.get("cancel_requested")
                     or current.get("state") != "allocating"
                     or current.get("account_id") != job.get("account_id")
-                    or resolve_lease_connection_mode(current) != SSH
+                    or resolve_lease_connection_mode(current) != expected_mode
                     or not live
-                    or resolve_lease_connection_mode(live) != SSH
+                    or resolve_lease_connection_mode(live) != expected_mode
                     or live.get("state") != "creating"
                     or live.get("force_stop")
                 ):
                     return current or job
                 try:
-                    sample = native_admission.recheck_live(self.store, job["owner_id"], job["account_id"], ssh_version)
+                    if job_channel == "colab_rest":
+                        sample = native_admission.recheck_live(
+                            self.store,
+                            job["owner_id"],
+                            job["account_id"],
+                            ssh_version,
+                            allocation_channel=job_channel,
+                        )
+                    else:
+                        sample = native_admission.recheck_live(
+                            self.store,
+                            job["owner_id"],
+                            job["account_id"],
+                            ssh_version,
+                        )
                 except APIError as exc:
                     return self._begin_failure(job, exc.code, exc.message)
                 if job.get("ccu_before") is None and attempts == 1:

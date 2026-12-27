@@ -53,6 +53,7 @@ CU_UNVERIFIED_BACKOFF_SECONDS = (10.0, 20.0, 30.0)
 
 GLOBAL_FATAL_CODES = frozenset({
     "colab_rate_limited",
+    "COLAB_REST_API_DISABLED",
     "CU_DAILY_LIMIT_REACHED",
     "gpu_disabled",
     "REAL_GPU_DISABLED",
@@ -76,7 +77,8 @@ GLOBAL_FATAL_CODES = frozenset({
 
 CREDENTIAL_FATAL_CODES = frozenset({
     "colab_auth_revoked", "colab_reauth_required", "colab_client_misconfigured",
-    "ACCOUNT_COLAB_REAUTH_REQUIRED", "ACCOUNT_ARCHIVED", "OAUTH_CLIENT_MISCONFIGURED",
+    "ACCOUNT_COLAB_REAUTH_REQUIRED", "ACCOUNT_COLAB_REST_REAUTH_REQUIRED",
+    "ACCOUNT_ARCHIVED", "OAUTH_CLIENT_MISCONFIGURED",
 })
 ACCOUNT_FATAL_CODES = CREDENTIAL_FATAL_CODES | frozenset({
     "colab_auth_failed",
@@ -86,6 +88,8 @@ ACCOUNT_FATAL_CODES = CREDENTIAL_FATAL_CODES | frozenset({
     "NATIVE_SSH_CLI_REQUIRED",
     "NATIVE_SSH_FORBIDDEN",
     "NATIVE_SSH_UNSUPPORTED",
+    "ACCOUNT_COLAB_REST_NOT_CONNECTED",
+    "GOOGLE_IDENTITY_UNAVAILABLE",
     "ACCOUNT_UNAVAILABLE",
     "ACCOUNT_NOT_FOUND",
     "ACCOUNT_DISABLED",
@@ -119,6 +123,30 @@ RETRYABLE_ALLOCATION_CODES = frozenset({
 
 def _base_store(store):
     return store.store if hasattr(store, "store") else store
+
+
+def job_allocation_channel(job: Mapping[str, Any] | None) -> str:
+    """Return 'colab_rest' or 'colab_cli' for a job."""
+    if not isinstance(job, Mapping):
+        return "colab_cli"
+    raw = job.get("allocation_channel")
+    if raw is None and isinstance(job.get("execution_policy"), Mapping):
+        raw = job["execution_policy"].get("allocation_channel")
+    return "colab_rest" if raw == "colab_rest" else "colab_cli"
+
+
+def rest_allocation_retry_settings(store, owner_id: str) -> dict[str, Any]:
+    from .colab_rest_quota import rest_allocation_retry_settings as _rest_settings
+
+    return _rest_settings(store, owner_id)
+
+
+def save_rest_allocation_retry_settings(
+    store, owner_id: str, body: Mapping[str, Any], *, now: float | None = None
+) -> dict[str, Any]:
+    from .colab_rest_quota import save_rest_allocation_retry_settings as _save_rest_settings
+
+    return _save_rest_settings(store, owner_id, body, now=now)
 
 
 def _settings_record_id(owner_id: str) -> str:
@@ -429,6 +457,9 @@ def build_candidate_specs(
         or manifest.get("compute_spec")
     )
     initial = _normalize_spec_dict(initial_raw)
+    if job_allocation_channel(job) == "colab_rest":
+        # REST channel strictly locks the requested GPU spec: never upgrade or downgrade.
+        return [initial] if initial else []
     if is_smoke_job(job):
         return [initial] if initial else []
 
@@ -730,10 +761,18 @@ def public_allocation_retry(raw: Any) -> dict[str, Any] | None:
         "enabled",
         "active",
         "phase",
+        "allocation_channel",
         "attempt",
         "retries_used",
         "max_retries",
         "max_allocation_attempts",
+        "total_attempts_used",
+        "max_total_attempts",
+        "max_attempts_per_account",
+        "attempts_by_account",
+        "cooldown_until",
+        "cooldown_scope",
+        "earliest_recovery_at",
         "cu_unverified_retries",
         "cu_unverified_max_retries",
         "interval_seconds",
@@ -774,7 +813,14 @@ def sync_attempt_state(
     if not owner_id:
         return job
     base = _base_store(repo)
-    cfg = allocation_retry_settings(base, owner_id)
+    channel = job_allocation_channel(job)
+    is_rest = channel == "colab_rest"
+    if is_rest:
+        from .colab_rest_quota import effective_rest_max_attempts
+
+        cfg = rest_allocation_retry_settings(base, owner_id)
+    else:
+        cfg = allocation_retry_settings(base, owner_id)
     existing = job.get("allocation_retry") if isinstance(job.get("allocation_retry"), Mapping) else None
     if not cfg["enabled"] and not existing:
         return job
@@ -789,21 +835,42 @@ def sync_attempt_state(
             cur_alias = acct_row.get("alias") or acct_row.get("label") or cur_acct
 
     per_job_attempts = job_max_allocation_attempts(job)
-    eff_max_retries = effective_max_retries(job, cfg)
+    if is_rest:
+        eff_max_total = effective_rest_max_attempts(job, cfg)
+        eff_max_retries = max(0, eff_max_total - 1)
+        interval_sec = int(cfg["min_post_interval_seconds"])
+    else:
+        eff_max_total = None
+        eff_max_retries = effective_max_retries(job, cfg)
+        interval_sec = int(cfg["retry_interval_seconds"])
     if existing is None:
         account_order = [cur_acct] if isinstance(cur_acct, str) and cur_acct else []
         state = {
             "enabled": bool(cfg["enabled"]),
             "active": True,
             "phase": "allocating",
+            "allocation_channel": channel,
             "attempt": 1,
             "retries_used": 0,
             "max_retries": eff_max_retries,
             **({"max_allocation_attempts": per_job_attempts} if per_job_attempts is not None else {}),
+            **(
+                {
+                    "total_attempts_used": 0,
+                    "max_total_attempts": eff_max_total,
+                    "max_attempts_per_account": int(cfg["max_attempts_per_account"]),
+                    "attempts_by_account": {},
+                    "cooldown_until": None,
+                    "cooldown_scope": None,
+                    "earliest_recovery_at": None,
+                }
+                if is_rest
+                else {}
+            ),
             "cu_unverified_retries": 0,
             "cu_unverified_max_retries": CU_UNVERIFIED_MAX_CONSECUTIVE,
             "cu_unverified_since": None,
-            "interval_seconds": int(cfg["retry_interval_seconds"]),
+            "interval_seconds": interval_sec,
             "attempt_started_at": float(now),
             "next_retry_at": None,
             "candidate_specs": candidates,
@@ -837,12 +904,23 @@ def sync_attempt_state(
             enabled=bool(cfg["enabled"]),
             active=True,
             phase="allocating",
+            allocation_channel=channel,
             max_retries=eff_max_retries,
             **({"max_allocation_attempts": per_job_attempts} if per_job_attempts is not None else {}),
+            **(
+                {
+                    "total_attempts_used": int(state.get("total_attempts_used") or 0),
+                    "max_total_attempts": eff_max_total,
+                    "max_attempts_per_account": int(cfg["max_attempts_per_account"]),
+                    "attempts_by_account": dict(state.get("attempts_by_account") or {}),
+                }
+                if is_rest
+                else {}
+            ),
             cu_unverified_retries=int(state.get("cu_unverified_retries") or 0),
             cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
             cu_unverified_since=state.get("cu_unverified_since"),
-            interval_seconds=int(cfg["retry_interval_seconds"]),
+            interval_seconds=interval_sec,
             attempt_started_at=attempt_started_at,
             next_retry_at=None,
             candidate_specs=candidates or state.get("candidate_specs") or [],
@@ -1163,6 +1241,18 @@ def maybe_defer_allocation_retry(
     store = _base_store(repo)
     if not (hasattr(store, "db_lock") and hasattr(store, "Session")):
         return None
+
+    if job_allocation_channel(job) == "colab_rest":
+        return _maybe_defer_rest_allocation_retry(
+            repo,
+            job,
+            lease,
+            now,
+            jitter_fn=jitter_fn,
+            error_code=error_code,
+            error_message=error_message,
+            error_details=error_details,
+        )
 
     cfg = allocation_retry_settings(store, owner_id)
     if not cfg["enabled"]:
@@ -1644,6 +1734,9 @@ def revalidate_before_allocation(
     if not (hasattr(store, "db_lock") and hasattr(store, "Session")):
         return job, None, None
 
+    if job_allocation_channel(job) == "colab_rest":
+        return _revalidate_rest_before_allocation(repo, job, now=now)
+
     cfg = allocation_retry_settings(store, owner_id)
     with store.db_lock(), store.Session.begin() as session:
         store.begin_immediate(session)
@@ -1840,3 +1933,931 @@ def revalidate_before_allocation(
             f"原计划重试账号已不可用，自动切换尝试 {next_alias} · {format_spec_label(next_spec)}",
         )
         return repo._row(job_row), None, None
+
+
+# ---------------------------------------------------------------------------
+# Official Colab REST API Dedicated Retry & Multi-Account Rotation (§5.1-§5.3)
+# ---------------------------------------------------------------------------
+
+
+def _classify_rest_allocation_error(
+    error_code: str | None,
+    error_message: str | None = None,
+    error_details: Mapping[str, Any] | None = None,
+) -> str:
+    """Classify an allocation failure for the official Colab REST API channel."""
+    from . import colab_rest_quota
+
+    code = str(error_code or "").strip()
+    details = error_details if isinstance(error_details, Mapping) else {}
+    http_status = details.get("http_status")
+
+    if code == colab_rest_quota.ERR_API_DISABLED:
+        return "global_fatal"
+    if code == CU_UNVERIFIED_CODE:
+        return "cu_unverified"
+    if code == colab_rest_quota.ERR_THROTTLED:
+        return "throttled"
+    if code == colab_rest_quota.ERR_RATE_LIMITED or http_status == 429:
+        return "rate_limited"
+    if code == colab_rest_quota.ERR_QUOTA_EXHAUSTED:
+        return "quota_blocked"
+    return classify_allocation_error(error_code, error_message, error_details)
+
+
+def _resolve_rest_candidates_in_tx(
+    repo,
+    session,
+    owner_id: str,
+    jdata: Mapping[str, Any],
+    *,
+    now: float,
+    rest_cfg: Mapping[str, Any],
+    excluded_ids: set[str],
+    ineligible_pairs: set[str],
+    attempts_by_account: Mapping[str, int],
+    target_spec: dict[str, str],
+) -> dict[str, Any]:
+    """Filter, deduplicate by google_sub, and partition REST candidates into ready_now / short_wait / long_blocked."""
+    from . import ccu, colab_rest_quota, native_admission
+    from .account_health import account_allows_allocation_spec, account_credential, is_drive_account_usable
+    from .account_selection import account_balances_in_tx
+
+    auto_select = is_auto_account_job(jdata)
+    project_id = jdata.get("project_id")
+    target_sid = spec_id(target_spec)
+    max_per_account = int(rest_cfg["max_attempts_per_account"])
+
+    acct_rows = session.scalars(select(GpuAccountRow).where(GpuAccountRow.owner_id == owner_id)).all()
+    alias_map: dict[str, str] = {}
+    by_id: dict[str, GpuAccountRow] = {}
+    for row in acct_rows:
+        data = row.data or {}
+        aid = str(data.get("account_id") or row.id)
+        by_id[aid] = row
+        alias_map[aid] = str(data.get("alias") or data.get("label") or aid)
+
+    if auto_select:
+        raw_ids = sorted(
+            aid
+            for aid, row in by_id.items()
+            if aid not in excluded_ids and _account_row_usable(row, owner_id, project_id)
+        )
+    else:
+        policy = jdata.get("execution_policy") if isinstance(jdata.get("execution_policy"), Mapping) else {}
+        pinned = jdata.get("requested_account_id") or jdata.get("account_id") or policy.get("account_id")
+        if isinstance(pinned, str) and pinned and pinned not in excluded_ids and pinned in by_id and _account_row_usable(
+            by_id[pinned], owner_id, project_id
+        ):
+            raw_ids = [pinned]
+        else:
+            raw_ids = []
+
+    guard = CuGuardService(repo, lambda: now)
+    guard_state = guard.state_in(session, owner_id)
+    if guard_state.get("soft_tripped"):
+        return {
+            "ready_now": [],
+            "short_wait": [],
+            "long_blocked": [],
+            "budget_exhausted_accounts": [],
+            "spec_ineligible_accounts": [],
+            "alias_map": alias_map,
+            "global_cu_stop": str(guard_state.get("daily_message") or "已触发今日 CU 上限熔断，停止自动排队抢卡"),
+            "cu_excluded": {},
+        }
+    hard_map = {
+        str(item["account_id"]): str(guard_state.get("message") or "账号余额已触及底线熔断")
+        for item in (guard_state.get("hard_tripped_accounts") or [])
+        if isinstance(item, Mapping) and item.get("account_id")
+    }
+
+    credentials = [
+        repo._row(row)
+        for row in session.scalars(select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner_id)).all()
+    ]
+
+    cu_excluded: dict[str, dict[str, str]] = {}
+    budget_exhausted: list[str] = []
+    spec_ineligible: list[str] = []
+    eligible_meta: list[dict[str, Any]] = []
+
+    for aid in raw_ids:
+        acct_dict = repo._row(by_id[aid])
+        if aid in hard_map:
+            cu_excluded[aid] = {
+                "alias": alias_map.get(aid, aid),
+                "code": "CU_BALANCE_FLOOR_REACHED",
+                "reason": hard_map[aid],
+            }
+            continue
+        ok_id, id_err, google_sub, gcp_project_key = colab_rest_quota.rest_credential_identity(acct_dict, credentials)
+        if not ok_id or not google_sub or not gcp_project_key:
+            cu_excluded[aid] = {
+                "alias": alias_map.get(aid, aid),
+                "code": id_err or "ACCOUNT_COLAB_REST_NOT_CONNECTED",
+                "reason": native_admission.MESSAGES.get(id_err or "", "账号未满足官方 REST API 与 CLI 底座双授权要求"),
+            }
+            continue
+        bal_reason = native_admission.balance_reason(ccu.setting(session, ccu._snapshot_key(owner_id, aid)))
+        if bal_reason in {native_admission.CLI_REQUIRED, native_admission.CU_REQUIRED}:
+            cu_excluded[aid] = {
+                "alias": alias_map.get(aid, aid),
+                "code": bal_reason,
+                "reason": native_admission.MESSAGES[bal_reason],
+            }
+            continue
+        if credentials:
+            drive_aid = acct_dict.get("drive_account_id") or aid
+            drive_row_obj = by_id.get(drive_aid)
+            drive_row = repo._row(drive_row_obj) if drive_row_obj is not None else {"id": drive_aid, "owner_id": owner_id}
+            drive_cred = account_credential(drive_row, "drive", credentials)
+            drive_ok, drive_code = is_drive_account_usable(drive_row, drive_credential=drive_cred)
+            if not drive_ok:
+                cu_excluded[aid] = {
+                    "alias": alias_map.get(aid, aid),
+                    "code": drive_code or "DRIVE_ACCOUNT_NOT_CONNECTED",
+                    "reason": "账号未连接有效的 Google Drive 授权",
+                }
+                continue
+        if not account_allows_allocation_spec(acct_dict, target_spec) or f"{aid}|{target_sid}" in ineligible_pairs:
+            spec_ineligible.append(aid)
+            continue
+        if int(attempts_by_account.get(aid) or 0) >= max_per_account:
+            budget_exhausted.append(aid)
+            continue
+        eligible_meta.append({
+            "account_id": aid,
+            "alias": alias_map.get(aid, aid),
+            "google_sub": google_sub,
+            "gcp_project_key": gcp_project_key,
+            "job_attempts": int(attempts_by_account.get(aid) or 0),
+        })
+
+    if not eligible_meta:
+        return {
+            "ready_now": [],
+            "short_wait": [],
+            "long_blocked": [],
+            "budget_exhausted_accounts": budget_exhausted,
+            "spec_ineligible_accounts": spec_ineligible,
+            "alias_map": alias_map,
+            "global_cu_stop": None,
+            "cu_excluded": cu_excluded,
+        }
+
+    balances = account_balances_in_tx(session, owner_id, [item["account_id"] for item in eligible_meta])
+    for item in eligible_meta:
+        bal = balances.get(item["account_id"])
+        item["cu_balance"] = float(bal) if bal is not None else 0.0
+
+    # Deduplicate same google_sub within a single round (pick fewest attempts in job, highest CU balance).
+    by_sub: dict[str, dict[str, Any]] = {}
+    for item in sorted(
+        eligible_meta,
+        key=lambda x: (x["job_attempts"], -x["cu_balance"], x["account_id"]),
+    ):
+        sub = item["google_sub"]
+        if sub not in by_sub:
+            by_sub[sub] = item
+    deduped = list(by_sub.values())
+
+    ledger_rows = colab_rest_quota.load_owner_window_rows_in_tx(
+        session,
+        owner_id,
+        now=now,
+        google_subs=[item["google_sub"] for item in deduped],
+        gcp_project_keys=[item["gcp_project_key"] for item in deduped],
+    )
+
+    ready_now: list[dict[str, Any]] = []
+    short_wait: list[dict[str, Any]] = []
+    long_blocked: list[dict[str, Any]] = []
+
+    for item in deduped:
+        quota = colab_rest_quota.evaluate_subject_quota_from_rows(
+            ledger_rows,
+            google_sub=item["google_sub"],
+            gcp_project_key=item["gcp_project_key"],
+            cfg=rest_cfg,
+            now=now,
+        )
+        entry = {**item, "quota": quota}
+        if quota["can_send_now"]:
+            ready_now.append(entry)
+        elif quota["is_long_block"]:
+            long_blocked.append(entry)
+        else:
+            short_wait.append(entry)
+
+    # §5.3 priority: (4h_succeeded ASC, 4h_attempts ASC, last_post_at ASC [LRU], CU balance DESC)
+    ready_now.sort(
+        key=lambda x: (
+            int(x["quota"]["window_4h_succeeded"]),
+            int(x["quota"]["window_4h_attempts"]),
+            float(x["quota"]["last_post_at"] or 0.0),
+            -float(x["cu_balance"]),
+            x["account_id"],
+        )
+    )
+    short_wait.sort(
+        key=lambda x: (
+            float(x["quota"]["next_ready_at"] or now),
+            int(x["quota"]["window_4h_succeeded"]),
+            int(x["quota"]["window_4h_attempts"]),
+            float(x["quota"]["last_post_at"] or 0.0),
+            -float(x["cu_balance"]),
+            x["account_id"],
+        )
+    )
+    long_blocked.sort(
+        key=lambda x: (
+            float(x["quota"]["next_ready_at"] or float("inf")),
+            x["account_id"],
+        )
+    )
+
+    return {
+        "ready_now": ready_now,
+        "short_wait": short_wait,
+        "long_blocked": long_blocked,
+        "budget_exhausted_accounts": budget_exhausted,
+        "spec_ineligible_accounts": spec_ineligible,
+        "alias_map": alias_map,
+        "global_cu_stop": None,
+        "cu_excluded": cu_excluded,
+    }
+
+
+def _long_block_error_code(
+    long_blocked: Sequence[Mapping[str, Any]],
+    *,
+    triggering_err_kind: str | None = None,
+) -> tuple[str, float | None, str | None]:
+    """Choose COLAB_REST_RATE_LIMITED vs COLAB_REST_QUOTA_EXHAUSTED and earliest recovery epoch."""
+    from . import colab_rest_quota
+
+    earliest_vals = [
+        float(item["quota"]["next_ready_at"])
+        for item in long_blocked
+        if item.get("quota") and item["quota"].get("next_ready_at") is not None
+    ]
+    earliest = round(min(earliest_vals), 1) if earliest_vals else None
+    reasons = {str((item.get("quota") or {}).get("block_reason") or "") for item in long_blocked}
+    has_rate_limit = bool(reasons & {"rate_limited_user", "rate_limited_project"})
+    has_local_quota = bool(reasons & {"quota_4h_exhausted", "quota_24h_exhausted"})
+    scope = None
+    for item in long_blocked:
+        sc = (item.get("quota") or {}).get("active_cooldown_scope")
+        if sc == "project":
+            scope = "project"
+            break
+        if sc == "user":
+            scope = "user"
+
+    if has_local_quota and not has_rate_limit:
+        return colab_rest_quota.ERR_QUOTA_EXHAUSTED, earliest, scope
+    if has_rate_limit and not has_local_quota:
+        return colab_rest_quota.ERR_RATE_LIMITED, earliest, scope
+    if triggering_err_kind == "rate_limited":
+        return colab_rest_quota.ERR_RATE_LIMITED, earliest, scope
+    return colab_rest_quota.ERR_QUOTA_EXHAUSTED, earliest, scope
+
+
+def _maybe_defer_rest_allocation_retry(
+    repo,
+    job: dict[str, Any],
+    lease: dict[str, Any] | None,
+    now: float,
+    *,
+    jitter_fn: Callable[[], float] | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    error_details: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    from . import colab_rest_quota
+
+    owner_id = job.get("owner_id")
+    store = _base_store(repo)
+    rest_cfg = rest_allocation_retry_settings(store, owner_id)
+    if not rest_cfg["enabled"]:
+        return None
+
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        job_row = session.get(GpuJobRow, job["id"])
+        if job_row is None or job_row.owner_id != owner_id:
+            return None
+        jdata = copy.deepcopy(job_row.data or {})
+        if jdata.get("cancel_requested") or jdata.get("recovery_plan_id") or jdata.get("allocation_confirmed_ready"):
+            return None
+
+        # Anti-double-GPU fence: EVERY lease belonging to this job must be confirmed deleted.
+        for lrow in session.scalars(select(GpuLeaseRow).where(GpuLeaseRow.owner_id == owner_id)).all():
+            if (lrow.data or {}).get("owner_job_id") == job["id"] and lrow.state != "deleted":
+                return None
+
+        err_code = error_code if error_code is not None else (jdata.get("error_code") or job.get("error_code"))
+        err_msg = error_message if error_message is not None else (jdata.get("error_message") or job.get("error_message"))
+        err_details = error_details if error_details is not None else (jdata.get("error_details") or job.get("error_details"))
+        err_kind = _classify_rest_allocation_error(err_code, err_msg, err_details)
+        is_cu_unverified = err_kind == "cu_unverified"
+        err_phase = str((err_details or {}).get("phase") or "") if isinstance(err_details, Mapping) else ""
+        is_pre_send_guard = err_kind in {"throttled", "cu_unverified"} or err_phase == "rest_quota_guard"
+
+        existing = jdata.get("allocation_retry") if isinstance(jdata.get("allocation_retry"), Mapping) else {}
+        state = copy.deepcopy(dict(existing))
+        candidates = build_candidate_specs(store, owner_id, jdata, rest_cfg)
+        target_spec = candidates[0] if candidates else _normalize_spec_dict(jdata.get("requested_spec"))
+        target_sid = spec_id(target_spec) if target_spec else None
+        failed_acct = jdata.get("account_id") or jdata.get("retry_target_account_id") or jdata.get("requested_account_id")
+        failed_alias = jdata.get("account_alias_snapshot") or failed_acct
+
+        eff_max_attempts = colab_rest_quota.effective_rest_max_attempts(jdata, rest_cfg)
+        max_per_account = int(rest_cfg["max_attempts_per_account"])
+        max_retries = max(0, eff_max_attempts - 1)
+        per_job_attempts = job_max_allocation_attempts(jdata)
+
+        attempt = int(state.get("attempt") or 1)
+        retries_used = int(state.get("retries_used") or 0)
+        total_attempts_used = int(state.get("total_attempts_used") or 0)
+        attempts_by_account: dict[str, int] = {
+            str(k): int(v)
+            for k, v in (state.get("attempts_by_account") or {}).items()
+            if isinstance(k, str) and isinstance(v, (int, float))
+        }
+        cu_unverified_retries = int(state.get("cu_unverified_retries") or 0)
+        cu_unverified_since = state.get("cu_unverified_since")
+        excluded_accounts: dict[str, dict[str, str]] = copy.deepcopy(state.get("excluded_accounts") or {})
+        ineligible_pairs: set[str] = {str(p) for p in (state.get("ineligible_pairs") or []) if isinstance(p, str)}
+        account_order: list[str] = list(state.get("account_order") or [])
+        if isinstance(failed_acct, str) and failed_acct and failed_acct not in account_order:
+            account_order.append(failed_acct)
+
+        sent_attempt = (not is_pre_send_guard) and err_kind in {"retryable", "rate_limited"}
+        if sent_attempt:
+            total_attempts_used += 1
+            if isinstance(failed_acct, str) and failed_acct:
+                attempts_by_account[failed_acct] = int(attempts_by_account.get(failed_acct) or 0) + 1
+
+        history = list(state.get("history") or [])
+        history.append({
+            "attempt": attempt,
+            "account_id": failed_acct,
+            "account_alias": failed_alias,
+            "spec": target_spec,
+            "error_code": err_code,
+            "error_message": str(err_msg or "")[:240],
+            "kind": err_kind,
+            "at": round(float(now), 1),
+        })
+        history = history[-MAX_HISTORY_ENTRIES:]
+
+        def _abort(
+            phase: str,
+            stop_reason: str,
+            *,
+            abort_error_code: str | None = None,
+            earliest_recovery_at: float | None = None,
+            cooldown_scope: str | None = None,
+        ) -> None:
+            state.update(
+                enabled=True,
+                active=False,
+                phase=phase,
+                allocation_channel="colab_rest",
+                attempt=attempt,
+                retries_used=retries_used,
+                max_retries=max_retries,
+                total_attempts_used=total_attempts_used,
+                max_total_attempts=eff_max_attempts,
+                max_attempts_per_account=max_per_account,
+                attempts_by_account=attempts_by_account,
+                **({"max_allocation_attempts": per_job_attempts} if per_job_attempts is not None else {}),
+                cu_unverified_retries=cu_unverified_retries,
+                cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
+                cu_unverified_since=cu_unverified_since,
+                interval_seconds=int(rest_cfg["min_post_interval_seconds"]),
+                next_retry_at=None,
+                earliest_recovery_at=earliest_recovery_at,
+                cooldown_until=earliest_recovery_at if abort_error_code == colab_rest_quota.ERR_RATE_LIMITED else None,
+                cooldown_scope=cooldown_scope,
+                candidate_specs=candidates,
+                account_order=account_order,
+                excluded_accounts=excluded_accounts,
+                ineligible_pairs=sorted(ineligible_pairs),
+                last_error_code=abort_error_code or err_code,
+                last_error_message=err_msg,
+                last_failed_spec=target_spec,
+                last_failed_account_id=failed_acct,
+                last_failed_account_alias=failed_alias,
+                stop_reason=stop_reason,
+                history=history,
+                updated_at=now,
+            )
+            jdata["allocation_retry"] = state
+            if abort_error_code:
+                jdata["error_code"] = abort_error_code
+                jdata["error_message"] = stop_reason
+                prev_det = dict(jdata.get("error_details") or {}) if isinstance(jdata.get("error_details"), Mapping) else {}
+                prev_det["error_code"] = abort_error_code
+                if earliest_recovery_at is not None:
+                    prev_det["earliest_recovery_at"] = earliest_recovery_at
+                if cooldown_scope is not None:
+                    prev_det["rate_limit_scope"] = cooldown_scope
+                jdata["error_details"] = prev_det
+            job_row.data = jdata
+            job_row.version = int(job_row.version or 0) + 1
+            job_row.updated_at = utcnow()
+            _emit_event_in_tx(session, owner_id, job_row.project_id, job_row.id, job_row.state, stop_reason)
+            from app import telegram_notify
+
+            telegram_notify.notify_allocation_retry(
+                repo,
+                owner_id,
+                succeeded=False,
+                job_id=job_row.id,
+                pool=_notification_pool(jdata),
+                retries_used=retries_used,
+                max_retries=max_retries,
+                reason=stop_reason,
+                project_id=job_row.project_id,
+                session=session,
+                now=now,
+            )
+
+        if err_kind == "global_fatal":
+            if err_code == colab_rest_quota.ERR_API_DISABLED:
+                _abort(
+                    "aborted",
+                    "当前 GCP 项目尚未启用 Colaboratory API，已停止 REST 抢卡",
+                    abort_error_code=colab_rest_quota.ERR_API_DISABLED,
+                )
+            else:
+                _abort("aborted", f"遇到不可重试错误（{err_code or 'fatal'}），已停止 REST 自动排队抢卡")
+            return None
+
+        if err_kind == "account_fatal":
+            if isinstance(failed_acct, str) and failed_acct:
+                excluded_accounts[failed_acct] = {
+                    "alias": str(failed_alias or failed_acct),
+                    "code": str(err_code or "account_fatal"),
+                    "reason": str(err_msg or "账号异常"),
+                }
+            if not is_auto_account_job(jdata):
+                _abort("aborted", f"所选账号不可用或 REST 授权受限（{err_code or 'account_fatal'}），已停止自动排队抢卡")
+                return None
+
+        if err_kind == "spec_ineligible":
+            if isinstance(failed_acct, str) and failed_acct and target_sid:
+                ineligible_pairs.add(f"{failed_acct}|{target_sid}")
+
+        if target_spec is None:
+            _abort("aborted", "缺少目标 GPU 规格，已停止 REST 自动排队抢卡")
+            return None
+
+        if is_cu_unverified:
+            elapsed_unverified = (
+                max(0.0, float(now) - float(cu_unverified_since))
+                if isinstance(cu_unverified_since, (int, float))
+                else 0.0
+            )
+            if cu_unverified_retries >= CU_UNVERIFIED_MAX_CONSECUTIVE:
+                _abort(
+                    "aborted",
+                    f"连续无法确认账号 CU 余额已达上限（{cu_unverified_retries}/{CU_UNVERIFIED_MAX_CONSECUTIVE}），已停止 REST 自动排队抢卡",
+                )
+                return None
+            if cu_unverified_since is not None and elapsed_unverified >= CU_UNVERIFIED_MAX_DURATION_SECONDS:
+                minutes = max(1, int(round(elapsed_unverified / 60.0)))
+                _abort(
+                    "aborted",
+                    f"连续无法确认账号 CU 余额已持续 {minutes} 分钟，已停止 REST 自动排队抢卡",
+                )
+                return None
+        elif total_attempts_used >= eff_max_attempts:
+            _abort(
+                "exhausted",
+                f"已达到本次任务 REST 抢卡尝试预算上限（{total_attempts_used}/{eff_max_attempts}），停止排队抢卡",
+                abort_error_code=colab_rest_quota.ERR_ATTEMPT_BUDGET_EXHAUSTED,
+            )
+            return None
+
+        resolved = _resolve_rest_candidates_in_tx(
+            repo,
+            session,
+            owner_id,
+            jdata,
+            now=now,
+            rest_cfg=rest_cfg,
+            excluded_ids=set(excluded_accounts.keys()),
+            ineligible_pairs=ineligible_pairs,
+            attempts_by_account=attempts_by_account,
+            target_spec=target_spec,
+        )
+        alias_map = resolved["alias_map"]
+        if resolved["cu_excluded"]:
+            excluded_accounts.update(resolved["cu_excluded"])
+        if resolved["global_cu_stop"]:
+            _abort("aborted", resolved["global_cu_stop"], abort_error_code="CU_DAILY_LIMIT_REACHED")
+            return None
+
+        ready_now = resolved["ready_now"]
+        short_wait = resolved["short_wait"]
+        long_blocked = resolved["long_blocked"]
+        budget_exhausted = resolved["budget_exhausted_accounts"]
+        spec_ineligible = resolved["spec_ineligible_accounts"]
+
+        next_entry: dict[str, Any] | None = None
+        next_retry_at: float
+        cooldown_until: float | None = None
+        cooldown_scope: str | None = None
+
+        if is_cu_unverified:
+            pool_entries = ready_now or short_wait
+            if not pool_entries:
+                if long_blocked:
+                    code, earliest, scope = _long_block_error_code(long_blocked, triggering_err_kind=err_kind)
+                    _abort(
+                        "aborted",
+                        "所有候选 REST 账号均处于长冷却或本地硬配额耗尽状态，已停止自动排队抢卡",
+                        abort_error_code=code,
+                        earliest_recovery_at=earliest,
+                        cooldown_scope=scope,
+                    )
+                    return None
+                _abort("aborted", "没有可用 REST 候选账号，已停止自动排队抢卡")
+                return None
+            next_entry = next((e for e in pool_entries if e["account_id"] == failed_acct), pool_entries[0])
+            cu_unverified_retries += 1
+            if cu_unverified_since is None:
+                cu_unverified_since = float(now)
+            backoff_idx = min(cu_unverified_retries - 1, len(CU_UNVERIFIED_BACKOFF_SECONDS) - 1)
+            jitter = float(jitter_fn()) if jitter_fn is not None else random.uniform(0.0, JITTER_MAX_SECONDS)
+            delay = CU_UNVERIFIED_BACKOFF_SECONDS[backoff_idx] + max(0.0, min(JITTER_MAX_SECONDS, jitter))
+            next_retry_at = max(float(now) + delay, float(next_entry["quota"].get("next_ready_at") or 0.0))
+            next_attempt = attempt
+        else:
+            cu_unverified_retries = 0
+            cu_unverified_since = None
+            if ready_now:
+                next_entry = ready_now[0]
+                next_retry_at = float(now)
+            elif short_wait:
+                next_entry = short_wait[0]
+                next_retry_at = max(float(now), float(next_entry["quota"].get("next_ready_at") or now))
+                cooldown_until = next_entry["quota"].get("active_cooldown_until")
+                cooldown_scope = next_entry["quota"].get("active_cooldown_scope")
+            elif long_blocked:
+                code, earliest, scope = _long_block_error_code(long_blocked, triggering_err_kind=err_kind)
+                if code == colab_rest_quota.ERR_RATE_LIMITED:
+                    stop_msg = "所有候选 REST 账号均触发上游 429 长冷却（> 5 分钟），已早停保护账号"
+                else:
+                    stop_msg = "所有候选 REST 账号已耗尽本地 4h/24h 硬配额上限，已早停排队抢卡"
+                _abort(
+                    "exhausted",
+                    stop_msg,
+                    abort_error_code=code,
+                    earliest_recovery_at=earliest,
+                    cooldown_scope=scope,
+                )
+                return None
+            elif budget_exhausted:
+                _abort(
+                    "exhausted",
+                    f"所有候选账号均已达到单账号最大 REST 尝试次数（{max_per_account} 次），停止排队抢卡",
+                    abort_error_code=colab_rest_quota.ERR_ATTEMPT_BUDGET_EXHAUSTED,
+                )
+                return None
+            elif spec_ineligible:
+                _abort(
+                    "aborted",
+                    f"所有候选 REST 账号均不支持或未允许分配目标规格（{format_spec_label(target_spec)}），已停止抢卡",
+                    abort_error_code="gpu_spec_ineligible",
+                )
+                return None
+            else:
+                _abort(
+                    "aborted",
+                    "当前所有可用 Google 账号均未满足 REST 通道条件或已受限，已停止自动排队抢卡",
+                    abort_error_code="ACCOUNT_UNAVAILABLE",
+                )
+                return None
+
+            if sent_attempt:
+                retries_used += 1
+                next_attempt = attempt + 1
+            else:
+                next_attempt = attempt
+
+        next_acct = next_entry["account_id"]
+        next_alias = next_entry["alias"]
+        if isinstance(failed_acct, str) and (not failed_alias or failed_alias == failed_acct):
+            failed_alias = alias_map.get(failed_acct, failed_acct)
+            if history:
+                history[-1]["account_alias"] = failed_alias
+
+        # Close stale non-terminal execution row.
+        old_exec_id = jdata.get("execution_id")
+        if old_exec_id:
+            exec_row = session.get(GpuExecutionRow, old_exec_id)
+            if exec_row is not None and exec_row.owner_id == owner_id and exec_row.state not in {"completed", "failed", "cancelled"}:
+                exec_row.state = "failed"
+                exec_row.data = {
+                    **(exec_row.data or {}),
+                    "state": "failed",
+                    "finished_at": now,
+                    "error_code": err_code or "allocation_retry",
+                }
+                exec_row.version = int(exec_row.version or 0) + 1
+                exec_row.updated_at = utcnow()
+
+        old_lease_id = jdata.get("lease_id") or (lease or {}).get("id")
+        retry_keys = list(jdata.get("attempt_retry_keys") or [])
+        if old_lease_id and old_lease_id not in retry_keys:
+            retry_keys.append(old_lease_id)
+
+        if not jdata.get("initial_requested_spec"):
+            jdata["initial_requested_spec"] = {"key": copy.deepcopy(target_spec)}
+
+        for field in (
+            "instance_id",
+            "lease_id",
+            "execution_id",
+            "error_code",
+            "error_message",
+            "error_details",
+            "cleanup_final_state",
+            "requested_outcome",
+            "cleanup_attempts",
+            "cleanup_next_epoch",
+            "instance_completion_recorded",
+            "stage",
+            "stage_started",
+            "selection_reason",
+            "instance_state",
+            "runtime_id",
+            "request_id",
+            "poll_retry_count",
+            "poll_retry_at",
+            "start_retry_count",
+            "start_retry_at",
+            "claim_token",
+            "claim_until",
+            "ccu_before",
+            "ccu_before_at",
+            "ccu_before_source",
+            "started_epoch",
+            "started_at",
+            "deadline_epoch",
+            "task_deadline_epoch",
+            "runtime_spec_reported",
+            "gpu_reported",
+            "gpu_diagnostics",
+            "account_id",
+            "account_alias_snapshot",
+            "native_ssh_verified_account",
+            "native_ssh_verified_at",
+            "drive_account_id",
+            "native_drive_account_id",
+        ):
+            jdata.pop(field, None)
+
+        all_candidate_ids = [item["account_id"] for item in [*ready_now, *short_wait]]
+        cost_patch = _recalculate_cost_fields(repo, session, owner_id, jdata, target_spec)
+        state.update(
+            enabled=True,
+            active=True,
+            phase="waiting",
+            allocation_channel="colab_rest",
+            attempt=next_attempt,
+            retries_used=retries_used,
+            max_retries=max_retries,
+            total_attempts_used=total_attempts_used,
+            max_total_attempts=eff_max_attempts,
+            max_attempts_per_account=max_per_account,
+            attempts_by_account=attempts_by_account,
+            **({"max_allocation_attempts": per_job_attempts} if per_job_attempts is not None else {}),
+            cu_unverified_retries=cu_unverified_retries,
+            cu_unverified_max_retries=CU_UNVERIFIED_MAX_CONSECUTIVE,
+            cu_unverified_since=cu_unverified_since,
+            interval_seconds=int(rest_cfg["min_post_interval_seconds"]),
+            attempt_started_at=None,
+            next_retry_at=next_retry_at,
+            cooldown_until=cooldown_until,
+            cooldown_scope=cooldown_scope,
+            earliest_recovery_at=next_retry_at if short_wait and not ready_now else None,
+            candidate_specs=[target_spec],
+            account_order=all_candidate_ids,
+            current_spec=target_spec,
+            current_account_id=failed_acct,
+            current_account_alias=failed_alias,
+            next_spec=target_spec,
+            next_account_id=next_acct,
+            next_account_alias=next_alias,
+            excluded_accounts=excluded_accounts,
+            ineligible_pairs=sorted(ineligible_pairs),
+            last_error_code=err_code,
+            last_error_message=err_msg,
+            last_failed_spec=target_spec,
+            last_failed_account_id=failed_acct,
+            last_failed_account_alias=failed_alias,
+            stop_reason=None,
+            history=history,
+            updated_at=now,
+        )
+
+        new_attempt_id = f"att-{uuid.uuid4().hex[:12]}"
+        jdata.update(
+            state="waiting_for_capacity",
+            attempt_id=new_attempt_id,
+            attempt_retry_keys=retry_keys,
+            runtime_deleted=False,
+            retry_not_before_epoch=next_retry_at,
+            retry_target_account_id=next_acct,
+            requested_spec={"key": copy.deepcopy(target_spec)},
+            allocation_retry=state,
+            **cost_patch,
+        )
+        job_row.state = "waiting_for_capacity"
+        job_row.instance_id = None
+        job_row.account_id = None
+        job_row.data = jdata
+        job_row.version = int(job_row.version or 0) + 1
+        job_row.updated_at = utcnow()
+
+        wait_sec = max(0.0, next_retry_at - float(now))
+        spec_label = format_spec_label(target_spec)
+        timing = "即将尝试" if wait_sec < 0.5 else f"将在 {max(1, int(round(wait_sec)))} 秒后尝试"
+        if is_cu_unverified:
+            msg = (
+                f"REST 抢卡：账号 CU 余额查询暂时失败（第 {cu_unverified_retries}/{CU_UNVERIFIED_MAX_CONSECUTIVE} 次等待，"
+                f"不消耗抢卡预算），{timing} {next_alias} · {spec_label}"
+            )
+        elif err_kind == "rate_limited":
+            msg = (
+                f"REST 抢卡：触发上游 429 动态冷却，{timing} {next_alias} · {spec_label}"
+                f"（已用尝试 {total_attempts_used}/{eff_max_attempts}）"
+            )
+        else:
+            msg = (
+                f"REST 自动排队抢卡：已尝试 {total_attempts_used}/{eff_max_attempts} 次，"
+                f"{timing} {next_alias} · {spec_label}（锁定规格，不做升降配）"
+            )
+        _emit_event_in_tx(session, owner_id, job_row.project_id, job_row.id, "waiting_for_capacity", msg)
+        return repo._row(job_row)
+
+
+def _revalidate_rest_before_allocation(
+    repo,
+    job: dict[str, Any],
+    *,
+    now: float,
+) -> tuple[dict[str, Any], str | None, str | None]:
+    from . import colab_rest_quota
+
+    owner_id = job.get("owner_id")
+    store = _base_store(repo)
+    rest_cfg = rest_allocation_retry_settings(store, owner_id)
+
+    with store.db_lock(), store.Session.begin() as session:
+        store.begin_immediate(session)
+        job_row = session.get(GpuJobRow, job["id"])
+        if job_row is None or job_row.owner_id != owner_id:
+            return job, None, None
+        jdata = copy.deepcopy(job_row.data or {})
+        state = jdata.get("allocation_retry")
+        if not isinstance(state, Mapping) or not state.get("active") or jdata.get("instance_id"):
+            return repo._row(job_row), None, None
+        state = copy.deepcopy(dict(state))
+
+        excluded_accounts: dict[str, dict[str, str]] = copy.deepcopy(state.get("excluded_accounts") or {})
+        ineligible_pairs: set[str] = {str(p) for p in (state.get("ineligible_pairs") or []) if isinstance(p, str)}
+        attempts_by_account: dict[str, int] = {
+            str(k): int(v)
+            for k, v in (state.get("attempts_by_account") or {}).items()
+            if isinstance(k, str) and isinstance(v, (int, float))
+        }
+        candidates = build_candidate_specs(store, owner_id, jdata, rest_cfg)
+        target_spec = candidates[0] if candidates else _normalize_spec_dict(jdata.get("requested_spec"))
+        if target_spec is None:
+            return repo._row(job_row), "gpu_spec_ineligible", "没有符合要求的候选 GPU 规格，已停止 REST 抢卡"
+
+        eff_max_attempts = colab_rest_quota.effective_rest_max_attempts(jdata, rest_cfg)
+        total_attempts_used = int(state.get("total_attempts_used") or 0)
+
+        def _abort(error_code: str, stop_reason: str, *, earliest_recovery_at: float | None = None) -> tuple[dict[str, Any], str, str]:
+            state.update(
+                active=False,
+                phase="exhausted" if error_code in {
+                    colab_rest_quota.ERR_ATTEMPT_BUDGET_EXHAUSTED,
+                    colab_rest_quota.ERR_QUOTA_EXHAUSTED,
+                    colab_rest_quota.ERR_RATE_LIMITED,
+                } else "aborted",
+                next_retry_at=None,
+                next_account_id=None,
+                next_account_alias=None,
+                next_spec=None,
+                earliest_recovery_at=earliest_recovery_at,
+                excluded_accounts=excluded_accounts,
+                ineligible_pairs=sorted(ineligible_pairs),
+                stop_reason=stop_reason,
+                updated_at=now,
+            )
+            jdata["allocation_retry"] = state
+            jdata.pop("retry_target_account_id", None)
+            job_row.data = jdata
+            job_row.version = int(job_row.version or 0) + 1
+            job_row.updated_at = utcnow()
+            _emit_event_in_tx(session, owner_id, job_row.project_id, job_row.id, job_row.state, stop_reason)
+            return repo._row(job_row), error_code, stop_reason
+
+        if total_attempts_used >= eff_max_attempts:
+            return _abort(
+                colab_rest_quota.ERR_ATTEMPT_BUDGET_EXHAUSTED,
+                f"已达到本次任务 REST 抢卡尝试预算上限（{total_attempts_used}/{eff_max_attempts}），停止排队抢卡",
+            )
+
+        resolved = _resolve_rest_candidates_in_tx(
+            repo,
+            session,
+            owner_id,
+            jdata,
+            now=now,
+            rest_cfg=rest_cfg,
+            excluded_ids=set(excluded_accounts.keys()),
+            ineligible_pairs=ineligible_pairs,
+            attempts_by_account=attempts_by_account,
+            target_spec=target_spec,
+        )
+        if resolved["cu_excluded"]:
+            excluded_accounts.update(resolved["cu_excluded"])
+        if resolved["global_cu_stop"]:
+            return _abort("CU_DAILY_LIMIT_REACHED", resolved["global_cu_stop"])
+
+        ready_now = resolved["ready_now"]
+        short_wait = resolved["short_wait"]
+        long_blocked = resolved["long_blocked"]
+        budget_exhausted = resolved["budget_exhausted_accounts"]
+        spec_ineligible = resolved["spec_ineligible_accounts"]
+
+        planned_acct = jdata.get("retry_target_account_id") or jdata.get("requested_account_id")
+        if ready_now:
+            chosen = next((item for item in ready_now if item["account_id"] == planned_acct), ready_now[0])
+            if chosen["account_id"] != planned_acct or resolved["cu_excluded"]:
+                state.update(
+                    excluded_accounts=excluded_accounts,
+                    account_order=[item["account_id"] for item in [*ready_now, *short_wait]],
+                    next_account_id=chosen["account_id"],
+                    next_account_alias=chosen["alias"],
+                    next_spec=target_spec,
+                    updated_at=now,
+                )
+                jdata["retry_target_account_id"] = chosen["account_id"]
+                jdata["allocation_retry"] = state
+                job_row.data = jdata
+                job_row.version = int(job_row.version or 0) + 1
+                job_row.updated_at = utcnow()
+            return repo._row(job_row), None, None
+
+        if short_wait:
+            chosen = short_wait[0]
+            next_ready_at = max(float(now) + 1.0, float(chosen["quota"].get("next_ready_at") or now + 1.0))
+            state.update(
+                phase="waiting",
+                next_retry_at=next_ready_at,
+                cooldown_until=chosen["quota"].get("active_cooldown_until"),
+                cooldown_scope=chosen["quota"].get("active_cooldown_scope"),
+                earliest_recovery_at=next_ready_at,
+                excluded_accounts=excluded_accounts,
+                account_order=[item["account_id"] for item in short_wait],
+                next_account_id=chosen["account_id"],
+                next_account_alias=chosen["alias"],
+                next_spec=target_spec,
+                updated_at=now,
+            )
+            jdata["retry_not_before_epoch"] = next_ready_at
+            jdata["retry_target_account_id"] = chosen["account_id"]
+            jdata["allocation_retry"] = state
+            job_row.data = jdata
+            job_row.version = int(job_row.version or 0) + 1
+            job_row.updated_at = utcnow()
+            return repo._row(job_row), None, None
+
+        if long_blocked:
+            code, earliest, _ = _long_block_error_code(long_blocked)
+            msg = (
+                "所有候选 REST 账号均处于上游 429 长冷却保护中，已停止自动排队抢卡"
+                if code == colab_rest_quota.ERR_RATE_LIMITED
+                else "所有候选 REST 账号已耗尽本地 4h/24h 硬配额上限，已停止自动排队抢卡"
+            )
+            return _abort(code, msg, earliest_recovery_at=earliest)
+
+        if budget_exhausted:
+            return _abort(
+                colab_rest_quota.ERR_ATTEMPT_BUDGET_EXHAUSTED,
+                "所有候选账号均已达到单账号最大 REST 尝试次数，已停止自动排队抢卡",
+            )
+        if spec_ineligible:
+            return _abort("gpu_spec_ineligible", "所有候选 REST 账号均不支持目标 GPU 规格，已停止自动排队抢卡")
+        return _abort("ACCOUNT_UNAVAILABLE", "当前没有可用 REST 候选账号，已停止自动排队抢卡")

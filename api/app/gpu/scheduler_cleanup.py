@@ -166,6 +166,12 @@ class SchedulerCleanupMixin:
             )
             if deferred_alloc is not None:
                 return deferred_alloc
+            refreshed = self._get("jobs", job["id"], job["owner_id"])
+            if isinstance(refreshed, dict) and refreshed.get("error_code"):
+                code = refreshed["error_code"]
+                message = refreshed.get("error_message") or message
+                if isinstance(refreshed.get("error_details"), dict):
+                    extra = {"error_details": refreshed["error_details"]}
         return self._set_state(
             job,
             outcome,
@@ -336,6 +342,7 @@ class SchedulerCleanupMixin:
                     )
                     if deferred_alloc is not None:
                         return deferred_alloc
+                    current = self._get("jobs", job["id"], job["owner_id"]) or current
                 return self._finish_cleanup(current, final_state, "GPU cleanup completed")
         if not (lease or {}).get("force_stop"):
             job = self._trusted_plugin_cleanup(job, lease)
@@ -460,6 +467,7 @@ class SchedulerCleanupMixin:
                 deferred_alloc = allocation_retry.maybe_defer_allocation_retry(self.store, job, None, self.clock())
                 if deferred_alloc is not None:
                     return deferred_alloc
+                job = self._get("jobs", job["id"], job["owner_id"]) or job
             return self._finish_cleanup(job, final_state, "GPU cleanup completed")
         if (
             lease.get("state") == "creating"
@@ -483,6 +491,7 @@ class SchedulerCleanupMixin:
                 deferred_alloc = allocation_retry.maybe_defer_allocation_retry(self.store, job, lease, self.clock())
                 if deferred_alloc is not None:
                     return deferred_alloc
+                job = self._get("jobs", job["id"], job["owner_id"]) or job
             return self._finish_cleanup(job, final_state, "GPU cleanup completed")
         next_epoch = float(lease.get("cleanup_next_epoch") or 0)
         if self.clock() < next_epoch or (observation == "unknown" and not lease.get("force_stop")):
@@ -678,6 +687,7 @@ class SchedulerCleanupMixin:
             deferred_alloc = allocation_retry.maybe_defer_allocation_retry(self.store, job, fresh_lease, self.clock())
             if deferred_alloc is not None:
                 return deferred_alloc
+            job = self._get("jobs", job["id"], job["owner_id"]) or job
         finish_msg, details_patch = classify_cleanup_reconciliation(job, fresh_lease)
         finish_patch: dict[str, Any] = {"error_details": details_patch} if details_patch is not None else {}
         return self._finish_cleanup(job, final_state, finish_msg, **finish_patch)

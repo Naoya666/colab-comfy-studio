@@ -49,6 +49,7 @@ class SchedulerInstancesMixin:
             "account_alias_snapshot",
             "instance_label",
             "instance_pool",
+            "allocation_channel",
             "gpu_reported",
             "retention_mode",
             "retain_idle_minutes",
@@ -133,7 +134,11 @@ class SchedulerInstancesMixin:
             from .native_connection import SSH, resolve_lease_connection_mode
 
             allocation_job = self._instance_job(job)
-            if self._provider_name(job) == "colab" and resolve_lease_connection_mode(job) == SSH:
+            job_channel = job.get("allocation_channel") or (job.get("execution_policy") or {}).get("allocation_channel") or "colab_cli"
+            needs_live_admission = self._provider_name(job) == "colab" and (
+                resolve_lease_connection_mode(job) == SSH or job_channel == "colab_rest"
+            )
+            if needs_live_admission:
                 from . import native_admission
 
                 account, version = native_admission.select_verified_account(self.store, job)
@@ -143,7 +148,12 @@ class SchedulerInstancesMixin:
                     current = self._get("jobs", job["id"], job["owner_id"])
                     if not current or current.get("cancel_requested") or current.get("state") != job.get("state"):
                         return current or job
-                    native_admission.recheck_live(self.store, job["owner_id"], account, version)
+                    if job_channel == "colab_rest":
+                        native_admission.recheck_live(
+                            self.store, job["owner_id"], account, version, allocation_channel=job_channel
+                        )
+                    else:
+                        native_admission.recheck_live(self.store, job["owner_id"], account, version)
                     ssh_verified = (account, float(version))
                     allocation_job = {**allocation_job, "native_ssh_verified_account": account}
                     instance = self._instance_call("allocate", allocation_job)
@@ -155,7 +165,12 @@ class SchedulerInstancesMixin:
                 self._last_fifo_blocker_id = getattr(exc, "blocker_job_id", None)
             return job
         except APIError as exc:
-            return self._begin_failure(job, exc.code, exc.message)
+            if exc.code == "colab_rest_throttled" and isinstance(exc.detail, dict) and exc.detail.get("next_ready_at"):
+                patch: dict[str, Any] = {"retry_not_before_epoch": float(exc.detail["next_ready_at"])}
+                if exc.detail.get("account_id"):
+                    patch["retry_target_account_id"] = exc.detail["account_id"]
+                return self._update("jobs", job["id"], patch, job.get("owner_id"))
+            return self._begin_failure(job, exc.code, exc.message, error_details=exc.detail if isinstance(exc.detail, dict) else None)
         except Exception as exc:
             return self._begin_failure(job, "gpu_instance_allocation_failed", self._safe_error(exc))
         if instance is None:

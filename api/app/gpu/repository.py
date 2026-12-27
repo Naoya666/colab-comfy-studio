@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
+    Double,
     Float,
     Index,
     String,
@@ -132,6 +133,38 @@ class GpuOperationRow(CommonMixin, Base):
     instance_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
 
 
+class ColabRestQuotaEventRow(Base):
+    """Idempotent quota observation & rate-limit ledger for official Colab REST runtime creations."""
+
+    __tablename__ = "colab_rest_quota_events"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    lease_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    google_sub: Mapped[str] = mapped_column(String(128), nullable=False)
+    gcp_project_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    spec_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    reserved_at_epoch: Mapped[float] = mapped_column(Double, nullable=False)
+    sent_at_epoch: Mapped[float | None] = mapped_column(Double, nullable=True)
+    finished_at_epoch: Mapped[float | None] = mapped_column(Double, nullable=True)
+    cooldown_until_epoch: Mapped[float | None] = mapped_column(Double, nullable=True)
+    __table_args__ = (
+        UniqueConstraint("owner_id", "request_id", name="uq_colab_rest_quota_events_owner_request"),
+        Index("ix_colab_rest_quota_events_lease_id", "lease_id"),
+        Index("ix_colab_rest_quota_events_job_id", "job_id"),
+        Index("ix_colab_rest_quota_events_account_id", "account_id"),
+        Index("ix_colab_rest_quota_events_google_sub_reserved", "owner_id", "google_sub", "reserved_at_epoch"),
+        Index("ix_colab_rest_quota_events_project_reserved", "owner_id", "gcp_project_key", "reserved_at_epoch"),
+        Index("ix_colab_rest_quota_events_state", "state"),
+        Index("ix_colab_rest_quota_events_reserved_at", "reserved_at_epoch"),
+        Index("ix_colab_rest_quota_events_cooldown", "owner_id", "cooldown_until_epoch"),
+    )
+
+
 _GPU_MODELS = {
     "executions": GpuExecutionRow,
     "model_library": ModelLibraryRow,
@@ -149,7 +182,7 @@ _GPU_MODELS = {
     "allocation_cursors": GpuAllocationCursorRow,
     "operations": GpuOperationRow,
 }
-_GPU_TABLES = [*[model.__table__ for model in _GPU_MODELS.values()], *TRAIN_TABLES]
+_GPU_TABLES = [*[model.__table__ for model in _GPU_MODELS.values()], ColabRestQuotaEventRow.__table__, *TRAIN_TABLES]
 for _kind, _model in _GPU_MODELS.items():
     db_module.MODELS.setdefault("gpu_" + _kind, _model)
 

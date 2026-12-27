@@ -50,6 +50,7 @@ class AccountService:
             "archived", "archived_at", "archived_reason", "replaced_by_account_id",
             "colab_auth_state", "colab_connected",
             "colab_rest_auth_state", "colab_rest_connected",
+            "rest_quota",
             "drive_auth_state", "drive_connected",
         }
     )
@@ -291,6 +292,7 @@ class AccountService:
         instances_by_account: dict[str, list[dict]] | None = None,
         instance_counts_by_account: dict[str, tuple[int, int]] | None = None,
         credentials: list[dict] | None = None,
+        rest_quota_by_account: dict[str, dict | None] | None = None,
     ) -> dict:
         account_id = str(row.get("account_id") or row.get("id"))
         raw_drive_id = row.get("drive_account_id")
@@ -327,6 +329,18 @@ class AccountService:
             for g in (row.get("eligible_gpus") or [])
             if isinstance(g, str) and g.strip()
         ]
+        rest_quota_snap = None
+        if rest_quota_by_account is not None:
+            rest_quota_snap = rest_quota_by_account.get(account_id)
+        elif authorization.get("colab_rest", {}).get("connected"):
+            from .colab_rest_quota import account_rest_quota_map
+
+            creds_for_quota = credentials if credentials is not None else self._rows("credentials")
+            rest_quota_snap = account_rest_quota_map(
+                self.repo, self.owner_id, [row], creds_for_quota
+            ).get(account_id)
+        if rest_quota_snap is not None and isinstance(authorization.get("colab_rest"), dict):
+            authorization["colab_rest"] = {**authorization["colab_rest"], "rest_quota": rest_quota_snap}
         result = {
             "account_id": account_id,
             "archived": bool(row.get("archived")),
@@ -334,6 +348,7 @@ class AccountService:
             "colab_connected": authorization["colab"].get("connected"),
             "colab_rest_auth_state": authorization.get("colab_rest", {}).get("auth_state"),
             "colab_rest_connected": authorization.get("colab_rest", {}).get("connected"),
+            "rest_quota": rest_quota_snap,
             "drive_auth_state": own_drive.get("auth_state"),
             "drive_connected": own_drive.get("connected"),
             "alias": self._clean_text(row.get("alias"), 80, "未命名账号"),
@@ -376,6 +391,9 @@ class AccountService:
                 aid = inst.get("account_id")
                 if aid:
                     instances_by_account.setdefault(aid, []).append(inst)
+        from .colab_rest_quota import account_rest_quota_map
+
+        rest_quota_by_account = account_rest_quota_map(self.repo, self.owner_id, all_accounts, credentials)
         return [
             self._public(
                 row,
@@ -384,6 +402,7 @@ class AccountService:
                 instances_by_account=instances_by_account,
                 instance_counts_by_account=instance_counts_by_account,
                 credentials=credentials,
+                rest_quota_by_account=rest_quota_by_account,
             )
             for row in all_accounts
         ]

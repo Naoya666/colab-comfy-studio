@@ -112,6 +112,7 @@ class ColabError(GoogleError):
         outcome: str | None = None,
         remote_state_unknown: bool = False,
         retryable_before_post: bool = False,
+        extra_diagnostics: dict | None = None,
     ):
         super().__init__(message)
         self.error_code = error_code
@@ -123,6 +124,7 @@ class ColabError(GoogleError):
         self.outcome = outcome
         self.remote_state_unknown = bool(remote_state_unknown)
         self.retryable_before_post = bool(retryable_before_post)
+        self.extra_diagnostics = dict(extra_diagnostics) if isinstance(extra_diagnostics, Mapping) else {}
 
     def to_diagnostics(self) -> dict:
         data = {}
@@ -138,6 +140,18 @@ class ColabError(GoogleError):
             value = getattr(self, key, None)
             if value is not None:
                 data[key] = value
+        for key in (
+            "rate_limit_scope",
+            "cooldown_until",
+            "cooldown_seconds",
+            "consecutive_429",
+            "retry_after_epoch",
+            "block_reason",
+            "is_long_block",
+            "activation_url",
+        ):
+            if key in self.extra_diagnostics and self.extra_diagnostics[key] is not None:
+                data[key] = self.extra_diagnostics[key]
         return data
 
 
@@ -256,7 +270,26 @@ def _classify_http_status(
     mutating: bool,
     elapsed: float,
     channel: str,
+    response=None,
+    is_rest_channel: bool = False,
 ) -> ColabError:
+    if status_code == 403 and is_rest_channel and response is not None:
+        from .google import parse_service_disabled_error
+
+        disabled = parse_service_disabled_error(response)
+        if disabled is not None:
+            extra = {"activation_url": disabled["activation_url"]} if disabled.get("activation_url") else None
+            return ColabError(
+                "当前 GCP 项目尚未启用 Colaboratory API，请先在 GCP 控制台启用后再重试",
+                error_code="COLAB_REST_API_DISABLED",
+                category="auth",
+                phase=phase,
+                http_status=403,
+                elapsed_seconds=elapsed,
+                remote_state_unknown=False,
+                retryable_before_post=False,
+                extra_diagnostics=extra,
+            )
     if status_code in {401, 403}:
         return ColabError(
             f"Colab 账号授权无效或无访问权限（HTTP {status_code}，耗时 {elapsed:.1f}s）；请检查账号授权或重新连接",
@@ -280,6 +313,22 @@ def _classify_http_status(
             retryable_before_post=False,
         )
     if status_code == 429:
+        if is_rest_channel:
+            from .colab_rest_quota import ERR_RATE_LIMITED, classify_rest_429_scope
+
+            scope = classify_rest_429_scope(response)
+            scope_label = "项目级" if scope == "project" else "账号级"
+            return ColabError(
+                f"Colab 官方 REST API 触发上游 429 限流（{scope_label}，耗时 {elapsed:.1f}s）；已进入动态冷却保护",
+                error_code=ERR_RATE_LIMITED,
+                category="quota",
+                phase=phase,
+                http_status=429,
+                elapsed_seconds=elapsed,
+                remote_state_unknown=False,
+                retryable_before_post=False,
+                extra_diagnostics={"rate_limit_scope": scope},
+            )
         return ColabError(
             f"Colab 请求过于频繁或触发限流（HTTP 429，耗时 {elapsed:.1f}s）；请稍后重试",
             error_code="colab_rate_limited",
@@ -647,13 +696,16 @@ class GoogleColabProvider:
                 retryable_before_post=False,
             ) from exc
 
-    def _execute_with_auth_retry(self, method, url, channel, **kwargs):
+    def _execute_with_auth_retry(self, method, url, channel, *, on_before_send=None, **kwargs):
         phase, mutating = getattr(self, "_active_request_meta", (None, False))
         token = self._access_token(phase)
         headers = kwargs.pop("headers")
         t0 = time.monotonic()
+        is_rest_channel = getattr(self, "_active_credential_purpose", "colab") == "colab_rest"
 
         def send(bearer):
+            if on_before_send is not None:
+                on_before_send()
             try:
                 return self.client.request(method, url, headers={**headers, "Authorization": "Bearer " + bearer}, **kwargs)
             except httpx.HTTPError as exc:
@@ -668,14 +720,17 @@ class GoogleColabProvider:
             raise _classify_http_status(
                 response.status_code, phase=phase, mutating=mutating,
                 elapsed=time.monotonic() - t0, channel=channel,
+                response=response, is_rest_channel=is_rest_channel,
             )
         return response
 
-    def _request(self, method, path, *, params=None, json=None, timeout=None):
+    def _request(self, method, path, *, params=None, json=None, timeout=None, on_before_send=None):
         kwargs = {"params": params, "json": json, "headers": {"Accept": "application/json"}}
         if timeout is not None:
             kwargs["timeout"] = timeout
-        return self._execute_with_auth_retry(method, self.base_url + path, "API ", **kwargs)
+        return self._execute_with_auth_retry(
+            method, self.base_url + path, "API ", on_before_send=on_before_send, **kwargs
+        )
 
     @staticmethod
     def _json(response):
@@ -731,16 +786,22 @@ class GoogleColabProvider:
 
         if (
             for_create
-            and explicit_self is not None
             and isinstance(lease, Mapping)
             and not lease.get("allocation_channel")
             and not _has_cli_tunnel_lease_evidence(lease)
             and not lease.get("operation_name")
             and lease.get("allocation_confirmed") is not True
-            and int(lease.get("create_attempts") or 0) == 0
+            and not lease.get("prior_create_remote_unknown")
+            and int(lease.get("create_attempts") or 0) <= 1
             and not (isinstance(lease.get("handle"), Mapping) and bool(lease["handle"]))
         ):
-            return explicit_self
+            if explicit_self is not None:
+                return explicit_self
+            return (
+                ALLOCATION_CHANNEL_CLI
+                if is_cli_tunnel_credential(self._colab_credential())
+                else ALLOCATION_CHANNEL_REST_LEGACY
+            )
 
         effective_lease: Mapping[str, object] = lease
         if (
@@ -1240,28 +1301,136 @@ class GoogleColabProvider:
             with self._channel_scope(channel):
                 if channel == ALLOCATION_CHANNEL_CLI:
                     return self._create_tunnel(lease, key, request_uuid, request_id, runtime_id)
+                ledger_active = False
+                sent_called = False
+                if channel == ALLOCATION_CHANNEL_REST:
+                    from . import colab_rest_quota
+                    from .google import extract_gcp_project_key
+                    from .specs import spec_id as _spec_id
+
+                    if colab_rest_quota._has_sql_store(self.store):
+                        rest_cred = None
+                        try:
+                            cred_fn = getattr(self.google, "_credential", None)
+                            if callable(cred_fn):
+                                rest_cred = cred_fn("colab_rest", account_id=self.account_id)
+                        except Exception:
+                            rest_cred = None
+                        google_sub = str((rest_cred or {}).get("google_sub") or "").strip()
+                        if google_sub:
+                            gcp_project_key = (
+                                str((rest_cred or {}).get("gcp_project_number") or "").strip()
+                                or extract_gcp_project_key((rest_cred or {}).get("client_id"))
+                                or "default"
+                            )
+                            reservation = colab_rest_quota.reserve_rest_create_slot(
+                                self.store,
+                                self.owner_id,
+                                request_id=request_id,
+                                lease_id=str(lease.get("id") or ""),
+                                job_id=str(job_id or ""),
+                                account_id=str(self.account_id or lease.get("account_id") or ""),
+                                google_sub=google_sub,
+                                gcp_project_key=gcp_project_key,
+                                spec_id=_spec_id(key),
+                            )
+                            if not reservation.get("reserved"):
+                                q = reservation.get("quota") or {}
+                                err_code = q.get("error_code") or colab_rest_quota.ERR_THROTTLED
+                                block_reason = q.get("block_reason")
+                                if err_code == colab_rest_quota.ERR_RATE_LIMITED:
+                                    msg = "官方 REST API 处于上游 429 限流冷却中，暂不可发送新创建请求"
+                                elif err_code == colab_rest_quota.ERR_QUOTA_EXHAUSTED:
+                                    msg = "官方 REST API 已达到本地 4h/24h 硬配额上限，暂不可发送新创建请求"
+                                else:
+                                    msg = "官方 REST API 处于发包间隔或每分钟速率节流保护中，稍后自动继续"
+                                raise ColabError(
+                                    msg,
+                                    error_code=err_code,
+                                    category="quota",
+                                    phase="rest_quota_guard",
+                                    remote_state_unknown=False,
+                                    retryable_before_post=False,
+                                    extra_diagnostics={
+                                        "retry_after_epoch": q.get("next_ready_at"),
+                                        "block_reason": block_reason,
+                                        "is_long_block": bool(q.get("is_long_block")),
+                                        "rate_limit_scope": q.get("active_cooldown_scope"),
+                                        "cooldown_until": q.get("active_cooldown_until"),
+                                    },
+                                )
+                            ledger_active = True
+
+                def _on_before_send():
+                    nonlocal sent_called
+                    if not sent_called:
+                        sent_called = True
+                        if ledger_active:
+                            from . import colab_rest_quota
+
+                            colab_rest_quota.mark_rest_create_sent(self.store, self.owner_id, request_id)
+
                 t_post = time.monotonic()
-                with self._request_phase("v1beta_create", mutating=True):
-                    response = self._request(
-                        "POST",
-                        "/v1beta/runtimes",
-                        params={"requestId": request_id, "runtimeId": runtime_id},
-                        json={"runtimeSpec": key},
-                        timeout=self._create_http_timeout(),
-                    )
-                    elapsed_post = time.monotonic() - t_post
-                    try:
-                        operation = self._json(response)
-                    except ColabError as exc:
-                        raise ColabError(
-                            f"{exc}（耗时 {elapsed_post:.1f}s）；远端结果待确认，正在安全释放租约，完成后可重试",
-                            error_code="colab_invalid_response",
-                            category="protocol",
-                            phase="v1beta_create",
-                            http_status=getattr(response, "status_code", 200),
-                            elapsed_seconds=elapsed_post,
-                            remote_state_unknown=True,
-                        ) from exc
+                try:
+                    with self._request_phase("v1beta_create", mutating=True):
+                        response = self._request(
+                            "POST",
+                            "/v1beta/runtimes",
+                            params={"requestId": request_id, "runtimeId": runtime_id},
+                            json={"runtimeSpec": key},
+                            timeout=self._create_http_timeout(),
+                            on_before_send=_on_before_send if ledger_active else None,
+                        )
+                        elapsed_post = time.monotonic() - t_post
+                        try:
+                            operation = self._json(response)
+                        except ColabError as exc:
+                            raise ColabError(
+                                f"{exc}（耗时 {elapsed_post:.1f}s）；远端结果待确认，正在安全释放租约，完成后可重试",
+                                error_code="colab_invalid_response",
+                                category="protocol",
+                                phase="v1beta_create",
+                                http_status=getattr(response, "status_code", 200),
+                                elapsed_seconds=elapsed_post,
+                                remote_state_unknown=True,
+                            ) from exc
+                except ColabError as exc:
+                    if ledger_active:
+                        from . import colab_rest_quota
+
+                        if not sent_called:
+                            colab_rest_quota.mark_rest_create_failed_before_send(
+                                self.store, self.owner_id, request_id
+                            )
+                        elif exc.http_status == 429:
+                            scope = (exc.extra_diagnostics or {}).get("rate_limit_scope") or "user"
+                            cd = colab_rest_quota.mark_rest_create_rate_limited(
+                                self.store, self.owner_id, request_id, scope=scope
+                            )
+                            if isinstance(cd, dict):
+                                exc.extra_diagnostics.update(
+                                    rate_limit_scope=cd["scope"],
+                                    cooldown_until=cd["cooldown_until"],
+                                    cooldown_seconds=cd["cooldown_seconds"],
+                                    consecutive_429=cd.get("consecutive_429"),
+                                )
+                        elif not exc.remote_state_unknown:
+                            colab_rest_quota.mark_rest_create_outcome(
+                                self.store,
+                                self.owner_id,
+                                request_id,
+                                state=colab_rest_quota.STATE_FAILED_UNKNOWN,
+                                only_if_inflight=True,
+                            )
+                    raise
+                except Exception:
+                    if ledger_active and not sent_called:
+                        from . import colab_rest_quota
+
+                        colab_rest_quota.mark_rest_create_failed_before_send(
+                            self.store, self.owner_id, request_id
+                        )
+                    raise
                 name = operation.get("name")
                 if not isinstance(name, str) or not _OPERATION.fullmatch(name):
                     raise ColabError(
@@ -1291,6 +1460,23 @@ class GoogleColabProvider:
                     create_patch,
                     self.owner_id,
                 )
+                if ledger_active and operation.get("done") is True:
+                    from . import colab_rest_quota
+
+                    failure = self._operation_failure(operation)
+                    if failure:
+                        outcome_state = (
+                            colab_rest_quota.STATE_NO_RUNTIMES
+                            if failure.get("allocation_failure_reason") == "NO_RUNTIMES"
+                            else colab_rest_quota.STATE_FAILED_UNKNOWN
+                        )
+                        colab_rest_quota.mark_rest_create_outcome(
+                            self.store, self.owner_id, request_id, state=outcome_state
+                        )
+                    else:
+                        colab_rest_quota.mark_rest_create_outcome(
+                            self.store, self.owner_id, request_id, state=colab_rest_quota.STATE_SUCCEEDED
+                        )
                 self._raise_operation_error(
                     operation,
                     phase="v1beta_create",
@@ -1553,6 +1739,19 @@ class GoogleColabProvider:
                 lease = self._persist_lease_patch(lease, {"operation_done": True})
             # A failed Operation still needs the runtime GET: a runtime that exists must be cleaned up.
             failure = self._operation_failure(operation) if operation is not None else {}
+            if channel == ALLOCATION_CHANNEL_REST and failure:
+                req_id = lease.get("request_id") or handle.get("request_id")
+                if req_id:
+                    from . import colab_rest_quota
+
+                    outcome_state = (
+                        colab_rest_quota.STATE_NO_RUNTIMES
+                        if failure.get("allocation_failure_reason") == "NO_RUNTIMES"
+                        else colab_rest_quota.STATE_FAILED_UNKNOWN
+                    )
+                    colab_rest_quota.mark_rest_create_outcome(
+                        self.store, self.owner_id, req_id, state=outcome_state
+                    )
             response = self._request("GET", "/v1beta/" + handle["runtime_name"])
             if response.status_code == 404:
                 # No Operation + a previously attempted create whose response was lost is ambiguous.
@@ -1569,6 +1768,14 @@ class GoogleColabProvider:
             conn_info = runtime.get("connectionInfo")
             ready = bool(conn_info)
             if ready:
+                if channel == ALLOCATION_CHANNEL_REST:
+                    req_id = lease.get("request_id") or handle.get("request_id")
+                    if req_id:
+                        from . import colab_rest_quota
+
+                        colab_rest_quota.mark_rest_create_outcome(
+                            self.store, self.owner_id, req_id, state=colab_rest_quota.STATE_SUCCEEDED
+                        )
                 ready_patch: dict[str, object] = {}
                 if (
                     not lease.get("operation_done")

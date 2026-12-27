@@ -1479,6 +1479,7 @@ def _dispatch_native_locked(repo, owner_id: str, plan: dict[str, Any], now: floa
     approx_runtime = max(1, int((hard_deadline - now) // 60) + 1)
     body: dict[str, Any] = {
         "account_id": plan["account_id"],
+        "allocation_channel": "colab_cli",
         "spec": {"key": plan["requested_spec"]},
         "retain_idle_minutes": retain_minutes,
         "max_runtime_minutes": approx_runtime,

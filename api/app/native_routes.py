@@ -666,6 +666,9 @@ def _load_status_snapshot(repo, owner_id: str):
     can_restart_base = bool(lease and standby_instance is None) and native_restart.can_restart(repo, lease)
     probe_backend = bool(lease and standby_instance is None and lease.get("native_ready") and not native_lease_rules.restart_active(lease))
     rec_plan = recovery.public_plan(recovery.latest_plan_for_pool(repo, owner_id, "native"))
+    from .gpu import colab_rest_quota
+
+    rest_quota_summary = colab_rest_quota.rest_quota_summary(repo, owner_id, now=now)
     return (
         lease,
         restart,
@@ -679,6 +682,7 @@ def _load_status_snapshot(repo, owner_id: str):
         rec_plan,
         now,
         standby_instance,
+        rest_quota_summary,
     )
 
 
@@ -726,6 +730,7 @@ async def status(request: Request, user=Depends(current_user)):
         rec_plan,
         now,
         standby_instance,
+        rest_quota_summary,
     ) = await asyncio.to_thread(_load_status_snapshot, repo, user["id"])
     reclaimed = bool(instance and instance.get("state") == "deleted"
                      and instance.get("remote_delete_source") == RUNTIME_MISSING)
@@ -854,6 +859,13 @@ async def status(request: Request, user=Depends(current_user)):
         or (job or {}).get("adopted_endpoint_hint")
     )
     inst_state = (instance or {}).get("state")
+    active_allocation_channel = (
+        (lease or {}).get("allocation_channel")
+        or (instance or {}).get("allocation_channel")
+        or (job or {}).get("allocation_channel")
+        or ((job or {}).get("execution_policy") or {}).get("allocation_channel")
+        or ("colab_cli" if (lease or job) else None)
+    )
     release_unverified = bool(
         (
             inst_state in {"releasing", "deleting", "cleanup_pending", "quarantined"}
@@ -867,6 +879,8 @@ async def status(request: Request, user=Depends(current_user)):
     )
     return ok({"configured": configured,
                "external_adoption_enabled": native_external_adoption.external_adoption_enabled(),
+               "allocation_channel": active_allocation_channel,
+               "rest_quota_summary": rest_quota_summary,
                "runtime_origin": runtime_origin,
                "adopted_at": adopted_at,
                "adopted_endpoint_hint": adopted_endpoint_hint,
@@ -916,13 +930,18 @@ def restart(body: dict, request: Request, user=Depends(current_user)):
 
 @router.post("/start", status_code=202)
 def start(body: dict, request: Request, user=Depends(current_user)):
-    unknown = set(body) - {"account_id", "account_selection_strategy", "spec", "instance_id", "plugin_generation",
+    unknown = set(body) - {"account_id", "account_selection_strategy", "allocation_channel", "spec", "instance_id", "plugin_generation",
                            "retain_idle_minutes", "max_runtime_minutes", "max_allocation_attempts",
                            "migration_validation_job_id", *native.model_storage()}
     if unknown:
         raise APIError("NATIVE_INPUT", "不支持的启动参数", 422)
     job = native.admit(request.app.state.repo, user["id"], body, request.headers.get("Idempotency-Key"))
-    return ok({"job_id": job["id"], "state": job["state"], "warnings": job.get("warnings") or []}, request, 202)
+    return ok({
+        "job_id": job["id"],
+        "state": job["state"],
+        "allocation_channel": job.get("allocation_channel") or "colab_cli",
+        "warnings": job.get("warnings") or [],
+    }, request, 202)
 
 
 @router.get("/external-runtimes")

@@ -696,8 +696,11 @@ def build_native_snapshot(*, mode: str, commit: str, canonical_spec_key: dict, p
 
 
 def _validate_admit_request(repo, owner, body, key, *, connection_mode=None):
+    from . import native_admission
+
     timeouts, storage, _generation = validate_native_inputs(body, key)
     cfg, commit, mode = validate_native_configuration(repo, owner, connection_mode=connection_mode)
+    allocation_channel = native_admission.normalize_allocation_channel(body.get("allocation_channel"))
     raw_account = body.get("account_id")
     if raw_account is None or raw_account == "":
         account = None
@@ -717,7 +720,7 @@ def _validate_admit_request(repo, owner, body, key, *, connection_mode=None):
         raise APIError("NATIVE_INPUT", str(exc), 422) from exc
     if not isinstance(body.get("spec"), dict):
         raise APIError("NATIVE_INPUT", "请选择 GPU 规格", 422)
-    return cfg, timeouts, storage, commit, account, account_strategy, mode
+    return cfg, timeouts, storage, commit, account, account_strategy, mode, allocation_channel
 
 
 def _admit_locked(
@@ -738,7 +741,7 @@ def _admit_locked(
     from .cu_guard import CuGuardService
     from .instances import POOL_NATIVE, instance_pool_of
 
-    cfg, timeouts, storage, commit, account, account_strategy, mode = _validate_admit_request(
+    cfg, timeouts, storage, commit, account, account_strategy, mode, allocation_channel = _validate_admit_request(
         repo, owner, body, key, connection_mode=connection_mode
     )
     if hasattr(repo, "get_by_idempotency_key"):
@@ -750,7 +753,7 @@ def _admit_locked(
         return replayed
     if active_workspace_write_lock(repo, owner):
         raise APIError("NATIVE_WORKSPACE_LOCKED", "离线工作流或插件管理正在写入 Drive，请数秒后重试启动", 409)
-    if mode == CLOUDFLARE:
+    if mode == CLOUDFLARE and allocation_channel != "colab_rest":
         CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
 
     credentials = repo.list("credentials", owner)
@@ -784,7 +787,7 @@ def _admit_locked(
     if not running and live:
         live_inst = repo.get("instances", live.get("instance_id"), owner) if live.get("instance_id") else None
         standby_retry_instance, account = native_admission.evaluate_standby_retry_candidate(
-            live, live_inst, body["spec"], account=account
+            live, live_inst, body["spec"], account=account, requested_channel=allocation_channel
         )
         if standby_retry_instance is not None:
             live = None  # Fall through to create an in-place retry bootstrap job claiming this standby card.
@@ -805,6 +808,9 @@ def _admit_locked(
             default_max_runtime_minutes=settings.native_comfy_max_runtime_minutes,
             model_storage_fn=model_storage,
             api_key_id=api_key_id,
+            requested_channel=allocation_channel,
+            explicit_channel=("allocation_channel" in body and body.get("allocation_channel") is not None),
+            live_lease=live,
         )
 
     # Prevent double native VM allocation while an old native lease is still releasing/deleting
@@ -831,7 +837,19 @@ def _admit_locked(
             storage_ready=storage_ready,
             drive_error=drive_error,
         )
-    if mode == SSH:
+    initial_retry_not_before: float | None = None
+    if allocation_channel == "colab_rest":
+        candidates, initial_retry_not_before = native_admission.verify_rest_admission(
+            repo,
+            owner,
+            account=account,
+            candidates=candidates,
+            credentials=credentials,
+            storage_ready=storage_ready,
+            verified_accounts=verified_accounts,
+        )
+        CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
+    elif mode == SSH:
         native_admission.verify_ssh_admission(
             repo,
             owner,
@@ -889,6 +907,7 @@ def _admit_locked(
     if is_adopted_standby and standby_retry_instance.get("hard_deadline_at") is not None:
         new_hard_deadline = min(new_hard_deadline, float(standby_retry_instance["hard_deadline_at"]))
     policy = {"provider": "colab", "lifecycle": "retain", "account_id": account, "native_connection_mode": mode,
+              "allocation_channel": allocation_channel,
               **({"runtime_origin": standby_origin} if is_adopted_standby else {}),
               **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),
               **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
@@ -896,6 +915,7 @@ def _admit_locked(
     patch = {
         **({"native_api_key_id": api_key_id} if api_key_id else {}),
         **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
+        **({"retry_not_before_epoch": initial_retry_not_before} if initial_retry_not_before is not None else {}),
         **({"runtime_origin": standby_origin,
             "adopted_at": standby_retry_instance.get("adopted_at"),
             "drive_account_id": pinned_drive,
@@ -903,6 +923,7 @@ def _admit_locked(
             "adopted_endpoint_hint": standby_retry_instance.get("adopted_endpoint_hint"),
             "allow_allocation_retry": False} if is_adopted_standby else {}),
         "instance_pool": "native",
+        "allocation_channel": allocation_channel,
         "native_request_hash": digest(body), "project_id": None, "provider": "colab",
         "account_id": account, "requested_account_id": account,
         "auto_select_account": account is None,
@@ -949,13 +970,18 @@ def _admit_locked(
 def admit(repo, owner, body, key, *, api_key_id=None):
     from . import native_admission
 
-    _, _, _, _, account, _, mode = _validate_admit_request(repo, owner, body, key)
+    _, _, _, _, account, _, mode, allocation_channel = _validate_admit_request(repo, owner, body, key)
     verified = {}
-    if mode == SSH and account:
+    if (mode == SSH or allocation_channel == "colab_rest") and account:
         previous = repo.get_by_idempotency_key("jobs", owner, key) if key else None
         if not previous:
             try:
-                verified[account] = native_admission.verify_live(repo, owner, account)
+                if allocation_channel == "colab_rest":
+                    verified[account] = native_admission.verify_live(
+                        repo, owner, account, allocation_channel=allocation_channel
+                    )
+                else:
+                    verified[account] = native_admission.verify_live(repo, owner, account)
             except APIError as exc:
                 verified[account] = exc
     with repo.store.dispatch_lock() as acquired:

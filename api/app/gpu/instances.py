@@ -1061,6 +1061,9 @@ class InstanceService:
             "runtime_deleted": False,
             "last_seen_at": clock_now,
         }
+        job_channel = job.get("allocation_channel") or policy.get("allocation_channel")
+        if job_channel in {"colab_cli", "colab_rest"}:
+            payload["allocation_channel"] = job_channel
         if retention_mode in {"smart", "retain"}:
             req_idle = policy.get("retain_idle_minutes")
             if req_idle is None:

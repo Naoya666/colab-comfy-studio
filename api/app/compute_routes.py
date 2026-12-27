@@ -10,8 +10,14 @@ from fastapi import APIRouter, Depends, Query, Request
 
 from .common import APIError, admin, current_user, get_store, ok
 from .gpu import ccu
-from .gpu.allocation_retry import allocation_retry_settings, save_allocation_retry_settings
+from .gpu.allocation_retry import (
+    allocation_retry_settings,
+    rest_allocation_retry_settings,
+    save_allocation_retry_settings,
+    save_rest_allocation_retry_settings,
+)
 from .gpu.colab import GoogleColabProvider
+from .gpu.colab_rest_quota import rest_quota_overview
 from .gpu.compute import GpuConfig
 from .gpu.cu_guard import CuGuardService
 from .gpu.google import GoogleService
@@ -242,6 +248,16 @@ def get_allocation_retry(request: Request, user=Depends(current_user), st=Depend
     return ok(allocation_retry_settings(st, user["id"]), request)
 
 
+@router.get("/settings/allocation-retry-rest")
+def get_allocation_retry_rest(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    return ok(rest_allocation_retry_settings(st, user["id"]), request)
+
+
+@router.get("/compute/rest-quota")
+def get_compute_rest_quota(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    return ok(rest_quota_overview(Repository(st), user["id"]), request)
+
+
 def _sync_live_native_download_priority(store, owner_id: str) -> bool | None:
     """Best-effort hot-push of the updated download priority to an active local-mode native instance.
 
@@ -300,6 +316,20 @@ def put_allocation_retry(body: dict, request: Request, user=Depends(current_user
         saved = save_allocation_retry_settings(st, user["id"], body)
     except ValueError as exc:
         raise APIError("ALLOCATION_RETRY_INVALID", str(exc), 422) from exc
+    except RuntimeError as exc:
+        raise APIError("SCHEDULER_BUSY", str(exc), 503, True) from exc
+    return ok(saved, request)
+
+
+@router.put("/settings/allocation-retry-rest")
+def put_allocation_retry_rest(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
+    if not isinstance(body, dict):
+        raise APIError("ALLOCATION_RETRY_REST_INVALID", "请提供有效的 REST 自动排队抢卡策略对象", 422)
+    try:
+        saved = save_rest_allocation_retry_settings(st, user["id"], body)
+    except ValueError as exc:
+        raise APIError("ALLOCATION_RETRY_REST_INVALID", str(exc), 422) from exc
     except RuntimeError as exc:
         raise APIError("SCHEDULER_BUSY", str(exc), 503, True) from exc
     return ok(saved, request)
