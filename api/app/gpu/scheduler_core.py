@@ -388,12 +388,15 @@ class SchedulerCoreMixin:
             "inspection_lease_id": lease["id"],
         }
         try:
-            provider = self._provider({
+            inspect_job = {
                 "id": job_id,
                 "owner_id": owner,
                 "provider": "colab",
                 "account_id": lease["account_id"],
-            })
+            }
+            if lease.get("allocation_channel") in {"colab_cli", "colab_rest"}:
+                inspect_job["allocation_channel"] = lease["allocation_channel"]
+            provider = self._provider(inspect_job)
             try:
                 status = runtime_status(provider.inspect(handle))
             finally:

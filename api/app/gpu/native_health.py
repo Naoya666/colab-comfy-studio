@@ -29,12 +29,33 @@ def runtime_deleted(repo, lease: dict) -> bool:
     handle = lease.get("handle")
     if lease.get("provider") != "colab" or not lease.get("account_id") or not isinstance(handle, dict):
         return False
-    from .colab import GoogleColabProvider, runtime_status
+    from .colab import (
+        ALLOCATION_CHANNEL_CLI,
+        ALLOCATION_CHANNEL_REST,
+        GoogleColabProvider,
+        resolve_lease_allocation_channel,
+        runtime_status,
+    )
 
     try:
-        handle = {**handle, "job_id": lease.get("owner_job_id"), "owner_job_id": lease.get("owner_job_id")}
+        handle = {
+            **handle,
+            "job_id": lease.get("owner_job_id"),
+            "owner_job_id": lease.get("owner_job_id"),
+            "inspection_lease_id": lease.get("id"),
+        }
+        lease_channel = resolve_lease_allocation_channel(lease)
+        explicit_channel = (
+            lease_channel if lease_channel in {ALLOCATION_CHANNEL_CLI, ALLOCATION_CHANNEL_REST} else None
+        )
         with httpx.Client(timeout=10) as client:
-            provider = GoogleColabProvider(repo, lease["owner_id"], account_id=lease["account_id"], client=client)
+            provider = GoogleColabProvider(
+                repo,
+                lease["owner_id"],
+                account_id=lease["account_id"],
+                allocation_channel=explicit_channel,
+                client=client,
+            )
             return runtime_status(provider.inspect(handle)) == "missing"
     except Exception:
         return False  # Provider outages are not deletion evidence.

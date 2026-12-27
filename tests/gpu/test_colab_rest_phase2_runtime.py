@@ -1017,3 +1017,139 @@ def test_external_adoption_hides_and_rejects_active_studio_rest_runtime(tmp_path
     )
     # Must be hidden because proxy_host_hash matches the active Studio REST lease!
     assert discovered["items"] == []
+
+
+def test_rest_reclaim_inspect_is_readonly_and_does_not_stale_scheduler_inspection(tmp_path):
+    """Regression: _inspect_runtime passes inspection_lease_id and checks lease.version in
+    apply_runtime_inspection(); REST inspect() MUST NOT bump lease.version during reclaim_check,
+    otherwise normal stop cleanup stalls forever on observation='stale'.
+    """
+    from app.gpu.scheduler import Scheduler
+
+    store = Store(f"sqlite:///{tmp_path / 'rest_reclaim.db'}")
+    store.create_all()
+    repo = Repository(store)
+    acc = AccountService(repo, OWNER).create({"alias": "rest-stop-acct"})
+    acc_id = acc["account_id"]
+    repo.create(
+        "credentials",
+        OWNER,
+        {
+            "provider": "google",
+            "purpose": "colab_rest",
+            "account_id": acc_id,
+            "auth_channel": "web_oauth",
+            "client_id": "123456-web.apps.googleusercontent.com",
+            "encrypted_access_token": encrypt_secret("tok-rest"),
+            "encrypted_refresh_token": encrypt_secret("rt-rest"),
+            "expires_at": 9999999999,
+            "revoked": False,
+        },
+    )
+    req_id = str(uuid.uuid4())
+    future_ts = time.time() + 3600
+    expire_iso = time.strftime("%Y-%m-%dT%H:%M:%S.123456789Z", time.gmtime(future_ts))
+
+    inst = repo.create(
+        "instances",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": acc_id,
+            "instance_pool": "native",
+            "allocation_channel": "colab_rest",
+            "state": "releasing",
+            "manual_stop_requested": True,
+            "runtime_id": "rt-stop-1",
+        },
+    )
+    job = repo.create(
+        "jobs",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": acc_id,
+            "allocation_channel": "colab_rest",
+            "instance_id": inst["id"],
+            "state": "cleaning_up",
+        },
+    )
+    lease = repo.create(
+        "leases",
+        OWNER,
+        {
+            "provider": "colab",
+            "account_id": acc_id,
+            "instance_id": inst["id"],
+            "allocation_channel": "colab_rest",
+            "allocation_confirmed": True,
+            "operation_done": True,
+            "operation_name": "operations/op-stop-1",
+            "state": "active",
+            "runtime_id": "rt-stop-1",
+            "request_id": req_id,
+            "owner_job_id": job["id"],
+            "proxy_url": PROXY_URL,
+            "proxy_host_hash": PROXY_HASH,
+            "encrypted_proxy_token": encrypt_secret("rest-tok-cached"),
+            "proxy_token_expires_at": future_ts - 60,
+            "handle": {
+                "runtime_name": "runtimes/rt-stop-1",
+                "runtime_id": "rt-stop-1",
+                "operation_name": "operations/op-stop-1",
+                "request_id": req_id,
+                "owner_id": OWNER,
+                "owner_job_id": job["id"],
+            },
+        },
+    )
+    repo.update("instances", inst["id"], {"lease_id": lease["id"], "current_job_id": job["id"]}, OWNER)
+    repo.update("jobs", job["id"], {"lease_id": lease["id"]}, OWNER)
+
+    seen_paths: list[str] = []
+    seen_channels: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/v1beta/runtimes/rt-stop-1":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "runtimes/rt-stop-1",
+                    "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+                    "connectionInfo": {
+                        "url": PROXY_URL,
+                        "token": "rest-tok-fresh-from-get",
+                        "expireTime": expire_iso,
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    transport = httpx.MockTransport(handler)
+    before_lease = repo.get("leases", lease["id"], OWNER)
+    before_version = int(before_lease.get("version") or 0)
+
+    google = _SpyGoogle(cli_cred=True)
+
+    def fake_provider_factory(job_dict):
+        seen_channels.append(job_dict.get("allocation_channel"))
+        return GoogleColabProvider(
+            repo,
+            OWNER,
+            account_id=acc_id,
+            allocation_channel=job_dict.get("allocation_channel"),
+            google=google,
+            client=httpx.Client(transport=transport),
+        )
+
+    sched = Scheduler(repo.store, config=GpuConfig(enabled=True, real_enabled=True), provider_factory=fake_provider_factory)
+    obs = sched._inspect_runtime(before_lease, None)
+    assert obs == "present"
+    assert seen_channels == ["colab_rest"]
+    assert seen_paths == ["/v1beta/runtimes/rt-stop-1"]
+
+    after_lease = repo.get("leases", lease["id"], OWNER)
+    # Only apply_runtime_inspection() should have incremented lease.version (+1), recording provider_runtime_check
+    assert int(after_lease.get("version") or 0) == before_version + 1
+    assert (after_lease.get("provider_runtime_check") or {}).get("status") == "present"

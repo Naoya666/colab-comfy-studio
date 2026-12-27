@@ -1711,9 +1711,9 @@ class GoogleColabProvider:
         channel = self._resolve_channel(lease, handle=handle)
         if channel == ALLOCATION_CHANNEL_UNKNOWN:
             return {"ready": False, "deleted": False, "allocation_unknown": True}
+        reclaim_check = bool(handle.get("inspection_lease_id"))
         with self._channel_scope(channel):
             if channel == ALLOCATION_CHANNEL_CLI:
-                reclaim_check = bool(handle.get("inspection_lease_id"))
                 if not reclaim_check:
                     lease = self._reconcile_tunnel_intent(lease)
                 endpoint = lease.get("tunnel_endpoint")
@@ -1732,14 +1732,23 @@ class GoogleColabProvider:
                     "runtime_spec": self._assignment_spec(matched),
                     "version": "colab-cli-tunnel",
                 }
-            operation = self._operation(handle, lease)
+            operation = (
+                None
+                if (reclaim_check and lease.get("allocation_confirmed") is True)
+                else self._operation(handle, lease)
+            )
             if operation is not None and operation.get("done") is not True:
                 return {"ready": False, "deleted": False, "operation_pending": True}
-            if operation is not None and operation.get("done") is True and not lease.get("operation_done"):
+            if (
+                not reclaim_check
+                and operation is not None
+                and operation.get("done") is True
+                and not lease.get("operation_done")
+            ):
                 lease = self._persist_lease_patch(lease, {"operation_done": True})
             # A failed Operation still needs the runtime GET: a runtime that exists must be cleaned up.
             failure = self._operation_failure(operation) if operation is not None else {}
-            if channel == ALLOCATION_CHANNEL_REST and failure:
+            if not reclaim_check and channel == ALLOCATION_CHANNEL_REST and failure:
                 req_id = lease.get("request_id") or handle.get("request_id")
                 if req_id:
                     from . import colab_rest_quota
@@ -1767,7 +1776,7 @@ class GoogleColabProvider:
             runtime = self._json(response)
             conn_info = runtime.get("connectionInfo")
             ready = bool(conn_info)
-            if ready:
+            if ready and not reclaim_check:
                 if channel == ALLOCATION_CHANNEL_REST:
                     req_id = lease.get("request_id") or handle.get("request_id")
                     if req_id:
@@ -1786,8 +1795,17 @@ class GoogleColabProvider:
                         {"operation_done": True, "allocation_confirmed": True, "last_create_error": None}
                     )
                 conn_patch = _rest_connection_patch(conn_info if isinstance(conn_info, Mapping) else None)
+                existing_exp = lease.get("proxy_token_expires_at")
+                token_needs_refresh = (
+                    not lease.get("encrypted_proxy_token")
+                    or existing_exp is None
+                    or float(existing_exp) <= time.time() + 300.0
+                )
                 for key, value in conn_patch.items():
-                    if key in {"encrypted_proxy_token", "proxy_token_expires_at"} or lease.get(key) != value:
+                    if key in {"encrypted_proxy_token", "proxy_token_expires_at"}:
+                        if token_needs_refresh:
+                            ready_patch[key] = value
+                    elif lease.get(key) != value:
                         ready_patch[key] = value
                 if ready_patch:
                     lease = self._persist_lease_patch(lease, ready_patch)
