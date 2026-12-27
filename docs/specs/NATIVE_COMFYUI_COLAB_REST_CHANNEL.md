@@ -1,6 +1,6 @@
 # 原生 ComfyUI 官方 Colab REST API 抢卡通道设计方案
 
-> 状态：**设计修订稿 v3（已吸收全量 P0/P1 审计意见与 2026-12-27 连续 9 次 REST 压力实测数据）**
+> 状态：**已上线并完成真机验收（2026-12-27 `bero` / 镜像 `colab-gpu-studio:v0.6.0-5cc9b37`）**
 >
 > 日期：2026-12-27
 >
@@ -404,3 +404,42 @@ flowchart TB
   1. 同账号双绑 `colab`（CLI）+ `colab_rest`（REST），验证余额采样正常、串号拦截生效、解绑 REST 不影响 Drive；
   2. 实测 REST 开出的实例在 `/tun/m/assignments` 中的可见性，并验证孤儿巡检与「外部接管」均不误报；
   3. 通过 Native 启动页选 `官方 REST API` 开卡，完整跑通：配额记账 → Native SSH 就绪 → ComfyUI 出图同步 Drive → 长跑观察 L0/L1 保活与 Token 续签 → 停止并确认 `GET /v1beta/runtimes` 清零。
+
+---
+
+## 8. 实施交付与 `bero` 生产真机验收记录（2026-12-27）
+
+### 8.1 交付提交清单
+
+| 阶段 | 提交 | 核心交付 |
+| :--- | :--- | :--- |
+| 阶段 1 | `332f80f` | `colab_rest` 独立凭据槽位、强 `google_sub` 主体校验、活跃租约换号锁、默认本地解绑不连坐 Drive、旧入口收口与回归测试（`tests/gpu/test_colab_rest_phase1_auth.py`） |
+| 阶段 2 | `31c3599` | 历史租约安全通道归类、`GoogleColabProvider` 显式路由与冲突拒绝、`expireTime` 解析与续签、`MCPGPUExecutor` / `Native SSH` / L0+L1 保活、`proxy_host_hash` 双端巡检与外部接管去重（`tests/gpu/test_colab_rest_phase2_runtime.py`） |
+| 阶段 3 | `8e4e174` | Alembic 迁移 `0022_colab_rest_quota_events`、幂等配额账本与渐进 429 冷却、REST 专属抢卡与预算控制、跨通道会话冲突 `409 NATIVE_ACTIVE`、自动恢复恒回退 CLI（`tests/gpu/test_colab_rest_phase3_quota_retry.py`） |
+| 阶段 4 | `f244076` | Web UI（账号管理、Native 启动页通道切换、独立 REST 抢卡与配额设置）、`StudioClient` / `ccs` CLI（`--channel cli\|rest`、`ccs native quota`） / MCP 工具同步与文档更新（`tests/test_colab_rest_phase4_client_mcp.py`、`web/tests/colab-rest-channel.test.mjs`） |
+| 真机验收 P0 修复 | `5cc9b37` | 修复 REST `inspect()` 在 `reclaim_check` 时回写令牌触发乐观锁 `stale` 导致正常停机卡死的缺陷，并补齐回归测试 |
+
+### 8.2 `bero` 真机验收结果（镜像 `colab-gpu-studio:v0.6.0-5cc9b37`，Alembic `0022_colab_rest_quota_events`）
+
+测试环境：单算力 Pro 账号（`十五（黑五99刀pro）`，余额 `200.0 CU`）+ 独立 Drive 存储账号（`drive账号`），规格 `Tesla T4 · SHAPE_STANDARD`。
+
+| 验收项 | 结果 | 实测证据 |
+| :--- | :--- | :--- |
+| 双凭据授权与只读探活 | 通过 | `colab`（CLI）与 `colab_rest`（REST）均为 `healthy`，`google_sub_group` 与脱敏邮箱强一致，CLI 余额实时采样 `200.0 CU`，只读探活不消耗创建配额 |
+| REST 启动、配额记账与 Native SSH | 通过 | `ccs native start --gpu T4 --channel rest --storage local --wait`：REST 分配 **1.4s**（就绪 5.6s）、`Native SSH`（`/colab/ssh` + 3 枚主机公钥）**4.5s**、冷启至 ComfyUI 就绪总耗时 **2m53s**；`colab_rest_quota_events` 幂等落库 `succeeded` 1 条，`ccs native quota` 显示 `window_4h_succeeded=1 / attempts=1` |
+| 跨通道会话冲突与 Provider 护栏 | 通过 | REST 会话活跃期间发起 `--channel cli` 启动被拒绝返回 `409 NATIVE_ACTIVE`；CLI Provider 收到 REST 租约抛出 `ColabError(colab_channel_mismatch)` |
+| 跨通道孤儿巡检 & 外部接管去重 | 通过 | 运行期 CCU 实时观测到 `assignments=1`、`live_rate=1.32 CU/h`，零新增孤儿告警；`GET /api/gpu/native/external-runtimes` 返回 `items: []`（`proxy_host_hash` 去重生效） |
+| 端到端出图 & Drive 自动同步 | 通过 | `Anima Chosen Irises 胶片颗粒插画.json` 拉取 5 个模型（61.7s，全部 SHA-256 校验）并在 T4 推理出图（`768×1024`，12 步，48.7s），1.05 MB PNG 自动同步至 Drive 图库（`errored_files=0`） |
+| L0 / L1 保活 & 代理 Token 续签 | 通过 | L0 `keepalive_active_lease` 返回 `ok=True, tfe=skipped, proxy=ok` 并持久化；L1 Jupyter `1+1` kernel exec 返回 `ok=True, kernel_exec=ok`；`GET /v1beta/runtimes/{id}` 成功刷新令牌并顺延 `proxy_token_expires_at`（`proxy_host_hash` 不变） |
+| 正常停机 & 双端清零 | 修复后通过 | 热更 `5cc9b37` 后 4 秒内完成正常停机清理（`delete_attempts=1`、`remote_delete_source=cleanup_provider_confirmation`），`gpu_leases` / `gpu_instances` 归零，远端 `GET /v1beta/runtimes` 与 `GET /tun/m/assignments` 双端均返回 `[]`，`release_unverified=False` |
+
+> **单算力号环境豁免说明**：因 `bero` 仅持有 1 个有效算力账号且 Drive 绑定在独立存储账号，跨 Google 账号串号绑定实测、多算力号 LRU 轮转及在线解绑 REST 对同账号 Drive 的隔离验证已在阶段 1/3 离线自动化测试中完整覆盖，本次真机验收跳过上述破坏性/多号场景以避免重复授权。
+
+### 8.3 真机验收捕获的 P0 缺陷与修复复盘（`5cc9b37`）
+
+- **现场现象**：向运行中的 REST T4 发起常规停止（`ccs instances stop`）后，Drive 同步已排空（`native_sync_drained_at` 已写入），但实例持续停留在 `releasing`、任务停留在 `cleaning_up` 且 `delete_attempts=0`。
+- **根因定位**：`Scheduler._inspect_runtime()` 先持有 `lease_snapshot`（带 `version=N`），随后调用 `provider.inspect(handle)`（传入 `inspection_lease_id`）。CLI 分支在 `reclaim_check=True` 时保持严格只读，而 REST 分支的 `inspect()` 每次都会回写 `encrypted_proxy_token` 与 `proxy_token_expires_at`，使数据库中的 `lease.version` 自增为 `N+1`；随后的 `apply_runtime_inspection()` 乐观锁校验 `lease.version != lease_snapshot.get("version", 0)` 恒定失败返回 `stale`，导致 `_cleanup()` 在进入 `provider.delete()` 前无限提前返回。
+- **修复措施**：
+  1. [colab.py](../../api/app/gpu/colab.py)：REST 分支 `inspect()` 在 `reclaim_check=True` 时严格保持只读（禁止调用 `_persist_lease_patch`），且已 `allocation_confirmed=True` 时跳过多余的 Operation 查询；非 `reclaim_check` 场景仅在令牌缺失或临期（≤300s）时刷新持久化。
+  2. [scheduler_core.py](../../api/app/gpu/scheduler_core.py) 与 [native_health.py](../../api/app/gpu/native_health.py)：`_inspect_runtime()` 与 `runtime_deleted()` 显式透传 `allocation_channel` 与 `inspection_lease_id`。
+  3. [test_colab_rest_phase2_runtime.py](../../tests/gpu/test_colab_rest_phase2_runtime.py)：新增 `test_rest_reclaim_inspect_is_readonly_and_does_not_stale_scheduler_inspection` 回归测试（相关 40 项 pytest 与 ruff 检查全绿），并在 `bero` 部署 `colab-gpu-studio:v0.6.0-5cc9b37` 完成正常停机与双端清零闭环验证。
