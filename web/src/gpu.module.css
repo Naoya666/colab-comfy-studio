@@ -5507,6 +5507,64 @@
 }
 
 /* Auto-Queue GPU Allocation Retry settings & status */
+.retryTabsWrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.nativeChannelBox {
+  display: grid;
+  gap: 8px;
+}
+.nativeRestPanel {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md, 12px);
+  background: var(--card);
+}
+.nativeRestPanelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.nativeRestAccountList {
+  display: grid;
+  gap: 6px;
+}
+.nativeRestAccountRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+  padding: 6px 8px;
+  border-radius: var(--r-sm, 8px);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.nativeChannelBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink-2, var(--muted));
+}
+.nativeChannelBadge[data-channel="colab_rest"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--card));
+}
 .retryToggleRow {
   display: flex;
   align-items: center;

@@ -13,12 +13,16 @@ export function formatAllocationRetryHeadline(
   nowSec = Math.floor(Date.now() / 1000),
 ): string {
   if (!retry) return '';
+  const isRest = retry.allocation_channel === 'colab_rest';
   const used = retry.retries_used ?? 0;
   const max = retry.max_retries ?? 20;
   const attempt = retry.attempt ?? 1;
+  const restUsed = retry.total_attempts_used ?? attempt;
+  const restMax = retry.max_total_attempts ?? retry.max_allocation_attempts ?? max;
   const phase = retry.phase || '';
+  const prefix = isRest ? 'REST 自动排队抢卡' : '自动排队抢卡';
   if (phase === 'reconciling') {
-    return `自动排队抢卡 · 等待旧租约核验释放（防双开 · 已尝试 ${attempt} 次）`;
+    return `${prefix} · 等待旧租约核验释放（防双开 · 已尝试 ${isRest ? restUsed : attempt} 次）`;
   }
   if (phase === 'waiting') {
     const countdown = retry.next_retry_at ? Math.max(0, Math.ceil(retry.next_retry_at - nowSec)) : 0;
@@ -29,26 +33,36 @@ export function formatAllocationRetryHeadline(
       const cuMax = retry.cu_unverified_max_retries ?? 10;
       return `余额核验暂时失败（第 ${cuUsed}/${cuMax} 次等待，不消耗抢卡次数）· ${countdown > 0 ? `${countdown} 秒后重新核验` : '即将重新核验'} ${targetAcct}${targetSpec}`;
     }
+    if (isRest) {
+      return `REST 自动排队抢卡中（已尝试 ${restUsed}/${restMax} 次）· ${countdown > 0 ? `${countdown} 秒后尝试` : '即将尝试'} ${targetAcct}${targetSpec}`;
+    }
     return `自动排队抢卡中（第 ${used}/${max} 次重试）· ${countdown > 0 ? `${countdown} 秒后尝试` : '即将尝试'} ${targetAcct}${targetSpec}`;
   }
   if (phase === 'allocating') {
     const targetSpec = formatRetrySpec(retry.current_spec);
     const targetAcct = retry.current_account_alias ? `${retry.current_account_alias} · ` : '';
+    if (isRest) {
+      return `REST 自动排队抢卡中（第 ${restUsed}/${restMax} 次尝试）· 正在申请 ${targetAcct}${targetSpec}`;
+    }
     return used > 0
       ? `自动排队抢卡中（第 ${used}/${max} 次重试）· 正在申请 ${targetAcct}${targetSpec}`
       : `正在申请 ${targetAcct}${targetSpec}（已启用自动排队抢卡）`;
   }
   if (phase === 'exhausted') {
-    return retry.stop_reason || `自动排队抢卡已停止（已达最大重试次数 ${used}/${max}）`;
+    return retry.stop_reason || (isRest
+      ? `REST 自动排队抢卡已停止（已尝试 ${restUsed}/${restMax} 次）`
+      : `自动排队抢卡已停止（已达最大重试次数 ${used}/${max}）`);
   }
   if (phase === 'aborted') {
-    return retry.stop_reason || '自动排队抢卡已中止';
+    return retry.stop_reason || `${prefix}已中止`;
   }
   if (phase === 'cancelled') {
-    return retry.stop_reason || '已取消自动排队抢卡';
+    return retry.stop_reason || `已取消${prefix}`;
   }
-  if (phase === 'succeeded' && used > 0) {
-    return `自动排队抢卡成功（经过 ${used} 次重试，已分配 ${formatRetrySpec(retry.current_spec)}）`;
+  if (phase === 'succeeded' && (used > 0 || (isRest && restUsed > 1))) {
+    return isRest
+      ? `REST 自动排队抢卡成功（经过 ${restUsed} 次尝试，已分配 ${formatRetrySpec(retry.current_spec)}）`
+      : `自动排队抢卡成功（经过 ${used} 次重试，已分配 ${formatRetrySpec(retry.current_spec)}）`;
   }
   return '';
 }

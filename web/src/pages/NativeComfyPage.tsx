@@ -20,8 +20,10 @@ import {
   cancelGpuJob,
   cancelRecoveryPlan,
   freeNativeMemory,
+  getComputeRestQuota,
   getInstanceInspector,
   getNativeTelemetry,
+  type AllocationChannel,
   type AllocationRetryState,
   type GpuInstanceSummary,
   type GpuUsageOverview,
@@ -29,6 +31,8 @@ import {
   type NativeDriveSyncStatus,
   type NativeTelemetry,
   type RecoveryPlan,
+  type RestQuotaOverview,
+  type RestQuotaSummary,
 } from '../lib/gpu-api';
 import {
   countDistinctDriveAccounts,
@@ -38,6 +42,8 @@ import {
 import { formatRateSourceTag } from '../lib/rate-format';
 import { normalizeGpuSpecKey } from '../lib/gpu-spec-order';
 import { WorkflowGpuSelection } from '../components/WorkflowGpuSelection';
+import { AllocationRetrySettings } from '../components/AllocationRetrySettings';
+import { Segmented } from '../components/ui';
 import { NativeModelSettings, type ModelStorage } from '../components/NativeModelSettings';
 import { NativeExternalAdoptionPanel } from '../components/NativeExternalAdoptionPanel';
 import { DriveSyncStatusCard } from '../components/DriveSyncStatusCard';
@@ -87,11 +93,51 @@ type Timeouts = { retain_idle_minutes: number; max_runtime_minutes: number };
 type NativePrefs = {
   account?: string;
   accountStrategy?: AccountSelectionStrategy;
+  allocationChannel?: AllocationChannel;
   spec?: Record<string, unknown> | null;
   storage?: ModelStorage;
   idleMinutes?: string;
   runtimeMinutes?: string;
 };
+
+function normalizeAllocationChannel(value: unknown): AllocationChannel {
+  return value === 'colab_rest' ? 'colab_rest' : 'colab_cli';
+}
+
+function allocationChannelLabel(channel?: AllocationChannel | string | null): string {
+  return channel === 'colab_rest' ? '官方 REST API' : 'Colab CLI 隧道';
+}
+
+function formatRestEpochWait(untilEpoch?: number | null, nowSec = Math.floor(Date.now() / 1000)): string | null {
+  if (!untilEpoch) return null;
+  const rem = Math.ceil(untilEpoch - nowSec);
+  if (rem <= 0) return null;
+  if (rem < 60) return `${rem}s`;
+  const mins = Math.ceil(rem / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h${remMins}m` : `${hrs}h`;
+}
+
+function restReasonText(code?: string | null): string {
+  if (!code) return '不可用';
+  const map: Record<string, string> = {
+    ACCOUNT_COLAB_REST_NOT_CONNECTED: '未绑定官方 REST API',
+    ACCOUNT_COLAB_REST_REAUTH_REQUIRED: '官方 REST API 需重新授权',
+    OAUTH_CLIENT_MISCONFIGURED: 'Web OAuth 配置异常',
+    NATIVE_SSH_CLI_REQUIRED: '需先完成 Colab CLI 授权底座',
+    rate_limited_user: '429 账号冷却中',
+    rate_limited_project: '429 项目冷却中',
+    quota_4h_exhausted: '4h 本地硬配额已满',
+    quota_24h_exhausted: '24h 本地硬配额已满',
+    rate_1m_user: '1m 节流等待中',
+    rate_1m_project: '项目 1m 节流等待中',
+    min_post_interval: '发包间隔冷却中',
+    retry_cooldown: '重试喘息冷却中',
+  };
+  return map[code] || code;
+}
 
 function normalizeStoredStorage(value: unknown): ModelStorage | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -133,6 +179,7 @@ function loadNativePrefs(): NativePrefs {
     return {
       account: typeof parsed.account === 'string' ? parsed.account : undefined,
       accountStrategy: normalizeAccountStrategy(parsed.accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY),
+      allocationChannel: normalizeAllocationChannel(parsed.allocationChannel),
       spec,
       storage: normalizeStoredStorage(parsed.storage),
       idleMinutes: isPositiveIntText(parsed.idleMinutes) ? parsed.idleMinutes : undefined,
@@ -158,6 +205,8 @@ type NativeRestart = NativeRestartInfo & { created_at?: number; completed_at?: n
 type NativeEvent = { state?: string; message?: string; created_at?: string };
 type NativeStatus = {
   external_adoption_enabled?: boolean;
+  allocation_channel?: AllocationChannel | null;
+  rest_quota_summary?: RestQuotaSummary | null;
   runtime_origin?: string | null;
   adopted_at?: string | null;
   adopted_endpoint_hint?: string | null;
@@ -375,6 +424,12 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
   const [accountStrategy, setAccountStrategy] = useState<AccountSelectionStrategy>(
     () => normalizeAccountStrategy(initialPrefs.accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY),
   );
+  const [allocationChannel, setAllocationChannel] = useState<AllocationChannel>(
+    () => (migrationValidation ? 'colab_cli' : normalizeAllocationChannel(initialPrefs.allocationChannel)),
+  );
+  const [restQuotaOverview, setRestQuotaOverview] = useState<RestQuotaOverview | null>(null);
+  const [restQuotaLoading, setRestQuotaLoading] = useState(false);
+  const [restRetryOpen, setRestRetryOpen] = useState(false);
   const [spec, setSpec] = useState<Record<string, unknown> | null>(() => initialPrefs.spec ?? null);
   const [status, setStatus] = useState<NativeStatus | null>(null);
   const [error, setError] = useState('');
@@ -403,11 +458,34 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
   const timeoutsInitialized = useRef(Boolean(initialPrefs.storage && initialPrefs.idleMinutes && initialPrefs.runtimeMinutes));
   const isSsh = status?.connection_mode === 'native_ssh';
   const sshEligibility = status?.native_ssh_account_eligibility;
+  const isRestChannel = allocationChannel === 'colab_rest' && !migrationValidation;
+  const restAccountMap = useMemo(() => {
+    const map = new Map<string, NonNullable<RestQuotaOverview['accounts']>[number]>();
+    for (const item of restQuotaOverview?.accounts || []) {
+      map.set(item.account_id, item);
+    }
+    return map;
+  }, [restQuotaOverview]);
+  const accountHasRestChannel = useCallback((item: GpuAccount) => {
+    const overviewRow = restAccountMap.get(item.account_id);
+    if (overviewRow) {
+      return overviewRow.colab_cli_connected && overviewRow.colab_rest_connected;
+    }
+    const cliOk = item.authorization?.colab
+      ? item.authorization.colab.connected === true && item.authorization.colab.auth_channel === 'colab_cli'
+      : false;
+    const restOk = item.authorization?.colab_rest
+      ? item.authorization.colab_rest.connected === true && item.authorization.colab_rest.auth_state !== 'reauth_required' && item.authorization.colab_rest.auth_state !== 'client_misconfigured'
+      : Boolean(item.colab_rest_connected);
+    return cliOk && restOk;
+  }, [restAccountMap]);
   const standbyAccountId = status?.standby_instance?.account_id || null;
   const accountAllowsNativeSpec = (item: GpuAccount) =>
     (standbyAccountId != null && item.account_id === standbyAccountId) || accountAllowsAllocationSpec(item, spec);
   const selectableAccounts = eligibleAccounts.filter(
-    item => (!isSsh || sshEligibility?.[item.account_id]?.eligible) && accountAllowsNativeSpec(item),
+    item => (!isSsh || sshEligibility?.[item.account_id]?.eligible)
+      && (!isRestChannel || accountHasRestChannel(item))
+      && accountAllowsNativeSpec(item),
   );
   const activeMode = status?.active_connection_mode || status?.connection_mode;
   const showAutoStrategies = !migrationValidation && shouldShowAutoStrategies(selectableAccounts.length);
@@ -419,6 +497,17 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
   const autoAccountMixedDrives = isAutoAccount && countDistinctDriveAccounts(selectableAccounts) > 1;
   const nativeSpecBlockedReason = (() => {
     if (accountEligible) return '';
+    if (isRestChannel) {
+      if (!isAutoAccount) {
+        const targetAcct = eligibleAccounts.find(a => a.account_id === effectiveAccount);
+        if (targetAcct && !accountHasRestChannel(targetAcct)) {
+          const row = restAccountMap.get(targetAcct.account_id);
+          return `所选账号尚未就绪官方 REST API 通道（${restReasonText(row?.reason_code || 'ACCOUNT_COLAB_REST_NOT_CONNECTED')}），请先在「设置 → 账号与授权」绑定。`;
+        }
+      } else if (eligibleAccounts.every(item => !accountHasRestChannel(item))) {
+        return '当前没有已绑定「官方 REST API」的可用算力账号，请先在「设置 → 账号与授权」为已连 CLI 底座的账号绑定官方 REST API。';
+      }
+    }
     if (!isAutoAccount) {
       const targetAcct = eligibleAccounts.find(a => a.account_id === effectiveAccount);
       if (targetAcct && (!isSsh || sshEligibility?.[targetAcct.account_id]?.eligible) && !accountAllowsNativeSpec(targetAcct)) {
@@ -433,6 +522,25 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
     return '';
   })();
 
+  const refreshRestQuota = useCallback(async (signal?: AbortSignal) => {
+    setRestQuotaLoading(true);
+    try {
+      const data = await getComputeRestQuota(signal);
+      if (!signal?.aborted) setRestQuotaOverview(data);
+    } catch {
+      /* keep previous snapshot on transient failure */
+    } finally {
+      if (!signal?.aborted) setRestQuotaLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isRestChannel) return;
+    const controller = new AbortController();
+    void refreshRestQuota(controller.signal);
+    return () => controller.abort();
+  }, [isRestChannel, refreshRestQuota, accounts]);
+
   useEffect(() => {
     if (!accountsLoaded) return;
     if (account && !eligibleAccounts.some(a => a.account_id === account)) {
@@ -446,13 +554,14 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
     const next: NativePrefs = {};
     next.account = account || AUTO_ACCOUNT_PREF;
     next.accountStrategy = accountStrategy;
+    next.allocationChannel = allocationChannel;
     if (spec) next.spec = spec;
     const normalizedStorage = normalizeStoredStorage(storage);
     if (normalizedStorage) next.storage = normalizedStorage;
     if (isPositiveIntText(idleMinutes)) next.idleMinutes = idleMinutes;
     if (isPositiveIntText(runtimeMinutes)) next.runtimeMinutes = runtimeMinutes;
     saveNativePrefs(next);
-  }, [account, accountStrategy, spec, storage, idleMinutes, runtimeMinutes, migrationValidation]);
+  }, [account, accountStrategy, allocationChannel, spec, storage, idleMinutes, runtimeMinutes, migrationValidation]);
   const key = useRef(crypto.randomUUID());
   const opening = useRef(false);
   const restartDialog = useRef<HTMLDialogElement>(null);
@@ -836,6 +945,7 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
         headers: { 'Idempotency-Key': key.current },
         body: JSON.stringify({
           account_id: effectiveAccount || null,
+          allocation_channel: isRestChannel ? 'colab_rest' : 'colab_cli',
           ...(migrationValidation ? { migration_validation_job_id: migrationValidation.jobId } : {}),
           ...(standbyInstance ? { instance_id: standbyInstance.instance_id } : {}),
           ...(!effectiveAccount ? { account_selection_strategy: accountStrategy } : {}),
@@ -1054,6 +1164,11 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
             <strong className={styles.nativeOverviewValue}>
               {instance?.gpu_reported || status?.gpu_reported || scheduledSession?.gpu_label || '型号待确认'}
             </strong>
+            {status?.allocation_channel && (
+              <span className={styles.nativeChannelBadge} data-channel={status.allocation_channel}>
+                {allocationChannelLabel(status.allocation_channel)}
+              </span>
+            )}
             {isExternalAdopted && (
               <span className={styles.adoptedOriginBadge}>
                 外部接管 · 完全管理{adoptedEndpointHint ? ` · ${adoptedEndpointHint}` : ''}
@@ -1499,6 +1614,104 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
             </>
           ) : (
             <>
+              {!migrationValidation && (
+                <div className={styles.nativeChannelBox}>
+                  <span className="muted small">抢卡通道</span>
+                  <Segmented<AllocationChannel>
+                    ariaLabel="选择抢卡通道"
+                    value={allocationChannel}
+                    onChange={(nextChannel) => {
+                      setAllocationChannel(nextChannel);
+                      key.current = crypto.randomUUID();
+                    }}
+                    options={[
+                      { value: 'colab_cli', label: 'Colab CLI 隧道（默认）' },
+                      {
+                        value: 'colab_rest',
+                        label: '官方 REST API',
+                        sub: status?.rest_quota_summary
+                          ? `可用 ${status.rest_quota_summary.ready_accounts}/${status.rest_quota_summary.bound_accounts}`
+                          : undefined,
+                        icon: <Zap size={13} strokeWidth={1.8} aria-hidden />,
+                      },
+                    ]}
+                  />
+                  {isRestChannel && (
+                    <div className={styles.nativeRestPanel} aria-label="官方 REST API 通道状态与配额">
+                      <div className={styles.nativeRestPanelHead}>
+                        <strong>
+                          官方 REST API 通道
+                          {restQuotaOverview?.settings?.enabled ? ' · 自动排队抢卡已启用' : ' · 单次即时尝试'}
+                        </strong>
+                        <div className="actions">
+                          <button
+                            type="button"
+                            className="button ghost small"
+                            disabled={restQuotaLoading}
+                            onClick={() => void refreshRestQuota()}
+                          >
+                            <RefreshCw size={12} className={restQuotaLoading ? styles.spin : undefined} aria-hidden />
+                            刷新配额
+                          </button>
+                          <button
+                            type="button"
+                            className="button secondary small"
+                            onClick={() => setRestRetryOpen((v) => !v)}
+                          >
+                            {restRetryOpen ? '收起 REST 抢卡配置' : 'REST 抢卡配置'}
+                          </button>
+                          {onOpenSettings && (
+                            <button type="button" className="button ghost small" onClick={() => onOpenSettings()}>
+                              去绑定账号
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <p className="muted small">
+                        官方 REST API 通道<strong>锁定所选规格，不做升/降配</strong>；CLI 与 REST 显式二选一，不会自动混切。
+                        {restQuotaOverview?.summary && (
+                          <>
+                            {' '}已绑定 {restQuotaOverview.summary.bound_accounts} 个账号（立即可用 {restQuotaOverview.summary.ready_accounts} 个）· 4h 成功 {restQuotaOverview.summary.window_4h_succeeded} / 尝试 {restQuotaOverview.summary.window_4h_attempts} · 24h 成功 {restQuotaOverview.summary.window_24h_succeeded} / 尝试 {restQuotaOverview.summary.window_24h_attempts}。
+                          </>
+                        )}
+                      </p>
+                      {restQuotaOverview && restQuotaOverview.accounts.some(a => a.colab_rest_connected) && (
+                        <div className={styles.nativeRestAccountList}>
+                          {restQuotaOverview.accounts.filter(a => a.colab_rest_connected).map((item) => {
+                            const q = item.rest_quota;
+                            const waitText = formatRestEpochWait(q?.next_ready_at, recoveryClockSec);
+                            return (
+                              <div key={item.account_id} className={styles.nativeRestAccountRow}>
+                                <span>
+                                  <strong>{item.alias}</strong>
+                                  {q && (
+                                    <span className="muted">
+                                      {' '}· 4h 成功 {q.window_4h_succeeded}/尝试 {q.window_4h_attempts} · 24h 成功 {q.window_24h_succeeded}/尝试 {q.window_24h_attempts}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className={item.rest_ready ? 'pill solid' : 'pill'}>
+                                  {item.rest_ready
+                                    ? '可立即发包'
+                                    : `${restReasonText(item.reason_code)}${waitText ? `（约 ${waitText}）` : ''}`}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {restRetryOpen && (
+                        <AllocationRetrySettings
+                          canEdit
+                          initialTab="rest"
+                          hideCardChrome
+                          onRestSaved={() => void refreshRestQuota()}
+                        />
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               <label className="field">Google 账号<select
                 value={effectiveAccount || (migrationValidation ? '' : encodeAccountSelectValue(null, accountStrategy, DEFAULT_GPU_ACCOUNT_STRATEGY))}
                 onChange={e => {
@@ -1509,16 +1722,23 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
                 }}
               >
                 <AccountSelectOptions
-                  accounts={(isSsh ? accounts.filter(a => !a.archived) : eligibleAccounts).map(a => {
+                  accounts={(isSsh || isRestChannel ? accounts.filter(a => !a.archived) : eligibleAccounts).map(a => {
                     const sshDisabled = isSsh && !sshEligibility?.[a.account_id]?.eligible;
+                    const restRow = restAccountMap.get(a.account_id);
+                    const restDisabled = isRestChannel && !accountHasRestChannel(a);
                     const specReason = accountAllowsNativeSpec(a) ? undefined : accountAllocationDisabledReason(a, spec);
+                    const restStatusNote = isRestChannel && !restDisabled && restRow && !restRow.rest_ready && restRow.reason_code
+                      ? restReasonText(restRow.reason_code)
+                      : undefined;
                     return {
                       ...a,
                       keyId: a.account_id,
-                      disabled: sshDisabled || Boolean(specReason),
+                      disabled: sshDisabled || restDisabled || Boolean(specReason),
                       statusSuffix: sshDisabled
                         ? nativeAccountReason(sshEligibility?.[a.account_id]?.reason_code)
-                        : specReason,
+                        : restDisabled
+                          ? restReasonText(restRow?.reason_code || 'ACCOUNT_COLAB_REST_NOT_CONNECTED')
+                          : specReason || restStatusNote,
                     };
                   })}
                   eligibleCount={selectableAccounts.length}
@@ -1587,6 +1807,11 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
             {(startupPending || restartInProgress) && <Loader2 size={14} className={styles.spin} aria-hidden />}
             <span>{activityStatusLabel}</span>
           </p>
+          {status?.allocation_channel && (
+            <span className={styles.nativeChannelBadge} data-channel={status.allocation_channel}>
+              {allocationChannelLabel(status.allocation_channel)}
+            </span>
+          )}
           {status?.gpu_reported && (!desktop || !instance) && (
             <span className={styles.activityGpuTag} title="实测 GPU 型号">{status.gpu_reported}</span>
           )}
@@ -1594,11 +1819,14 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
         {(error || restartError || (!sessionDegraded && status?.error)) &&
           <p className="status error" role="alert">{error || restartError || status?.error}</p>}
         {allocationRetryActive && allocationRetry && (() => {
+          const isRestRetry = allocationRetry.allocation_channel === 'colab_rest' || status?.allocation_channel === 'colab_rest';
           const phase = allocationRetry.phase || '';
           const retriesUsed = allocationRetry.retries_used ?? 0;
           const maxRetries = allocationRetry.max_retries ?? 20;
           const attempt = allocationRetry.attempt ?? 1;
-          const isRetrying = retriesUsed > 0 || phase === 'waiting' || phase === 'reconciling';
+          const restUsed = allocationRetry.total_attempts_used ?? attempt;
+          const restMax = allocationRetry.max_total_attempts ?? allocationRetry.max_allocation_attempts ?? maxRetries;
+          const isRetrying = retriesUsed > 0 || (isRestRetry && restUsed > 0) || phase === 'waiting' || phase === 'reconciling';
           const countdown = phase === 'waiting' && allocationRetry.next_retry_at
             ? Math.max(0, Math.ceil(allocationRetry.next_retry_at - recoveryClockSec))
             : 0;
@@ -1614,17 +1842,19 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
             : isCuUnverifiedWait
               ? '余额核验等待'
               : phase === 'waiting'
-                ? '等待重试'
-                : '自动抢卡';
+                ? (isRestRetry ? 'REST 等待重试' : '等待重试')
+                : (isRestRetry ? 'REST 自动抢卡' : '自动抢卡');
           const counterText = phase === 'reconciling'
-            ? `已尝试 ${attempt} 次 · 防双开`
+            ? `已尝试 ${isRestRetry ? restUsed : attempt} 次 · 防双开`
             : isCuUnverifiedWait
               ? `核验 ${allocationRetry.cu_unverified_retries}/${allocationRetry.cu_unverified_max_retries ?? 10}${countdown > 0 ? ` · ${countdown}s 后` : ''}`
-              : phase === 'waiting'
-                ? `重试 ${retriesUsed}/${maxRetries}${countdown > 0 ? ` · ${countdown}s 后` : ''}`
-                : retriesUsed > 0
-                  ? `重试 ${retriesUsed}/${maxRetries}`
-                  : `第 ${attempt} 次尝试 · 上限 ${maxRetries} 次`;
+              : isRestRetry
+                ? `尝试 ${restUsed}/${restMax}${countdown > 0 ? ` · ${countdown}s 后` : ''}`
+                : phase === 'waiting'
+                  ? `重试 ${retriesUsed}/${maxRetries}${countdown > 0 ? ` · ${countdown}s 后` : ''}`
+                  : retriesUsed > 0
+                    ? `重试 ${retriesUsed}/${maxRetries}`
+                    : `第 ${attempt} 次尝试 · 上限 ${maxRetries} 次`;
           const primaryText = phase === 'reconciling'
             ? '等待旧租约安全释放后再继续申请'
             : isCuUnverifiedWait
@@ -1668,7 +1898,10 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
                 )}
               </div>
               <p className={styles.activityRetryTarget}>{primaryText}</p>
-              {showCandidates && (
+              {isRestRetry && (
+                <p className={styles.activityRetryDetail}>通道：官方 REST API（锁定目标规格，不做升/降配）</p>
+              )}
+              {showCandidates && !isRestRetry && (
                 <p className={styles.activityRetryDetail}>候选顺位：{candidateSpecs.join(' → ')}</p>
               )}
               {allocationRetry.last_error_message && (

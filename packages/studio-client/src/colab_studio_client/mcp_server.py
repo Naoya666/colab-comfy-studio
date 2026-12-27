@@ -54,6 +54,7 @@ from .service import (
     list_native_workflow_fingerprints,
     load_workflow_input,
     make_preview_thumbnail,
+    normalize_allocation_channel,
     prepare_and_submit_native_create,
     redact_api_access,
     resolve_connection,
@@ -453,7 +454,8 @@ def create_mcp_server(
             name="studio_status",
             description=(
                 "Preflight summary: Studio health, real GPU enabled flag, storage, CU usage & fuse guard, "
-                "Native ComfyUI readiness, and active GPU instances. Always call before booting a GPU."
+                "Native ComfyUI readiness & allocation_channel, REST channel quota summary (rest_channels), "
+                "and active GPU instances. Always call before booting a GPU."
             ),
             annotations=_RO_LOCAL,
         )
@@ -962,7 +964,8 @@ def create_mcp_server(
         @mcp.tool(
             name="native_status",
             description=(
-                "Get Native ComfyUI session status (compact by default; collapses succeeded allocation_retry history), "
+                "Get Native ComfyUI session status including allocation_channel and rest_quota_summary "
+                "(compact by default; collapses succeeded allocation_retry history), "
                 "optionally including VRAM/RAM telemetry, full lifecycle events, or blocking with wait_until_ready=True "
                 "when a startup/restart is already in progress (returns immediately if idle; never allocates a new GPU)."
             ),
@@ -1214,13 +1217,17 @@ def create_mcp_server(
             name="native_start",
             description=(
                 "Start a Native ComfyUI Colab GPU session (always uses local SSD model storage + Drive API v3 sync; "
-                "legacy storage='drive_mount' is mapped to 'local'). Confirm GPU spec and CU budget with user first. "
+                "legacy storage='drive_mount' is mapped to 'local'). Supports explicit channel='cli' (default, Colab CLI tunnel "
+                "with optional GPU pool fallback) or channel='rest' (official Colab REST API: locks requested GPU spec with NO "
+                "upgrade/downgrade, never silently switches between CLI and REST — inspect studio_status.rest_channels or "
+                "native_status.rest_quota_summary first). Confirm GPU spec and CU budget with user first. "
                 "Defaults to 180s wait (capped at 300s); returns timed_out=True + status when still booting."
             ),
             annotations=_MUTATE_CLOUD,
         )
         async def native_start(
             gpu: str | None = None,
+            channel: Literal["cli", "rest"] = "cli",
             storage: Literal["local", "drive_mount"] | None = None,
             account_id: str | None = None,
             account_selection_strategy: Literal["smart", "round_robin", "max_balance", "idle_first"] | None = None,
@@ -1236,9 +1243,10 @@ def create_mcp_server(
             try:
                 timeout = _wait_budget(wait_seconds, long_running=True)
                 on_progress = _make_progress_callback(ctx, "native-start") if wait else None
+                resolved_channel = normalize_allocation_channel(channel) or "colab_cli"
 
                 def _work(c: StudioClient) -> dict[str, Any]:
-                    payload: dict[str, Any] = {}
+                    payload: dict[str, Any] = {"allocation_channel": resolved_channel}
                     if gpu:
                         payload["spec"] = gpu_spec(gpu)
                     if storage:

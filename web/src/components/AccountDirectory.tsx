@@ -13,6 +13,7 @@ import {
   Trash2,
   Unlink,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   apiMessage,
@@ -23,12 +24,14 @@ import {
   unarchiveGoogleAccount,
   type AccountBinding,
   type AccountBindings,
+  type ColabRestQuotaSnapshot,
   type CredentialAuthState,
   completeColabCliAuth,
   completeGoogleAccountAuth,
   createGoogleAccount,
   deleteGoogleAccount,
   disconnectGoogleAccount,
+  disconnectGoogleAccountPurpose,
   getGoogleAccounts,
   getGpuSpecOrder,
   importColabCliCredentials,
@@ -43,6 +46,7 @@ import type {
   ColabCliImportRequest,
   GoogleAuthChannel,
   GoogleWebOAuthCompleteResponse,
+  GoogleWebOAuthPurpose,
   GoogleWebOAuthStartResponse,
 } from '../lib/v020-types';
 import { cuNumber, formatDateTime } from '../lib/ui-helpers';
@@ -68,6 +72,9 @@ export interface GpuAccount {
   archived_at?: string;
   replaced_by_account_id?: string | null;
   colab_auth_state?: CredentialAuthState;
+  colab_rest_auth_state?: CredentialAuthState;
+  colab_rest_connected?: boolean;
+  rest_quota?: ColabRestQuotaSnapshot | null;
   drive_auth_state?: CredentialAuthState;
   colab?: { status?: AuthorizationStatus; scopes?: string[]; checked_at?: string; expires_at?: string; auth_channel?: GoogleAuthChannel | null };
   drive?: { status?: AuthorizationStatus; scopes?: string[]; checked_at?: string; expires_at?: string };
@@ -88,6 +95,18 @@ export interface GpuAccount {
       message?: string;
       auth_channel?: GoogleAuthChannel | null;
       cli_available?: boolean;
+    };
+    colab_rest?: {
+      connected?: boolean;
+      auth_state?: CredentialAuthState;
+      auth_subreason?: string | null;
+      auth_error_code?: string | null;
+      configured?: boolean;
+      expires_at?: string | number | null;
+      message?: string;
+      auth_channel?: GoogleAuthChannel | null;
+      gcp_project_number?: string | null;
+      rest_quota?: ColabRestQuotaSnapshot | null;
     };
     drive?: {
       connected?: boolean;
@@ -232,6 +251,19 @@ export interface AccountDirectoryApi {
     confirmActiveStop: boolean,
     revokeRemote?: boolean,
   ) => Promise<unknown>;
+  disconnectGpuAccountPurpose: (
+    accountId: string,
+    body: { purpose: 'colab' | 'colab_rest' | 'drive'; revoke_remote?: boolean; confirm_project_scope_revoke?: boolean },
+    idempotencyKey?: string,
+  ) => Promise<{
+    account_id: string;
+    purpose: string;
+    disconnected: boolean;
+    remote_confirmed?: boolean;
+    revoke_remote?: boolean;
+    status?: string;
+    shared_project_notice?: string;
+  }>;
   deleteGpuAccount: (
     accountId: string,
     idempotencyKey: string,
@@ -239,12 +271,12 @@ export interface AccountDirectoryApi {
   ) => Promise<{ account_id?: string; deleted?: boolean; cleared_defaults?: string[] }>;
   startGpuAccountAuth: (
     accountId: string,
-    purpose: 'colab' | 'drive',
+    purpose: GoogleWebOAuthPurpose,
     idempotencyKey: string,
   ) => Promise<GoogleWebOAuthStartResponse | string>;
   completeGpuAccountAuth: (
     accountId: string,
-    purpose: 'colab' | 'drive',
+    purpose: GoogleWebOAuthPurpose,
     body: { callback_url?: string; code?: string; state?: string },
     idempotencyKey: string,
   ) => Promise<GoogleWebOAuthCompleteResponse>;
@@ -301,6 +333,8 @@ const defaultAccountApi: AccountDirectoryApi = {
   updateGpuAccount: async (accountId, patch, key) => accountPayload(await updateGoogleAccount(accountId, patch as Parameters<typeof updateGoogleAccount>[1], key)),
   disconnectGpuAccount: (accountId, key, _confirmActiveStop, revokeRemote) =>
     disconnectGoogleAccount(accountId, key, typeof revokeRemote === 'boolean' ? { revoke_remote: revokeRemote } : undefined),
+  disconnectGpuAccountPurpose: (accountId, body, key) =>
+    disconnectGoogleAccountPurpose(accountId, body, key),
   deleteGpuAccount: (accountId, key, revokeRemote) =>
     deleteGoogleAccount(accountId, key, typeof revokeRemote === 'boolean' ? { revoke_remote: revokeRemote } : undefined),
   startGpuAccountAuth: (accountId, purpose, key) => startGoogleAccountAuth(accountId, purpose, key),
@@ -310,12 +344,30 @@ const defaultAccountApi: AccountDirectoryApi = {
   importColabCliCredentials: (accountId, body, key) => importColabCliCredentials(accountId, body, key),
 };
 
-function authStatus(account: GpuAccount, purpose: 'colab' | 'drive'): AuthorizationStatus {
+function authStatus(account: GpuAccount, purpose: 'colab' | 'colab_rest' | 'drive'): AuthorizationStatus {
   const authorization = account.authorization?.[purpose];
   if (authorization?.auth_state === 'client_misconfigured') return 'client_misconfigured';
   if (authorization?.auth_state === 'reauth_required' || authorization?.message) return 'needs_reauth';
   if (authorization) return authorization.connected ? 'connected' : 'not_connected';
+  if (purpose === 'colab_rest') {
+    if (account.colab_rest_auth_state === 'client_misconfigured') return 'client_misconfigured';
+    if (account.colab_rest_auth_state === 'reauth_required') return 'needs_reauth';
+    return account.colab_rest_connected ? 'connected' : 'not_connected';
+  }
   return account[purpose]?.status || account[`${purpose}_status`] || 'not_connected';
+}
+
+function accountRestQuota(account: GpuAccount): ColabRestQuotaSnapshot | null {
+  return account.rest_quota || account.authorization?.colab_rest?.rest_quota || null;
+}
+
+function formatCooldownRemaining(untilEpoch: number | null | undefined): string | null {
+  if (!untilEpoch) return null;
+  const rem = Math.ceil(untilEpoch - Date.now() / 1000);
+  if (rem <= 0) return null;
+  if (rem < 60) return `${rem}s`;
+  const mins = Math.ceil(rem / 60);
+  return `${mins}m`;
 }
 
 function colabChannel(account: GpuAccount): GoogleAuthChannel | null {
@@ -375,9 +427,12 @@ export function AccountDirectory({
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [configuringAccountId, setConfiguringAccountId] = useState<string | null>(null);
   const [cliAuthAccount, setCliAuthAccount] = useState<GpuAccount | null>(null);
-  const [webOAuthTarget, setWebOAuthTarget] = useState<{ account: GpuAccount; purpose: 'colab' | 'drive' } | null>(null);
+  const [webOAuthTarget, setWebOAuthTarget] = useState<{ account: GpuAccount; purpose: GoogleWebOAuthPurpose } | null>(null);
   const [disconnecting, setDisconnecting] = useState<GpuAccount | null>(null);
   const [disconnectRevokeRemote, setDisconnectRevokeRemote] = useState(true);
+  const [disconnectingPurpose, setDisconnectingPurpose] = useState<{ account: GpuAccount; purpose: 'colab_rest' } | null>(null);
+  const [purposeRevokeRemote, setPurposeRevokeRemote] = useState(false);
+  const [confirmProjectScopeRevoke, setConfirmProjectScopeRevoke] = useState(false);
   const [deleting, setDeleting] = useState<GpuAccount | null>(null);
   const [deleteRevokeRemote, setDeleteRevokeRemote] = useState(true);
   const [lifecycle, setLifecycle] = useState<{ account: GpuAccount; action: 'archive' | 'replace' } | null>(null);
@@ -389,7 +444,7 @@ export function AccountDirectory({
   const [clearBindings, setClearBindings] = useState(false);
   const [migrateKinds, setMigrateKinds] = useState<AccountBinding['kind'][]>([]);
   const [lifecycleError, setLifecycleError] = useState('');
-  useBodyScrollLock(Boolean(configuringAccountId || disconnecting || deleting || lifecycle));
+  useBodyScrollLock(Boolean(configuringAccountId || disconnecting || disconnectingPurpose || deleting || lifecycle));
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
@@ -504,13 +559,24 @@ export function AccountDirectory({
     }
   }
 
-  async function probeAccount(account: GpuAccount, purpose: 'colab' | 'drive') {
+  async function probeAccount(account: GpuAccount, purpose: 'colab' | 'colab_rest' | 'drive') {
     setBusy(`check-${account.account_id}`);
     setError('');
     setStatus('');
     try {
-      const result = await checkAccountAuth((purpose === 'drive' ? account.authorization?.drive?.delegated_to : undefined) || account.account_id, purpose);
-      setStatus((purpose === 'colab' ? result.colab_ok : result.drive_ok) ? '连接检测通过。' : '连接检测未通过，请查看账号状态。');
+      const targetAccountId = (purpose === 'drive' ? account.authorization?.drive?.delegated_to : undefined) || account.account_id;
+      const result = await checkAccountAuth(targetAccountId, purpose);
+      if (purpose === 'colab_rest') {
+        const restCheck = result.checks?.colab_rest;
+        if (result.colab_rest_ok) {
+          const tier = restCheck?.subscription_tier ? `（${restCheck.subscription_tier}）` : '';
+          setStatus(`官方 REST API 通道检测通过${tier}。`);
+        } else {
+          setError(restCheck?.probe_error || '官方 REST API 通道检测未通过，请确认已在 GCP 启用 Colaboratory API 并检查授权状态。');
+        }
+      } else {
+        setStatus((purpose === 'colab' ? result.colab_ok : result.drive_ok) ? '连接检测通过。' : '连接检测未通过，请查看账号状态。');
+      }
       await refresh();
     } catch (cause) {
       setError(apiMessage(cause));
@@ -622,12 +688,56 @@ export function AccountDirectory({
     return latest.find((item) => item.account_id === accountId) || null;
   }, [accountApi, replaceAccounts]);
 
-  function authorize(account: GpuAccount, purpose: 'colab' | 'drive') {
+  function authorize(account: GpuAccount, purpose: GoogleWebOAuthPurpose) {
     if (busy) return;
     setOpenMenuId(null);
     setConfiguringAccountId(null);
     setError('');
     setWebOAuthTarget({ account, purpose });
+  }
+
+  function openDisconnectPurpose(account: GpuAccount, purpose: 'colab_rest') {
+    setPurposeRevokeRemote(false);
+    setConfirmProjectScopeRevoke(false);
+    setDisconnectingPurpose({ account, purpose });
+  }
+
+  async function submitDisconnectPurpose() {
+    if (!disconnectingPurpose || busy) return;
+    const { account, purpose } = disconnectingPurpose;
+    if (purposeRevokeRemote && !confirmProjectScopeRevoke) {
+      setError('请先勾选确认项目级远端撤销风险后再继续。');
+      return;
+    }
+    const operation = `account-disconnect-${purpose}-${account.account_id}-${purposeRevokeRemote ? 'revoke' : 'local'}`;
+    setBusy(operation);
+    setError('');
+    setStatus('正在解绑官方 REST API 通道…');
+    try {
+      const res = await accountApi.disconnectGpuAccountPurpose(
+        account.account_id,
+        {
+          purpose,
+          revoke_remote: purposeRevokeRemote,
+          ...(purposeRevokeRemote ? { confirm_project_scope_revoke: true } : {}),
+        },
+        keyFor(operation),
+      );
+      finishKey(operation);
+      setDisconnectingPurpose(null);
+      await refresh();
+      setStatus(
+        res.shared_project_notice
+          || (purposeRevokeRemote
+            ? `已解除并远端吊销「${account.alias || '该账号'}」的官方 REST API 授权。`
+            : `已从本地清除「${account.alias || '该账号'}」的官方 REST API 凭据（同项目 Drive 授权不受影响）。`),
+      );
+    } catch (cause) {
+      setError(apiMessage(cause));
+      setStatus('解绑未确认；再次重试会复用同一幂等键。');
+    } finally {
+      setBusy(null);
+    }
   }
 
   function driveDependentsOf(account: GpuAccount): string[] {
@@ -641,11 +751,13 @@ export function AccountDirectory({
 
   function hasOwnAuthorization(account: GpuAccount): boolean {
     const colab = authStatus(account, 'colab');
+    const colabRest = authStatus(account, 'colab_rest');
     const drive = authStatus(account, 'drive');
     const hasDelegatedDrive = Boolean(account.drive_account_id || account.authorization?.drive?.delegated_to);
     const hasOwnColab = colab === 'connected' || colab === 'needs_reauth';
+    const hasOwnRest = colabRest === 'connected' || colabRest === 'needs_reauth';
     const hasOwnDrive = !hasDelegatedDrive && (drive === 'connected' || drive === 'needs_reauth');
-    return hasOwnColab || hasOwnDrive;
+    return hasOwnColab || hasOwnRest || hasOwnDrive;
   }
 
   function openDisconnect(account: GpuAccount) {
@@ -761,9 +873,14 @@ export function AccountDirectory({
           const balance = balances.find(row => row.account_id === account.account_id);
           const active = activeCount(account);
           const colab = authStatus(account, 'colab');
+          const colabRest = authStatus(account, 'colab_rest');
+          const restQuota = accountRestQuota(account);
+          const restCooldownText = formatCooldownRemaining(restQuota?.active_cooldown_until);
           const drive = authStatus(account, 'drive');
           const channel = colabChannel(account);
           const channelText = channelLabel(channel);
+          const hasCliBase = colab === 'connected' && channel === 'colab_cli';
+          const isLegacyWebOAuthPrimary = colab === 'connected' && channel === 'web_oauth';
           const delegatedAlias = account.drive_account_alias || account.authorization?.drive?.delegated_alias;
           const dependents = driveDependentsOf(account);
           const isDriveOnly = colab !== 'connected' && drive === 'connected' && !delegatedAlias;
@@ -919,6 +1036,48 @@ export function AccountDirectory({
                           <KeyRound size={14} strokeWidth={1.8} aria-hidden />
                           <span>{colab === 'connected' && channel === 'colab_cli' ? '重新 CLI 授权' : 'Colab CLI 授权'}</span>
                         </button>
+                        {hasCliBase && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className={styles.menuItem}
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              authorize(account, 'colab_rest');
+                            }}
+                          >
+                            <Zap size={14} strokeWidth={1.8} aria-hidden />
+                            <span>{colabRest === 'connected' ? '重新授权官方 REST API' : '绑定官方 REST API'}</span>
+                          </button>
+                        )}
+                        {colabRest === 'connected' && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className={styles.menuItem}
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              void probeAccount(account, 'colab_rest');
+                            }}
+                          >
+                            <Activity size={14} strokeWidth={1.8} aria-hidden />
+                            <span>检测官方 REST API</span>
+                          </button>
+                        )}
+                        {(colabRest === 'connected' || colabRest === 'needs_reauth') && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className={styles.menuItem}
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              openDisconnectPurpose(account, 'colab_rest');
+                            }}
+                          >
+                            <Unlink size={14} strokeWidth={1.8} aria-hidden />
+                            <span>解绑官方 REST API</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           role="menuitem"
@@ -991,28 +1150,40 @@ export function AccountDirectory({
 
               {account.last_error && <p className={styles.warning}>{account.last_error}</p>}
 
-              {(['colab', 'drive'] as const).map(purpose => {
+              {isLegacyWebOAuthPrimary && (
+                <div className={styles.standbyAlert} role="alert">
+                  <strong>该账号主槽位为旧版实验性 Web OAuth，请先完成 Colab CLI 授权作为底座，再在「官方 REST API」栏独立绑定。</strong>
+                  <div className={styles.cardActions}>
+                    <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => setCliAuthAccount(account)}>
+                      升级为 Colab CLI 底座
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {(['colab', 'colab_rest', 'drive'] as const).map(purpose => {
                 const auth = account.authorization?.[purpose];
                 const reason = auth?.auth_subreason;
                 if (!reason) return null;
                 const revoked = reason === 'token_expired_or_revoked';
                 const configuration = reason === 'oauth_client_misconfigured';
+                const purposeName = purpose === 'colab' ? 'Colab CLI' : purpose === 'colab_rest' ? '官方 REST API' : 'Google Drive';
                 return <div key={purpose} className={revoked ? styles.quarantineAlert : styles.standbyAlert} role="alert">
-                  <strong>{purpose === 'colab' ? 'Colab' : 'Google Drive'} · {auth.message}{auth.auth_error_code ? `（${auth.auth_error_code}）` : ''}{purpose === 'colab' ? ' · 已暂停采样与调度' : ''}</strong>
-                  {purpose === 'drive' && auth.delegated_reauth_required && colab === 'connected' &&
+                  <strong>{purposeName} · {auth.message}{auth.auth_error_code ? `（${auth.auth_error_code}）` : ''}{purpose === 'colab' ? ' · 已暂停采样与调度' : ''}</strong>
+                  {purpose === 'drive' && 'delegated_reauth_required' in auth && auth.delegated_reauth_required && colab === 'connected' &&
                     <span>共享 Drive 账号需要处理，本账号 Colab 算力可用。</span>}
                   <div className={styles.cardActions}>
                     {configuration
                       ? <a className={styles.buttonSecondary} href="#/settings" onClick={event => {
                         event.preventDefault();
                         const details = document.querySelector<HTMLDetailsElement>('#google-oauth-config');
-                        if (details) { details.open = true; details.scrollIntoView({ block: "start" }); }
+                        if (details) { details.open = true; details.scrollIntoView({ block: 'start' }); }
                       }}>检查 OAuth 配置</a>
                       : <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => {
-                        if (purpose === 'colab' && (revoked || channel === 'colab_cli')) setCliAuthAccount(account);
-                        else void authorize(account, purpose);
-                      }}>{purpose === 'colab' && revoked ? '重新 CLI 授权 / 导入' : '重新授权'}</button>}
-                    {revoked && <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void openLifecycle(account, 'replace')}>一键换号迁移</button>}
+                        if (purpose === 'colab') setCliAuthAccount(account);
+                        else authorize(account, purpose);
+                      }}>{purpose === 'colab' ? '重新 CLI 授权 / 导入' : '重新授权'}</button>}
+                    {revoked && purpose !== 'colab_rest' && <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void openLifecycle(account, 'replace')}>一键换号迁移</button>}
                     <button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => void probeAccount(account, purpose)}>检测连接</button>
                   </div>
                 </div>;
@@ -1115,9 +1286,74 @@ export function AccountDirectory({
                 </div>
               )}
 
+              {(hasCliBase || colabRest !== 'not_connected') && (
+                <div className={styles.restChannelStrip} aria-label="官方 REST API 通道状态">
+                  <div className={styles.restChannelHead}>
+                    <span className={styles.allocationScopeTitle}>
+                      <Zap size={13} strokeWidth={1.8} aria-hidden />
+                      <span>官方 REST API</span>
+                      <span className={styles.allocationScopeMeta}>
+                        {colabRest === 'connected'
+                          ? '已连接 · 额外抢卡通道'
+                          : colabRest === 'needs_reauth'
+                            ? '需重新授权'
+                            : colabRest === 'client_misconfigured'
+                              ? 'OAuth 配置异常'
+                              : '未绑定'}
+                      </span>
+                    </span>
+                    <div className={styles.restChannelActions}>
+                      {colabRest === 'connected' ? (
+                        <>
+                          <button
+                            type="button"
+                            className={styles.cardConfigBtn}
+                            disabled={Boolean(busy)}
+                            onClick={() => void probeAccount(account, 'colab_rest')}
+                          >
+                            检测
+                          </button>
+                          <button
+                            type="button"
+                            className={styles.cardConfigBtn}
+                            disabled={Boolean(busy)}
+                            onClick={() => openDisconnectPurpose(account, 'colab_rest')}
+                          >
+                            解绑
+                          </button>
+                        </>
+                      ) : hasCliBase ? (
+                        <button
+                          type="button"
+                          className={styles.cardConfigBtn}
+                          disabled={Boolean(busy)}
+                          onClick={() => authorize(account, 'colab_rest')}
+                        >
+                          {colabRest === 'not_connected' ? '绑定 REST API' : '重新授权'}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  {colabRest === 'connected' && restQuota ? (
+                    <div className={styles.restQuotaLine}>
+                      <span>4h 成功 {restQuota.window_4h_succeeded} · 尝试 {restQuota.window_4h_attempts}（参考 {restQuota.window_4h_limit}）</span>
+                      <span>24h 成功 {restQuota.window_24h_succeeded} · 尝试 {restQuota.window_24h_attempts}（参考 {restQuota.window_24h_limit}）</span>
+                      {restCooldownText && (
+                        <span className={styles.warningInline}>
+                          429 {restQuota.active_cooldown_scope === 'project' ? '项目' : '账号'}冷却中（约 {restCooldownText}）
+                        </span>
+                      )}
+                    </div>
+                  ) : colabRest === 'not_connected' ? (
+                    <p className={styles.allocationPreviewNote}>可选独立官方抢卡通道（需在自建 GCP Web OAuth 启用 Colaboratory API，同号绑定）。</p>
+                  ) : null}
+                </div>
+              )}
+
               <div className={styles.cardFooterMeta}>
                 <div className={styles.cardMetaItems}>
                   {colab === 'connected' && channelText && <span>{channelText}</span>}
+                  {colabRest === 'connected' && <span>官方 REST API</span>}
                   {colab === 'connected' && (
                     <span>
                       {delegatedAlias
@@ -1486,7 +1722,6 @@ export function AccountDirectory({
               '已绑定 Drive 存储来源。',
             );
           }}
-          onWebOAuthFallback={() => authorize(cliAuthAccount, 'colab')}
           onCompleted={refresh}
           onClose={() => setCliAuthAccount(null)}
         />
@@ -1502,6 +1737,56 @@ export function AccountDirectory({
           onCompleted={refresh}
           onClose={() => setWebOAuthTarget(null)}
         />
+      )}
+
+      {disconnectingPurpose && (
+        <div className={styles.sheetBackdrop} role="presentation" onClick={() => !busy && setDisconnectingPurpose(null)}>
+          <section className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="disconnect-purpose-title" onClick={(event) => event.stopPropagation()}>
+            <h3 id="disconnect-purpose-title">确认解绑「{disconnectingPurpose.account.alias}」的官方 REST API 通道？</h3>
+            <p className={styles.muted}>
+              默认仅清除本站保存的官方 REST API 凭据，不影响同账号的 Colab CLI 算力底座与 Google Drive 存储授权。
+            </p>
+            <div className={styles.revokeChoice}>
+              <label className={styles.toggleRow}>
+                <input
+                  type="checkbox"
+                  checked={purposeRevokeRemote}
+                  disabled={Boolean(busy)}
+                  onChange={(event) => {
+                    setPurposeRevokeRemote(event.target.checked);
+                    if (!event.target.checked) setConfirmProjectScopeRevoke(false);
+                  }}
+                />
+                <span>同时向 Google 远端吊销 OAuth 令牌（不推荐）</span>
+              </label>
+              <p className={styles.muted}>
+                由于官方 REST API 与 Google Drive 共用同一个自建 GCP Web OAuth 应用，Google 的远端吊销属于<strong>项目级撤销</strong>：一旦勾选远端吊销，同一 Google 账号在该 GCP 项目下的 <strong>Drive 授权也会一并失效</strong>。
+              </p>
+              {purposeRevokeRemote && (
+                <label className={styles.toggleRow}>
+                  <input
+                    type="checkbox"
+                    checked={confirmProjectScopeRevoke}
+                    disabled={Boolean(busy)}
+                    onChange={(event) => setConfirmProjectScopeRevoke(event.target.checked)}
+                  />
+                  <span className={styles.warningInline}>我已知晓项目级远端撤销可能同时使同 GCP 项目下的 Drive 授权失效，确认继续。</span>
+                </label>
+              )}
+            </div>
+            <div className={styles.sheetActions}>
+              <button type="button" className={styles.buttonSecondary} onClick={() => setDisconnectingPurpose(null)} disabled={Boolean(busy)}>取消</button>
+              <button
+                type="button"
+                className={styles.buttonDanger}
+                onClick={() => void submitDisconnectPurpose()}
+                disabled={Boolean(busy) || (purposeRevokeRemote && !confirmProjectScopeRevoke)}
+              >
+                {purposeRevokeRemote ? '确认并远端吊销' : '仅清除本地凭据'}
+              </button>
+            </div>
+          </section>
+        </div>
       )}
 
       {disconnecting && (

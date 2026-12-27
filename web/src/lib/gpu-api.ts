@@ -57,15 +57,18 @@ import {
 } from './reverse-api';
 import type {
   AccountRuntime,
+  AllocationChannel,
   ColabCliAuthCompleteResponse,
   ColabCliAuthStartResponse,
   ColabCliImportRequest,
+  ColabRestQuotaSnapshot,
   GoogleAccount,
   GoogleAccountCreateRequest,
   GoogleAccountUpdateRequest,
   GoogleAuthChannel,
   GoogleAuthPurpose,
   GoogleWebOAuthCompleteResponse,
+  GoogleWebOAuthPurpose,
   GoogleWebOAuthStartResponse,
   GpuExecutionPolicyV020,
   GpuInstance,
@@ -140,15 +143,18 @@ export {
 };
 export type {
   AccountRuntime,
+  AllocationChannel,
   ColabCliAuthCompleteResponse,
   ColabCliAuthStartResponse,
   ColabCliImportRequest,
+  ColabRestQuotaSnapshot,
   GoogleAccount,
   GoogleAccountCreateRequest,
   GoogleAccountUpdateRequest,
   GoogleAuthChannel,
   GoogleAuthPurpose,
   GoogleWebOAuthCompleteResponse,
+  GoogleWebOAuthPurpose,
   GoogleWebOAuthStartResponse,
   GpuInstance,
   GpuInstanceFilters,
@@ -316,9 +322,18 @@ export interface AllocationRetryState {
   enabled?: boolean;
   active?: boolean;
   phase?: 'waiting' | 'allocating' | 'reconciling' | 'succeeded' | 'exhausted' | 'aborted' | 'cancelled' | string;
+  allocation_channel?: AllocationChannel;
   attempt?: number;
   retries_used?: number;
   max_retries?: number;
+  max_allocation_attempts?: number;
+  total_attempts_used?: number;
+  max_total_attempts?: number;
+  max_attempts_per_account?: number;
+  attempts_by_account?: Record<string, number>;
+  cooldown_until?: number | null;
+  cooldown_scope?: 'user' | 'project' | string | null;
+  earliest_recovery_at?: number | null;
   cu_unverified_retries?: number;
   cu_unverified_max_retries?: number;
   interval_seconds?: number;
@@ -1416,6 +1431,28 @@ export const deleteGoogleAccount = (
     { method: 'DELETE', headers: { 'Idempotency-Key': idempotencyKey } },
   );
 };
+export const disconnectGoogleAccountPurpose = (
+  accountId: string,
+  body: {
+    purpose: GoogleAuthPurpose;
+    revoke_remote?: boolean;
+    confirm_project_scope_revoke?: boolean;
+  },
+  idempotencyKey?: string,
+) =>
+  apiFetch<{
+    account_id: string;
+    purpose: GoogleAuthPurpose;
+    disconnected: boolean;
+    remote_confirmed?: boolean;
+    revoke_remote?: boolean;
+    status?: string;
+    shared_project_notice?: string;
+    affected_siblings?: Array<{ account_id?: string; purpose?: string }>;
+  }>(
+    `/api/gpu/accounts/${encodeURIComponent(accountId)}/auth/disconnect`,
+    idempotencyKey ? write('POST', body, idempotencyKey) : post(body),
+  );
 export const startGoogleAccountAuth = (accountId: string, purpose: GoogleAuthPurpose, idempotencyKey: string) =>
   apiFetch<GoogleWebOAuthStartResponse>(
     `/api/gpu/accounts/${encodeURIComponent(accountId)}/auth/${purpose}/start`,
@@ -1472,8 +1509,25 @@ export interface AccountBindings {
 }
 const accountPath = (id: string) => `/api/gpu/accounts/${encodeURIComponent(id)}`;
 export const getAccountBindings = (id: string) => apiFetch<AccountBindings>(`${accountPath(id)}/bindings`);
-export const checkAccountAuth = (id: string, purpose: 'all' | 'colab' | 'drive' = 'all') =>
-  apiFetch<{ colab_ok?: boolean; drive_ok?: boolean }>(`${accountPath(id)}/auth/check`, post({ purpose }));
+export interface AccountAuthCheckEntry {
+  ok?: boolean;
+  auth_state?: CredentialAuthState;
+  auth_subreason?: string | null;
+  error_code?: string | null;
+  balance?: number | null;
+  subscription_tier?: string | null;
+  eligible_gpus?: string[];
+  activation_url?: string | null;
+  probe_error?: string | null;
+}
+export const checkAccountAuth = (id: string, purpose: 'all' | 'colab' | 'colab_rest' | 'drive' = 'all') =>
+  apiFetch<{
+    colab_ok?: boolean;
+    colab_rest_ok?: boolean;
+    drive_ok?: boolean;
+    balance?: number | null;
+    checks?: Record<string, AccountAuthCheckEntry>;
+  }>(`${accountPath(id)}/auth/check`, post({ purpose }));
 export const archiveGoogleAccount = (id: string, clearBindings: boolean) =>
   apiFetch<{ archived: boolean }>(`${accountPath(id)}/archive`, post({ clear_bindings: clearBindings }));
 export const unarchiveGoogleAccount = (id: string) =>
@@ -2028,6 +2082,81 @@ export const saveAllocationRetrySettings = (body: Omit<AllocationRetrySettings, 
     method: 'PUT',
     body: JSON.stringify(body),
   });
+
+export type RestLocalWindowCountMode = 'succeeded_only' | 'all_attempts';
+
+export interface RestAllocationRetrySettings {
+  enabled: boolean;
+  min_post_interval_seconds: number;
+  retry_cooldown_seconds: number;
+  max_total_attempts: number;
+  max_attempts_per_account: number;
+  enforce_local_window_limits: boolean;
+  local_window_count_mode: RestLocalWindowCountMode;
+  quota_per_user_per_minute: number;
+  quota_per_user_per_4hours: number;
+  quota_per_user_per_day: number;
+  quota_per_project_per_minute: number;
+  updated_at: number | null;
+}
+
+export const getRestAllocationRetrySettings = (signal?: AbortSignal) =>
+  apiFetch<RestAllocationRetrySettings>('/api/gpu/settings/allocation-retry-rest', { cache: 'no-store', signal });
+export const saveRestAllocationRetrySettings = (body: Omit<RestAllocationRetrySettings, 'updated_at'>) =>
+  apiFetch<RestAllocationRetrySettings>('/api/gpu/settings/allocation-retry-rest', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+
+export interface RestQuotaSummary {
+  bound_accounts: number;
+  ready_accounts: number;
+  distinct_google_subs: number;
+  window_4h_succeeded: number;
+  window_4h_attempts: number;
+  window_24h_succeeded: number;
+  window_24h_attempts: number;
+  active_cooldown_count: number;
+  earliest_ready_at: number | null;
+  retry_enabled?: boolean;
+  enforce_local_window_limits?: boolean;
+}
+
+export interface RestQuotaAccountItem {
+  account_id: string;
+  alias: string;
+  enabled: boolean;
+  allow_allocation: boolean;
+  colab_cli_connected: boolean;
+  colab_rest_connected: boolean;
+  colab_rest_auth_state: CredentialAuthState;
+  rest_ready: boolean;
+  reason_code: string | null;
+  google_sub_group: string | null;
+  shared_account_ids: string[];
+  gcp_project_key: string | null;
+  rest_quota: ColabRestQuotaSnapshot | null;
+}
+
+export interface RestQuotaProjectItem {
+  gcp_project_key: string;
+  account_ids: string[];
+  window_1m_attempts: number;
+  window_1m_limit: number;
+  cooldown_until: number | null;
+  can_send_now: boolean;
+  next_ready_at: number | null;
+}
+
+export interface RestQuotaOverview {
+  settings: RestAllocationRetrySettings;
+  summary: RestQuotaSummary;
+  accounts: RestQuotaAccountItem[];
+  projects: RestQuotaProjectItem[];
+}
+
+export const getComputeRestQuota = (signal?: AbortSignal) =>
+  apiFetch<RestQuotaOverview>('/api/gpu/compute/rest-quota', { cache: 'no-store', signal });
 
 export type ModelDownloadPriority = 'drive_first' | 'external_first';
 

@@ -1674,6 +1674,40 @@
   min-width: 0;
 }
 
+.restChannelStrip {
+  display: grid;
+  gap: 6px;
+  padding: 9px 12px;
+  border: 1px solid var(--v-border);
+  border-radius: 10px;
+  background: var(--v-panel);
+}
+
+.restChannelHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--v-text-2);
+}
+
+.restChannelActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.restQuotaLine {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 0.75rem;
+  color: var(--v-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .cardFooterMeta {
   display: flex;
   align-items: center;

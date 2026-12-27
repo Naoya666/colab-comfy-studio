@@ -42,12 +42,12 @@ uv run ccs status
 
 | 阶段 / 场景 | 常用命令 |
 |---|---|
-| 全局预检 | `status`、`accounts list --idle-only` |
+| 全局预检 | `status`、`accounts list --idle-only`、`native quota`（查看官方 REST API 各账号/项目估算配额与 429 冷却） |
 | 原生快捷创作（推荐日常生图） | `create schema demo.json`、`create run demo.json --set positive="..." --image image=./ref.png --prep --out ./out`、`create status <pid> --wait`、`create fixed-prompts demo.json --json fixed.json`、`create presets create demo.json --json preset.json` |
 | 15 套内置原生预设 | `native presets list`、`native presets import <preset_id>` |
 | M1 模型盘点与去重 | `models list --field filename --field trigger_words`、`models inspect wf.json`（内置含中文/UTF-8 十六进制编码同款模糊去重）、`models search <词>`、`models resolve <url>`、`models drive-usage` |
 | M2 模型入库与维护 | `models add --url <url> --type loras --wait`、`models check <id>`、`models update <id> --display-name demo`、`models delete <id>` |
-| M3 原生跑通 | `native start --gpu L4 --storage local --wait`、`native status --wait`（等待进行中的开机任务就绪）、`native prep wf.json --wait`（或 `native prep --ref comfy:demo.json --wait`）、`native run wf.json --prep --out ./out` |
+| M3 原生跑通 | `native start --gpu L4 --channel cli --storage local --wait`、`native start --gpu L4 --channel rest --storage local --wait`（官方 REST API 锁定规格抢卡，无升降配）、`native quota`、`native status --wait`（等待进行中的开机任务就绪）、`native prep wf.json --wait`（或 `native prep --ref comfy:demo.json --wait`）、`native run wf.json --prep --out ./out` |
 | M3 离线/在线工作流管理与绑定 | `native workflows list --offline`、`native workflows pull demo.json`、`native workflows push <canvas.json> --api-file <api.json> --category <分类> --cover-asset-id native:<id> --overwrite --sync-local`（一步推送 + 绑定 API + 写分类/封面）、`native workflows import <file-or-url>` |
 | 工作流绑定与导出 | `native workflows bind-api <canvas.json> --from-output native:<id>`、`native workflows unbind-api <canvas.json>`、`native workflows export-tavern <path>` |
 | 工作流偏好与回收站 | `native workflows prefs get`、`native workflows prefs patch --path demo.json --favorite`、`native workflows action archive --item demo.json`、`native workflows action restore --item demo.json`、`native workflows action trash --item demo.json` |

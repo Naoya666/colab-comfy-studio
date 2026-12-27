@@ -44,10 +44,14 @@ _ALLOC_RETRY_SUCCEEDED_KEEP_KEYS = (
     "enabled",
     "active",
     "phase",
+    "allocation_channel",
     "attempt",
     "retries_used",
     "max_retries",
     "max_allocation_attempts",
+    "total_attempts_used",
+    "max_total_attempts",
+    "max_attempts_per_account",
     "current_spec",
     "current_account_id",
     "current_account_alias",
@@ -162,6 +166,23 @@ def resolve_connection(
     return str(resolved_url).rstrip("/"), str(resolved_token).strip()
 
 
+def normalize_allocation_channel(channel: str | None) -> str | None:
+    """Map CLI/MCP channel shorthand ('cli' | 'rest') or canonical values to 'colab_cli' | 'colab_rest'."""
+    if channel is None:
+        return None
+    norm = str(channel).strip().lower()
+    if not norm:
+        return None
+    if norm in {"cli", "colab_cli"}:
+        return "colab_cli"
+    if norm in {"rest", "colab_rest"}:
+        return "colab_rest"
+    raise StudioClientError(
+        f"不支持的抢卡通道 {channel!r}（仅支持 cli / rest 或 colab_cli / colab_rest）",
+        code="CLI_INPUT",
+    )
+
+
 def gpu_spec(gpu: str | None) -> dict[str, str] | None:
     if not gpu:
         return None
@@ -247,10 +268,17 @@ def summarize_allocation_retry(raw: Any, *, full: bool = False) -> Any:
         "enabled",
         "active",
         "phase",
+        "allocation_channel",
         "attempt",
         "retries_used",
         "max_retries",
         "max_allocation_attempts",
+        "total_attempts_used",
+        "max_total_attempts",
+        "max_attempts_per_account",
+        "cooldown_until",
+        "cooldown_scope",
+        "earliest_recovery_at",
         "cu_unverified_retries",
         "interval_seconds",
         "next_retry_at",
@@ -1352,9 +1380,76 @@ def list_native_workflow_fingerprints(
     return out
 
 
+def _summarize_account_rest_quota(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    keys = (
+        "google_sub_group",
+        "gcp_project_key",
+        "window_1m_attempts",
+        "window_1m_limit",
+        "window_4h_succeeded",
+        "window_4h_attempts",
+        "window_4h_limit",
+        "window_24h_succeeded",
+        "window_24h_attempts",
+        "window_24h_limit",
+        "enforce_local_window_limits",
+        "local_window_count_mode",
+        "active_cooldown_until",
+        "active_cooldown_scope",
+        "can_send_now",
+        "next_ready_at",
+        "block_reason",
+        "error_code",
+    )
+    return {k: raw[k] for k in keys if k in raw and raw[k] is not None}
+
+
+def summarize_rest_quota_overview(raw: Any, *, full: bool = False) -> Any:
+    """Compact GET /api/gpu/compute/rest-quota payload for CLI/Agent inspection."""
+    if full or not isinstance(raw, dict):
+        return raw
+    accounts_out: list[dict[str, Any]] = []
+    for item in raw.get("accounts") or []:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {
+            "account_id": item.get("account_id"),
+            "alias": item.get("alias"),
+            "enabled": item.get("enabled"),
+            "allow_allocation": bool(item.get("allow_allocation")),
+            "colab_cli_connected": bool(item.get("colab_cli_connected")),
+            "colab_rest_connected": bool(item.get("colab_rest_connected")),
+            "colab_rest_auth_state": item.get("colab_rest_auth_state"),
+            "rest_ready": bool(item.get("rest_ready")),
+        }
+        if item.get("reason_code"):
+            entry["reason_code"] = item["reason_code"]
+        if item.get("google_sub_group"):
+            entry["google_sub_group"] = item["google_sub_group"]
+        if item.get("gcp_project_key"):
+            entry["gcp_project_key"] = item["gcp_project_key"]
+        quota_snap = _summarize_account_rest_quota(item.get("rest_quota"))
+        if quota_snap is not None:
+            entry["rest_quota"] = quota_snap
+        accounts_out.append(entry)
+    return {
+        "summary": raw.get("summary") or {},
+        "settings": raw.get("settings") or {},
+        "accounts": accounts_out,
+        "projects": raw.get("projects") or [],
+    }
+
+
 def summarize_account_row(row: dict[str, Any]) -> dict[str, Any]:
     active_cnt = int(row.get("active_instance_count") or 0)
-    return {
+    raw_rest_quota = row.get("rest_quota")
+    if raw_rest_quota is None and isinstance(row.get("authorization"), dict):
+        colab_rest_auth = row["authorization"].get("colab_rest")
+        if isinstance(colab_rest_auth, dict):
+            raw_rest_quota = colab_rest_auth.get("rest_quota")
+    out: dict[str, Any] = {
         "account_id": row.get("account_id"),
         "alias": row.get("alias"),
         "status": row.get("status"),
@@ -1365,6 +1460,9 @@ def summarize_account_row(row: dict[str, Any]) -> dict[str, Any]:
         "eligible_gpus": list(row.get("eligible_gpus") or []),
         "colab_connected": bool(row.get("colab_connected")),
         "colab_auth_state": row.get("colab_auth_state"),
+        "colab_rest_connected": bool(row.get("colab_rest_connected")),
+        "colab_rest_auth_state": row.get("colab_rest_auth_state"),
+        "rest_quota": _summarize_account_rest_quota(raw_rest_quota),
         "drive_connected": bool(row.get("drive_connected")),
         "drive_account_id": row.get("drive_account_id"),
         "drive_account_alias": row.get("drive_account_alias"),
@@ -1372,12 +1470,14 @@ def summarize_account_row(row: dict[str, Any]) -> dict[str, Any]:
         "instance_count": int(row.get("instance_count") or 0),
         "idle": active_cnt == 0,
     }
+    return out
 
 
 def summarize_job_row(row: dict[str, Any]) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "id": row.get("id"),
         "job_kind": row.get("job_kind"),
+        "allocation_channel": row.get("allocation_channel"),
         "state": row.get("state"),
         "stage": row.get("stage"),
         "workflow_key": row.get("workflow_key"),
@@ -1395,7 +1495,11 @@ def summarize_job_row(row: dict[str, Any]) -> dict[str, Any]:
     }
     if row.get("allocation_retry") is not None:
         summary["allocation_retry"] = summarize_allocation_retry(row["allocation_retry"], full=False)
-    return {k: v for k, v in summary.items() if k != "job_kind" or v is not None}
+    return {
+        k: v
+        for k, v in summary.items()
+        if (k != "job_kind" or v is not None) and (k != "allocation_channel" or v is not None)
+    }
 
 
 def summarize_native_status(raw: Any, *, include_events: bool = False, full: bool = False) -> Any:
@@ -2086,6 +2190,26 @@ def get_studio_status(client: StudioClient) -> dict[str, Any]:
             usage_summary["ccu"] = {
                 k: v for k, v in ccu_obj.items() if k != "snapshots"
             }
+    rest_summary = native_st.get("rest_quota_summary") if isinstance(native_st, dict) else None
+    rest_channels: dict[str, Any] | None = None
+    if isinstance(rest_summary, dict):
+        rest_channels = {
+            k: rest_summary.get(k)
+            for k in (
+                "bound_accounts",
+                "ready_accounts",
+                "distinct_google_subs",
+                "window_4h_succeeded",
+                "window_4h_attempts",
+                "window_24h_succeeded",
+                "window_24h_attempts",
+                "active_cooldown_count",
+                "earliest_ready_at",
+                "retry_enabled",
+                "enforce_local_window_limits",
+            )
+            if k in rest_summary
+        }
     return {
         "health": health,
         "real_enabled": settings_data.get("real_enabled"),
@@ -2102,7 +2226,9 @@ def get_studio_status(client: StudioClient) -> dict[str, Any]:
             "ready": native_st.get("ready"),
             "instance_id": native_st.get("instance_id"),
             "gpu_reported": native_st.get("gpu_reported"),
+            "allocation_channel": native_st.get("allocation_channel"),
         },
+        **({"rest_channels": rest_channels} if rest_channels is not None else {}),
         "active_instances": active_instances,
         "total_instance_records": len(instances),
     }

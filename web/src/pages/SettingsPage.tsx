@@ -361,7 +361,7 @@ export function SettingsPanel({
                 </div>
                 {!settings?.offline_mode && (
                   <details id="google-oauth-config" className="foldable" open={oauthOpen} onToggle={(e) => setOauthOpen(e.currentTarget.open)}>
-                    <summary>Google Web OAuth 应用配置（Drive 必填 / Colab 实验性）</summary>
+                    <summary>Google Web OAuth 应用配置（Drive 存储与官方 REST API 抢卡通道共用）</summary>
                     <div className="foldContent">
                       {oauthOpen && <GoogleOAuthSetup accounts={accountsLoaded ? accounts : undefined} onConfigured={() => setOauthConfigured(true)} />}
                     </div>

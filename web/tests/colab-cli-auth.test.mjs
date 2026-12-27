@@ -7,12 +7,14 @@ import { join } from 'node:path';
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const read = (rel) => readFileSync(join(webRoot, rel), 'utf8');
 
-test('AccountDirectory uses compact cards with overflow menu, config modal, and safe local-only unlink defaults', () => {
+test('AccountDirectory uses compact cards with overflow menu, config modal, official REST channel, and safe local-only unlink defaults', () => {
   const accounts = read('src/components/AccountDirectory.tsx');
   assert.match(accounts, /Colab CLI 授权/);
   assert.match(accounts, /ColabCliAuthDialog/);
-  assert.match(accounts, /onWebOAuthFallback=/);
+  assert.doesNotMatch(accounts, /onWebOAuthFallback=/);
   assert.doesNotMatch(accounts, /Web OAuth 授权/);
+  assert.match(accounts, /官方 REST API/);
+  assert.match(accounts, /confirm_project_scope_revoke/);
   assert.match(accounts, /accountMenu/);
   assert.match(accounts, /配置策略与存储/);
   assert.match(accounts, /configSheet/);
@@ -21,26 +23,26 @@ test('AccountDirectory uses compact cards with overflow menu, config modal, and 
   assert.match(accounts, /同时向 Google 远端吊销令牌/);
 });
 
-test('ColabCliAuthDialog guides copy-paste authorization, JSON import fallback, Drive binding, and folded experimental Web OAuth fallback', () => {
+test('ColabCliAuthDialog guides copy-paste authorization, JSON import fallback, Drive binding, and removes experimental Web OAuth fallback', () => {
   const dialog = read('src/components/ColabCliAuthDialog.tsx');
   assert.match(dialog, /studio-colab-cli-auth:/);
   assert.match(dialog, /复制授权链接/);
   assert.match(dialog, /新窗口打开/);
   assert.match(dialog, /提交授权码并连接/);
   assert.match(dialog, /已有现成 Colab CLI 凭据 JSON 或 Refresh Token？直接导入/);
-  assert.match(dialog, /其他方式：使用自建 Web OAuth 授权 Colab（实验性）/);
-  assert.match(dialog, /Web OAuth 授权/);
-  assert.match(dialog, /channelTagExperimental[\s\S]*实验性/);
+  assert.doesNotMatch(dialog, /其他方式：使用自建 Web OAuth 授权 Colab（实验性）/);
+  assert.doesNotMatch(dialog, /onWebOAuthFallback/);
   assert.match(dialog, /立即绑定 Drive/);
   assert.match(dialog, /Colab 最小必要权限/);
 });
 
-test('SettingsPage and GoogleOAuthSetup clarify Drive Web OAuth requirement vs experimental Colab Web OAuth', () => {
+test('SettingsPage and GoogleOAuthSetup clarify shared Drive and official REST API Web OAuth configuration', () => {
   const settings = read('src/pages/SettingsPage.tsx');
   const setup = read('src/components/GoogleOAuthSetup.tsx');
-  assert.match(settings, /Drive 必填 \/ Colab 实验性/);
-  assert.match(setup, /Colab CLI 授权（推荐）/);
-  assert.match(setup, /Web OAuth 授权（实验性）/);
+  assert.match(settings, /Drive 存储与官方 REST API 抢卡通道共用/);
+  assert.match(setup, /Drive 存储与官方 REST API 抢卡通道共用/);
+  assert.match(setup, /Colaboratory API/);
+  assert.doesNotMatch(setup, /实验性/);
 });
 
 test('AccountDirectory uses GoogleWebOAuthDialog with copyable raw auth URL and manual callback fallback', () => {

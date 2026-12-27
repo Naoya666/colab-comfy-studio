@@ -1,4 +1,5 @@
 export type V020Provider = 'mock' | 'colab';
+export type AllocationChannel = 'colab_cli' | 'colab_rest';
 
 export type GpuAllocation = 'auto' | 'existing';
 export type GpuLifecycle = 'save' | 'batch' | 'smart' | 'retain';
@@ -55,20 +56,55 @@ export interface GpuJobRequestV020 {
   execution_policy: GpuExecutionPolicyV020;
 }
 
-export type GoogleAuthPurpose = 'colab' | 'drive';
+export type GoogleAuthPurpose = 'colab' | 'colab_rest' | 'drive';
+export type GoogleWebOAuthPurpose = 'colab_rest' | 'drive';
 export type GoogleAuthChannel = 'colab_cli' | 'web_oauth';
 export type GoogleAccountState = 'connected' | 'needs_reauth' | 'disabled' | 'error' | string;
+
+export interface ColabRestQuotaSnapshot {
+  google_sub_group?: string | null;
+  gcp_project_key?: string | null;
+  window_1m_attempts: number;
+  window_1m_limit: number;
+  project_1m_attempts?: number;
+  project_1m_limit?: number;
+  window_4h_succeeded: number;
+  window_4h_attempts: number;
+  window_4h_limit: number;
+  window_24h_succeeded: number;
+  window_24h_attempts: number;
+  window_24h_limit: number;
+  enforce_local_window_limits?: boolean;
+  local_window_count_mode?: 'succeeded_only' | 'all_attempts' | string;
+  user_cooldown_until?: number | null;
+  project_cooldown_until?: number | null;
+  active_cooldown_until?: number | null;
+  active_cooldown_scope?: 'user' | 'project' | string | null;
+  last_post_at?: number | null;
+  last_finished_at?: number | null;
+  can_send_now: boolean;
+  next_ready_at?: number | null;
+  block_reason?: string | null;
+  is_long_block?: boolean;
+  error_code?: string | null;
+  shared_account_ids?: string[];
+}
 
 export interface GoogleAuthorization {
   connected: boolean;
   configured?: boolean;
   state?: GoogleAccountState;
+  auth_state?: string;
+  auth_subreason?: string | null;
+  auth_error_code?: string | null;
   scopes?: string[];
   expires_at?: string | number | null;
   last_checked_at?: string | null;
   error_code?: string | null;
   auth_channel?: GoogleAuthChannel | null;
   cli_available?: boolean;
+  gcp_project_number?: string | null;
+  rest_quota?: ColabRestQuotaSnapshot | null;
   message?: string;
   delegated_to?: string;
   delegated_alias?: string;
@@ -108,6 +144,12 @@ export interface GoogleWebOAuthCompleteResponse {
   auth_channel: 'web_oauth';
   connected: boolean;
   message?: string;
+  probe_ok?: boolean;
+  subscription_tier?: string | null;
+  eligible_gpus?: string[];
+  probe_error?: string | null;
+  error_code?: string | null;
+  activation_url?: string | null;
 }
 
 export interface ColabCliImportRequest {
@@ -127,6 +169,10 @@ export interface GoogleAccount {
   drive_account_alias?: string | null;
   drive_dependents?: string[];
   colab: GoogleAuthorization;
+  colab_rest?: GoogleAuthorization;
+  colab_rest_connected?: boolean;
+  colab_rest_auth_state?: string;
+  rest_quota?: ColabRestQuotaSnapshot | null;
   drive: GoogleAuthorization;
   allowed_project_ids?: string[];
   scheduling_policy?: string | null;

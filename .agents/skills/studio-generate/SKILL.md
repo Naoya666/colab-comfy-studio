@@ -12,12 +12,14 @@ Use `uv run ccs ...` over HTTPS to generate images/videos in **Native ComfyUI**,
 ```bash
 uv run ccs status
 uv run ccs accounts list --idle-only
+uv run ccs native quota   # Inspect official Colab REST API quota & 429 cooldowns before using --channel rest
 ```
 
 Check:
 - Current CU usage & fuse guard (`usage`)
 - Whether a **Native ComfyUI** instance is already running (`native.ready` / `active_instances`) — prefer reusing a warm instance over booting a new GPU, or pick an idle account via `ccs accounts list --idle-only`.
-- Confirm GPU spec and CU budget with the user before starting a new GPU instance.
+- Check `rest_channels` in `ccs status` (or `ccs native quota`) before requesting `--channel rest`. CLI (`--channel cli`, default) and official REST API (`--channel rest`) are strictly separate and never silently switch; REST locks the requested GPU spec with **no upgrade/downgrade**.
+- Confirm GPU spec, allocation channel (`cli` vs `rest`), and CU budget with the user before starting a new GPU instance.
 
 ## 2. Native ComfyUI Generation
 
@@ -29,9 +31,13 @@ Check:
    uv run ccs native presets list
    uv run ccs create schema <name>.json
    ```
-2. Check readiness (`uv run ccs native status`). Start if needed (confirm GPU spec with user first):
+2. Check readiness (`uv run ccs native status`). Start if needed (confirm GPU spec and channel with user first):
    ```bash
-   uv run ccs native start --gpu L4 --storage local --wait
+   # Default: Colab CLI tunnel (supports optional GPU pool fallback)
+   uv run ccs native start --gpu L4 --channel cli --storage local --wait
+
+   # Optional: official Colab REST API (locks requested GPU spec, no upgrade/downgrade)
+   uv run ccs native start --gpu L4 --channel rest --storage local --wait
    ```
 3. Run via Quick-Create form values (automatically records output attribution, supports `--image field=<path-or-native:id>`, `--prep`, `--batch`, `--randomize-seed`):
    ```bash
@@ -46,9 +52,11 @@ Check:
 
 ### Option B · Raw ComfyUI API JSON / SillyTavern Template
 
-1. Check readiness (`uv run ccs native status`). Start if needed (confirm GPU spec with user first):
+1. Check readiness (`uv run ccs native status`). Start if needed (confirm GPU spec and channel with user first):
    ```bash
-   uv run ccs native start --gpu L4 --storage local --wait
+   uv run ccs native start --gpu L4 --channel cli --storage local --wait
+   # Or via official Colab REST API (check `ccs native quota` first):
+   uv run ccs native start --gpu L4 --channel rest --storage local --wait
    ```
 2. Optionally inspect saved ComfyUI workflows or pull one locally (works online or offline):
    ```bash

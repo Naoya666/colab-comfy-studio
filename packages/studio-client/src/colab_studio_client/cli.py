@@ -39,6 +39,7 @@ from .service import (
     list_accounts_data,
     list_models_data,
     list_native_workflow_fingerprints,
+    normalize_allocation_channel,
     parse_key_value_overrides,
     prepare_and_submit_native_create,
     read_config,
@@ -59,6 +60,7 @@ from .service import (
     summarize_native_presets,
     summarize_native_queue,
     summarize_native_status,
+    summarize_rest_quota_overview,
     summarize_workflow_prefs,
     summarize_workspace_overview,
     write_config,
@@ -748,8 +750,13 @@ def _cmd_native(client: StudioClient, args: argparse.Namespace) -> Any:
         )
     if sub == "telemetry":
         return client.native_telemetry(refresh=args.refresh)
+    if sub == "quota":
+        return summarize_rest_quota_overview(client.rest_quota(), full=bool(getattr(args, "full", False)))
     if sub == "start":
         payload: dict[str, Any] = {}
+        channel = normalize_allocation_channel(getattr(args, "channel", "cli"))
+        if channel:
+            payload["allocation_channel"] = channel
         if args.gpu:
             payload["spec"] = _gpu_spec(args.gpu)
         if args.account_id:
@@ -1855,7 +1862,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_nst.add_argument("--timeout", "--wait-seconds", dest="timeout", type=float, default=600.0)
     p_nt = n_sub.add_parser("telemetry", help="Get native ComfyUI VRAM/RAM/queue telemetry")
     p_nt.add_argument("--refresh", action="store_true")
+    p_nq = n_sub.add_parser("quota", help="Inspect official Colab REST API quota, 4h/24h counts, and 429 cooldowns")
+    p_nq.add_argument("--full", action="store_true", help="Return raw REST quota payload")
     p_ns = n_sub.add_parser("start", help="Start native ComfyUI session")
+    p_ns.add_argument(
+        "--channel",
+        choices=["cli", "rest"],
+        default="cli",
+        help="Allocation channel: cli (Colab CLI tunnel, default) or rest (official Colab REST API, locks GPU spec)",
+    )
     p_ns.add_argument("--gpu")
     p_ns.add_argument("--account-id")
     p_ns.add_argument(

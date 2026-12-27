@@ -701,16 +701,29 @@ class StudioClient:
     def native_telemetry(self, *, refresh: bool = False) -> dict[str, Any]:
         return self.request_json("GET", "/api/gpu/native/telemetry", params={"refresh": "true"} if refresh else None)
 
+    def rest_quota(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/compute/rest-quota")
+
+    def rest_retry_settings(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/gpu/settings/allocation-retry-rest")
+
+    def update_rest_retry_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request_json("PUT", "/api/gpu/settings/allocation-retry-rest", json_body=payload)
+
     def native_start(
         self,
         payload: dict[str, Any] | None = None,
         *,
+        allocation_channel: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        body = dict(payload or {})
+        if allocation_channel is not None:
+            body["allocation_channel"] = allocation_channel
         return self.request_json(
             "POST",
             "/api/gpu/native/start",
-            json_body=payload or {},
+            json_body=body,
             headers={"Idempotency-Key": idempotency_key or f"native-start-{uuid.uuid4()}"},
         )
 

@@ -151,15 +151,15 @@ uv run ccs mcp --profile admin --toolsets all --image-max-dim 1024
 
 | 工具组 | 工具名 | 最低权限 | 说明 |
 |---|---|---|---|
-| `generate` | `studio_status` | `readonly` | 全局预检：健康、CU 预算/熔断、原生状态、在线实例 |
-| `generate` | `studio_accounts_list` | `readonly` | 脱敏账号列表与空闲状态 |
+| `generate` | `studio_status` | `readonly` | 全局预检：健康、CU 预算/熔断、原生状态与 `allocation_channel`、官方 REST 通道配额汇总（`rest_channels`）、在线实例 |
+| `generate` | `studio_accounts_list` | `readonly` | 脱敏账号列表、官方 REST API 绑定状态/估算配额与空闲状态 |
 | `generate` | `job_list` / `job_status` | `readonly` | 任务列表、状态查询、续等与产物预览 |
 | `generate` | `job_cancel` | `generate` | 取消排队/运行中的任务 |
 | `generate` | `gallery_search` / `asset_get` / `gallery_manage` | `readonly` / `generate`（删除与回填需 `admin`） | 原生作品画廊真分页与多维筛选（日期/来源/工作流/收藏/媒体类型）、看图与 PNG 工作流提取、收藏/转参考图/删除/归因回填 |
 | `generate` | `image_reverse_catalog` / `image_reverse_run` | `readonly` / `generate` | 图片反推目录与执行（默认免费 HF Space WD14，支持 `llm_api` 自动选 `llm-api-vision` 与渠道/预设参数、Colab VLM，兼容 `native:<file_id>`） |
 | `generate` | `instance_list` / `instance_manage` | `readonly` / `admin` | 实例列表与停止 |
-| `generate` / `native` | `native_status` / `native_workflows_read` / `native_create_schema` | `readonly` | 原生状态/遥测（支持 `wait_until_ready=True` 直接等待开机就绪）、在线与离线工作流浏览/拉取/指纹/内置预设/工作区概览/酒馆导出/URL 解析、快捷创作表单 Schema |
-| `generate` / `native` | `native_start` / `native_create_run` | `generate` | 启动原生 ComfyUI（含多账号策略与 standby 复用）与原生快捷创作一站式出图/参考图上传/模型预热/续等/中断 |
+| `generate` / `native` | `native_status` / `native_workflows_read` / `native_create_schema` | `readonly` | 原生状态/遥测（含 `allocation_channel` 与 `rest_quota_summary`，支持 `wait_until_ready=True` 直接等待开机就绪）、在线与离线工作流浏览/拉取/指纹/内置预设/工作区概览/酒馆导出/URL 解析、快捷创作表单 Schema |
+| `generate` / `native` | `native_start` / `native_create_run` | `generate` | 启动原生 ComfyUI（支持显式 `channel='cli'\|'rest'` 双通道切换，REST 锁定所选 GPU 不做升降配；含多账号策略与 standby 复用）与原生快捷创作一站式出图/参考图上传/模型预热/续等/中断 |
 | `native` | `native_diagnose` / `native_api_to_canvas` / `native_wait` | `readonly` | 无 SSH 排障（queue/logs/plugins/object_info/history/storage/workspace）、API 转画布与 prompt 续等 |
 | `native` | `native_prep` / `native_run` | `admin` | 原生本地 SSD 模型预热与原始 ComfyUI API 图直跑 |
 | `native` | `native_workflow_push` / `native_workflow_manage` / `native_create_config` | `admin` | 在线/离线工作流一步推送（可同时绑定 `api_file_path`、分类与封面）、导入、15 套内置预设一键导入、API 绑定/解绑（含历史 PNG 提取绑定）、Prefs、回收站、快捷创作固定提示词与参数预设 |

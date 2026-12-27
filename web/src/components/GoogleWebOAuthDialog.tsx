@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, RefreshCw, ShieldCheck } from 'lucide-react';
 import { apiMessage } from '../lib/gpu-api';
 import type {
-  GoogleAuthPurpose,
   GoogleWebOAuthCompleteResponse,
+  GoogleWebOAuthPurpose,
   GoogleWebOAuthStartResponse,
 } from '../lib/v020-types';
 import { useBodyScrollLock } from '../lib/modal-scroll-lock';
@@ -12,15 +12,15 @@ import styles from './v020.module.css';
 
 export interface GoogleWebOAuthDialogProps {
   account: GpuAccount;
-  purpose: GoogleAuthPurpose;
+  purpose: GoogleWebOAuthPurpose;
   onStart: (
     accountId: string,
-    purpose: GoogleAuthPurpose,
+    purpose: GoogleWebOAuthPurpose,
     idempotencyKey: string,
   ) => Promise<GoogleWebOAuthStartResponse | string>;
   onComplete: (
     accountId: string,
-    purpose: GoogleAuthPurpose,
+    purpose: GoogleWebOAuthPurpose,
     body: { callback_url?: string; code?: string; state?: string },
     idempotencyKey: string,
   ) => Promise<GoogleWebOAuthCompleteResponse>;
@@ -42,7 +42,7 @@ function nextKey(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${oauthKeySeq.toString(36)}`;
 }
 
-function storageKey(accountId: string, purpose: GoogleAuthPurpose): string {
+function storageKey(accountId: string, purpose: GoogleWebOAuthPurpose): string {
   return `studio-google-web-oauth:${accountId}:${purpose}`;
 }
 
@@ -79,7 +79,7 @@ function extractRedirectUri(authUrl: string, explicit?: string | null): string |
   }
 }
 
-function readStoredSession(accountId: string, purpose: GoogleAuthPurpose): StoredWebOAuthSession | null {
+function readStoredSession(accountId: string, purpose: GoogleWebOAuthPurpose): StoredWebOAuthSession | null {
   if (typeof window === 'undefined' || !window.sessionStorage) return null;
   try {
     const raw = window.sessionStorage.getItem(storageKey(accountId, purpose));
@@ -106,7 +106,7 @@ function readStoredSession(accountId: string, purpose: GoogleAuthPurpose): Store
 
 function writeStoredSession(
   accountId: string,
-  purpose: GoogleAuthPurpose,
+  purpose: GoogleWebOAuthPurpose,
   value: StoredWebOAuthSession | null,
 ): void {
   if (typeof window === 'undefined' || !window.sessionStorage) return;
@@ -126,7 +126,7 @@ function remainingMinutes(expiresAt: number | null): number {
   return Math.max(0, Math.ceil((expiresAt * 1000 - Date.now()) / 60_000));
 }
 
-function isPurposeConnected(account: GpuAccount | null | undefined, purpose: GoogleAuthPurpose): boolean {
+function isPurposeConnected(account: GpuAccount | null | undefined, purpose: GoogleWebOAuthPurpose): boolean {
   if (!account) return false;
   const auth = account.authorization?.[purpose];
   if (auth) {
@@ -135,13 +135,16 @@ function isPurposeConnected(account: GpuAccount | null | undefined, purpose: Goo
     }
     return Boolean(auth.connected);
   }
-  return account[purpose]?.status === 'connected' || account[`${purpose}_status`] === 'connected';
+  if (purpose === 'colab_rest') {
+    return Boolean(account.colab_rest_connected);
+  }
+  return account.drive?.status === 'connected' || account.drive_status === 'connected';
 }
 
-function purposeCredentialFingerprint(account: GpuAccount | null | undefined, purpose: GoogleAuthPurpose): string {
+function purposeCredentialFingerprint(account: GpuAccount | null | undefined, purpose: GoogleWebOAuthPurpose): string {
   if (!account) return '';
   const auth = account.authorization?.[purpose];
-  const summary = account[purpose];
+  const summary = purpose === 'drive' ? account.drive : undefined;
   return [
     String(Boolean(auth?.connected)),
     String(auth?.auth_state ?? ''),
@@ -168,7 +171,16 @@ export function GoogleWebOAuthDialog({
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [completedInfo, setCompletedInfo] = useState<{ via: 'callback' | 'manual'; message?: string } | null>(null);
+  const [completedInfo, setCompletedInfo] = useState<{
+    via: 'callback' | 'manual';
+    message?: string;
+    probe_ok?: boolean;
+    subscription_tier?: string | null;
+    eligible_gpus?: string[];
+    probe_error?: string | null;
+    error_code?: string | null;
+    activation_url?: string | null;
+  } | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const completeKeyRef = useRef<string>('');
   const initiatedRef = useRef(false);
@@ -179,7 +191,8 @@ export function GoogleWebOAuthDialog({
   useBodyScrollLock(true);
 
   const isDrive = purpose === 'drive';
-  const purposeTitle = isDrive ? 'Google Drive 独立授权' : 'Google Colab Web OAuth 授权';
+  const isRest = purpose === 'colab_rest';
+  const purposeTitle = isDrive ? 'Google Drive 独立授权' : '官方 REST API 抢卡通道授权';
   const safeUrl = useMemo(() => safeWebOAuthUrl(session?.authorization_url), [session?.authorization_url]);
   const loopbackRedirect = useMemo(() => isLoopbackUri(session?.redirect_uri), [session?.redirect_uri]);
 
@@ -351,7 +364,16 @@ export function GoogleWebOAuthDialog({
         setError(completed.message || 'Google 权限不足，请重新生成链接并在授权页勾选全部所需权限。');
         return;
       }
-      setCompletedInfo({ via: 'manual', message: completed.message });
+      setCompletedInfo({
+        via: 'manual',
+        message: completed.message,
+        probe_ok: completed.probe_ok,
+        subscription_tier: completed.subscription_tier,
+        eligible_gpus: completed.eligible_gpus,
+        probe_error: completed.probe_error,
+        error_code: completed.error_code,
+        activation_url: completed.activation_url,
+      });
     } catch (cause) {
       completeKeyRef.current = '';
       setError(apiMessage(cause));
@@ -374,14 +396,11 @@ export function GoogleWebOAuthDialog({
       >
         <div className={styles.cliWizardHeader}>
           <div>
-            <p className={styles.eyebrow}>{isDrive ? 'Google Drive · Web OAuth' : 'Google Colab · Web OAuth（实验性）'}</p>
+            <p className={styles.eyebrow}>{isDrive ? 'Google Drive · Web OAuth' : '官方 REST API 抢卡通道 · Web OAuth'}</p>
             <h3 id="google-web-oauth-title">
               为「{account.alias || '未命名账号'}」完成{purposeTitle}
             </h3>
           </div>
-          {!isDrive && (
-            <span className={`${styles.channelTag} ${styles.channelTagExperimental}`}>实验性</span>
-          )}
         </div>
 
         {completedInfo ? (
@@ -389,14 +408,29 @@ export function GoogleWebOAuthDialog({
             <div className={styles.cliSuccessBox} role="status">
               <div className={styles.cliSuccessTitle}>
                 <ShieldCheck size={18} strokeWidth={1.8} aria-hidden />
-                <strong>{isDrive ? 'Google Drive 独立授权已连接并加密保存' : 'Google Colab Web OAuth 已连接并加密保存'}</strong>
+                <strong>{isDrive ? 'Google Drive 独立授权已连接并加密保存' : '官方 REST API 抢卡通道已连接并加密保存'}</strong>
               </div>
               <p className={styles.muted}>
                 {completedInfo.via === 'manual'
                   ? '已通过手动粘贴回调链接完成令牌交换并保存至当前账号。'
                   : '已检测到授权回调完成并自动同步到当前账号。'}
                 {isDrive ? ' 现在该账号可作为独立网盘或被其他算力账号复用。' : ''}
+                {isRest && completedInfo.subscription_tier ? ` · 订阅等级 ${completedInfo.subscription_tier}` : ''}
+                {isRest && completedInfo.eligible_gpus?.length ? ` · 可用 GPU：${completedInfo.eligible_gpus.join(' / ')}` : ''}
               </p>
+              {isRest && completedInfo.probe_error && (
+                <p className={styles.warning} role="alert">
+                  {completedInfo.probe_error}
+                  {completedInfo.activation_url && (
+                    <>
+                      {' '}
+                      <a href={completedInfo.activation_url} target="_blank" rel="noreferrer noopener">
+                        前往 GCP 启用 Colaboratory API
+                      </a>
+                    </>
+                  )}
+                </p>
+              )}
             </div>
             <div className={styles.sheetActions}>
               <button type="button" className={styles.button} onClick={onClose}>
@@ -407,7 +441,9 @@ export function GoogleWebOAuthDialog({
         ) : (
           <div className={styles.stack}>
             <p className={styles.muted}>
-              下方是 Google 原始授权链接（支持跨设备打开）。如果目标 Google 账号登录在手机或其他设备上，直接复制链接发送到该设备打开即可；授权完成后无需在手机上登录本站。
+              {isRest
+                ? '请务必使用与当前账号「Colab CLI 基础底座」完全相同的 Google 账号登录授权（后端会强校验 Google 主体一致，防止串号），并确认自建 GCP 项目已启用 Colaboratory API。'
+                : '下方是 Google 原始授权链接（支持跨设备打开）。如果目标 Google 账号登录在手机或其他设备上，直接复制链接发送到该设备打开即可；授权完成后无需在手机上登录本站。'}
             </p>
 
             <div className={styles.cliStepCard}>
