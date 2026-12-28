@@ -169,6 +169,7 @@ class ColabAllocationError(ColabError):
         elapsed_seconds: float | None = None,
         outcome: str | None = None,
         remote_state_unknown: bool = False,
+        extra_diagnostics: dict | None = None,
     ):
         self.reason = reason
         # Only the numeric code is shown; Google's own text may carry private data.
@@ -194,7 +195,22 @@ class ColabAllocationError(ColabError):
             outcome=resolved_outcome,
             remote_state_unknown=remote_state_unknown,
             retryable_before_post=False,
+            extra_diagnostics=extra_diagnostics,
         )
+
+    @classmethod
+    def from_operation_failure(cls, failure, **kwargs):
+        if failure.get("rate_limit_scope") in ("user", "project"):
+            from .colab_rest_quota import ERR_RATE_LIMITED
+
+            kwargs.update(
+                error_code=ERR_RATE_LIMITED, category="quota",
+                message="官方 REST API 创建操作触发限流，请等待冷却结束后再试",
+                extra_diagnostics={key: failure[key] for key in (
+                    "rate_limit_scope", "cooldown_until", "cooldown_seconds", "consecutive_429",
+                ) if key in failure},
+            )
+        return cls(failure.get("allocation_error_code"), failure.get("allocation_failure_reason"), **kwargs)
 
 
 def _normalize_outcome(raw) -> str | None:
@@ -1109,10 +1125,26 @@ class GoogleColabProvider:
         if not error:
             return {}
         reason = next((d.get("reason") for d in error.get("details") or []
-                       if d.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"), None)
+                       if isinstance(d, Mapping) and d.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"), None)
         return {"allocation_failed": True,
                 "allocation_error_code": error.get("code", "unknown"),
                 "allocation_failure_reason": reason}
+
+    def _record_rest_operation_failure(self, request_id, operation, failure):
+        """Record an Operation error once, without exposing its raw message or quota metadata."""
+        from . import colab_rest_quota as quota
+
+        reason = failure["allocation_failure_reason"]
+        scope = quota.operation_rate_limit_scope(operation, reason)
+        if scope:
+            cooldown = quota.mark_rest_create_rate_limited(self.store, self.owner_id, request_id, scope=scope) or {}
+            return {
+                **failure, "rate_limit_scope": cooldown.get("scope", scope),
+                **{k: cooldown[k] for k in ("cooldown_until", "cooldown_seconds", "consecutive_429") if k in cooldown},
+            }
+        state = quota.STATE_NO_RUNTIMES if reason == "NO_RUNTIMES" else quota.STATE_FAILED_UNKNOWN
+        quota.mark_rest_create_outcome(self.store, self.owner_id, request_id, state=state)
+        return failure
 
     @staticmethod
     def _raise_operation_error(
@@ -1124,10 +1156,8 @@ class GoogleColabProvider:
     ):
         failure = GoogleColabProvider._operation_failure(operation)
         if failure:
-            raise ColabAllocationError(
-                failure["allocation_error_code"],
-                failure["allocation_failure_reason"],
-                phase=phase,
+            raise ColabAllocationError.from_operation_failure(
+                failure, phase=phase,
                 http_status=http_status,
                 elapsed_seconds=elapsed_seconds,
             )
@@ -1302,7 +1332,7 @@ class GoogleColabProvider:
                 if channel == ALLOCATION_CHANNEL_CLI:
                     return self._create_tunnel(lease, key, request_uuid, request_id, runtime_id)
                 ledger_active = False
-                sent_called = False
+                send_count = 0
                 if channel == ALLOCATION_CHANNEL_REST:
                     from . import colab_rest_quota
                     from .account_health import credential_state
@@ -1373,8 +1403,9 @@ class GoogleColabProvider:
                     ledger_active = True
 
                 def _on_before_send():
-                    nonlocal sent_called
-                    if sent_called:
+                    nonlocal send_count
+                    if send_count:
+                        send_count += 1
                         return
                     if not colab_rest_quota.mark_rest_create_sent(self.store, self.owner_id, request_id):
                         if not reservation["replayed"] or reservation["state"] == colab_rest_quota.STATE_RESERVED:
@@ -1383,7 +1414,7 @@ class GoogleColabProvider:
                                 error_code="colab_rest_reservation_failed", category="quota",
                                 phase="rest_quota_guard", remote_state_unknown=False,
                             )
-                    sent_called = True
+                    send_count = 1
 
                 t_post = time.monotonic()
                 try:
@@ -1413,7 +1444,33 @@ class GoogleColabProvider:
                     if ledger_active:
                         from . import colab_rest_quota
 
-                        if not sent_called:
+                        # Pool acquisition failed before a connection existed. A 401
+                        # refresh or replay may already have sent this request ID.
+                        if (
+                            exc.timeout_kind == "pool" and send_count == 1 and not reservation["replayed"]
+                            and colab_rest_quota.mark_rest_create_failed_before_send(
+                                self.store, self.owner_id, request_id, pool_timeout=True,
+                            )
+                        ):
+                            raise ColabError(
+                                "Colab 连接池等待超时，未发送创建请求",
+                                error_code=exc.error_code, category=exc.category, phase=exc.phase,
+                                timeout_kind=exc.timeout_kind, elapsed_seconds=exc.elapsed_seconds,
+                                remote_state_unknown=False, retryable_before_post=True,
+                            ) from exc
+                        if exc.timeout_kind == "pool" and send_count == 2 and not reservation["replayed"]:
+                            # Only the rejected 401 reached Google. It still counts.
+                            colab_rest_quota.mark_rest_create_outcome(
+                                self.store, self.owner_id, request_id,
+                                state=colab_rest_quota.STATE_FAILED_UNKNOWN, only_if_inflight=True,
+                            )
+                            raise ColabError(
+                                "Colab 刷新令牌后等待连接超时，未发送第二次请求",
+                                error_code=exc.error_code, category=exc.category, phase=exc.phase,
+                                timeout_kind=exc.timeout_kind, elapsed_seconds=exc.elapsed_seconds,
+                                remote_state_unknown=False,
+                            ) from exc
+                        if not send_count:
                             colab_rest_quota.mark_rest_create_failed_before_send(
                                 self.store, self.owner_id, request_id
                             )
@@ -1439,7 +1496,7 @@ class GoogleColabProvider:
                             )
                     raise
                 except Exception:
-                    if ledger_active and not sent_called:
+                    if ledger_active and not send_count:
                         from . import colab_rest_quota
 
                         colab_rest_quota.mark_rest_create_failed_before_send(
@@ -1480,24 +1537,20 @@ class GoogleColabProvider:
 
                     failure = self._operation_failure(operation)
                     if failure:
-                        outcome_state = (
-                            colab_rest_quota.STATE_NO_RUNTIMES
-                            if failure.get("allocation_failure_reason") == "NO_RUNTIMES"
-                            else colab_rest_quota.STATE_FAILED_UNKNOWN
+                        failure = self._record_rest_operation_failure(request_id, operation, failure)
+                        raise ColabAllocationError.from_operation_failure(
+                            failure, phase="v1beta_create", http_status=response.status_code, elapsed_seconds=elapsed_post,
                         )
-                        colab_rest_quota.mark_rest_create_outcome(
-                            self.store, self.owner_id, request_id, state=outcome_state
-                        )
-                    else:
-                        colab_rest_quota.mark_rest_create_outcome(
-                            self.store, self.owner_id, request_id, state=colab_rest_quota.STATE_SUCCEEDED
-                        )
-                self._raise_operation_error(
-                    operation,
-                    phase="v1beta_create",
-                    http_status=getattr(response, "status_code", 200),
-                    elapsed_seconds=elapsed_post,
-                )
+                    colab_rest_quota.mark_rest_create_outcome(
+                        self.store, self.owner_id, request_id, state=colab_rest_quota.STATE_SUCCEEDED
+                    )
+                else:
+                    self._raise_operation_error(
+                        operation,
+                        phase="v1beta_create",
+                        http_status=getattr(response, "status_code", 200),
+                        elapsed_seconds=elapsed_post,
+                    )
                 return {
                     "runtime_name": "runtimes/" + runtime_id,
                     "operation_name": name,
@@ -1766,16 +1819,7 @@ class GoogleColabProvider:
             if not reclaim_check and channel == ALLOCATION_CHANNEL_REST and failure:
                 req_id = lease.get("request_id") or handle.get("request_id")
                 if req_id:
-                    from . import colab_rest_quota
-
-                    outcome_state = (
-                        colab_rest_quota.STATE_NO_RUNTIMES
-                        if failure.get("allocation_failure_reason") == "NO_RUNTIMES"
-                        else colab_rest_quota.STATE_FAILED_UNKNOWN
-                    )
-                    colab_rest_quota.mark_rest_create_outcome(
-                        self.store, self.owner_id, req_id, state=outcome_state
-                    )
+                    failure = self._record_rest_operation_failure(req_id, operation, failure)
             response = self._request("GET", "/v1beta/" + handle["runtime_name"])
             if response.status_code == 404:
                 # No Operation + a previously attempted create whose response was lost is ambiguous.

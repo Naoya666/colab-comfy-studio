@@ -736,7 +736,7 @@ def _admit_locked(
     verified_accounts=None,
 ):
     """Admit a native ComfyUI start job while caller already holds dispatch_lock (non-reentrant)."""
-    from . import native_admission, recovery
+    from . import allocation_retry, native_admission, recovery
     from .account_health import auth_lost_quarantine
     from .cu_guard import CuGuardService
     from .instances import POOL_NATIVE, instance_pool_of
@@ -847,6 +847,7 @@ def _admit_locked(
             credentials=credentials,
             storage_ready=storage_ready,
             verified_accounts=verified_accounts,
+            reuse_standby=standby_retry_instance is not None,
         )
         CuGuardService(repo).check(owner, "colab", account, body.get("instance_id"))
     elif mode == SSH:
@@ -915,7 +916,6 @@ def _admit_locked(
     patch = {
         **({"native_api_key_id": api_key_id} if api_key_id else {}),
         **({"max_allocation_attempts": raw_max_attempts} if raw_max_attempts is not None else {}),
-        **({"retry_not_before_epoch": initial_retry_not_before} if initial_retry_not_before is not None else {}),
         **({"runtime_origin": standby_origin,
             "adopted_at": standby_retry_instance.get("adopted_at"),
             "drive_account_id": pinned_drive,
@@ -930,6 +930,9 @@ def _admit_locked(
         **({"account_selection_strategy": account_strategy} if account is None and account_strategy else {}),
         "requires_drive": bool(credentials),
         **({"warnings": list(dict.fromkeys(warnings))} if warnings else {}),
+        # An input instance_id is a requested target, not proof that this job
+        # already owns the instance. Only the atomic standby claim may bind it.
+        **({"instance_id": None} if standby_retry_instance else {}),
         "requested_instance_id": standby_retry_instance["id"] if standby_retry_instance else None,
         "native_standby_retry": bool(standby_retry_instance),
         "requested_spec": normalized_spec,
@@ -951,6 +954,10 @@ def _admit_locked(
     }
     if isinstance(extra_job_fields, dict):
         patch.update(extra_job_fields)
+    if initial_retry_not_before is not None:
+        patch.update(allocation_retry.rest_wait_patch(
+            repo, owner, patch, initial_retry_not_before, now=now_admit, account_id=account,
+        ))
     if isinstance(val_mig_job_id, str) and val_mig_job_id.strip():
         patch["migration_validation_job_id"] = val_mig_job_id.strip()
     updated_job = repo.update("jobs", job["id"], patch, owner)

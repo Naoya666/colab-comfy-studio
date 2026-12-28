@@ -182,6 +182,10 @@ def select_verified_account(repo, job):
         if job_channel == "colab_rest":
             from . import colab_rest_quota
 
+            # A pinned standby is claimed by ID. InstanceService rejects a stale
+            # claim instead of allocating a replacement, so no create slot is needed.
+            if job.get("native_standby_retry") and job.get("requested_instance_id"):
+                return pinned, verify_live(repo, owner, pinned, allocation_channel=job_channel)
             sub, proj_key = require_rest_credential(repo, owner, pinned)
             now_f = time.time()
             rest_cfg = colab_rest_quota.rest_allocation_retry_settings(repo, owner)
@@ -309,52 +313,17 @@ def select_verified_account(repo, job):
         with repo.store.db_lock(), repo.store.Session() as session:
             balances = account_balances_in_tx(session, owner, candidates_all)
             ledger_rows = colab_rest_quota.load_owner_window_rows_in_tx(session, owner, now=now_f)
-        # Deduplicate same google_sub within one round
-        by_sub: dict[str, str] = {}
-        for aid in sorted(
-            candidates_all,
-            key=lambda x: (int(attempts_by_acct.get(x) or 0), -(balances.get(x) or 0.0), x),
-        ):
-            sub, _ = rest_identities[aid]
-            if sub not in by_sub:
-                by_sub[sub] = aid
-        deduped_ids = list(by_sub.values())
-        ready_now: list[tuple[str, dict]] = []
-        short_wait: list[tuple[str, dict]] = []
-        long_blocked: list[tuple[str, dict]] = []
-        for aid in deduped_ids:
-            sub, proj_key = rest_identities[aid]
-            q = colab_rest_quota.evaluate_subject_quota_from_rows(
-                ledger_rows, google_sub=sub, gcp_project_key=proj_key, cfg=rest_cfg, now=now_f
-            )
-            if q["can_send_now"]:
-                ready_now.append((aid, q))
-            elif q["is_long_block"]:
-                long_blocked.append((aid, q))
-            else:
-                short_wait.append((aid, q))
-        ready_now.sort(
-            key=lambda pair: (
-                int(pair[1]["window_4h_succeeded"]),
-                int(pair[1]["window_4h_attempts"]),
-                float(pair[1]["last_post_at"] or 0.0),
-                -(balances.get(pair[0]) or 0.0),
-                pair[0],
-            )
-        )
-        short_wait.sort(
-            key=lambda pair: (
-                float(pair[1]["next_ready_at"] or now_f),
-                int(pair[1]["window_4h_succeeded"]),
-                int(pair[1]["window_4h_attempts"]),
-                float(pair[1]["last_post_at"] or 0.0),
-                -(balances.get(pair[0]) or 0.0),
-                pair[0],
-            )
+        candidates = [
+            {"account_id": aid, "google_sub": rest_identities[aid][0], "gcp_project_key": rest_identities[aid][1],
+             "job_attempts": int(attempts_by_acct.get(aid) or 0)}
+            for aid in candidates_all
+        ]
+        ready_now, short_wait, long_blocked = colab_rest_quota.rank_rest_candidates(
+            candidates, ledger_rows, balances, cfg=rest_cfg, now=now_f,
         )
         if not ready_now:
             if short_wait:
-                wait_aid, wait_q = short_wait[0]
+                wait_aid, wait_q = short_wait[0]["account_id"], short_wait[0]["quota"]
                 raise APIError(
                     colab_rest_quota.ERR_THROTTLED,
                     "所有候选 REST 账号处于发包节流或短冷却中，稍后自动继续",
@@ -362,10 +331,11 @@ def select_verified_account(repo, job):
                     True,
                     detail={"next_ready_at": wait_q.get("next_ready_at"), "account_id": wait_aid},
                 )
-            earliest_vals = [float(q["next_ready_at"]) for _, q in long_blocked if q.get("next_ready_at") is not None]
+            blocked_quotas = [item["quota"] for item in long_blocked]
+            earliest_vals = [float(q["next_ready_at"]) for q in blocked_quotas if q.get("next_ready_at") is not None]
             earliest = round(min(earliest_vals), 1) if earliest_vals else None
-            has_local = any(q.get("block_reason") in {"quota_4h_exhausted", "quota_24h_exhausted"} for _, q in long_blocked)
-            has_rl = any(q.get("block_reason") in {"rate_limited_user", "rate_limited_project"} for _, q in long_blocked)
+            has_local = any(q.get("block_reason") in {"quota_4h_exhausted", "quota_24h_exhausted"} for q in blocked_quotas)
+            has_rl = any(q.get("block_reason") in {"rate_limited_user", "rate_limited_project"} for q in blocked_quotas)
             err_code = colab_rest_quota.ERR_RATE_LIMITED if (has_rl and not has_local) else colab_rest_quota.ERR_QUOTA_EXHAUSTED
             msg = (
                 "所有候选 REST 账号均处于上游 429 长冷却保护中，已停止分配"
@@ -373,7 +343,7 @@ def select_verified_account(repo, job):
                 else "所有候选 REST 账号已耗尽本地 4h/24h 硬配额上限，已停止分配"
             )
             raise APIError(err_code, msg, 409, detail={"earliest_recovery_at": earliest})
-        ordered = [aid for aid, _ in ready_now]
+        ordered = [item["account_id"] for item in ready_now]
         retry_target = job.get("retry_target_account_id")
         if retry_target in ordered:
             ordered.remove(retry_target)
@@ -717,6 +687,7 @@ def verify_rest_admission(
     credentials: list[dict],
     storage_ready: list[str],
     verified_accounts: dict | None,
+    reuse_standby: bool = False,
 ) -> tuple[list[dict], float | None]:
     """Enforce unified REST channel admission across both SSH and Cloudflare connection modes:
     CLI base + live/positive CU + Drive + matching colab_rest credential + quota preflight.
@@ -729,6 +700,8 @@ def verify_rest_admission(
     rejects: list[str] = []
     for cand in candidates:
         aid = str(cand.get("account_id") or cand["id"])
+        if account is not None and aid != account:
+            continue
         ok_id, err_code, sub, proj_key = colab_rest_quota.rest_credential_identity(cand, credentials)
         if ok_id and sub and proj_key:
             rest_candidates.append(cand)
@@ -760,6 +733,9 @@ def verify_rest_admission(
         verified_accounts=verified_accounts,
         allocation_channel="colab_rest",
     )
+
+    if reuse_standby:
+        return rest_candidates, None
 
     # Quota preflight across REST-eligible candidates
     base_store = colab_rest_quota._base_store(repo)

@@ -983,7 +983,7 @@ class SchedulerAllocationMixin:
                     self._record_confirmed_runtime_before_delete(job, lease, self._lease_handle(lease), status)
             return self._allocation_failed(
                 job,
-                ColabAllocationError(status.get("allocation_error_code"), status.get("allocation_failure_reason")),
+                ColabAllocationError.from_operation_failure(status),
             )
         if status.get("deleted"):
             return self._begin_failure(job, "gpu_runtime_missing", "GPU runtime disappeared")

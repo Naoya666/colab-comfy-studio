@@ -458,7 +458,9 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
   const timeoutsInitialized = useRef(Boolean(initialPrefs.storage && initialPrefs.idleMinutes && initialPrefs.runtimeMinutes));
   const isSsh = status?.connection_mode === 'native_ssh';
   const sshEligibility = status?.native_ssh_account_eligibility;
-  const isRestChannel = allocationChannel === 'colab_rest' && !migrationValidation;
+  const standbyChannel = status?.standby_instance ? status.allocation_channel : null;
+  const selectedChannel = standbyChannel ?? allocationChannel;
+  const isRestChannel = selectedChannel === 'colab_rest' && !migrationValidation;
   const restAccountMap = useMemo(() => {
     const map = new Map<string, NonNullable<RestQuotaOverview['accounts']>[number]>();
     for (const item of restQuotaOverview?.accounts || []) {
@@ -1619,16 +1621,17 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
                   <span className="muted small">抢卡通道</span>
                   <Segmented<AllocationChannel>
                     ariaLabel="选择抢卡通道"
-                    value={allocationChannel}
+                    value={selectedChannel}
                     onChange={(nextChannel) => {
                       setAllocationChannel(nextChannel);
                       key.current = crypto.randomUUID();
                     }}
                     options={[
-                      { value: 'colab_cli', label: 'Colab CLI 隧道（默认）' },
+                      { value: 'colab_cli', label: 'Colab CLI 隧道（默认）', disabled: standbyChannel === 'colab_rest' },
                       {
                         value: 'colab_rest',
                         label: '官方 REST API',
+                        disabled: standbyChannel === 'colab_cli',
                         sub: status?.rest_quota_summary
                           ? `可用 ${status.rest_quota_summary.ready_accounts}/${status.rest_quota_summary.bound_accounts}`
                           : undefined,
@@ -1842,7 +1845,7 @@ export function NativeComfyPage({ usage, accounts: allAccounts, migrationValidat
             : isCuUnverifiedWait
               ? '余额核验等待'
               : phase === 'waiting'
-                ? (isRestRetry ? 'REST 等待重试' : '等待重试')
+                ? (isRestRetry ? (restUsed === 0 ? 'REST 等待首次申请' : 'REST 等待重试') : '等待重试')
                 : (isRestRetry ? 'REST 自动抢卡' : '自动抢卡');
           const counterText = phase === 'reconciling'
             ? `已尝试 ${isRestRetry ? restUsed : attempt} 次 · 防双开`

@@ -231,6 +231,7 @@ flowchart TB
 ### 4.6 已有会话复用与跨通道冲突规则（修复 P1-2）
 
 修改 [native_admission.py:331](../../api/app/gpu/native_admission.py#L331)：
+- 引导失败的待命原机重试须匹配原通道、账号与规格，继续校验授权、Drive 和 CU。仅在接管原租约时跳过新建配额检查，原机不可用时拒绝接管。
 - `evaluate_existing_native_session()` 与 `evaluate_standby_retry_candidate()` 新增 `requested_channel` 校验：
   - 若当前已存在运行中/启动中/失败待命的原生会话，且其通道 `source_channel != requested_channel`：
     - **显式启动（Web / CLI / MCP）**：返回 `409 NATIVE_ACTIVE`（“当前已有通过「Colab CLI / 官方 REST API」启动的原生会话，请先停止旧实例后再切换抢卡通道”），绝不把 CLI 会话静默当成 REST 启动结果返回；
@@ -304,11 +305,13 @@ flowchart TB
      - [colab.py:513](../../api/app/gpu/colab.py#L513) 的 401 刷新重试共享同一个 `request_id`，**不重复计次**。
 2. **明确发包边界与崩溃恢复**：
    - 真正发出 HTTP `POST /v1beta/runtimes` 之前失败（Token 刷新失败、参数异常、建连前中止）→ 更新为 `state="failed_before_send"`，立即释放 1 分钟占位；
+   - 首次请求在取得连接前发生 `PoolTimeout` 时释放预占。401 刷新后的第二次请求若等待连接超时，保留第一次请求的计数。重放和读取响应超时继续按远端结果未知处理。
    - 一旦发出 `POST /v1beta/runtimes` → 标记 `state="sent"`、`sent_at_epoch=now`；
    - **发送后崩溃 / 响应丢失**：行停留在 `reserved` 或 `sent`（对账后标为 `failed_unknown`），**保守计入 1 分钟发包窗与尝试计数**，不释放占位；
    - **Operation 异步终态回写**：
      - 成功就绪 → `succeeded`；
      - `NO_RUNTIMES` → `no_runtimes`；
+     - 创建直接返回和轮询取得的 Operation 共用限流判定。错误码 8 需结合限流原因或配额信息判断。创建被明确拒绝后的 404 保留原始分配错误，避免触发运行时回收恢复。
      - 上游返回 `429 RESOURCE_EXHAUSTED` → 解析 `ErrorInfo` / 配额指标区分作用域，并采用**渐进退避冷却**（同窗口第 1 次 429 冷却 `65s`，连续第 2 次 `300s`，第 3 次及以上 `900s`）：
        - 项目级限流（含 per-project / project 标识）→ `state="rate_limited_project"`（冷却同 `gcp_project_key` 下所有账号）；
        - 用户级或未细分限流 → `state="rate_limited_user"`（冷却同 `google_sub`）。
@@ -323,9 +326,9 @@ flowchart TB
 - **候选过滤**：启用 + 健康 CLI 底座 + CU > 0 且未触底线熔断 + Drive 可用 + 规格策略允许 `requested_spec` + 健康 `colab_rest`（同 `google_sub`）+ 未达本任务 `max_attempts_per_account`。
 - **多账号并发节流与优先级排序**：
   - `min_post_interval_seconds` 与 `retry_cooldown_seconds` 仅约束**同一 `google_sub`**；多账号轮询时，不同 `google_sub` 之间无需互相干等 32s（只受项目级 `quota_per_project_per_minute` 保护）；
-  - 筛出当前放行的立即可用账号，按 `(4h成功数 ASC, 4h尝试数 ASC, 最近发送时间 ASC [LRU], CU余额 DESC)` 排序；同一 `google_sub` 对应多个本地槽位时单轮只调度其一。
+  - 筛出当前放行的立即可用账号，按 `(4h成功数 ASC, 4h尝试数 ASC, 最近发送时间 ASC [LRU], CU余额 DESC)` 排序；同一 `google_sub` 对应多个本地槽位时，先检查各项目配额，优先选可用或最早解锁的槽位，单轮只调度其一。
 - **精确等待与早停**：
-  - 全受 1 分钟窗 / `min_post_interval_seconds` / `retry_cooldown_seconds` / 短 429 冷却（`≤ 300s`）阻塞 → 精确计算所有候选账号中最早解锁时刻 `next_ready_at`，置为 `waiting_for_capacity`；
+  - 全受 1 分钟窗 / `min_post_interval_seconds` / `retry_cooldown_seconds` / 短 429 冷却（`≤ 300s`）阻塞 → 精确计算所有候选账号中最早解锁时刻 `next_ready_at`，置为 `waiting_for_capacity`。首次创建前的等待也通过 `allocation_retry.next_retry_at` 公开任务倒计时，已用次数为 0。
   - 达到本任务尝试预算 → 立即早停返回 `COLAB_REST_ATTEMPT_BUDGET_EXHAUSTED`；
   - 所有候选账号均触发长 429 冷却（`> 300s`）或（在开启 `enforce_local_window_limits=true` 时）全部耗尽 4h/24h 硬上限 → 立即早停返回 `COLAB_REST_RATE_LIMITED` / `COLAB_REST_QUOTA_EXHAUSTED` 并给出预计最早恢复时刻。
 - **GPU 自动恢复隔离**：[recovery.py](../../api/app/gpu/recovery.py) 建单恒定写入 `allocation_channel="colab_cli"`。

@@ -7,6 +7,7 @@ import pytest
 from app.gpu import colab_rest_quota as quota
 from app.gpu.accounts import AccountService
 from app.gpu.google import GoogleOAuthError, GoogleService
+from app.presenters import public_job, public_job_summary
 from app.security import decrypt_secret
 
 from tests.gpu import test_colab_rest_phase1_auth as auth
@@ -151,6 +152,12 @@ def test_drive_only_slot_unknown_identity_defaults_to_local_disconnect(account):
         "identity_read",
         "missing_subject",
         "missing_reservation",
+        "pool_timeout",
+        "pool_after_401",
+        "read_timeout",
+        "pending_rate",
+        "immediate_rate",
+        "pending_user_rate",
         "pending_ok",
         "pending_no_stock",
     ],
@@ -162,7 +169,7 @@ def test_create_accounting(monkeypatch, offline_gate, scenario):
     owner = runtime.OWNER
     runtime._seed_account(repo, "A", "A", cu_balance=80.0)
     runtime._seed_account(repo, "B", "B", cu_balance=50.0)
-    limit = 2 if scenario.startswith("pending_") else 1
+    limit = 2 if scenario.startswith("pending_") or scenario == "immediate_rate" else 1
     quota.save_rest_allocation_retry_settings(store, owner, {"enabled": True, "max_total_attempts": limit})
 
     def sample(r, o, acct, src, **kw):
@@ -185,15 +192,42 @@ def test_create_accounting(monkeypatch, offline_gate, scenario):
                 return httpx.Response(
                     200, json={"runtimeSpecs": [{"key": runtime.SPEC_L4, "eligible": True}]}
                 )
+            rate_limited = scenario in {"pending_rate", "immediate_rate", "pending_user_rate"} and acct == "A"
+            limit_name = "PerUserPerProject" if scenario == "pending_user_rate" else "PerProject"
+            rate_error = {
+                "code": 8,
+                "message": "PRIVATE_PROVIDER_MESSAGE",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "RATE_LIMIT_EXCEEDED",
+                        "metadata": {"quota_limit": "CreateRuntimeRequestsPerMinute" + limit_name},
+                    }
+                ],
+            }
             if req.method == "POST":
+                if scenario == "pool_timeout":
+                    raise httpx.PoolTimeout("no connection")
+                if scenario == "pool_after_401" and posts:
+                    raise httpx.PoolTimeout("no second connection")
                 posts.append(acct)
+                if scenario == "pool_after_401":
+                    return httpx.Response(401)
+                if scenario == "read_timeout":
+                    raise httpx.ReadTimeout("response lost")
+                if scenario == "immediate_rate":
+                    return httpx.Response(
+                        200, json={"name": "operations/op-" + acct, "done": True, "error": rate_error}
+                    )
                 if scenario.startswith("pending_"):
                     return httpx.Response(200, json={"name": "operations/op-" + acct, "done": False})
                 return httpx.Response(412, json={})
             out_of_stock = scenario == "pending_no_stock" and acct == "A"
             if req.url.path.startswith("/v1/operations/"):
                 done = {"name": "operations/op-" + acct, "done": True}
-                if out_of_stock:
+                if rate_limited:
+                    done["error"] = rate_error
+                elif out_of_stock:
                     detail = {
                         "@type": "type.googleapis.com/google.rpc.ErrorInfo",
                         "reason": "NO_RUNTIMES",
@@ -204,6 +238,7 @@ def test_create_accounting(monkeypatch, offline_gate, scenario):
                 req.url.path.startswith("/v1beta/runtimes/")
                 and scenario.startswith("pending_")
                 and not out_of_stock
+                and not rate_limited
             ):
                 return httpx.Response(
                     200,
@@ -221,6 +256,8 @@ def test_create_accounting(monkeypatch, offline_gate, scenario):
         client = httpx.Client(transport=httpx.MockTransport(handler))
         clients.append(client)
         google = GoogleService(repo, owner, account_id=acct, client=client)
+        if scenario == "pool_after_401":
+            monkeypatch.setattr(google, "access_token", lambda *args, **kwargs: "fake")
         if scenario == "missing_reservation":
             monkeypatch.setattr(quota, "mark_rest_create_sent", lambda *args: False)
         if scenario in {"identity_read", "missing_subject"}:
@@ -276,6 +313,25 @@ def test_create_accounting(monkeypatch, offline_gate, scenario):
     elif scenario in {"identity_read", "missing_subject", "missing_reservation"}:
         assert not posts and used == 0
         assert cur["error_code"] == "colab_rest_reservation_failed"
+    elif scenario == "pool_timeout":
+        assert not posts and events == ["failed_before_send"] and used == 0
+        assert cur["state"] == "waiting_for_capacity"
+        assert not [lease for lease in repo.list("leases", owner) if lease["state"] != "deleted"]
+    elif scenario == "pool_after_401":
+        assert posts == ["A"] and events == ["failed_unknown"] and used == 1
+        assert cur["state"] == "failed"
+    elif scenario == "read_timeout":
+        assert posts == ["A"] and events == ["sent"]
+        assert cur["state"] == "cleanup_pending"
+    elif scenario in {"immediate_rate", "pending_rate"}:
+        assert posts == ["A"] and events == ["rate_limited_project"] and used == 1
+        assert cur["state"] == "waiting_for_capacity"
+        retry = cur["allocation_retry"]
+        assert retry["cooldown_scope"] == "project"
+        assert retry["last_error_code"] == quota.ERR_RATE_LIMITED
+        assert "PRIVATE_PROVIDER_MESSAGE" not in str(retry)
+    elif scenario == "pending_user_rate":
+        assert posts == ["A", "B"] and events == ["rate_limited_user", "succeeded"] and used == 2
     elif scenario == "pending_ok":
         assert events == ["succeeded"] and used == 1
     elif scenario == "pending_no_stock":
@@ -461,3 +517,177 @@ def test_repeated_spec_rate_limits_stop_without_spending_creation_budget(offline
         else:
             assert deferred is None and retry["phase"] == "aborted"
             assert saved["error_code"] == "COLAB_REST_RATE_LIMITED"
+
+
+def test_job_channel_survives_public_serialization(offline_gate):
+    job = {"id": "example", "allocation_channel": "colab_rest", "provider": "colab", "state": "queued"}
+    assert [fn(job).get("allocation_channel") for fn in (public_job, public_job_summary)] == [
+        "colab_rest"
+    ] * 2
+
+
+def test_choose_ready_project_before_deduplicating_subject(monkeypatch, offline_gate):
+    runtime._setup_native_env(monkeypatch)
+    store, repo = runtime._make_store()
+    owner = runtime.OWNER
+    for aid, balance, project in [("A", 80, "1111"), ("B", 50, "2222")]:
+        runtime._seed_account(
+            repo,
+            aid,
+            aid,
+            google_sub="same",
+            cu_balance=balance,
+            gcp_client_id=project + "-app.apps.googleusercontent.com",
+        )
+    now = time.time()
+    quota.reserve_rest_create_slot(
+        store,
+        owner,
+        request_id="older",
+        lease_id="l",
+        job_id="j",
+        account_id="other",
+        google_sub="other",
+        gcp_project_key="1111",
+        spec_id="L4",
+        now=now - 1,
+    )
+    quota.mark_rest_create_rate_limited(store, owner, "older", scope="project", now=now)
+    overview = quota.rest_quota_overview(repo, owner)
+    assert [a["account_id"] for a in overview["accounts"] if a["rest_ready"]] == ["B"]
+    job = runtime._seed_rest_job(repo)
+    monkeypatch.setattr(runtime.native_admission, "verify_live", lambda *a, **kw: now)
+    assert runtime.native_admission.select_verified_account(repo, job)[0] == "B"
+    with store.Session() as session:
+        candidates = runtime.allocation_retry._resolve_rest_candidates_in_tx(
+            repo,
+            session,
+            owner,
+            job,
+            now=now,
+            rest_cfg=quota.rest_allocation_retry_settings(store, owner),
+            excluded_ids=set(),
+            ineligible_pairs=set(),
+            attempts_by_account={},
+            target_spec=runtime.SPEC_L4,
+        )
+    assert [e["account_id"] for e in candidates["ready_now"]] == ["B"]
+    assert candidates["short_wait"] == []
+
+
+def test_bootstrap_retry_does_not_require_new_create_quota(monkeypatch, offline_gate):
+    runtime._setup_native_env(monkeypatch)
+    store, repo = runtime._make_store()
+    owner = runtime.OWNER
+    runtime._seed_account(repo, "A", "A")
+    now = time.time()
+    common = dict(
+        allocation_channel="colab_rest", account_id="A", idle_deadline_at=now + 600, provider="colab"
+    )
+    repo.create(
+        "instances",
+        owner,
+        dict(
+            **common,
+            state="retained_idle",
+            native_bootstrap_failed=True,
+            runtime_spec_reported={"key": runtime.SPEC_L4},
+            lease_id="lease-a",
+            instance_pool="native",
+        ),
+        record_id="inst-a",
+    )
+    repo.create(
+        "leases",
+        owner,
+        dict(
+            **common,
+            state="idle",
+            native_ready=False,
+            native_comfy=True,
+            instance_id="inst-a",
+            allocation_confirmed=True,
+            handle={"runtime_name": "runtimes/live"},
+        ),
+        record_id="lease-a",
+    )
+    quota.save_rest_allocation_retry_settings(
+        store, owner, {"enforce_local_window_limits": True, "quota_per_user_per_4hours": 1}
+    )
+    quota.reserve_rest_create_slot(
+        store,
+        owner,
+        request_id="previous",
+        lease_id="lease-a",
+        job_id="original",
+        account_id="A",
+        google_sub="sub-A",
+        gcp_project_key="123456789012",
+        spec_id="L4",
+        now=now - 200,
+    )
+    quota.mark_rest_create_outcome(store, owner, "previous", state="succeeded", now=now - 190)
+    job = runtime.native.admit(
+        repo,
+        owner,
+        dict(allocation_channel="colab_rest", spec={"key": runtime.SPEC_L4}, instance_id="inst-a"),
+        "retry-bootstrap",
+    )
+    assert job["native_standby_retry"] and job["requested_instance_id"] == "inst-a"
+    assert "retry_not_before_epoch" not in job
+    monkeypatch.setattr(
+        runtime.ccu, "sample_and_record", lambda *args, **kwargs: runtime.ccu.snapshots(repo, owner)["A"]
+    )
+    sched = runtime.Scheduler(
+        repo,
+        provider_factory=lambda _: pytest.fail("standby must not create a new runtime"),
+        executor_factory=lambda j: runtime.MockGPUExecutor(),
+        config=runtime.GpuConfig(enabled=True, real_enabled=True, create_retries=0),
+    )
+    assert not job.get("instance_id")
+    job = repo.update("jobs", job["id"], {"state": "waiting_for_capacity"}, owner)
+    claimed = sched._allocate_instance(job)
+    assert claimed.get("lease_id") == "lease-a", claimed.get("error_message")
+    assert claimed["instance_id"] == "inst-a" and claimed["selection_reason"] == "requested_instance"
+    assert repo.get("leases", "lease-a", owner)["owner_job_id"] == job["id"]
+
+
+def test_initial_wait_is_visible_in_native_status(monkeypatch, offline_gate):
+    runtime._setup_native_env(monkeypatch)
+    store, repo = runtime._make_store()
+    owner = runtime.OWNER
+    runtime._seed_account(repo, "A", "A")
+    quota.save_rest_allocation_retry_settings(store, owner, {"enabled": True})
+    quota.reserve_rest_create_slot(
+        store,
+        owner,
+        request_id="previous",
+        lease_id="lease",
+        job_id="original",
+        account_id="A",
+        google_sub="sub-A",
+        gcp_project_key="123456789012",
+        spec_id="L4",
+    )
+    job = runtime.native.admit(
+        repo, owner, dict(allocation_channel="colab_rest", spec={"key": runtime.SPEC_L4}), "throttled-first"
+    )
+    assert job["retry_not_before_epoch"] > time.time()
+    summary = repo.list_history_jobs_page(owner)["items"][0]
+    assert public_job_summary(summary)["allocation_channel"] == "colab_rest"
+    assert public_job_summary(summary)["allocation_retry"]["next_retry_at"] == job["retry_not_before_epoch"]
+    sched = runtime.Scheduler(
+        repo,
+        executor_factory=lambda j: runtime.MockGPUExecutor(),
+        config=runtime.GpuConfig(enabled=True, real_enabled=True, create_retries=0),
+    )
+    sched.tick()
+    sched.tick()
+    client = runtime._build_test_client(store, repo)
+    status = client.get("/api/gpu/native/status").json()["data"]
+    assert status["state"] == "waiting_for_capacity"
+    assert (status.get("allocation_retry") or {}).get("next_retry_at") == job["retry_not_before_epoch"]
+
+    retry = status["allocation_retry"]
+    assert retry["active"] and retry["phase"] == "waiting"
+    assert retry["total_attempts_used"] == 0 and retry["next_spec"] == runtime.SPEC_L4

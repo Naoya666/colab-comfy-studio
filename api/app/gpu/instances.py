@@ -2573,6 +2573,14 @@ class InstanceService:
         lease_data_before = self._data(lease)
         pool = self._instance_pool(session, instance)
 
+        # A failed create followed by a 404 confirms absence, not a reclaimed
+        # runtime. Keep the original Operation error for allocation retry.
+        refused_create = (
+            lease_data_before.get("allocation_channel") == "colab_rest"
+            and lease_data_before.get("allocation_reconciliation") == "explicit_provider_refusal"
+            and not lease_data_before.get("allocation_confirmed")
+        )
+
         # Freeze reclaim snapshot BEFORE mutating old lease/instance (§5.3(2))
         prev_check = lease_data_before.get("provider_runtime_check") or {}
         probe_candidates = []
@@ -2748,7 +2756,7 @@ class InstanceService:
             from .native_connection import resolve_lease_connection_mode
 
             reclaim_snapshot["native_connection_mode"] = resolve_lease_connection_mode(lease_data_before)
-        takeover = recovery.on_runtime_reclaimed_in_tx(
+        takeover = None if refused_create else recovery.on_runtime_reclaimed_in_tx(
             self.repo,
             session,
             reclaim_snapshot,
@@ -2871,7 +2879,9 @@ class InstanceService:
             if related.id == job_id and state not in {"completed", "failed", "cancelled"}:
                 outcome = payload.get("cleanup_final_state") if state in {"cleaning_up", "cleanup_pending"} else None
                 state = "cleaning_up"
-                if outcome not in {"completed", "cancelled"}:
+                if outcome not in {"completed", "cancelled"} and not (
+                    refused_create and outcome == "failed" and payload.get("error_code")
+                ):
                     payload.update(requested_outcome="failed", cleanup_final_state="failed",
                                    error_code=RUNTIME_MISSING, error_message=RUNTIME_MISSING_MESSAGE)
                 payload.update(state=state, **ccu.execution_finished(payload, checked_at))

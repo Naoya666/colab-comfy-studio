@@ -166,7 +166,12 @@ class SchedulerInstancesMixin:
             return job
         except APIError as exc:
             if exc.code == "colab_rest_throttled" and isinstance(exc.detail, dict) and exc.detail.get("next_ready_at"):
-                patch: dict[str, Any] = {"retry_not_before_epoch": float(exc.detail["next_ready_at"])}
+                from .allocation_retry import rest_wait_patch
+
+                patch = rest_wait_patch(
+                    self.store, job["owner_id"], job, float(exc.detail["next_ready_at"]),
+                    now=self.clock(), account_id=exc.detail.get("account_id"),
+                )
                 if exc.detail.get("account_id"):
                     patch["retry_target_account_id"] = exc.detail["account_id"]
                 return self._update("jobs", job["id"], patch, job.get("owner_id"))

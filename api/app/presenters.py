@@ -25,6 +25,11 @@ def public_asset(asset):
     return {k: v for k, v in asset.items() if k not in {"storage_key", "owner_id"}}
 
 
+def _public_allocation_channel(job):
+    channel = job.get("allocation_channel") or (job.get("execution_policy") or {}).get("allocation_channel")
+    return {"allocation_channel": channel} if channel in ("colab_cli", "colab_rest") else {}
+
+
 def public_job(job):
     # Only explicit business fields are exposed. Runtime handles/connectionInfo never leave the server.
     keys = {
@@ -123,6 +128,7 @@ def public_job(job):
     snapshot = job.get("snapshot") or {}
     workflow_key = str(job.get("workflow_key") or "")
     result["job_id"] = job["id"]
+    result.update(_public_allocation_channel(job))
     result["mock"] = job.get("provider") == "mock"
     result["system"] = bool(
         snapshot.get("native_comfy") is True
@@ -294,6 +300,7 @@ def public_job_summary(job: dict) -> dict:
     """
     result = {k: _strip_secrets(v) for k, v in job.items() if k in _JOB_SUMMARY_KEYS}
     result["job_id"] = job["id"]
+    result.update(_public_allocation_channel(job))
     result["mock"] = job.get("provider") == "mock"
     workflow_key = str(job.get("workflow_key") or "")
     if "system" in job:

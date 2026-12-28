@@ -799,6 +799,25 @@ def public_allocation_retry(raw: Any) -> dict[str, Any] | None:
     return out or None
 
 
+def rest_wait_patch(repo, owner_id, job, next_ready_at, *, now, account_id=None):
+    """Expose the scheduler deadline even when throttled before the first attempt."""
+    from .colab_rest_quota import effective_rest_max_attempts
+
+    cfg = rest_allocation_retry_settings(repo, owner_id)
+    limit = effective_rest_max_attempts(job, cfg)
+    state = {
+        "attempt": 1, "retries_used": 0, "total_attempts_used": 0, "attempts_by_account": {},
+        **(job.get("allocation_retry") or {}),
+        "enabled": cfg["enabled"], "active": True, "phase": "waiting", "allocation_channel": "colab_rest",
+        "max_total_attempts": limit, "max_retries": limit - 1,
+        "max_attempts_per_account": cfg["max_attempts_per_account"],
+        "next_retry_at": next_ready_at, "earliest_recovery_at": next_ready_at,
+        "next_spec": _normalize_spec_dict(job.get("requested_spec")),
+        "next_account_id": account_id, "updated_at": now,
+    }
+    return {"retry_not_before_epoch": next_ready_at, "allocation_retry": state}
+
+
 def sync_attempt_state(
     repo,
     job: dict[str, Any],
@@ -2114,74 +2133,13 @@ def _resolve_rest_candidates_in_tx(
         }
 
     balances = account_balances_in_tx(session, owner_id, [item["account_id"] for item in eligible_meta])
-    for item in eligible_meta:
-        bal = balances.get(item["account_id"])
-        item["cu_balance"] = float(bal) if bal is not None else 0.0
-
-    # Deduplicate same google_sub within a single round (pick fewest attempts in job, highest CU balance).
-    by_sub: dict[str, dict[str, Any]] = {}
-    for item in sorted(
-        eligible_meta,
-        key=lambda x: (x["job_attempts"], -x["cu_balance"], x["account_id"]),
-    ):
-        sub = item["google_sub"]
-        if sub not in by_sub:
-            by_sub[sub] = item
-    deduped = list(by_sub.values())
-
     ledger_rows = colab_rest_quota.load_owner_window_rows_in_tx(
-        session,
-        owner_id,
-        now=now,
-        google_subs=[item["google_sub"] for item in deduped],
-        gcp_project_keys=[item["gcp_project_key"] for item in deduped],
+        session, owner_id, now=now,
+        google_subs=[item["google_sub"] for item in eligible_meta],
+        gcp_project_keys=[item["gcp_project_key"] for item in eligible_meta],
     )
-
-    ready_now: list[dict[str, Any]] = []
-    short_wait: list[dict[str, Any]] = []
-    long_blocked: list[dict[str, Any]] = []
-
-    for item in deduped:
-        quota = colab_rest_quota.evaluate_subject_quota_from_rows(
-            ledger_rows,
-            google_sub=item["google_sub"],
-            gcp_project_key=item["gcp_project_key"],
-            cfg=rest_cfg,
-            now=now,
-        )
-        entry = {**item, "quota": quota}
-        if quota["can_send_now"]:
-            ready_now.append(entry)
-        elif quota["is_long_block"]:
-            long_blocked.append(entry)
-        else:
-            short_wait.append(entry)
-
-    # §5.3 priority: (4h_succeeded ASC, 4h_attempts ASC, last_post_at ASC [LRU], CU balance DESC)
-    ready_now.sort(
-        key=lambda x: (
-            int(x["quota"]["window_4h_succeeded"]),
-            int(x["quota"]["window_4h_attempts"]),
-            float(x["quota"]["last_post_at"] or 0.0),
-            -float(x["cu_balance"]),
-            x["account_id"],
-        )
-    )
-    short_wait.sort(
-        key=lambda x: (
-            float(x["quota"]["next_ready_at"] or now),
-            int(x["quota"]["window_4h_succeeded"]),
-            int(x["quota"]["window_4h_attempts"]),
-            float(x["quota"]["last_post_at"] or 0.0),
-            -float(x["cu_balance"]),
-            x["account_id"],
-        )
-    )
-    long_blocked.sort(
-        key=lambda x: (
-            float(x["quota"]["next_ready_at"] or float("inf")),
-            x["account_id"],
-        )
+    ready_now, short_wait, long_blocked = colab_rest_quota.rank_rest_candidates(
+        eligible_meta, ledger_rows, balances, cfg=rest_cfg, now=now,
     )
 
     return {

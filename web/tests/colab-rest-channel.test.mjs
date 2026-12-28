@@ -115,6 +115,14 @@ test('GoogleWebOAuthDialog supports colab_rest probe details and activation link
 
 test('formatAllocationRetryHeadline formats REST attempt budget accurately', async () => {
   const copyMod = await loadBundledModule('src/lib/allocation-retry-copy.ts');
+  const initial = copyMod.formatAllocationRetryHeadline({
+    allocation_channel: 'colab_rest',
+    phase: 'waiting',
+    total_attempts_used: 0,
+    max_total_attempts: 3,
+    next_retry_at: 1030,
+  }, 1000);
+  assert.match(initial, /等待首次申请.*0\/3 次.*30 秒后尝试/);
   const waiting = copyMod.formatAllocationRetryHeadline(
     {
       allocation_channel: 'colab_rest',

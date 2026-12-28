@@ -2043,6 +2043,10 @@ class Repository:
             self._json_path(GpuJobRow, "requested_spec").label("requested_spec"),
             self._json_path(GpuJobRow, "execution_policy", "requested_spec").label("policy_requested_spec"),
             self._json_path(GpuJobRow, "snapshot", "manifest", "compute_spec").label("snap_compute_spec"),
+            func.coalesce(
+                self._json_text(GpuJobRow, "allocation_channel"),
+                self._json_text(GpuJobRow, "execution_policy", "allocation_channel"),
+            ).label("allocation_channel"),
             self._json_path(GpuJobRow, "allocation_retry").label("allocation_retry"),
             self._json_text(GpuJobRow, "reverse_request", "model_key").label("rev_model_key"),
             self._json_text(GpuJobRow, "reverse_request", "model_label").label("rev_model_label"),
@@ -2093,6 +2097,7 @@ class Repository:
             "instance_state",
             "instance_deleted_reason",
             "instance_pool",
+            "allocation_channel",
             "gpu_reported",
             "retained_until",
         ):

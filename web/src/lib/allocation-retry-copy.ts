@@ -33,6 +33,9 @@ export function formatAllocationRetryHeadline(
       const cuMax = retry.cu_unverified_max_retries ?? 10;
       return `余额核验暂时失败（第 ${cuUsed}/${cuMax} 次等待，不消耗抢卡次数）· ${countdown > 0 ? `${countdown} 秒后重新核验` : '即将重新核验'} ${targetAcct}${targetSpec}`;
     }
+    if (isRest && restUsed === 0) {
+      return `REST 等待首次申请（已尝试 0/${restMax} 次）· ${countdown > 0 ? `${countdown} 秒后尝试` : '即将尝试'} ${targetAcct}${targetSpec}`;
+    }
     if (isRest) {
       return `REST 自动排队抢卡中（已尝试 ${restUsed}/${restMax} 次）· ${countdown > 0 ? `${countdown} 秒后尝试` : '即将尝试'} ${targetAcct}${targetSpec}`;
     }

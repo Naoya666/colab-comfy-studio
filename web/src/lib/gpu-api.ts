@@ -381,6 +381,7 @@ export interface GpuJobSummaryTrainSummary {
 /** Allowlisted lightweight job summary returned by /api/gpu/overview and /api/gpu/history/jobs. */
 export interface GpuJobSummary {
   id: string;
+  allocation_channel?: AllocationChannel;
   job_id?: string;
   project_id?: string | null;
   account_id?: string | null;
@@ -526,6 +527,7 @@ export interface HistoryInstancesParams {
 
 export interface GpuJob {
   id: string;
+  allocation_channel?: AllocationChannel;
   job_id?: string;
   job_kind?: string;
   reverse_request?: ReverseRequestInfo;

@@ -326,7 +326,7 @@ def classify_rest_429_scope(response: Any) -> Literal["project", "user"]:
     if response is None:
         return "user"
     try:
-        payload = response.json()
+        payload = response if isinstance(response, Mapping) else response.json()
     except Exception:
         return "user"
     if not isinstance(payload, Mapping):
@@ -370,6 +370,29 @@ def classify_rest_429_scope(response: Any) -> Literal["project", "user"]:
         for marker in ("per_project", "perproject", "per-project", "per project", "project_quota", "project:")
     )
     return "project" if has_project_marker else "user"
+
+
+def operation_rate_limit_scope(operation: Mapping, reason: str | None) -> Literal["project", "user"] | None:
+    """A gRPC code 8 alone can also indicate a capacity failure."""
+    error = operation["error"]
+    if reason == "NO_RUNTIMES":
+        return None
+    if (
+        reason in ("RATE_LIMIT_EXCEEDED", "QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED")
+        or error.get("code") in (429, "429")
+        or error.get("status") == "RESOURCE_EXHAUSTED"
+    ):
+        return classify_rest_429_scope(operation)
+    if error.get("code") in (8, "8"):
+        for detail in error.get("details") or []:
+            if not isinstance(detail, Mapping):
+                continue
+            metadata = detail.get("metadata")
+            if detail.get("@type") == "type.googleapis.com/google.rpc.QuotaFailure" or (
+                isinstance(metadata, Mapping) and ("quota_limit" in metadata or "quota_metric" in metadata)
+            ):
+                return classify_rest_429_scope(operation)
+    return None
 
 
 def rest_credential_identity(
@@ -585,6 +608,37 @@ def evaluate_subject_quota_from_rows(
         "is_long_block": is_long_block,
         "error_code": err_code,
     }
+
+
+def rank_rest_candidates(candidates, ledger_rows, balances, *, cfg, now):
+    """Choose one usable project per subject before ranking subjects by recent usage."""
+    by_subject = {}
+    for candidate in candidates:
+        sub = candidate["google_sub"]
+        aid = candidate["account_id"]
+        quota = evaluate_subject_quota_from_rows(
+            ledger_rows, google_sub=sub, gcp_project_key=candidate["gcp_project_key"], cfg=cfg, now=now,
+        )
+        balance = float(balances.get(aid) or 0.0)
+        bucket = 0 if quota["can_send_now"] else (2 if quota["is_long_block"] else 1)
+        ready_at = 0.0 if bucket == 0 else float(quota["next_ready_at"] or float("inf"))
+        priority = (bucket, ready_at, candidate["job_attempts"], -balance, aid)
+        if sub not in by_subject or priority < by_subject[sub][0]:
+            by_subject[sub] = (priority, {**candidate, "cu_balance": balance, "quota": quota})
+
+    ready, waiting, blocked = [], [], []
+    for (bucket, *_), entry in by_subject.values():
+        (ready, waiting, blocked)[bucket].append(entry)
+
+    def usage(entry):
+        q = entry["quota"]
+        return (q["window_4h_succeeded"], q["window_4h_attempts"], q["last_post_at"] or 0.0,
+                -entry["cu_balance"], entry["account_id"])
+
+    ready.sort(key=usage)
+    waiting.sort(key=lambda e: (e["quota"]["next_ready_at"] or now, *usage(e)))
+    blocked.sort(key=lambda e: (e["quota"]["next_ready_at"] or float("inf"), e["account_id"]))
+    return ready, waiting, blocked
 
 
 def load_owner_window_rows_in_tx(
@@ -820,7 +874,7 @@ def mark_rest_create_sent(
             select(ColabRestQuotaEventRow).where(
                 ColabRestQuotaEventRow.owner_id == owner_id,
                 ColabRestQuotaEventRow.request_id == request_id,
-            )
+            ).with_for_update()
         )
         if row is None or row.state != STATE_RESERVED:
             return False
@@ -835,6 +889,7 @@ def mark_rest_create_failed_before_send(
     owner_id: str,
     request_id: str,
     *,
+    pool_timeout: bool = False,
     now: float | None = None,
 ) -> bool:
     """Release a reserved 1-minute slot when failure occurs strictly before sending POST /v1beta/runtimes."""
@@ -848,10 +903,12 @@ def mark_rest_create_failed_before_send(
             select(ColabRestQuotaEventRow).where(
                 ColabRestQuotaEventRow.owner_id == owner_id,
                 ColabRestQuotaEventRow.request_id == request_id,
-            )
+            ).with_for_update()
         )
-        if row is None or row.state != STATE_RESERVED:
+        expected = STATE_SENT if pool_timeout else STATE_RESERVED
+        if row is None or row.state != expected:
             return False
+        row.sent_at_epoch = None
         row.state = STATE_FAILED_BEFORE_SEND
         row.finished_at_epoch = now_f
         session.flush()
