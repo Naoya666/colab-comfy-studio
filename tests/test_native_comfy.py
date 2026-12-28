@@ -879,8 +879,9 @@ def test_remote_deletion_probe_uses_exact_account_and_requires_boolean_confirmat
     from app.gpu import colab
 
     class Provider:
-        def __init__(self, repo, owner, *, account_id, client):
+        def __init__(self, repo, owner, *, account_id, client, allocation_channel=None):
             assert owner == 'owner' and account_id == 'colab-account'
+            assert allocation_channel is None
 
         def inspect(self, handle):
             assert handle['owner_job_id'] == handle['job_id'] == 'current-job'
