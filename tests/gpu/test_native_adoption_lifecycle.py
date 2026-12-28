@@ -172,7 +172,7 @@ def test_real_bootstrap_failure_produces_retryable_standby(adopted):
     assert failed["error_code"] == "gpu_start_failed"
     final = scheduler._cleanup(failed)
     assert final["state"] == "failed"
-    standby = native_routes._load_status_snapshot(adopted.repo, OWNER)[-1]
+    standby = native_routes._load_status_snapshot(adopted.repo, OWNER)[-2]
     assert standby and standby["instance_id"] == adopted.job["instance_id"]
     retry = native.admit(
         adopted.repo,

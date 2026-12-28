@@ -449,13 +449,18 @@ def local_date(moment=None):
     return datetime.fromtimestamp(time.time() if moment is None else moment, ZoneInfo(settings.studio_timezone)).date().isoformat()
 
 
+def begin_owner_transaction(session, owner):
+    """Serialize lease creation, credential changes and quota reservations for one owner."""
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(text("BEGIN IMMEDIATE"))
+    else:
+        session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"studio-cu:{owner}"})
+
+
 @contextmanager
 def transaction(repo, owner):
     with repo.store.db_lock(), repo.store.Session.begin() as session:
-        if repo.store.engine.dialect.name == "sqlite":
-            session.execute(text("BEGIN IMMEDIATE"))
-        else:
-            session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"studio-cu:{owner}"})
+        begin_owner_transaction(session, owner)
         yield session
 
 

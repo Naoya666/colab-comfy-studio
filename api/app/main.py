@@ -836,11 +836,13 @@ def google_disconnect(body: dict, request: Request, user=Depends(current_user), 
     from .gpu.google import GoogleService
 
     payload = body if isinstance(body, dict) else {}
+    if "revoke_remote" in payload and not isinstance(payload["revoke_remote"], bool):
+        raise APIError("VALIDATION_ERROR", "revoke_remote必须为布尔值", 422)
     return ok(
         GoogleService(Repository(st), user["id"]).disconnect(
             payload.get("purpose"),
             revoke_remote=payload.get("revoke_remote", None),
-            confirm_project_scope_revoke=bool(payload.get("confirm_project_scope_revoke", False)),
+            confirm_project_scope_revoke=payload.get("confirm_project_scope_revoke", False),
         ),
         request,
     )

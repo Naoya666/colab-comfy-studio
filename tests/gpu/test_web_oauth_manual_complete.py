@@ -62,7 +62,7 @@ def test_web_oauth_start_returns_cross_device_metadata_and_complete_supports_cal
     parsed = urlparse(started["authorization_url"])
     params = parse_qs(parsed.query)
     assert params["state"] == [started["state"]]
-    assert params["scope"] == ["https://www.googleapis.com/auth/drive.file"]
+    assert params["scope"] == ["openid https://www.googleapis.com/auth/drive.file"]
 
     # Google error redirect yields a clear message without consuming the state.
     with pytest.raises(GoogleOAuthError, match="access_denied"):

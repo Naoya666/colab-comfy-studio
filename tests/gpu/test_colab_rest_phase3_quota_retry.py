@@ -430,12 +430,13 @@ def test_colab_provider_401_refresh_retry_counts_once_and_records_outcome():
     store, repo = _make_store()
     _seed_account(repo, "acc-1", "主号", google_sub="sub-401", gcp_client_id="555000111-app.apps.googleusercontent.com")
     req_id = str(uuid.uuid4())
+    job_401 = _seed_rest_job(repo, account_id="acc-1")
     runtime_id = "studio-rest401"
     repo.create(
         "leases",
         OWNER,
         {
-            "owner_job_id": "job-401",
+            "owner_job_id": job_401["id"],
             "provider": "colab",
             "allocation_channel": "colab_rest",
             "account_id": "acc-1",
@@ -488,7 +489,7 @@ def test_colab_provider_401_refresh_retry_counts_once_and_records_outcome():
             client=client,
             google=_RefreshGoogle(),
         )
-        handle = provider.create({"key": SPEC_L4, "eligible": True}, req_id, "job-401", runtime_id)
+        handle = provider.create({"key": SPEC_L4, "eligible": True}, req_id, job_401["id"], runtime_id)
         assert handle["ready"] is True
         assert calls["post"] == 2
 
@@ -719,18 +720,18 @@ def test_rest_retry_multi_account_lru_rotation_and_distinct_error_codes():
         now=clock.now,
     )
 
+    job = _seed_rest_job(repo, spec=SPEC_L4, account_id=None, state="cleaning_up")
+    job = repo.update("jobs", job["id"], {"account_id": "acc-a", "account_alias_snapshot": "号A"}, OWNER)
+
     # Record 1 NO_RUNTIMES on acc-a at t=now (so acc-a is cooling for 32s, while acc-b is fresh).
     req_a = str(uuid.uuid4())
     colab_rest_quota.reserve_rest_create_slot(
-        store, OWNER, request_id=req_a, lease_id="la", job_id="j-rot",
+        store, OWNER, request_id=req_a, lease_id="la", job_id=job["id"],
         account_id="acc-a", google_sub="sub-a", gcp_project_key="123456789012",
         spec_id="L4:SHAPE_STANDARD", now=clock.now - 10.0,
     )
     colab_rest_quota.mark_rest_create_sent(store, OWNER, req_a, now=clock.now - 10.0)
     colab_rest_quota.mark_rest_create_outcome(store, OWNER, req_a, state="no_runtimes", now=clock.now - 1.0)
-
-    job = _seed_rest_job(repo, spec=SPEC_L4, account_id=None, state="cleaning_up")
-    job = repo.update("jobs", job["id"], {"account_id": "acc-a", "account_alias_snapshot": "号A"}, OWNER)
 
     # Attempt 1 fails with NO_RUNTIMES -> MUST immediately rotate to acc-b with 0s wait!
     deferred = allocation_retry.maybe_defer_allocation_retry(
@@ -773,6 +774,15 @@ def test_rest_retry_multi_account_lru_rotation_and_distinct_error_codes():
     assert deferred2["allocation_retry"]["total_attempts_used"] == 2
 
     # Attempt 3 fails -> hits max_total_attempts=3 -> aborts with COLAB_REST_ATTEMPT_BUDGET_EXHAUSTED!
+    req_c = str(uuid.uuid4())
+    third = colab_rest_quota.reserve_rest_create_slot(
+        store, OWNER, request_id=req_c, lease_id="lc", job_id=job["id"],
+        account_id="acc-a", google_sub="sub-a", gcp_project_key="123456789012",
+        spec_id="L4:SHAPE_STANDARD", now=clock.now + 29.0,
+    )
+    assert third["reserved"]
+    colab_rest_quota.mark_rest_create_sent(store, OWNER, req_c, now=clock.now + 29.0)
+    colab_rest_quota.mark_rest_create_outcome(store, OWNER, req_c, state="no_runtimes", now=clock.now + 30.0)
     job3 = repo.update("jobs", job["id"], {"account_id": "acc-a", "account_alias_snapshot": "号A"}, OWNER)
     aborted = allocation_retry.maybe_defer_allocation_retry(
         repo,
@@ -1220,12 +1230,13 @@ def test_rest_service_disabled_403_and_end_to_end_scheduler_rotation(monkeypatch
     _seed_account(repo, "acc-b", "号B", google_sub="sub-b", cu_balance=55.0, cu_sampled_at=now)
 
     # 1. Test 403 SERVICE_DISABLED classification in GoogleColabProvider.create
+    job_403 = _seed_rest_job(repo, account_id="acc-a")
     req_403 = str(uuid.uuid4())
     repo.create(
         "leases",
         OWNER,
         {
-            "owner_job_id": "job-403",
+            "owner_job_id": job_403["id"],
             "provider": "colab",
             "allocation_channel": "colab_rest",
             "account_id": "acc-a",
@@ -1273,7 +1284,7 @@ def test_rest_service_disabled_403_and_end_to_end_scheduler_rotation(monkeypatch
             client=client_403, google=_StaticGoogle(),
         )
         with pytest.raises(ColabError) as exc_403:
-            provider_403.create({"key": SPEC_L4, "eligible": True}, req_403, "job-403", "studio-rest403")
+            provider_403.create({"key": SPEC_L4, "eligible": True}, req_403, job_403["id"], "studio-rest403")
         assert exc_403.value.error_code == "COLAB_REST_API_DISABLED"
         assert "colaboratory.googleapis.com" in (exc_403.value.to_diagnostics().get("activation_url") or "")
 

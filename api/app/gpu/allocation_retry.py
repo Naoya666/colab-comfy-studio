@@ -1018,6 +1018,13 @@ def mark_succeeded(
     state = copy.deepcopy(dict(existing))
     state["active"] = False
     state["phase"] = "succeeded"
+    if state.get("allocation_channel") == "colab_rest" or job.get("allocation_channel") == "colab_rest":
+        from .colab_rest_quota import job_attempts_in_tx
+
+        store = _base_store(repo)
+        with store.db_lock(), store.Session() as session:
+            attempts = job_attempts_in_tx(session, job["owner_id"], job["id"])
+        state.update(total_attempts_used=sum(attempts.values()), attempts_by_account=attempts)
     state["next_retry_at"] = None
     state["next_spec"] = None
     state["next_account_id"] = None
@@ -2280,12 +2287,8 @@ def _maybe_defer_rest_allocation_retry(
 
         attempt = int(state.get("attempt") or 1)
         retries_used = int(state.get("retries_used") or 0)
-        total_attempts_used = int(state.get("total_attempts_used") or 0)
-        attempts_by_account: dict[str, int] = {
-            str(k): int(v)
-            for k, v in (state.get("attempts_by_account") or {}).items()
-            if isinstance(k, str) and isinstance(v, (int, float))
-        }
+        attempts_by_account = colab_rest_quota.job_attempts_in_tx(session, owner_id, job["id"])
+        total_attempts_used = sum(attempts_by_account.values())
         cu_unverified_retries = int(state.get("cu_unverified_retries") or 0)
         cu_unverified_since = state.get("cu_unverified_since")
         excluded_accounts: dict[str, dict[str, str]] = copy.deepcopy(state.get("excluded_accounts") or {})
@@ -2294,11 +2297,11 @@ def _maybe_defer_rest_allocation_retry(
         if isinstance(failed_acct, str) and failed_acct and failed_acct not in account_order:
             account_order.append(failed_acct)
 
-        sent_attempt = (not is_pre_send_guard) and err_kind in {"retryable", "rate_limited"}
-        if sent_attempt:
-            total_attempts_used += 1
-            if isinstance(failed_acct, str) and failed_acct:
-                attempts_by_account[failed_acct] = int(attempts_by_account.get(failed_acct) or 0) + 1
+        # Error classes describe retry policy, not whether a create request was sent.
+        sent_attempt = total_attempts_used > int(state.get("total_attempts_used") or 0)
+        read_failure = not sent_attempt and not is_pre_send_guard and err_kind in {"retryable", "rate_limited"}
+        read_failures = int(state.get("pre_send_failures") or 0) + 1 if read_failure else 0
+        state["pre_send_failures"] = read_failures
 
         history = list(state.get("history") or [])
         history.append({
@@ -2385,6 +2388,10 @@ def _maybe_defer_rest_allocation_retry(
                 session=session,
                 now=now,
             )
+
+        if read_failures >= 3:
+            _abort("aborted", "连续三次无法完成 REST 创建前检查，已停止自动排队抢卡", abort_error_code=err_code)
+            return None
 
         if err_kind == "global_fatal":
             if err_code == colab_rest_quota.ERR_API_DISABLED:
@@ -2550,6 +2557,9 @@ def _maybe_defer_rest_allocation_retry(
             else:
                 next_attempt = attempt
 
+        if read_failure:
+            backoff = 65 if err_kind == "rate_limited" else rest_cfg["retry_cooldown_seconds"] * read_failures
+            next_retry_at = max(next_retry_at, float(now) + backoff)
         next_acct = next_entry["account_id"]
         next_alias = next_entry["alias"]
         if isinstance(failed_acct, str) and (not failed_alias or failed_alias == failed_acct):
@@ -2733,18 +2743,15 @@ def _revalidate_rest_before_allocation(
 
         excluded_accounts: dict[str, dict[str, str]] = copy.deepcopy(state.get("excluded_accounts") or {})
         ineligible_pairs: set[str] = {str(p) for p in (state.get("ineligible_pairs") or []) if isinstance(p, str)}
-        attempts_by_account: dict[str, int] = {
-            str(k): int(v)
-            for k, v in (state.get("attempts_by_account") or {}).items()
-            if isinstance(k, str) and isinstance(v, (int, float))
-        }
+        attempts_by_account = colab_rest_quota.job_attempts_in_tx(session, owner_id, job["id"])
+        total_attempts_used = sum(attempts_by_account.values())
+        state.update(total_attempts_used=total_attempts_used, attempts_by_account=attempts_by_account)
         candidates = build_candidate_specs(store, owner_id, jdata, rest_cfg)
         target_spec = candidates[0] if candidates else _normalize_spec_dict(jdata.get("requested_spec"))
         if target_spec is None:
             return repo._row(job_row), "gpu_spec_ineligible", "没有符合要求的候选 GPU 规格，已停止 REST 抢卡"
 
         eff_max_attempts = colab_rest_quota.effective_rest_max_attempts(jdata, rest_cfg)
-        total_attempts_used = int(state.get("total_attempts_used") or 0)
 
         def _abort(error_code: str, stop_reason: str, *, earliest_recovery_at: float | None = None) -> tuple[dict[str, Any], str, str]:
             state.update(

@@ -15,12 +15,12 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from .account_health import account_credential, credential_state
 from .colab import is_cli_tunnel_credential
 from .google import extract_gcp_project_key
-from .repository import ColabRestQuotaEventRow
+from .repository import ColabRestQuotaEventRow, GpuJobRow
 
 log = logging.getLogger("studio.colab_rest_quota")
 
@@ -652,6 +652,16 @@ def _dialect_insert(session):
     return insert
 
 
+def job_attempts_in_tx(session, owner_id: str, job_id: str) -> dict[str, int]:
+    """Count unique create requests, including uncertain in-flight sends, across all accounts."""
+    event = ColabRestQuotaEventRow
+    return dict(session.execute(
+        select(event.account_id, func.count()).where(
+            event.owner_id == owner_id, event.job_id == job_id, event.state.in_(COUNTED_ATTEMPT_STATES),
+        ).group_by(event.account_id)
+    ).all())
+
+
 def reserve_rest_create_slot(
     store,
     owner_id: str,
@@ -663,6 +673,7 @@ def reserve_rest_create_slot(
     google_sub: str,
     gcp_project_key: str,
     spec_id: str,
+    require_job: bool = False,
     now: float | None = None,
     cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -671,14 +682,19 @@ def reserve_rest_create_slot(
     Returns ``{"reserved": True, "replayed": bool, "event_id": str, "state": str, "quota": dict}``
     or ``{"reserved": False, "replayed": False, "quota": dict}``.
     """
+    from .ccu import begin_owner_transaction
+
     if not _has_sql_store(store):
-        return {"reserved": True, "replayed": False, "event_id": None, "state": STATE_RESERVED, "quota": None}
+        raise RuntimeError("官方 REST API 创建需要持久化配额账本")
     base = _base_store(store)
     now_f = float(time.time() if now is None else now)
     effective_cfg = dict(cfg) if cfg is not None else rest_allocation_retry_settings(base, owner_id)
 
     with base.db_lock(), base.Session.begin() as session:
-        base.begin_immediate(session)
+        begin_owner_transaction(session, owner_id)
+        job = session.get(GpuJobRow, job_id)
+        if (require_job and job is None) or (job is not None and job.owner_id != owner_id):
+            raise ValueError("无法确认 REST 任务归属")
         existing = session.scalar(
             select(ColabRestQuotaEventRow).where(
                 ColabRestQuotaEventRow.owner_id == owner_id,
@@ -686,6 +702,10 @@ def reserve_rest_create_slot(
             )
         )
         if existing is not None and existing.state != STATE_FAILED_BEFORE_SEND:
+            if (existing.job_id, existing.lease_id, existing.account_id, existing.google_sub, existing.gcp_project_key) != (
+                job_id, lease_id, account_id, google_sub, gcp_project_key,
+            ):
+                raise ValueError("REST request_id 与原任务、租约或账号不一致")
             return {
                 "reserved": True,
                 "replayed": True,
@@ -701,6 +721,17 @@ def reserve_rest_create_slot(
                     exclude_request_id=request_id,
                 ),
             }
+
+        if job is not None:
+            attempts = job_attempts_in_tx(session, owner_id, job_id)
+            if (
+                sum(attempts.values()) >= effective_rest_max_attempts(job.data, effective_cfg)
+                or attempts.get(account_id, 0) >= effective_cfg["max_attempts_per_account"]
+            ):
+                return {
+                    "reserved": False, "replayed": False, "event_id": None, "state": None,
+                    "quota": {"error_code": ERR_ATTEMPT_BUDGET_EXHAUSTED, "block_reason": "attempt_budget"},
+                }
 
         quota = evaluate_subject_quota_in_tx(
             session,

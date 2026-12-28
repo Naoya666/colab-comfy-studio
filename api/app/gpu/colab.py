@@ -1305,70 +1305,85 @@ class GoogleColabProvider:
                 sent_called = False
                 if channel == ALLOCATION_CHANNEL_REST:
                     from . import colab_rest_quota
-                    from .google import extract_gcp_project_key
+                    from .account_health import credential_state
+                    from .google import extract_gcp_project_key, web_oauth_guard
                     from .specs import spec_id as _spec_id
 
-                    if colab_rest_quota._has_sql_store(self.store):
-                        rest_cred = None
-                        try:
-                            cred_fn = getattr(self.google, "_credential", None)
-                            if callable(cred_fn):
-                                rest_cred = cred_fn("colab_rest", account_id=self.account_id)
-                        except Exception:
-                            rest_cred = None
-                        google_sub = str((rest_cred or {}).get("google_sub") or "").strip()
-                        if google_sub:
-                            gcp_project_key = (
-                                str((rest_cred or {}).get("gcp_project_number") or "").strip()
-                                or extract_gcp_project_key((rest_cred or {}).get("client_id"))
-                                or "default"
-                            )
-                            reservation = colab_rest_quota.reserve_rest_create_slot(
-                                self.store,
-                                self.owner_id,
-                                request_id=request_id,
-                                lease_id=str(lease.get("id") or ""),
-                                job_id=str(job_id or ""),
-                                account_id=str(self.account_id or lease.get("account_id") or ""),
-                                google_sub=google_sub,
-                                gcp_project_key=gcp_project_key,
-                                spec_id=_spec_id(key),
-                            )
-                            if not reservation.get("reserved"):
-                                q = reservation.get("quota") or {}
-                                err_code = q.get("error_code") or colab_rest_quota.ERR_THROTTLED
-                                block_reason = q.get("block_reason")
-                                if err_code == colab_rest_quota.ERR_RATE_LIMITED:
-                                    msg = "官方 REST API 处于上游 429 限流冷却中，暂不可发送新创建请求"
-                                elif err_code == colab_rest_quota.ERR_QUOTA_EXHAUSTED:
-                                    msg = "官方 REST API 已达到本地 4h/24h 硬配额上限，暂不可发送新创建请求"
-                                else:
-                                    msg = "官方 REST API 处于发包间隔或每分钟速率节流保护中，稍后自动继续"
-                                raise ColabError(
-                                    msg,
-                                    error_code=err_code,
-                                    category="quota",
-                                    phase="rest_quota_guard",
-                                    remote_state_unknown=False,
-                                    retryable_before_post=False,
-                                    extra_diagnostics={
-                                        "retry_after_epoch": q.get("next_ready_at"),
-                                        "block_reason": block_reason,
-                                        "is_long_block": bool(q.get("is_long_block")),
-                                        "rate_limit_scope": q.get("active_cooldown_scope"),
-                                        "cooldown_until": q.get("active_cooldown_until"),
-                                    },
-                                )
-                            ledger_active = True
+                    try:
+                        # An existing revoke must finish first. The registered lease
+                        # prevents a new revoke after this credential check.
+                        with web_oauth_guard(self.store, self.owner_id):
+                            rest_cred = self.google._credential("colab_rest", account_id=self.account_id)
+                            if credential_state("colab_rest", rest_cred)[0] != "healthy":
+                                raise ValueError("REST 授权不可用")
+                        google_sub = (rest_cred or {}).get("google_sub")
+                        if not isinstance(google_sub, str) or not google_sub.strip():
+                            raise ValueError("缺少 REST Google 账号主体")
+                        google_sub = google_sub.strip()
+                        gcp_project_key = (
+                            str((rest_cred or {}).get("gcp_project_number") or "").strip()
+                            or extract_gcp_project_key((rest_cred or {}).get("client_id"))
+                            or "default"
+                        )
+                        reservation = colab_rest_quota.reserve_rest_create_slot(
+                            self.store,
+                            self.owner_id,
+                            request_id=request_id,
+                            lease_id=str(lease.get("id") or ""),
+                            job_id=lease["owner_job_id"],
+                            require_job=True,
+                            account_id=str(self.account_id or lease.get("account_id") or ""),
+                            google_sub=google_sub,
+                            gcp_project_key=gcp_project_key,
+                            spec_id=_spec_id(key),
+                        )
+                    except Exception as exc:
+                        raise ColabError(
+                            "无法确认官方 REST API 账号身份或预占创建配额，已停止发包",
+                            error_code="colab_rest_reservation_failed", category="quota",
+                            phase="rest_quota_guard", remote_state_unknown=False,
+                        ) from exc
+                    if not reservation.get("reserved"):
+                        q = reservation.get("quota") or {}
+                        err_code = q.get("error_code") or colab_rest_quota.ERR_THROTTLED
+                        block_reason = q.get("block_reason")
+                        if err_code == colab_rest_quota.ERR_ATTEMPT_BUDGET_EXHAUSTED:
+                            msg = "官方 REST API 任务或账号已达到创建次数上限"
+                        elif err_code == colab_rest_quota.ERR_RATE_LIMITED:
+                            msg = "官方 REST API 处于上游 429 限流冷却中，暂不可发送新创建请求"
+                        elif err_code == colab_rest_quota.ERR_QUOTA_EXHAUSTED:
+                            msg = "官方 REST API 已达到本地 4h/24h 硬配额上限，暂不可发送新创建请求"
+                        else:
+                            msg = "官方 REST API 处于发包间隔或每分钟速率节流保护中，稍后自动继续"
+                        raise ColabError(
+                            msg,
+                            error_code=err_code,
+                            category="quota",
+                            phase="rest_quota_guard",
+                            remote_state_unknown=False,
+                            retryable_before_post=False,
+                            extra_diagnostics={
+                                "retry_after_epoch": q.get("next_ready_at"),
+                                "block_reason": block_reason,
+                                "is_long_block": bool(q.get("is_long_block")),
+                                "rate_limit_scope": q.get("active_cooldown_scope"),
+                                "cooldown_until": q.get("active_cooldown_until"),
+                            },
+                        )
+                    ledger_active = True
 
                 def _on_before_send():
                     nonlocal sent_called
-                    if not sent_called:
-                        sent_called = True
-                        if ledger_active:
-                            from . import colab_rest_quota
-
-                            colab_rest_quota.mark_rest_create_sent(self.store, self.owner_id, request_id)
+                    if sent_called:
+                        return
+                    if not colab_rest_quota.mark_rest_create_sent(self.store, self.owner_id, request_id):
+                        if not reservation["replayed"] or reservation["state"] == colab_rest_quota.STATE_RESERVED:
+                            raise ColabError(
+                                "未能确认官方 REST API 创建配额预占，已停止发包",
+                                error_code="colab_rest_reservation_failed", category="quota",
+                                phase="rest_quota_guard", remote_state_unknown=False,
+                            )
+                    sent_called = True
 
                 t_post = time.monotonic()
                 try:

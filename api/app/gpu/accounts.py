@@ -510,10 +510,10 @@ class AccountService:
         if not isinstance(raw_body, dict):
             raise APIError("VALIDATION_ERROR", "解除授权参数必须是对象", 422)
         purpose = raw_body.get("purpose")
-        if purpose not in {"colab", "colab_rest", "drive"}:
+        if not isinstance(purpose, str) or purpose not in {"colab", "colab_rest", "drive"}:
             raise APIError("GOOGLE_PURPOSE_INVALID", "解绑用途只能是 colab、colab_rest 或 drive", 422)
         revoke_remote = raw_body.get("revoke_remote", None)
-        if revoke_remote is not None and not isinstance(revoke_remote, bool):
+        if "revoke_remote" in raw_body and not isinstance(revoke_remote, bool):
             raise APIError("VALIDATION_ERROR", "revoke_remote必须为布尔值", 422)
         confirm_project_scope_revoke = raw_body.get("confirm_project_scope_revoke", False)
         if not isinstance(confirm_project_scope_revoke, bool):
@@ -576,9 +576,9 @@ class AccountService:
                     effective_revoke = False
                     if any(item.get("purpose") == "drive" for item in siblings):
                         shared_project_notice = "官方 REST API 与 Google Drive 共用同一 GCP OAuth 项目，已默认仅清除本地凭据以保护 Drive 授权"
-                elif purpose == "drive" and any(item.get("purpose") == "colab_rest" for item in siblings):
+                elif purpose == "drive" and siblings:
                     effective_revoke = False
-                    shared_project_notice = "检测到同 GCP OAuth 项目下存在活跃的官方 REST API 授权，已默认仅清除本地 Drive 凭据以免连带失效"
+                    shared_project_notice = "远端撤销可能影响同一 GCP OAuth 项目下的其他授权，已默认仅清除本地 Drive 凭据"
                 else:
                     effective_revoke = True
             else:
@@ -656,15 +656,18 @@ class AccountService:
 
         service = GoogleService(self.repo, self.owner_id, account_id=account_id)
         remote_confirmed = revoke_remote
+        # Decide before clearing REST, while the shared project is still visible.
+        protect_drive = not confirm_project_scope_revoke and bool(service.shared_web_oauth_siblings("drive"))
         for purpose in ("colab_rest", "colab", "drive"):
             had_credential = any(item.get("purpose") == purpose and not item.get("revoked") for item in credential_rows)
-            effective_revoke = False if purpose == "colab_rest" and not confirm_project_scope_revoke else revoke_remote
+            local_only = (purpose == "colab_rest" and not confirm_project_scope_revoke) or (purpose == "drive" and protect_drive)
+            effective_revoke = revoke_remote and not local_only
             outcome = service.disconnect(
                 purpose,
                 revoke_remote=effective_revoke,
                 confirm_project_scope_revoke=confirm_project_scope_revoke,
             )
-            if had_credential and not outcome:
+            if had_credential and (not effective_revoke or not outcome):
                 remote_confirmed = False
         if not revoke_remote:
             result = {
@@ -752,11 +755,12 @@ class AccountService:
             from .google import GoogleService
 
             service = GoogleService(self.repo, self.owner_id, account_id=account_id)
+            protect_drive = bool(service.shared_web_oauth_siblings("drive"))
             for purpose in ("colab_rest", "colab", "drive"):
                 had_credential = any(item.get("purpose") == purpose and not item.get("revoked") for item in credential_rows)
-                effective_revoke = False if purpose == "colab_rest" else revoke_remote
+                effective_revoke = revoke_remote and purpose != "colab_rest" and not (purpose == "drive" and protect_drive)
                 outcome = service.disconnect(purpose, revoke_remote=effective_revoke)
-                if had_credential and not outcome:
+                if had_credential and (not effective_revoke or not outcome):
                     remote_confirmed = False
 
         # Remove token/state credentials tied strictly to this account (never touch detached shared oauth_client_config).

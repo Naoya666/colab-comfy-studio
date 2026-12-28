@@ -547,6 +547,8 @@ def _replace_in_tx(session, repo, owner, source, target, inventory, records, acc
 
 
 def change(service, account_id, action, body, key=None):
+    from .google import GoogleOAuthError, GoogleService, invalidate_token_cache, web_oauth_guard
+
     service.require(account_id)
     _validate_body(action, body)
     repo, owner = service.repo, service.owner_id
@@ -591,14 +593,17 @@ def change(service, account_id, action, body, key=None):
                             if item["kind"] in _COMPUTE_BINDINGS:
                                 _set_binding(session, owner, item, records[item["kind"]], account_id, None)
                                 result["migrated"].append({**item, "target_account_id": None})
+                    protect_drive = GoogleService(repo, owner, account_id=account_id).shared_web_oauth_siblings(
+                        "drive", credentials=[repo._row(item) for item in credentials],
+                    )
                     kept = _archive_in_tx(session, owner, source, credentials, target=target, replacement=action == "replace")
+                    if protect_drive:
+                        kept = [item for item in kept if item[2].get("purpose") != "drive"]
                     result["archived"] = True
             if operation_id:
                 session.add(GpuOperationRow(id=operation_id, owner_id=owner, account_id=account_id, state="completed",
                                             data={"kind": "account_operation", "operation": action,
                                                   "idempotency_key": key, "body_hash": digest, "result": result}))
-    from .google import GoogleService, invalidate_token_cache
-
     invalidate_token_cache(repo, owner)
     invalidate_drive_caches(owner, store=repo, account_id=account_id)
     if body.get("revoke_remote") and kept:
@@ -607,7 +612,21 @@ def change(service, account_id, action, body, key=None):
             if data.get("purpose") == "colab_rest":
                 # Never project-wide revoke colab_rest during archive (protects shared GCP project Drive tokens).
                 continue
-            if google.revoke_credential(data):
+            if data.get("purpose") == "drive":
+                # The archive transaction has committed. Recheck for new grants
+                # before revoking the retained token, outside the database lock.
+                try:
+                    with web_oauth_guard(repo, owner):
+                        if google.shared_web_oauth_siblings("drive", credential={**data, "id": ident}):
+                            continue
+                        revoked = google.revoke_credential(data)
+                except GoogleOAuthError as exc:
+                    if exc.error_code != "GOOGLE_OAUTH_BUSY":
+                        raise
+                    continue
+            else:
+                revoked = google.revoke_credential(data)
+            if revoked:
                 confirm_remote_revoke(repo, owner, ident, version, "archived_remote_confirmed")
     return result
 

@@ -598,7 +598,12 @@ class Repository:
         row = self.row_for_create(kind, owner_id, data, project_id, record_id)
         try:
             with self.store.db_lock(), self.store.Session.begin() as session:
-                self.store.begin_immediate(session)
+                if kind == "leases":
+                    from .ccu import begin_owner_transaction
+
+                    begin_owner_transaction(session, owner_id)
+                else:
+                    self.store.begin_immediate(session)
                 session.add(row)
                 session.flush()
                 return self._row(row)
@@ -862,10 +867,11 @@ class Repository:
             session.flush()
             return self._row(row)
 
-    def commit_credential_refresh_result(self, owner, account_id, purpose, credential, patch, now, *, transient=False):
+    def commit_credential_refresh_result(self, owner, account_id, purpose, credential, patch, now, *, transient=False, revoke_sibling_ids=None):
         from .credential_lifecycle import commit_refresh
 
-        return commit_refresh(self, owner, account_id, purpose, credential, patch, now, transient=transient)
+        return commit_refresh(self, owner, account_id, purpose, credential, patch, now, transient=transient,
+                              revoke_sibling_ids=revoke_sibling_ids)
 
     def update(self, kind, id, patch, owner_id=None):
         model = self._model(kind)

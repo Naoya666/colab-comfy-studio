@@ -109,7 +109,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | `colab` | **基础算力底座（CLI 隧道）** | 内置 `google-colab-cli` 客户端 | `openid` `userinfo.profile` `userinfo.email` `colaboratory` | **必选**（算力号底座） |
 | `colab_rest` | **额外抢卡通道（官方 REST API）** | 自建 GCP Web OAuth 应用 | `openid` `email` `https://www.googleapis.com/auth/colaboratory` | **可选附加**（依赖同账号已连 `colab`） |
-| `drive` | 模型库与作品存储 | 自建 GCP Web OAuth 应用 | `https://www.googleapis.com/auth/drive.file` | 独立授权或复用其他 Drive 主账号 |
+| `drive` | 模型库与作品存储 | 自建 GCP Web OAuth 应用 | `openid` `https://www.googleapis.com/auth/drive.file` | 独立授权或复用其他 Drive 主账号 |
 
 ### 3.2 同账号 Google 主体强一致校验（修复 P0-3）
 
@@ -138,7 +138,7 @@ flowchart TB
 
 1. **单独解绑默认仅本地销毁**：
    - `POST /api/gpu/accounts/{account_id}/auth/disconnect` 针对 `purpose="colab_rest"` 时，**默认 `revoke_remote=False`**（仅清空本地加密令牌、置 `revoked=True` 并失效缓存，绝不调用远端 `revoke`）；
-   - 同理，当该账号（或同一 `google_sub`）下仍存在健康的 `colab_rest` 凭据时，单独解绑 `drive` 也默认 `revoke_remote=False` 并提示共用 GCP 项目关系。
+   - 新 Drive 授权通过自身的 `openid` 和 userinfo 记录主体。旧授权缺少主体时，不借用同槽 CLI 的身份。同项目下其他 Web OAuth 授权与 Drive 主体相同或无法排除关联时，单独解绑 Drive 默认仅清除本地凭据。整号解绑、删除和归档也在清除凭据前判断关联风险。
 2. **显式项目级远端撤销保护**：
    - 若用户显式传入 `revoke_remote=True` 解绑 `colab_rest` 或 `drive` 且同 GCP 项目下存在该 `google_sub` 的其他活跃 Web OAuth 凭据，要求显式确认 `confirm_project_scope_revoke=true`（前端弹强告警说明将同时失效同项目下的 Drive 与 REST API 授权），远端撤销成功后同步将同项目同 `google_sub` 的受影响凭据置为 `reauth_required`；
    - 若存在未释放的 `colab_rest` 租约，禁止解绑 `colab_rest`（返回 `409 ACCOUNT_ACTIVE_LEASE_EXISTS`）。
@@ -267,6 +267,7 @@ flowchart TB
    - 开启 `enabled=true` 时：
      - 若请求未传 `max_allocation_attempts` → 使用 `rest_cfg.max_total_attempts`；
      - 若请求显式传入 `max_allocation_attempts` → `effective_max_attempts = min(int(max_allocation_attempts), rest_cfg.max_total_attempts)`（单次请求可更保守，不可突破全局安全上限）。
+   - 任务及单账号预算均按账本里的唯一创建请求预占，成功和失败汇总使用同一账本。规格查询等创建前检查不消耗创建预算，连续三次可重试的检查失败后停止，遇到 429 至少等待 65 秒。
 3. **错误码严格区分（修复 P1-7）**：
    - `COLAB_REST_ATTEMPT_BUDGET_EXHAUSTED`：达到本任务的 `effective_max_attempts`（或所有候选账号均达到 `max_attempts_per_account`）预算上限；
    - `COLAB_REST_QUOTA_EXHAUSTED`：开启 `enforce_local_window_limits=true` 后候选账号 4h / 24h 本地硬上限全部耗尽，或所有候选账号均进入上游长冷却；

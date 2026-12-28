@@ -68,7 +68,7 @@ def test_oauth_start_uses_pkce_and_persists_owner_bound_state(monkeypatch):
     result = GoogleService(repo, "owner-1").start("drive")
     params = parse_qs(urlparse(result["authorization_url"]).query)
     assert params["client_id"] == ["client-id"]
-    assert params["scope"] == ["https://www.googleapis.com/auth/drive.file"]
+    assert params["scope"] == ["openid https://www.googleapis.com/auth/drive.file"]
     assert params["code_challenge_method"] == ["S256"]
     assert repo.rows["credentials"][0]["owner_id"] == "owner-1"
     assert repo.rows["credentials"][0]["purpose"] == "_oauth_state"

@@ -164,7 +164,9 @@ def project_health(session, repo, owner, account_id, purpose, data, previous, no
         reset_alerts(session, owner, account_id, purpose)
 
 
-def _has_unreleased_colab_leases(session, owner, resolved_account_id) -> bool:
+def _has_unreleased_colab_leases(session, owner, resolved_account_id, purpose=None) -> bool:
+    from .account_health import lease_credential_purpose
+
     default_id = AccountService.default_account_id(owner)
     rows = session.scalars(
         select(GpuLeaseRow)
@@ -180,7 +182,7 @@ def _has_unreleased_colab_leases(session, owner, resolved_account_id) -> bool:
             resolved_account_id == default_id and lease_account in (None, "")
         ):
             provider = (lease.data or {}).get("provider", "colab")
-            if provider == "colab":
+            if provider == "colab" and (purpose is None or lease_credential_purpose(lease.data) == purpose):
                 return True
     return False
 
@@ -264,13 +266,13 @@ def save_authorization(repo, owner, account_id, data, now, *, matches):
                     status_code=409,
                 )
             expected_sub = str(payload.pop("_expected_cli_sub", "") or "").strip()
-            if expected_sub and expected_sub != new_sub:
+            expected_id = payload.pop("_expected_cli_cred_id", None)
+            if (expected_sub and expected_sub != new_sub) or (expected_id and expected_id != cli_row.id):
                 raise GoogleOAuthError(
                     "官方 REST API 授权的 Google 账号与发起授权时的 Colab CLI 主体不一致",
                     error_code="ACCOUNT_IDENTITY_MISMATCH",
                     status_code=409,
                 )
-            payload.pop("_expected_cli_cred_id", None)
             prev_rest_sub = str(previous.get("google_sub") or "").strip() if not previous.get("revoked") else ""
             if prev_rest_sub and prev_rest_sub != new_sub and _has_unreleased_colab_leases(session, owner, resolved):
                 raise GoogleOAuthError(
@@ -291,11 +293,12 @@ def save_authorization(repo, owner, account_id, data, now, *, matches):
             current_sub = ""
             if cli_row is not None:
                 current_sub = str((cli_row.data or {}).get("google_sub") or "").strip()
-            if not current_sub and rest_row is not None:
-                current_sub = str((rest_row.data or {}).get("google_sub") or "").strip()
             legacy_web_cli = cli_row is not None and not _is_cli_credential(cli_row.data)
             if _has_unreleased_colab_leases(session, owner, resolved):
-                if (current_sub and new_sub != current_sub) or legacy_web_cli:
+                # A REST subject can establish identity for its own leases only.
+                if cli_row is None and rest_row is not None and not _has_unreleased_colab_leases(session, owner, resolved, "colab"):
+                    current_sub = str(rest_row.data.get("google_sub") or "").strip()
+                if new_sub != current_sub or legacy_web_cli:
                     raise GoogleOAuthError(
                         "该账号存在未释放的算力租约，禁止跨 Google 账号重授权或覆盖旧凭据；请先释放或核销所有租约",
                         error_code="ACCOUNT_ACTIVE_LEASE_IDENTITY_LOCKED",
@@ -338,15 +341,21 @@ def backfill_credential_identity(
     owner: str,
     credential_id: str,
     *,
+    expected_version: int,
     google_sub: str,
     google_email: str | None = None,
 ) -> dict | None:
     """Persist backfilled google_sub / masked google_email on an existing non-revoked credential."""
     from .ccu import transaction
+    from .google import _is_cli_credential
 
     with transaction(repo, owner) as session:
         row = session.get(GpuCredentialRow, credential_id, with_for_update=True)
-        if row is None or row.owner_id != owner or (row.data or {}).get("revoked"):
+        if (
+            row is None or row.owner_id != owner or row.version != expected_version
+            or row.data.get("revoked") or row.data.get("purpose") != "colab"
+            or not _is_cli_credential(row.data) or row.data.get("google_sub") not in (None, "", google_sub)
+        ):
             return None
         patch = {"google_sub": google_sub}
         if google_email:
@@ -388,7 +397,33 @@ def mark_credentials_reauth_required(
     return affected
 
 
-def commit_refresh(repo, owner, account_id, purpose, credential, patch, now, *, transient=False):
+def _protect_disconnect(session, repo, owner, credential, revoke_sibling_ids):
+    from .google import GoogleOAuthError, GoogleService
+
+    affected = [credential]
+    if revoke_sibling_ids is not None and credential["purpose"] in {"drive", "colab_rest"}:
+        credentials = [
+            repo._row(row) for row in session.scalars(
+                select(GpuCredentialRow).where(GpuCredentialRow.owner_id == owner).with_for_update()
+            )
+        ]
+        siblings = GoogleService(repo, owner, account_id=credential.get("account_id")).shared_web_oauth_siblings(
+            credential["purpose"], credential=credential, credentials=credentials,
+        )
+        if {row["id"] for row in siblings} != revoke_sibling_ids:
+            raise GoogleOAuthError("项目关联授权已变更，请重新确认", error_code="PROJECT_SCOPE_REVOKE_CONFIRMATION_REQUIRED", status_code=409)
+        affected.extend(siblings)
+    for item in affected:
+        purpose = item["purpose"]
+        account = item.get("account_id") or AccountService.default_account_id(owner)
+        if purpose in {"colab", "colab_rest"} and _has_unreleased_colab_leases(session, owner, account, purpose):
+            raise GoogleOAuthError(
+                "受影响的账号仍有未释放的 Colab 租约，请先停止并确认释放后再解绑",
+                error_code="ACCOUNT_ACTIVE_LEASE_EXISTS", status_code=409,
+            )
+
+
+def commit_refresh(repo, owner, account_id, purpose, credential, patch, now, *, transient=False, revoke_sibling_ids=None):
     from .ccu import transaction
 
     with transaction(repo, owner) as session:
@@ -397,6 +432,8 @@ def commit_refresh(repo, owner, account_id, purpose, credential, patch, now, *, 
             return None, False
         if row.version != credential.get("version", 0):
             return repo._row(row), False
+        if patch.get("revoked"):
+            _protect_disconnect(session, repo, owner, repo._row(row), revoke_sibling_ids)
         if patch.get("revoked") and purpose == "drive":
             from .account_lifecycle import _accounts, _check_library, _inventory
 

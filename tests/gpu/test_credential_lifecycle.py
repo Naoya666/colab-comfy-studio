@@ -397,7 +397,7 @@ def test_native_admission_and_instance_allocation_bypass_other_accounts_auth_qua
     spec = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
     body = {"spec": {"key": spec}}
     config = GpuConfig(enabled=True, real_enabled=True, unit_rate=0.1)
-    validated = (config, {"retain_idle_minutes": 20, "max_runtime_minutes": 60}, {}, "a" * 40, None, DEFAULT_GPU_STRATEGY, "cloudflare_tunnel")
+    validated = (config, {"retain_idle_minutes": 20, "max_runtime_minutes": 60}, {}, "a" * 40, None, DEFAULT_GPU_STRATEGY, "cloudflare_tunnel", "colab_cli")
     monkeypatch.setattr(native, "_validate_admit_request", lambda *args, **kwargs: validated)
     job = native._admit_locked(repo, OWNER, body, "native-backup-idem")
     assert job["warnings"] and job["auto_select_account"]

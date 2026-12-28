@@ -56,7 +56,7 @@ def test_explicit_account_oauth_isolated_and_callback_reports_account(monkeypatc
     started = service.start("drive")
     row = repo.rows["credentials"][0]
     assert row["account_id"] == "account-a"
-    assert parse_qs(urlparse(started["authorization_url"]).query)["scope"] == ["https://www.googleapis.com/auth/drive.file"]
+    assert parse_qs(urlparse(started["authorization_url"]).query)["scope"] == ["openid https://www.googleapis.com/auth/drive.file"]
 
     def handler(request):
         return httpx.Response(200, json={"access_token": "access-a", "refresh_token": "refresh-a", "expires_in": 3600})
