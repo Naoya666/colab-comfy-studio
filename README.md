@@ -20,7 +20,7 @@ Colab GPU Studio 是一个基于 **原生 ComfyUI 统一架构（v2）** 的自�
 
 ## 核心特性
 
-[v0.6.0 更新说明与升级步骤](docs/RELEASE_NOTES_0.6.0.md) · 本版完成 R1–R5 渐进式架构重构并修复若干稳定性问题（Alembic 维持 `0021_drive_account_migration`），升级前请先确认文件已同步到 Drive 并停止活跃的原生实例。
+[v0.6.1 更新说明与升级步骤](docs/RELEASE_NOTES_0.6.1.md) · 本版新增原生 ComfyUI 官方 Colab REST API 抢卡通道（含配额账本、跨通道对账、多账号轮询及 Web/CLI/MCP 支持，Alembic 迁移至 `0022_colab_rest_quota_events`），升级前请先备份数据库、确认文件已同步到 Drive 并停止活跃的原生实例。
 
 ### 1. 原生快捷创作工作台、内置预设与五大提示词工具
 
