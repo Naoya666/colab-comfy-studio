@@ -1,0 +1,649 @@
+.root {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+}
+
+/* ───────── 顶部状态与作用域卡片 ───────── */
+.statusCard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.statusCard[data-configured="true"] {
+  border-color: color-mix(in srgb, var(--workspace-accent) 42%, var(--line));
+}
+
+.statusTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.statusLead {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.statusIcon {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--text-2);
+  flex: none;
+}
+
+.statusIcon[data-state="ok"] {
+  border-color: color-mix(in srgb, var(--workspace-accent) 48%, var(--line));
+  background: color-mix(in srgb, var(--workspace-accent) 12%, var(--card));
+  color: var(--workspace-accent);
+}
+
+.statusMeta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.statusTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.statusTitle {
+  font-size: 0.92rem;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.statusSub {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.clientIdChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.74rem;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.scopePicker {
+  display: grid;
+  gap: 4px;
+  min-width: 190px;
+  flex: 0 1 230px;
+}
+
+.scopePickerLabel {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.scopePicker select {
+  min-height: 36px;
+  padding: 6px 30px 6px 10px;
+  font-size: 0.82rem;
+}
+
+.statusFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.scopeHint {
+  font-size: 0.76rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.statusActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ───────── 场景提示条 ───────── */
+.callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--card-2);
+  color: var(--text-2);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.callout svg {
+  margin-top: 2px;
+  color: var(--muted);
+  flex: none;
+}
+
+.calloutWarning {
+  border-color: var(--warning-line);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.calloutWarning svg {
+  color: var(--warning);
+}
+
+/* ───────── 步骤卡片列表 ───────── */
+.steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stepCard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.stepHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.stepTitleGroup {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.stepNum {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--r-full);
+  background: var(--primary);
+  color: var(--on-primary);
+  font-size: 0.74rem;
+  font-weight: 700;
+  flex: none;
+}
+
+.stepTitle {
+  font-size: 0.88rem;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.stepDesc {
+  font-size: 0.8rem;
+  color: var(--text-2);
+  line-height: 1.55;
+}
+
+.stepLinks {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.extLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 550;
+  text-decoration: none;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.extLink:hover {
+  background: var(--card-2);
+  border-color: var(--text);
+}
+
+/* ───────── 标签徽章 ───────── */
+.tagRequired {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-full);
+  border: 1px solid color-mix(in srgb, var(--workspace-accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--workspace-accent) 12%, transparent);
+  color: var(--workspace-accent);
+  font-size: 0.68rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tagOptional {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+/* ───────── 参数 / 权限复制条 ───────── */
+.copyGroup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.copyItem {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card);
+  min-width: 0;
+}
+
+.copyItemHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.copyItemLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.copyItemNote {
+  font-size: 0.73rem;
+  color: var(--muted);
+}
+
+.copyRow {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+.copyValueInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.76rem;
+}
+
+.copyValueCode {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.copyBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: 0.76rem;
+  font-weight: 550;
+  white-space: nowrap;
+  flex: none;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.copyBtn:hover {
+  background: var(--card-2);
+}
+
+.copyBtn[data-copied="true"] {
+  border-color: color-mix(in srgb, var(--workspace-accent) 55%, var(--line));
+  color: var(--workspace-accent);
+  background: color-mix(in srgb, var(--workspace-accent) 10%, transparent);
+}
+
+/* ───────── 导入与编辑面板 ───────── */
+.editorPanel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+
+.dropzone {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 20px 16px;
+  border: 1.5px dashed var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.dropzone:hover,
+.dropzone[data-dragging="true"] {
+  border-color: var(--text);
+  background: var(--card-2);
+}
+
+.dropzoneIcon {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--r-full);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.dropzoneTitle {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.dropzoneHint {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+/* ───────── JSON 预检预览卡 ───────── */
+.filePreview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  min-width: 0;
+}
+
+.filePreviewHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fileNameGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.fileNameText {
+  overflow-wrap: anywhere;
+}
+
+.filePreviewActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.preflightList {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.preflightItem {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
+.preflightItem svg {
+  margin-top: 2px;
+  flex: none;
+}
+
+.preflightItem[data-state="ok"] {
+  color: var(--workspace-accent);
+}
+
+.preflightItem[data-state="warn"] {
+  color: var(--warning);
+}
+
+.preflightItem[data-state="error"] {
+  color: var(--danger);
+}
+
+.manualGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.fieldHint {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.fieldHintError {
+  font-size: 0.74rem;
+  color: var(--danger);
+}
+
+.confirmBox {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card);
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.confirmBox input {
+  margin-top: 2px;
+  flex: none;
+}
+
+.saveRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.securityNote {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+/* ───────── 常见报错速查 ───────── */
+.faqFold {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+
+.faqFold > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  font-size: 0.8rem;
+  font-weight: 550;
+  color: var(--text-2);
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.faqFold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.faqFold > summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(45deg) translateY(-1px);
+  transition: transform 0.15s;
+}
+
+.faqFold[open] > summary::after {
+  transform: rotate(-135deg) translateY(-1px);
+}
+
+.faqList {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0 12px 12px;
+  list-style: none;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.faqItem {
+  display: grid;
+  gap: 2px;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.faqItem strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+@media (max-width: 560px) {
+  .statusTop {
+    flex-direction: column;
+  }
+
+  .scopePicker {
+    width: 100%;
+    flex: none;
+  }
+
+  .copyRow {
+    flex-direction: column;
+  }
+
+  .copyBtn {
+    width: 100%;
+  }
+
+  .saveRow {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

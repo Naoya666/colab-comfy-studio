@@ -40,9 +40,20 @@ test('SettingsPage and GoogleOAuthSetup clarify shared Drive and official REST A
   const settings = read('src/pages/SettingsPage.tsx');
   const setup = read('src/components/GoogleOAuthSetup.tsx');
   assert.match(settings, /Drive 存储与官方 REST API 抢卡通道共用/);
+  assert.match(settings, /onStatusChange=\{setOauthConfigured\}/);
   assert.match(setup, /Drive 存储与官方 REST API 抢卡通道共用/);
   assert.match(setup, /Colaboratory API/);
   assert.doesNotMatch(setup, /实验性/);
+  assert.match(setup, /apis\/library\/drive\.googleapis\.com/);
+  assert.match(setup, /apis\/library\/colaboratory\.googleapis\.com/);
+  assert.match(setup, /auth\/audience/);
+  assert.match(setup, /auth\/scopes/);
+  assert.match(setup, /auth\/clients\/create/);
+  assert.match(setup, /data-testid="google-client-file"/);
+  assert.match(setup, /已获授权的 JavaScript 来源/);
+  assert.match(setup, /aria-label=\{includeAriaOnCallback \? 'Google OAuth 回调地址'/);
+  assert.match(setup, /重定向 URI 已包含当前回调地址/);
+  assert.match(setup, /常见报错与排查速查/);
 });
 
 test('AccountDirectory uses GoogleWebOAuthDialog with copyable raw auth URL and manual callback fallback', () => {
