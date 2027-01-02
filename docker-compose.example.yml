@@ -9,6 +9,10 @@ x-studio: &studio
   volumes:
     - studio-data:/data
     - ./secrets:/run/studio-secrets:ro
+  # Optional: uncomment on Linux Docker if using a local proxy on the host
+  # (with OUTBOUND_PROXY_URL=http://host.docker.internal:7890 in .env and Allow LAN enabled).
+  # extra_hosts:
+  #   - "host.docker.internal:host-gateway"
   restart: unless-stopped
   mem_limit: 384m
   pids_limit: 128

@@ -140,16 +140,22 @@ def resolve_proxy_url(kind: str) -> str | None:
 
     Priority:
       1) Per-upstream env/setting (DANBOORU_PROXY_URL / POSEWEAR_PROXY_URL)
-      2) Unified setting (PROMPT_LIBRARY_PROXY_URL)
-      3) Standard environment (HTTPS_PROXY / HTTP_PROXY)
-      4) None (direct connection)
+      2) Unified prompt library setting (PROMPT_LIBRARY_PROXY_URL)
+      3) Unified application outbound proxy (OUTBOUND_PROXY_URL)
+      4) Standard environment (HTTPS_PROXY / HTTP_PROXY)
+      5) None (direct connection)
     """
+    from .net_proxy import resolve_outbound_proxy
+
     candidates: list[str] = []
     if kind == "danbooru":
         candidates.append(os.getenv("DANBOORU_PROXY_URL", "") or settings.danbooru_proxy_url)
     elif kind == "posewear":
         candidates.append(os.getenv("POSEWEAR_PROXY_URL", "") or settings.posewear_proxy_url)
     candidates.append(os.getenv("PROMPT_LIBRARY_PROXY_URL", "") or settings.prompt_library_proxy_url)
+    outbound = resolve_outbound_proxy("default")
+    if outbound:
+        candidates.append(outbound)
     candidates.append(
         os.getenv("HTTPS_PROXY")
         or os.getenv("https_proxy")

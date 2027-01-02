@@ -359,11 +359,19 @@ class HfSpaceWdTaggerClient:
                 self._allowed_auth_origins.add(origin)
         headers: dict[str, str] = {"User-Agent": "ColabGPUStudio/wd-tagger-client"}
         self._runner = asyncio.Runner()
+        from ..net_proxy import httpx_proxy_kwargs
+
+        proxy_kwargs = (
+            httpx_proxy_kwargs("default", target_url=self.space_url, trust_env=True, is_async=True)
+            if transport is None
+            else {}
+        )
         self._client = httpx.AsyncClient(
             headers=headers,
             timeout=httpx.Timeout(connect=15.0, read=self.timeout_seconds, write=30.0, pool=15.0),
             follow_redirects=True,
             transport=transport,
+            **proxy_kwargs,
         )
 
     def __enter__(self) -> "HfSpaceWdTaggerClient":

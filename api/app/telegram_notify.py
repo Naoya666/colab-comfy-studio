@@ -693,8 +693,10 @@ def _send_telegram_http(
     if message_thread_id:
         body["message_thread_id"] = int(message_thread_id)
 
+    from .net_proxy import httpx_proxy_kwargs
+
     owns_client = client is None
-    http_client = client or httpx.Client(timeout=timeout)
+    http_client = client or httpx.Client(timeout=timeout, **httpx_proxy_kwargs("default", target_url=url, trust_env=True))
     try:
         response = http_client.post(url, json=body)
         payload = {}
@@ -902,8 +904,10 @@ def dispatch_pending(
         return stats
 
     stats["claimed"] = len(claimed)
+    from .net_proxy import httpx_proxy_kwargs
+
     owns_client = client is None
-    http_client = client or httpx.Client(timeout=12.0)
+    http_client = client or httpx.Client(timeout=12.0, **httpx_proxy_kwargs("default", trust_env=True))
     cfg_cache: dict[str, dict[str, Any]] = {}
     token_cache: dict[str, str | None] = {}
     try:

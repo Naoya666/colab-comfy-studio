@@ -48,7 +48,9 @@ def runtime_deleted(repo, lease: dict) -> bool:
         explicit_channel = (
             lease_channel if lease_channel in {ALLOCATION_CHANNEL_CLI, ALLOCATION_CHANNEL_REST} else None
         )
-        with httpx.Client(timeout=10) as client:
+        from ..net_proxy import httpx_proxy_kwargs
+
+        with httpx.Client(timeout=10, **httpx_proxy_kwargs("google", trust_env=True)) as client:
             provider = GoogleColabProvider(
                 repo,
                 lease["owner_id"],

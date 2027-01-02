@@ -62,21 +62,27 @@ _ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
 
 def _get_stream_client(app) -> tuple[httpx.AsyncClient, bool]:
     """Reuse a persistent Drive streaming client in production; honor monkeypatches in tests."""
+    from .net_proxy import httpx_proxy_kwargs, proxy_cache_key
+
+    key = proxy_cache_key("google")
     if app is not None and httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT:
         client = getattr(app.state, "_native_outputs_http_client", None)
-        if client is None or client.is_closed:
+        cached_key = getattr(app.state, "_native_outputs_http_client_proxy_key", None)
+        if client is None or client.is_closed or cached_key != key:
+            limits = httpx.Limits(max_connections=40, max_keepalive_connections=20)
             client = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
-                limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
+                limits=limits,
                 follow_redirects=False,
-                trust_env=False,
+                **httpx_proxy_kwargs("google", trust_env=False, limits=limits, is_async=True),
             )
             app.state._native_outputs_http_client = client
+            app.state._native_outputs_http_client_proxy_key = key
         return client, False
     return httpx.AsyncClient(
         timeout=httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
         follow_redirects=False,
-        trust_env=False,
+        **httpx_proxy_kwargs("google", trust_env=False, is_async=True),
     ), True
 
 

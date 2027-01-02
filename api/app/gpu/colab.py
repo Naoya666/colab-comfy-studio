@@ -2195,6 +2195,9 @@ class GoogleColabProvider:
                     "max_size": 4 * 1024 * 1024,
                 }
                 if not custom_ws:
+                    from ..net_proxy import ws_proxy_kwargs
+
+                    ws_kwargs.update(ws_proxy_kwargs("google", target_url=ws_url))
                     sock = _connect_ipv4_socket(ws_url, 6.0)
                     if sock is not None:
                         ws_kwargs["sock"] = sock

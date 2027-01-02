@@ -185,7 +185,13 @@ def _pkce_challenge(verifier: str) -> str:
 
 
 def _make_http_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=10.0, follow_redirects=False)
+    from .net_proxy import httpx_proxy_kwargs
+
+    return httpx.AsyncClient(
+        timeout=10.0,
+        follow_redirects=False,
+        **httpx_proxy_kwargs("default", trust_env=True, is_async=True),
+    )
 
 
 async def _get_discovery(issuer_url: str) -> dict[str, Any]:

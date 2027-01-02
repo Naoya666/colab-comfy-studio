@@ -137,7 +137,16 @@ async def start(client, base, auth, repo, lease, workflow, dependencies, *, visu
 def rpc_sync(method, base, auth, suffix, *, body=None, timeout=20, client=None):
     """Synchronous variant of rpc() for watchdog / background recovery orchestration."""
     owns = client is None
-    c = httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) if owns else client
+    if owns:
+        from .net_proxy import httpx_proxy_kwargs
+
+        c = httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            **httpx_proxy_kwargs("default", target_url=base, trust_env=False),
+        )
+    else:
+        c = client
     try:
         request = c.build_request(method, base + PATH + suffix, headers=auth, json=body, timeout=timeout)
         request.headers.pop("Cookie", None)

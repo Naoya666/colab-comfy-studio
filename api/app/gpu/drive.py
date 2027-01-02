@@ -87,8 +87,14 @@ class DriveStorage:
                 raise DriveError("接管实例的 Drive 绑定缺失或不一致")
         else:
             self.account_id = self._resolve_storage_account_id(raw_account_id)
+        from ..net_proxy import httpx_proxy_kwargs
+
         resolved_timeout = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
-        self.client = client or httpx.Client(timeout=resolved_timeout, follow_redirects=False, trust_env=False)
+        self.client = client or httpx.Client(
+            timeout=resolved_timeout,
+            follow_redirects=False,
+            **httpx_proxy_kwargs("google", target_url=base_url, trust_env=False),
+        )
         self._owns_client = client is None
         self.google = google or GoogleService(
             store,

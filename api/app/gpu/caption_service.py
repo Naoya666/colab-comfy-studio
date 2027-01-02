@@ -334,7 +334,13 @@ def open_drive_readonly_stream(
     if range_header and range_header.strip().lower().startswith("bytes="):
         headers["Range"] = range_header.strip()
 
-    client = httpx.Client(timeout=httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0), follow_redirects=False, trust_env=False)
+    from ..net_proxy import httpx_proxy_kwargs
+
+    client = httpx.Client(
+        timeout=httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0),
+        follow_redirects=False,
+        **httpx_proxy_kwargs("google", target_url=url, trust_env=False),
+    )
     try:
         req = client.build_request("GET", url, params={"alt": "media"}, headers=headers)
         resp = client.send(req, stream=True)

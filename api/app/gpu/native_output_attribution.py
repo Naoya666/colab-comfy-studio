@@ -1572,11 +1572,14 @@ def backfill_attributions_batch(
 
         pool_client: httpx.Client | None = None
         if not use_shared_storage_client and workers > 1:
+            from ..net_proxy import httpx_proxy_kwargs
+
+            limits = httpx.Limits(max_connections=workers + 4, max_keepalive_connections=workers + 2)
             pool_client = httpx.Client(
                 timeout=httpx.Timeout(connect=15.0, read=25.0, write=15.0, pool=15.0),
-                limits=httpx.Limits(max_connections=workers + 4, max_keepalive_connections=workers + 2),
+                limits=limits,
                 follow_redirects=False,
-                trust_env=False,
+                **httpx_proxy_kwargs("google", target_url=base_url, trust_env=False),
             )
 
         try:

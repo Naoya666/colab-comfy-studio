@@ -211,8 +211,14 @@ uv run python scripts/offline_server.py --port 18788
 | `NATIVE_COMFY_LOCAL_AUTO_CLEANUP` / `NATIVE_COMFY_LOCAL_MIN_FREE_GB` | `true` / `20` | 本地模式下载前自动 LRU 清理旧权重及保留最小剩余空间 |
 | `GPU_ACTIVE_KEEPALIVE` / `GPU_IN_VM_SELF_HEAL` / `GPU_AUTO_RECOVERY_ENABLED` | `1` / `1` / `0` | L0 活跃保活、L1/L2 同机自愈与 L3 跨机自动重建开关 |
 | `NATIVE_*` 冷启动加速开关组 | `1` | 如 `NATIVE_FAST_SCAN`、`NATIVE_USE_UV`、`NATIVE_ENV_CACHE` 等，可按项置 `0` 回退 |
-| `PROMPT_LIBRARY_PROXY_URL` / `LLM_HTTP_PROXY` / `LLM_ALLOW_PRIVATE_ENDPOINTS` | 空 / 空 / `0` | 提示词图库外部代理、LLM 外发代理与内网端点白名单控制 |
+| `OUTBOUND_PROXY_URL` / `GOOGLE_PROXY_URL` / `OUTBOUND_NO_PROXY` | 空 / 空 / 空 | 统一应用级出站代理（适合国内本地部署，支持 `http://`、`https://`、`socks5://`、`socks5h://`），自动绕过本机回环与内部中继 |
+| `PROMPT_LIBRARY_PROXY_URL` / `LLM_HTTP_PROXY` / `LLM_ALLOW_PRIVATE_ENDPOINTS` | 空 / 空 / `0` | 提示词图库外部代理（未填时自动回退到 `OUTBOUND_PROXY_URL`）、LLM 外发代理与内网端点白名单控制 |
 | `LORA_TRAINING_ENABLED` / `LORA_FIZGIG_PUBLIC_URL` / `LORA_FIZGIG_LISTEN_PORT` | `1` / 空 / `0` | LoRA 炼丹服务端总开关与原生 Fizgig WebUI 独立 HTTPS 域名或本地端口（详见 [LoRA 炼丹指南](docs/LORA_TRAINING.md)） |
+
+> **国内本地部署代理说明**：
+> - 直接在 `.env` 中配置 `OUTBOUND_PROXY_URL` 即可覆盖 Google OAuth / Colab / Google Drive / 模型源（HF、Civitai）/ Cloudflare Tunnel / Telegram / 提示词图库等全部外网出站流量；Colab VM 内部下载本来就在海外，不受影响。
+> - 推荐使用 `http://`（如 Clash/Mihomo 混合端口）或 `socks5h://`（远端 DNS 解析，避免本地 DNS 污染）。
+> - 若使用 Docker Compose 连接宿主机代理：请在 `docker-compose.yml` 的 `x-studio` 取消 `extra_hosts: ["host.docker.internal:host-gateway"]` 注释，在宿主机代理开启「允许局域网连接（Allow LAN）」，并将 `.env` 设为 `OUTBOUND_PROXY_URL=http://host.docker.internal:7890`。不建议直接配置系统全局 `HTTP_PROXY`，以免误伤容器健康检查或内部回环通信。
 
 ### 备份、恢复与版本升级
 

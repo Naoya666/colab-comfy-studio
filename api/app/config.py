@@ -90,6 +90,25 @@ class Settings(BaseSettings):
     prompt_library_backend: str = "sqlite"
     prompt_library_sqlite_path: str = ""
     prompt_library_sqlite_immutable: bool = False
+    outbound_proxy_url: str = ""
+    google_proxy_url: str = ""
+    outbound_no_proxy: str = ""
+
+    @field_validator("outbound_proxy_url", "google_proxy_url")
+    @classmethod
+    def validate_outbound_proxy_url(cls, value: str) -> str:
+        from urllib.parse import urlsplit
+
+        val = (value or "").strip()
+        if not val:
+            return ""
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in val):
+            raise ValueError("Outbound proxy URL must not contain whitespace or control characters")
+        parsed = urlsplit(val)
+        if (parsed.scheme or "").lower() not in {"http", "https", "socks5", "socks5h"} or not parsed.hostname:
+            raise ValueError("Outbound proxy URL must use http://, https://, socks5://, or socks5h:// with a host")
+        _ = parsed.port
+        return val
     prompt_library_proxy_url: str = ""
     danbooru_proxy_url: str = ""
     posewear_proxy_url: str = ""

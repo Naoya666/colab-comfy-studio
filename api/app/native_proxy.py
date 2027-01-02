@@ -200,6 +200,7 @@ class NativeGateway:
     def __init__(self, studio_app):
         self.studio_app = studio_app
         self._http_client = None
+        self._http_client_proxy_key = None
         self._upstream_failures: dict[str, list[float]] = {}
         self._used_handoff_jtis: dict[str, float] = {}
         self._last_prompt_fingerprints: dict[str, str] = {}
@@ -292,18 +293,26 @@ class NativeGateway:
             self._upstream_failures.pop(str(lease["id"]), None)
 
     def http_client(self):
-        if self._http_client is None:
+        from .net_proxy import httpx_proxy_kwargs, proxy_cache_key
+
+        key = proxy_cache_key("default")
+        if self._http_client is None or self._http_client.is_closed or self._http_client_proxy_key != key:
+            limits = httpx.Limits(max_connections=100, max_keepalive_connections=100)
             self._http_client = httpx.AsyncClient(
-                timeout=httpx.Timeout(None, connect=15), follow_redirects=False, trust_env=False,
-                limits=httpx.Limits(max_connections=100, max_keepalive_connections=100),
+                timeout=httpx.Timeout(None, connect=15),
+                follow_redirects=False,
+                limits=limits,
                 cookies=_NoStoreCookieJar(),
+                **httpx_proxy_kwargs("default", trust_env=False, limits=limits, is_async=True),
             )
+            self._http_client_proxy_key = key
         return self._http_client
 
     async def close(self):
         if self._http_client is not None:
             await self._http_client.aclose()
             self._http_client = None
+            self._http_client_proxy_key = None
 
     def _resolve_weak_access(self, repo, scope, headers, route_token: str | None) -> tuple[str, dict, dict[str, str]]:
         owner = "owner"
@@ -1175,6 +1184,13 @@ class NativeGateway:
             headers = [(k, v) for k, v in headers if k.lower() not in {"origin", "referer"}]
             headers += list(auth.items())
             protocols = scope.get("subprotocols") or None
+            from .net_proxy import resolve_outbound_proxy
+
+            ws_proxy = (
+                None
+                if transport.mode == native.SSH
+                else resolve_outbound_proxy("default", target_url=url)
+            )
             async with connect(
                 re.sub(r"^http", "ws", url, count=1),
                 origin=base,
@@ -1184,7 +1200,7 @@ class NativeGateway:
                 compression=None,
                 open_timeout=15,
                 ping_timeout=90 if transport.mode == native.SSH else 20,
-                proxy=None,
+                proxy=ws_proxy,
             ) as upstream:
                 await ws.accept(subprotocol=upstream.subprotocol)
 

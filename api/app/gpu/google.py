@@ -285,23 +285,30 @@ _REFRESH_FALLBACK_GUARD = threading.Lock()
 _ORIGINAL_HTTPX_CLIENT = httpx.Client
 _SHARED_CLIENT_LOCK = threading.Lock()
 _SHARED_HTTPX_CLIENT: httpx.Client | None = None
+_SHARED_HTTPX_CLIENT_KEY: tuple[str | None, str] | None = None
 _CLI_AVAIL_CACHE: dict[tuple[str, str, str], bool] = {}
 _TOKEN_CACHE_LOCK = threading.Lock()
 _TOKEN_CACHE: dict[tuple[int, str, str | None, str], tuple[str, float, str, int]] = {}
 
 
 def _shared_httpx_client() -> httpx.Client:
-    global _SHARED_HTTPX_CLIENT
+    from ..net_proxy import httpx_proxy_kwargs, proxy_cache_key
+
+    global _SHARED_HTTPX_CLIENT, _SHARED_HTTPX_CLIENT_KEY
+    key = proxy_cache_key("google")
     client = _SHARED_HTTPX_CLIENT
-    if client is not None and not client.is_closed:
+    if client is not None and not client.is_closed and _SHARED_HTTPX_CLIENT_KEY == key:
         return client
     with _SHARED_CLIENT_LOCK:
-        if _SHARED_HTTPX_CLIENT is None or _SHARED_HTTPX_CLIENT.is_closed:
+        if _SHARED_HTTPX_CLIENT is None or _SHARED_HTTPX_CLIENT.is_closed or _SHARED_HTTPX_CLIENT_KEY != key:
+            limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
             _SHARED_HTTPX_CLIENT = httpx.Client(
                 timeout=httpx.Timeout(10.0),
                 follow_redirects=False,
-                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                limits=limits,
+                **httpx_proxy_kwargs("google", trust_env=True, limits=limits),
             )
+            _SHARED_HTTPX_CLIENT_KEY = key
         return _SHARED_HTTPX_CLIENT
 
 
@@ -476,7 +483,13 @@ class GoogleService:
                 self._client = _shared_httpx_client()
                 self._owns_client = False
             else:
-                self._client = httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False)
+                from ..net_proxy import httpx_proxy_kwargs
+
+                self._client = httpx.Client(
+                    timeout=httpx.Timeout(10.0),
+                    follow_redirects=False,
+                    **httpx_proxy_kwargs("google", trust_env=True),
+                )
                 self._owns_client = True
         return self._client
 

@@ -934,7 +934,10 @@ def diagnose_setup(repo, owner: str, *, client: httpx.Client | None = None, conn
             })
         else:
             try:
-                if client is None:
+                from ..net_proxy import httpx_proxy_kwargs, resolve_outbound_proxy
+
+                backend_proxy = resolve_outbound_proxy("default", target_url=cfg.native_comfy_backend_url)
+                if client is None and not backend_proxy:
                     _assert_public_dns(cfg.native_comfy_backend_url)
                 headers = {
                     "CF-Access-Client-Id": cfg.access_client_id,
@@ -943,7 +946,15 @@ def diagnose_setup(repo, owner: str, *, client: httpx.Client | None = None, conn
                 }
                 probe_ua = {"User-Agent": "colab-gpu-studio-proxy/1.0"}
                 owns = client is None
-                http = httpx.Client(timeout=8, follow_redirects=False) if owns else client
+                http = (
+                    httpx.Client(
+                        timeout=8,
+                        follow_redirects=False,
+                        **httpx_proxy_kwargs("default", target_url=cfg.native_comfy_backend_url, trust_env=True),
+                    )
+                    if owns
+                    else client
+                )
                 try:
                     with ThreadPoolExecutor(max_workers=6) as pool:
                         unauth_futures = [
@@ -1045,10 +1056,21 @@ def diagnose_setup(repo, owner: str, *, client: httpx.Client | None = None, conn
             })
         else:
             try:
-                if client is None:
+                from ..net_proxy import httpx_proxy_kwargs, resolve_outbound_proxy
+
+                web_proxy = resolve_outbound_proxy("default", target_url=cfg.native_comfy_url)
+                if client is None and not web_proxy:
                     _assert_public_dns(cfg.native_comfy_url)
                 owns = client is None
-                http = httpx.Client(timeout=8, follow_redirects=False) if owns else client
+                http = (
+                    httpx.Client(
+                        timeout=8,
+                        follow_redirects=False,
+                        **httpx_proxy_kwargs("default", target_url=cfg.native_comfy_url, trust_env=True),
+                    )
+                    if owns
+                    else client
+                )
                 try:
                     resp = http.get(
                         cfg.native_comfy_url + "/_studio/api/status",

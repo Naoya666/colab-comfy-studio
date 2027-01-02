@@ -61,7 +61,11 @@ def _prefer_ipv4_direct() -> bool:
 
     Avoids dual-stack read/open stalls observed on IPv4-only Docker bridges.
     """
+    from ..net_proxy import has_outbound_proxy
+
     if os.getenv("COLAB_TUNNEL_FORCE_IPV4", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return False
+    if has_outbound_proxy("google"):
         return False
     return not any(
         os.getenv(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
@@ -69,7 +73,15 @@ def _prefer_ipv4_direct() -> bool:
 
 
 def _make_colab_http_client(timeout: float) -> httpx.Client:
+    from ..net_proxy import has_outbound_proxy, httpx_proxy_kwargs
+
     http_timeout = httpx.Timeout(timeout, connect=min(8.0, timeout))
+    if has_outbound_proxy("google"):
+        return httpx.Client(
+            timeout=http_timeout,
+            follow_redirects=False,
+            **httpx_proxy_kwargs("google", trust_env=True),
+        )
     if _prefer_ipv4_direct():
         try:
             return httpx.Client(
@@ -1494,6 +1506,8 @@ class MCPGPUExecutor:
             phase = "tcp_connect"
             phase_start = t_ws
             try:
+                from ..net_proxy import ws_proxy_kwargs
+
                 ws_kwargs: dict[str, Any] = {
                     "additional_headers": {
                         "X-Colab-Client-Agent": "colab-cli",
@@ -1501,6 +1515,7 @@ class MCPGPUExecutor:
                     },
                     "close_timeout": bounded(3.0 if fast_cp else 5.0),
                     "max_size": 32 * 1024 * 1024,
+                    **ws_proxy_kwargs("google", target_url=ws_url),
                 }
                 sock = _connect_ipv4_socket(ws_url, bounded(ws_open_timeout))
                 tcp_connect_s = time.monotonic() - t_ws

@@ -73,7 +73,16 @@ class NativeBackendTarget:
     entry: object | None = None
 
     def client(self, **kwargs):
-        return httpx.Client(auth=self.auth, trust_env=False, follow_redirects=False, **kwargs)
+        if self.mode == "native_ssh" or self.auth is not None:
+            return httpx.Client(auth=self.auth, trust_env=False, follow_redirects=False, **kwargs)
+        from ..net_proxy import httpx_proxy_kwargs
+
+        return httpx.Client(
+            auth=self.auth,
+            follow_redirects=False,
+            **httpx_proxy_kwargs("default", target_url=self.base_url, trust_env=False),
+            **kwargs,
+        )
 
 
 def docker_environment():

@@ -84,8 +84,10 @@ async def _http_client(app, *, timeout: float | None = None):
     if app is not None and httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT:
         yield get_native_gateway(app).http_client()
         return
+    from .net_proxy import httpx_proxy_kwargs
+
     kwargs = {"timeout": timeout} if timeout is not None else {}
-    async with httpx.AsyncClient(trust_env=False, **kwargs) as client:
+    async with httpx.AsyncClient(**httpx_proxy_kwargs("default", trust_env=False, is_async=True), **kwargs) as client:
         yield client
 
 

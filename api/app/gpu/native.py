@@ -1392,9 +1392,17 @@ def ready(client=None, *, repo=None, owner="owner"):
     state_busy = None
     state_reason = None
     try:
+        from ..net_proxy import httpx_proxy_kwargs
+
         url, headers = backend_for(repo, owner)
         with (
-            httpx.Client(timeout=8, trust_env=False, follow_redirects=False) if client is None else nullcontext(client)
+            httpx.Client(
+                timeout=8,
+                follow_redirects=False,
+                **httpx_proxy_kwargs("default", target_url=url, trust_env=False),
+            )
+            if client is None
+            else nullcontext(client)
         ) as c:
             def _timed_get(path: str, req_headers: dict | None = None):
                 t0 = time.monotonic()

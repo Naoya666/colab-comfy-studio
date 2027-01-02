@@ -88,6 +88,8 @@ docker compose up -d --no-build
 
 Open `http://127.0.0.1:8788` and sign in with `STUDIO_PASSWORD` from `.env`. For VPS deployments, pass your public HTTPS domain to `--site-url` and reverse-proxy `127.0.0.1:8788` with Nginx or Caddy. Optional Authentik / OIDC SSO configuration is documented in [`.env.example`](.env.example).
 
+> **Outbound Proxy for Local Deployments in Restricted Networks**: Set `OUTBOUND_PROXY_URL` (and optionally `GOOGLE_PROXY_URL` / `OUTBOUND_NO_PROXY`) in `.env` — supports `http://`, `https://`, `socks5://`, and `socks5h://` (`http://` or `socks5h://` recommended for remote DNS). Loopback and internal worker-to-API relay traffic always bypass it. Under Docker Compose on Linux, uncomment `extra_hosts: ["host.docker.internal:host-gateway"]` in `docker-compose.yml`, enable Allow LAN in your host proxy, and use `OUTBOUND_PROXY_URL=http://host.docker.internal:7890`.
+
 ### Option 2: Build Docker Locally
 
 ```bash

@@ -358,14 +358,18 @@ class ColabSshTunnelManager:
             key = asyncssh.generate_private_key("ssh-ed25519")
             query = urlencode([("colab-runtime-proxy-token", token),
                                ("colab-client-agent", "colab-cli"), ("colab-client-agent", "ssh-mode-proxy")])
+            from ..net_proxy import ws_proxy_kwargs
+
             scheme = "ws" if base.startswith("http://") else "wss"
+            ws_url = f"{scheme}://{host}/colab/ssh?{query}"
             ipv4 = {"family": socket.AF_INET} if _prefer_ipv4_direct() else {}
+            ws_proxy = ws_proxy_kwargs("google", target_url=ws_url)
             ws = await self.ws_connect(
-                f"{scheme}://{host}/colab/ssh?{query}",
+                ws_url,
                 additional_headers={"X-Colab-Ssh-Pubkey": key.export_public_key().decode().strip(),
                                     "X-Colab-Client-Agent": "colab-cli"},
                 open_timeout=10, close_timeout=1, compression=None, max_size=4 * 1024 * 1024,
-                logger=wire_log, **ipv4,
+                logger=wire_log, **ipv4, **ws_proxy,
             )
             sock, bridge = socket.socketpair()
             bridge.setblocking(False)

@@ -223,6 +223,13 @@ class CloudFlareImgBedClient:
         # Do NOT attach Authorization as a client-level default header; httpx merges
         # default headers into per-request headers (even when headers={}), which would
         # leak the management token when downloading files from third-party/CDN origins.
+        from ..net_proxy import httpx_proxy_kwargs
+
+        proxy_kwargs = (
+            httpx_proxy_kwargs("default", target_url=self.base_url, trust_env=True)
+            if transport is None
+            else {}
+        )
         self._client = httpx.Client(
             timeout=httpx.Timeout(timeout, connect=15.0),
             headers={
@@ -230,6 +237,7 @@ class CloudFlareImgBedClient:
             },
             follow_redirects=False,
             transport=transport,
+            **proxy_kwargs,
         )
 
     def _auth_headers(self) -> dict[str, str]:
@@ -523,11 +531,19 @@ def verify_public_image_url(url: str, *, timeout: float = 15.0, transport: httpx
     if parsed.scheme.lower() == "http" and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
         return False
     try:
+        from ..net_proxy import httpx_proxy_kwargs
+
+        proxy_kwargs = (
+            httpx_proxy_kwargs("default", target_url=target, trust_env=True)
+            if transport is None
+            else {}
+        )
         with httpx.Client(
             timeout=httpx.Timeout(timeout, connect=10.0),
             headers={"User-Agent": "Colab-GPU-Studio/1.0"},
             follow_redirects=False,
             transport=transport,
+            **proxy_kwargs,
         ) as client:
             with client.stream("GET", target, headers={"Range": "bytes=0-0"}, follow_redirects=True) as response:
                 if response.status_code not in {200, 206}:

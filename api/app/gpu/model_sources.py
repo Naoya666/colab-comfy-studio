@@ -699,43 +699,90 @@ def public_addresses(host: str) -> list[str]:
         raise ModelError("下载域名解析失败，请检查来源链接") from exc
 
 
+def _assert_proxy_target_host(host: str) -> None:
+    """Pre-DNS SSRF check when routing model downloads through an explicit proxy."""
+    lowered = (host or "").strip().lower().strip("[]").rstrip(".")
+    if (
+        not lowered
+        or lowered == "localhost"
+        or lowered.endswith((".localhost", ".local", ".internal"))
+        or "." not in lowered
+    ):
+        raise ModelError("下载地址指向内部、保留或本地网络，已拒绝")
+    try:
+        ipaddress.ip_address(lowered.split("%", 1)[0])
+        if _is_forbidden_ip(lowered):
+            raise ModelError("下载地址指向内部、保留或本地网络，已拒绝")
+        return
+    except ValueError:
+        pass
+    if re.fullmatch(r"[0-9a-fA-FxX.]+", lowered):
+        try:
+            packed = socket.inet_aton(lowered)
+            ip_str = str(ipaddress.IPv4Address(packed))
+            if _is_forbidden_ip(ip_str):
+                raise ModelError("下载地址指向内部、保留或本地网络，已拒绝")
+        except OSError:
+            pass
+
+
 class SourceHTTP:
     def __init__(self, tokens=None, client=None, resolver=public_addresses):
         import threading
 
+        from ..net_proxy import resolve_outbound_proxy
+
         self.tokens = tokens or {}
         self._owns_client = client is None
+        self._proxy_url = resolve_outbound_proxy("default") if client is None else None
         self.client = client or httpx.Client(
             timeout=httpx.Timeout(30.0, read=180.0),
             follow_redirects=False,
             trust_env=False,
         )
+        self._proxy_client: httpx.Client | None = (
+            httpx.Client(
+                timeout=httpx.Timeout(30.0, read=180.0),
+                follow_redirects=False,
+                proxy=self._proxy_url,
+                trust_env=False,
+            )
+            if self._proxy_url
+            else None
+        )
         self.resolver = resolver
         self._pool_lock = threading.Lock()
-        self._host_clients: dict[str, httpx.Client] = {}
+        self._host_clients: dict[tuple[str, bool], httpx.Client] = {}
         self._ip_last_host: dict[str, str] = {}
 
-    def _client_for_host(self, host: str, *, keep_alive: bool) -> httpx.Client:
-        if not self._owns_client or not keep_alive:
+    def _client_for_host(self, host: str, *, keep_alive: bool, use_proxy: bool = False) -> httpx.Client:
+        if not self._owns_client:
             return self.client
+        if not keep_alive:
+            return self._proxy_client if (use_proxy and self._proxy_client is not None) else self.client
+        pool_key = (host, bool(use_proxy and self._proxy_url))
         with self._pool_lock:
-            existing = self._host_clients.get(host)
+            existing = self._host_clients.get(pool_key)
             if existing is not None:
                 return existing
             if len(self._host_clients) >= 16:
-                oldest_host, oldest_client = next(iter(self._host_clients.items()))
-                self._host_clients.pop(oldest_host, None)
+                oldest_key, oldest_client = next(iter(self._host_clients.items()))
+                self._host_clients.pop(oldest_key, None)
                 try:
                     oldest_client.close()
                 except Exception:
                     pass
+            extra: dict[str, Any] = {}
+            if pool_key[1] and self._proxy_url:
+                extra["proxy"] = self._proxy_url
             dedicated = httpx.Client(
                 timeout=httpx.Timeout(30.0, read=180.0),
                 follow_redirects=False,
                 trust_env=False,
                 limits=httpx.Limits(max_connections=16, max_keepalive_connections=16),
+                **extra,
             )
-            self._host_clients[host] = dedicated
+            self._host_clients[pool_key] = dedicated
             return dedicated
 
     @contextmanager
@@ -806,24 +853,36 @@ class SourceHTTP:
         keep_alive=False,
         allow_statuses=None,
     ):
+        from ..net_proxy import is_loopback_host, should_bypass_proxy
+
         initial_host = urlsplit(https_url(url, persisted=False)).hostname
         for hop in range(MAX_REDIRECTS + 1):
             parsed = urlsplit(https_url(url, persisted=False))
             host = parsed.hostname
-            address = self.resolver(host)[0]
             original = httpx.URL(url)
-            pinned = original.copy_with(host=address)
-            headers = {"Host": host, "Accept-Encoding": "identity"}
+            if self._proxy_url and is_loopback_host(host):
+                raise ModelError("下载地址指向内部、保留或本地网络，已拒绝")
+            use_proxy = bool(self._proxy_url and not should_bypass_proxy(url))
             effective_keep_alive = bool(keep_alive)
-            # Never pool across distinct hostnames that share a CDN edge IP:
-            # httpcore pools by (scheme, ip, port) and ignores sni_hostname.
-            if effective_keep_alive and not self._owns_client:
-                with self._pool_lock:
-                    prev_host = self._ip_last_host.get(address)
-                    if prev_host is not None and prev_host != host:
-                        effective_keep_alive = False
-                    else:
-                        self._ip_last_host[address] = host
+            if use_proxy:
+                _assert_proxy_target_host(host)
+                request_url = original
+                headers = {"Accept-Encoding": "identity"}
+                req_extensions = None
+            else:
+                address = self.resolver(host)[0]
+                request_url = original.copy_with(host=address)
+                headers = {"Host": host, "Accept-Encoding": "identity"}
+                req_extensions = {"sni_hostname": host.encode()}
+                # Never pool across distinct hostnames that share a CDN edge IP:
+                # httpcore pools by (scheme, ip, port) and ignores sni_hostname.
+                if effective_keep_alive and not self._owns_client:
+                    with self._pool_lock:
+                        prev_host = self._ip_last_host.get(address)
+                        if prev_host is not None and prev_host != host:
+                            effective_keep_alive = False
+                        else:
+                            self._ip_last_host[address] = host
             if not effective_keep_alive:
                 headers["Connection"] = "close"
             if end is not None:
@@ -839,10 +898,12 @@ class SourceHTTP:
                 headers["Authorization"] = "Bearer " + self.tokens[source]
             if host == initial_host == "www.googleapis.com" and drive_token:
                 headers["Authorization"] = "Bearer " + drive_token
-            active_client = self._client_for_host(host, keep_alive=effective_keep_alive)
+            active_client = self._client_for_host(host, keep_alive=effective_keep_alive, use_proxy=use_proxy)
             try:
-                request = active_client.build_request("GET", pinned, headers=headers,
-                                                      extensions={"sni_hostname": host.encode()})
+                build_kwargs: dict[str, Any] = {"headers": headers}
+                if req_extensions is not None:
+                    build_kwargs["extensions"] = req_extensions
+                request = active_client.build_request("GET", request_url, **build_kwargs)
                 request.headers.pop("Cookie", None)
                 with closing(active_client.send(request, stream=True)) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:
@@ -947,6 +1008,11 @@ class SourceHTTP:
         for cl in clients:
             try:
                 cl.close()
+            except Exception:
+                pass
+        if self._proxy_client is not None:
+            try:
+                self._proxy_client.close()
             except Exception:
                 pass
         self.client.close()
